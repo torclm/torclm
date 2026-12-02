@@ -72,8 +72,10 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
+mod folders;
 mod manifest;
 
+use folders::{check_folder, check_model_dir, check_remote_dir, check_repository_folder};
 pub use manifest::{Manifest, build_manifest};
 
 /// File that marks a remote folder as one this task may wipe and refill.
@@ -129,10 +131,13 @@ pub struct Options {
     /// Run only the checks whose name starts with this (`--only`); the device line and the gate
     /// always run.
     pub only: Option<String>,
+    /// An oracle folder of the repository for the checks that compare with it (`--oracle-dir`),
+    /// relative to the repository root, which is the checks' working folder on the machine.
+    pub oracle_dir: Option<String>,
 }
 
 const USAGE: &str = "usage: cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--remote-dir <dir>] \
-     [--mount-ro <dir>]... [--model-dir <dir>] [--only <prefix>]";
+     [--mount-ro <dir>]... [--model-dir <dir>] [--oracle-dir <repository folder>] [--only <prefix>]";
 
 /// Parses the arguments after `gpu-checks`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -142,6 +147,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut mounts = Vec::new();
     let mut model_dir = None;
     let mut only = None;
+    let mut oracle_dir = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || {
@@ -156,6 +162,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--mount-ro" => mounts.push(value()?),
             "--model-dir" => model_dir = Some(value()?),
             "--only" => only = Some(value()?),
+            "--oracle-dir" => oracle_dir = Some(value()?),
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -171,6 +178,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     }
     if let Some(dir) = &model_dir {
         check_model_dir(dir, &mounts)?;
+    }
+    if let Some(dir) = &oracle_dir {
+        check_repository_folder("--oracle-dir", dir)?;
     }
     if let Some(prefix) = &only
         && (prefix.is_empty()
@@ -189,73 +199,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         mounts,
         model_dir,
         only,
+        oracle_dir,
     })
-}
-
-/// `--remote-dir` is wiped and refilled by `rsync --delete`, so it must be a plain relative path
-/// below the remote home: letters, digits, `.`, `_`, `-` and `/` only (rsync and the shell then
-/// read it the same way), no empty name, `.`, `..`, absolute path or leading `-`.
-fn check_remote_dir(dir: &str) -> Result<(), String> {
-    let plain = !dir.is_empty()
-        && !dir.starts_with(['/', '-'])
-        && dir
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
-        && dir.split('/').all(|part| !matches!(part, "" | "." | ".."));
-    if plain {
-        Ok(())
-    } else {
-        Err(format!(
-            "--remote-dir must be a plain relative path such as `torclm` (letters, digits, `.`, `_`, `-`, `/`), not `{dir}`"
-        ))
-    }
-}
-
-/// The one hidden folder a mount may be inside: the Hugging Face cache, which holds models.
-const HF_CACHE: &str = "~/.cache/huggingface";
-
-/// A mount or model folder is an absolute path (or `~/` below the remote home) that
-/// `docker --mount` and the shell read as one plain path: no `:` or `,`, no empty, `.` or `..`
-/// component, so it cannot name the root, the home folder or one of its parents. No component may
-/// start with `.` (`~/.ssh`, `~/.config`, ...), except inside the Hugging Face cache,
-/// `~/.cache/huggingface`.
-fn check_folder(flag: &str, dir: &str) -> Result<(), String> {
-    let rest = dir.strip_prefix("~/").or_else(|| dir.strip_prefix('/'));
-    let plain =
-        rest.is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")));
-    if !plain || dir.contains([':', ',']) {
-        return Err(format!(
-            "{flag} must be a plain absolute folder (or `~/` below the remote home) without `:`, `,`, `.` or `..`, not `{dir}`"
-        ));
-    }
-    let in_cache = dir == HF_CACHE
-        || dir
-            .strip_prefix(HF_CACHE)
-            .is_some_and(|r| r.starts_with('/'));
-    if !in_cache && rest.is_some_and(|rest| rest.split('/').any(|part| part.starts_with('.'))) {
-        return Err(format!(
-            "{flag} refuses hidden folders (a component starting with `.`) except inside `{HF_CACHE}`, not `{dir}`"
-        ));
-    }
-    Ok(())
-}
-
-/// The model folder must be a mounted folder or inside one (compared as written).
-fn check_model_dir(model_dir: &str, mounts: &[String]) -> Result<(), String> {
-    check_folder("--model-dir", model_dir)?;
-    let inside = mounts.iter().any(|m| {
-        model_dir == m
-            || model_dir
-                .strip_prefix(m.as_str())
-                .is_some_and(|r| r.starts_with('/'))
-    });
-    if inside {
-        Ok(())
-    } else {
-        Err(format!(
-            "--model-dir `{model_dir}` must be inside a folder given with --mount-ro, or the container cannot see it"
-        ))
-    }
 }
 
 /// Quotes `path` for the remote shell; a leading `~/` becomes `"$HOME"/`.
@@ -421,6 +366,10 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
         .model_dir
         .as_ref()
         .map_or(String::new(), |d| format!(" --model-dir {}", quote(d)));
+    let model = match &options.oracle_dir {
+        Some(dir) => format!("{model} --oracle-dir {}", quote(dir)),
+        None => model,
+    };
     let model = match &options.only {
         Some(prefix) => format!("{model} --only {}", quote(prefix)),
         None => model,

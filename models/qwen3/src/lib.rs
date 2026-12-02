@@ -1,0 +1,90 @@
+//! The Qwen3 model family (dense decoder: grouped-query attention with a per-head RMSNorm of the
+//! queries and keys before RoPE, SwiGLU feed-forward).
+//!
+//! - [`config`]: `config.json`, with every option this engine does not implement refused.
+//! - [`weights`]: the tensors the configuration expects, checked against a checkpoint's
+//!   headers before anything is allocated.
+//! - [`forward`]: the forward pass on the GPU, a page of calls into the shared blocks.
+//! - [`reference`]: the same layer in float64 on the CPU, which the GPU is checked against.
+//! - [`checks`]: the family's GPU self-checks (a tiny random model, and one layer of the real
+//!   weights), run by `torclm-gpu-checks`.
+//!
+//! The per-head `q_norm` and `k_norm` are what set Qwen3 apart from a Llama-style layer, and why
+//! the family writes its own forward pass.
+
+pub mod checks;
+pub mod config;
+pub mod forward;
+pub mod reference;
+pub mod weights;
+
+use std::path::Path;
+
+use torclm_gpu::Gpu;
+use torclm_model::{
+    Checkpoint, Dtype, Family, FamilyEntry, Forward, LayerState, ModelError, ModelShape, StateSpec,
+    WeightMap, read_config,
+};
+
+pub use config::Qwen3Config;
+pub use forward::Qwen3Forward;
+pub use weights::{EMBED, FINAL_NORM, LM_HEAD, LayerTensors, check_weights, expected_tensors};
+
+/// How the registry finds this family: by the `architectures` of `config.json`.
+pub const FAMILY: FamilyEntry = FamilyEntry {
+    name: "qwen3",
+    architectures: &["Qwen3ForCausalLM"],
+    open,
+};
+
+/// Reads `config.json` in `dir` (refusing what is not implemented) into the family.
+fn open(dir: &Path) -> Result<Box<dyn Family>, ModelError> {
+    let config = Qwen3Config::parse(&read_config(dir)?)?;
+    Ok(Box::new(Qwen3::new(config)))
+}
+
+/// A Qwen3 model, as its configuration describes it.
+#[derive(Debug, Clone)]
+pub struct Qwen3 {
+    config: Qwen3Config,
+    shape: ModelShape,
+}
+
+impl Qwen3 {
+    /// The family for a parsed configuration.
+    pub fn new(config: Qwen3Config) -> Self {
+        let shape = config.shape();
+        Qwen3 { config, shape }
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &Qwen3Config {
+        &self.config
+    }
+}
+
+impl Family for Qwen3 {
+    fn shape(&self) -> &ModelShape {
+        &self.shape
+    }
+
+    /// Every layer keeps full-attention keys and values: `kv_heads x head_dim`, BF16.
+    fn state_spec(&self) -> StateSpec {
+        let layer = LayerState::FullAttentionKv {
+            kv_heads: self.shape.kv_heads,
+            head_dim: self.shape.head_dim,
+            dtype: Dtype::BF16,
+        };
+        StateSpec {
+            layers: vec![layer; self.shape.layers],
+        }
+    }
+
+    fn check_weights(&self, ckpt: &Checkpoint) -> Result<(), ModelError> {
+        check_weights(&self.config, ckpt)
+    }
+
+    fn bind(&self, gpu: &Gpu, weights: &WeightMap) -> Result<Box<dyn Forward>, ModelError> {
+        Ok(Box::new(Qwen3Forward::bind(&self.config, gpu, weights)?))
+    }
+}

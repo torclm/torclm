@@ -82,15 +82,20 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         .map_err(|e| text(&e))?;
     ws.upload_batch(gpu, &batch, kv.capacity())
         .map_err(|e| text(&e))?;
-    let ids = ws.ids().to_host_vec(gpu.stream()).map_err(|e| text(&e))?;
+    let ids = ws
+        .batch
+        .ids()
+        .to_host_vec(gpu.stream())
+        .map_err(|e| text(&e))?;
     let positions = ws
+        .batch
         .positions()
         .to_host_vec(gpu.stream())
         .map_err(|e| text(&e))?;
     if ids != [9707, 11, 151_935] || positions != [0, 1, 2] {
         return Err(format!("read back ids {ids:?}, positions {positions:?}"));
     }
-    if ws.rope_positions().map_err(|e| text(&e))?.len() != 3 {
+    if ws.batch.rope_positions().map_err(|e| text(&e))?.len() != 3 {
         return Err("the RoPE positions do not hold 3 rows".to_string());
     }
 
@@ -105,8 +110,12 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         }
     }
     // The refused uploads left the previous batch whole.
-    let after = ws.ids().to_host_vec(gpu.stream()).map_err(|e| text(&e))?;
-    if after != [9707, 11, 151_935] || ws.batch_rows() != 3 {
+    let after = ws
+        .batch
+        .ids()
+        .to_host_vec(gpu.stream())
+        .map_err(|e| text(&e))?;
+    if after != [9707, 11, 151_935] || ws.batch.rows() != 3 {
         return Err(format!("a refused upload changed the batch: ids {after:?}"));
     }
     if Workspace::new(gpu, &SHAPE, 0).is_ok() {

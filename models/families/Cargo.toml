@@ -1,0 +1,21 @@
+[package]
+name = "torclm-families"
+description = "TorcLM: the registry of model families, chosen by the architectures of config.json."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+torclm-gpu = { path = "../../crates/torclm-gpu" }
+torclm-model = { path = "../../crates/torclm-model" }
+torclm-qwen3 = { path = "../qwen3" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

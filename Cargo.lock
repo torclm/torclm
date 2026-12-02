@@ -1378,6 +1378,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "torclm-families"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "torclm-gpu",
+ "torclm-model",
+ "torclm-qwen3",
+]
+
+[[package]]
 name = "torclm-gpu"
 version = "0.0.0"
 dependencies = [
@@ -1395,6 +1406,7 @@ dependencies = [
  "cuda-device",
  "serde",
  "toml",
+ "torclm-families",
  "torclm-gpu",
  "torclm-kernels",
  "torclm-model",
@@ -1436,6 +1448,21 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "torclm-qwen3"
+version = "0.0.0"
+dependencies = [
+ "cuda-core",
+ "safetensors",
+ "serde_json",
+ "tempfile",
+ "torclm-gpu",
+ "torclm-kernels",
+ "torclm-model",
+ "torclm-oracle",
+ "torclm-reference",
 ]
 
 [[package]]

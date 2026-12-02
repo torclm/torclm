@@ -1,0 +1,116 @@
+//! The registry of model families: which family runs a model folder, chosen by the
+//! `architectures` of its `config.json`, and every family's GPU self-checks.
+//!
+//! The engine's core names no family. It calls [`open`] with a folder and gets a
+//! [`Family`] back, or a refusal that says which architectures are supported. Adding a family is
+//! a crate under `models/` and one line in [`FAMILIES`] (and its checks in [`self_checks`]).
+
+use std::path::Path;
+
+use serde_json::Value;
+use torclm_gpu::Gpu;
+use torclm_model::{Family, FamilyEntry, ModelError, read_config};
+
+/// Every family this engine runs.
+pub const FAMILIES: &[&FamilyEntry] = &[&torclm_qwen3::FAMILY];
+
+/// Every architecture some family handles, in registry order.
+pub fn supported() -> Vec<String> {
+    FAMILIES
+        .iter()
+        .flat_map(|f| f.architectures.iter().map(|a| a.to_string()))
+        .collect()
+}
+
+/// Opens the model folder `dir` as the family its `config.json` names in `architectures`
+/// (the family then reads the rest of the file, refusing what it does not implement).
+pub fn open(dir: &Path) -> Result<Box<dyn Family>, ModelError> {
+    let found = architectures(&read_config(dir)?)?;
+    let entry = FAMILIES
+        .iter()
+        .find(|f| found.iter().any(|a| f.architectures.contains(&a.as_str())))
+        .ok_or_else(|| ModelError::UnsupportedArchitecture {
+            found: found.clone(),
+            supported: supported(),
+        })?;
+    (entry.open)(dir)
+}
+
+/// The `architectures` list of a `config.json`: a list of strings, refused otherwise.
+fn architectures(json: &str) -> Result<Vec<String>, ModelError> {
+    let refuse = |detail: String| ModelError::Config {
+        field: "architectures".to_string(),
+        detail,
+    };
+    let value: Value =
+        serde_json::from_str(json).map_err(|e| refuse(format!("config.json is not JSON: {e}")))?;
+    let list = value
+        .get("architectures")
+        .ok_or_else(|| refuse("missing".to_string()))?;
+    list.as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|a| a.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| refuse(format!("{list}, not a list of names")))
+}
+
+/// What a family's self-check may read besides the GPU.
+pub struct CheckInputs<'a> {
+    /// A real checkpoint folder (`--model-dir`), if given.
+    pub model_dir: Option<&'a Path>,
+    /// An oracle folder of the repository (`--oracle-dir`), if given.
+    pub oracle_dir: Option<&'a Path>,
+    /// Where a check may write temporary files.
+    pub scratch: &'a Path,
+}
+
+/// A self-check's result when it did not fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckOutcome {
+    /// It ran and passed.
+    Pass,
+    /// It could not run here (an input was not given); the reason is printed.
+    Skip(String),
+}
+
+/// A family's GPU self-check: its name and the function that runs it (`Err` names the failure).
+pub type FamilyCheck = (
+    &'static str,
+    fn(&Gpu, &CheckInputs) -> Result<CheckOutcome, String>,
+);
+
+/// Every family's GPU self-checks, in the order they run.
+pub fn self_checks() -> Vec<FamilyCheck> {
+    vec![
+        ("qwen3_tiny_forward_matches_cpu", qwen3_tiny_forward),
+        ("qwen3_layer_matches_cpu", qwen3_layer),
+    ]
+}
+
+fn qwen3_tiny_forward(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {
+    torclm_qwen3::checks::tiny_forward_matches_cpu(gpu, inputs.scratch)?;
+    Ok(CheckOutcome::Pass)
+}
+
+fn qwen3_layer(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {
+    let (Some(model_dir), Some(oracle_dir)) = (inputs.model_dir, inputs.oracle_dir) else {
+        return Ok(CheckOutcome::Skip(
+            "needs --model-dir and --oracle-dir".to_string(),
+        ));
+    };
+    let found = architectures(&read_config(model_dir).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if !found
+        .iter()
+        .any(|a| torclm_qwen3::FAMILY.architectures.contains(&a.as_str()))
+    {
+        return Ok(CheckOutcome::Skip(format!(
+            "the model in --model-dir is {found:?}, another family"
+        )));
+    }
+    torclm_qwen3::checks::layer_matches_cpu(gpu, model_dir, oracle_dir)?;
+    Ok(CheckOutcome::Pass)
+}

@@ -175,6 +175,63 @@ pub enum ModelError {
         detail: String,
     },
 
+    /// The model's `config.json` asks for something this engine does not implement, or cannot
+    /// be read: refused before anything is loaded, naming the field.
+    #[error("config.json: `{field}`: {detail}")]
+    Config {
+        /// The field (`rope_scaling`, `num_attention_heads`, ...), or `config.json` itself.
+        field: String,
+        /// What is wrong, with the value found.
+        detail: String,
+    },
+
+    /// No family handles the `architectures` of the model's `config.json`.
+    #[error(
+        "config.json: architectures {found:?} are not supported; this engine runs {supported:?}"
+    )]
+    UnsupportedArchitecture {
+        /// The `architectures` the file lists.
+        found: Vec<String>,
+        /// Every architecture a family handles.
+        supported: Vec<String>,
+    },
+
+    /// The configuration expects a tensor the checkpoint does not have.
+    #[error("tensor `{name}` is missing from the checkpoint")]
+    MissingTensor {
+        /// The tensor.
+        name: String,
+    },
+
+    /// The checkpoint has a tensor the configuration does not expect.
+    #[error("tensor `{name}` is in the checkpoint but the configuration does not use it")]
+    UnexpectedTensor {
+        /// The tensor.
+        name: String,
+    },
+
+    /// A tensor's shape is not the one the configuration gives.
+    #[error("tensor `{name}` has shape {found:?}; the configuration needs {expected:?}")]
+    TensorShape {
+        /// The tensor.
+        name: String,
+        /// The shape the configuration gives.
+        expected: Vec<u64>,
+        /// The shape in the checkpoint.
+        found: Vec<u64>,
+    },
+
+    /// A tensor's element type is not one the family computes with.
+    #[error("tensor `{name}` is {found:?}; this family reads {expected:?}")]
+    TensorDtype {
+        /// The tensor.
+        name: String,
+        /// The type the family reads.
+        expected: crate::Dtype,
+        /// The type in the checkpoint.
+        found: crate::Dtype,
+    },
+
     /// A generation setting could not be read (the stop tokens).
     #[error("{path}: {detail}")]
     Generation {

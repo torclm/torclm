@@ -13,7 +13,9 @@ use std::path::Path;
 use torclm_gpu::{Arena, Gpu};
 use torclm_kernels::registry::Kernels;
 
-use crate::{Checkpoint, KvCache, ModelError, StateSpec, StepBatch, WeightMap, Workspace};
+use crate::{
+    Checkpoint, KvCache, LoadError, ModelError, StateSpec, StepBatch, WeightMap, Workspace,
+};
 
 /// The numbers a family reads from its configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,4 +118,36 @@ pub struct FamilyEntry {
     pub architectures: &'static [&'static str],
     /// Reads the folder's configuration into a family.
     pub open: fn(&Path) -> Result<Box<dyn Family>, ModelError>,
+}
+
+/// The largest `config.json` read. Real ones are about a kilobyte.
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+
+/// The text of `config.json` in the model folder `dir`, which a registry reads to pick the
+/// family and the family reads for its numbers. Refused when missing, unreadable, not UTF-8, or
+/// larger than a megabyte.
+pub fn read_config(dir: &Path) -> Result<String, ModelError> {
+    use std::io::Read;
+    let path = dir.join("config.json");
+    let io = |source: std::io::Error| match source.kind() {
+        std::io::ErrorKind::NotFound => LoadError::MissingFile { path: path.clone() },
+        _ => LoadError::Io {
+            path: path.clone(),
+            source,
+        },
+    };
+    let file = std::fs::File::open(&path).map_err(io)?;
+    let mut text = String::new();
+    // One byte past the limit is enough to know the file is too large.
+    let read = file
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(io)?;
+    if read as u64 > MAX_CONFIG_BYTES {
+        return Err(ModelError::Config {
+            field: "config.json".to_string(),
+            detail: format!("the file is larger than {MAX_CONFIG_BYTES} bytes"),
+        });
+    }
+    Ok(text)
 }
