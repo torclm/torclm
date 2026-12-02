@@ -8,7 +8,7 @@ use cuda_core::{CudaStream, DeviceBuffer};
 use cuda_device::vector::U32x4;
 use serde::Deserialize;
 use torclm_gpu::{Gpu, GpuError, KernelResources};
-use torclm_kernels::probe::{BLOCK_THREADS, KERNEL_NAMES, ProbeKernels};
+use torclm_kernels::probe::{BLOCK_THREADS, KERNEL_NAMES, ProbeKernels, ProbeLaunch};
 
 use crate::checks::Check;
 
@@ -34,6 +34,15 @@ type Launch = fn(
 const KERNELS: [(&str, Launch); 2] = [
     ("probe_read_all", ProbeKernels::read_all),
     ("probe_read_unrolled", ProbeKernels::read_unrolled),
+];
+
+/// Prepares a probe for a thread count.
+type Prepare = fn(&ProbeKernels, usize) -> Result<ProbeLaunch, GpuError>;
+
+/// The same kernels, prepared once for a thread count (for timing).
+const PREPARE: [(&str, Prepare); 2] = [
+    ("probe_read_all", ProbeKernels::prepare_read_all),
+    ("probe_read_unrolled", ProbeKernels::prepare_read_unrolled),
 ];
 
 const MIB: usize = 1 << 20;
@@ -96,8 +105,11 @@ fn first_difference(got: &[u32], want: &[u32]) -> Option<String> {
 
 fn probe_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = ProbeKernels::load(gpu.context()).map_err(|e| e.to_string())?;
-    // (16-byte vectors, threads): 1 MiB over a few strides; a size that leaves a tail of one to
-    // three vectors to the unrolled kernel's last loop; fewer vectors than threads.
+    // (16-byte vectors, threads). The unrolled kernel takes four vectors a round, then the rest
+    // (its tail, of 0 to 3 vectors a thread, in its last loop): 65,536 over 512 threads leaves
+    // no tail; 65,536 over 768 leaves tails of 2 (threads below 256) and 1 (the others);
+    // 40,003 over 1,024 leaves tails of 0 (threads below 67) and 3 (the others); 100 over 512
+    // leaves 1 vector for 100 threads and none for the rest.
     let shapes = [
         (MIB / 16, 2 * BLOCK_THREADS as usize),
         (MIB / 16, 3 * BLOCK_THREADS as usize),
@@ -135,6 +147,9 @@ fn probe_planted_fault_fails(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         gpu.stream().synchronize().map_err(|e| e.to_string())?;
         let got = run(gpu, &kernels, launch, data, threads)?;
+        if first_difference(&got, &want).is_none() {
+            return Err(format!("{name}: the comparison missed a flipped bit"));
+        }
         let differing: Vec<usize> = (0..threads).filter(|&t| got[t] != want[t]).collect();
         if differing != [fault_slot] {
             return Err(format!(
@@ -215,15 +230,19 @@ fn probe_bandwidth(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     drop(host);
     let start = gpu.context().new_event().map_err(|e| e.to_string())?;
     let stop = gpu.context().new_event().map_err(|e| e.to_string())?;
-    for (name, launch) in KERNELS {
+    for (name, prepare) in PREPARE {
         for blocks_per_sm in [8, 16, 32] {
             let threads = (gpu.info().sm_count * blocks_per_sm * BLOCK_THREADS) as usize;
             let mut out =
                 DeviceBuffer::<u32>::zeroed(stream, threads).map_err(|e| e.to_string())?;
+            // Prepared once, so the timed window holds the kernel and little else.
+            let launch = prepare(&kernels, threads).map_err(|e| e.to_string())?;
             let mut times = Vec::with_capacity(RUNS);
             for run in 0..WARMUP + RUNS {
                 start.record(stream).map_err(|e| e.to_string())?;
-                launch(&kernels, stream, &src, &mut out).map_err(|e| e.to_string())?;
+                launch
+                    .launch(stream, &src, &mut out)
+                    .map_err(|e| e.to_string())?;
                 stop.record(stream).map_err(|e| e.to_string())?;
                 if run >= WARMUP {
                     times.push(start.elapsed_ms(&stop).map_err(|e| e.to_string())?);
@@ -262,6 +281,35 @@ mod tests {
         pinned.sort_unstable();
         kernels.sort_unstable();
         assert_eq!(pinned, kernels);
+    }
+
+    /// The `#[kernel]` functions of the probe module, from its source.
+    fn kernel_functions(source: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut lines = source.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() == "#[kernel]" {
+                // Skip the other attributes; the next line starting with `pub fn` names it.
+                let signature = lines
+                    .by_ref()
+                    .find(|l| l.trim_start().starts_with("pub fn "));
+                if let Some(name) = signature.and_then(|l| {
+                    l.trim_start()["pub fn ".len()..]
+                        .split('(')
+                        .next()
+                        .map(str::to_string)
+                }) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn kernel_names_lists_every_kernel_function() {
+        let source = include_str!("../../torclm-kernels/src/probe.rs");
+        assert_eq!(kernel_functions(source), KERNEL_NAMES);
     }
 
     #[test]

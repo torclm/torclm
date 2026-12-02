@@ -10,10 +10,12 @@ use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::vector::U32x4;
-use cuda_device::{DisjointSlice, cuda_module, kernel, launch_bounds, launch_contract, thread};
+use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
-/// Threads in a block: the blocks the probes launch, and the limit they are compiled for.
+/// Threads in a block. The kernels' `block = (256, 1, 1)` below is this value: the attribute
+/// takes literals, so the two must be kept equal by hand. The exact block in the launch contract
+/// already bounds the threads per block, so no separate `launch_bounds` is given.
 pub const BLOCK_THREADS: u32 = 256;
 
 /// The names of the probe kernels, in the order [`ProbeKernels::resources`] reports them.
@@ -34,10 +36,10 @@ mod kernels {
     /// `threads` reads vectors `t`, `t + threads`, ... and writes the XOR of their words to
     /// `out[t]`.
     #[kernel]
-    #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1), requires = (src.len() >= n, out.len() >= threads))]
     pub fn probe_read_all(src: &[U32x4], n: u64, threads: u32, mut out: DisjointSlice<u32>) {
-        let tid = thread::index_1d().get();
+        let idx = thread::index_1d();
+        let tid = idx.get();
         if tid >= threads as usize {
             return;
         }
@@ -49,18 +51,19 @@ mod kernels {
             acc ^= fold(unsafe { *src.get_unchecked(i) });
             i += stride;
         }
-        // SAFETY: tid < threads <= out.len() by the launch contract; each thread writes only its
-        // own slot.
-        unsafe { *out.get_unchecked_mut(tid) = acc };
+        // Each thread writes only the slot of its own index; `None` past the end of `out`.
+        if let Some(slot) = out.get_mut(idx) {
+            *slot = acc;
+        }
     }
 
     /// The same fold with four independent loads in flight per thread, so the memory system
     /// always has several requests from each thread to work on. The result is identical.
     #[kernel]
-    #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1), requires = (src.len() >= n, out.len() >= threads))]
     pub fn probe_read_unrolled(src: &[U32x4], n: u64, threads: u32, mut out: DisjointSlice<u32>) {
-        let tid = thread::index_1d().get();
+        let idx = thread::index_1d();
+        let tid = idx.get();
         if tid >= threads as usize {
             return;
         }
@@ -88,9 +91,10 @@ mod kernels {
             acc ^= fold(unsafe { *src.get_unchecked(i) });
             i += stride;
         }
-        // SAFETY: tid < threads <= out.len() by the launch contract; each thread writes only its
-        // own slot.
-        unsafe { *out.get_unchecked_mut(tid) = acc };
+        // Each thread writes only the slot of its own index; `None` past the end of `out`.
+        if let Some(slot) = out.get_mut(idx) {
+            *slot = acc;
+        }
     }
 }
 
@@ -119,18 +123,7 @@ impl ProbeKernels {
         src: &DeviceBuffer<U32x4>,
         out: &mut DeviceBuffer<u32>,
     ) -> Result<(), GpuError> {
-        let (n, threads, config) = launch_shape(src, out, "probe_read_all")?;
-        let launch = |e: &dyn std::fmt::Display| GpuError::KernelLaunch {
-            kernel: "probe_read_all",
-            detail: e.to_string(),
-        };
-        let prepared = self
-            .module
-            .prepare_probe_read_all(config)
-            .map_err(|e| launch(&e))?;
-        self.module
-            .probe_read_all(stream, &prepared, src, n, threads, out)
-            .map_err(|e| launch(&e))
+        self.prepare_read_all(out.len())?.launch(stream, src, out)
     }
 
     /// The same fold and result as [`read_all`](Self::read_all), with four loads in flight per
@@ -141,18 +134,53 @@ impl ProbeKernels {
         src: &DeviceBuffer<U32x4>,
         out: &mut DeviceBuffer<u32>,
     ) -> Result<(), GpuError> {
-        let (n, threads, config) = launch_shape(src, out, "probe_read_unrolled")?;
-        let launch = |e: &dyn std::fmt::Display| GpuError::KernelLaunch {
-            kernel: "probe_read_unrolled",
-            detail: e.to_string(),
-        };
+        self.prepare_read_unrolled(out.len())?
+            .launch(stream, src, out)
+    }
+
+    /// Prepares [`read_all`](Self::read_all) for `threads` threads (one per slot of `out`), so a
+    /// timing loop can launch it again without the host cost of preparing it.
+    pub fn prepare_read_all(&self, threads: usize) -> Result<ProbeLaunch, GpuError> {
+        let config = launch_config("probe_read_all", threads)?;
+        let prepared = self
+            .module
+            .prepare_probe_read_all(config)
+            .map_err(|e| launch_error("probe_read_all", &e))?;
+        let module = self.module.clone();
+        Ok(ProbeLaunch(Box::new(move |stream, src, out| {
+            module
+                .probe_read_all(
+                    stream,
+                    &prepared,
+                    src,
+                    src.len() as u64,
+                    threads as u32,
+                    out,
+                )
+                .map_err(|e| launch_error("probe_read_all", &e))
+        })))
+    }
+
+    /// Prepares [`read_unrolled`](Self::read_unrolled), like [`prepare_read_all`](Self::prepare_read_all).
+    pub fn prepare_read_unrolled(&self, threads: usize) -> Result<ProbeLaunch, GpuError> {
+        let config = launch_config("probe_read_unrolled", threads)?;
         let prepared = self
             .module
             .prepare_probe_read_unrolled(config)
-            .map_err(|e| launch(&e))?;
-        self.module
-            .probe_read_unrolled(stream, &prepared, src, n, threads, out)
-            .map_err(|e| launch(&e))
+            .map_err(|e| launch_error("probe_read_unrolled", &e))?;
+        let module = self.module.clone();
+        Ok(ProbeLaunch(Box::new(move |stream, src, out| {
+            module
+                .probe_read_unrolled(
+                    stream,
+                    &prepared,
+                    src,
+                    src.len() as u64,
+                    threads as u32,
+                    out,
+                )
+                .map_err(|e| launch_error("probe_read_unrolled", &e))
+        })))
     }
 
     /// The registers, local memory and shared memory of each probe kernel, as [`KERNEL_NAMES`].
@@ -164,22 +192,49 @@ impl ProbeKernels {
     }
 }
 
-/// `(n, threads, launch configuration)` for a probe over `src` with one thread per slot of `out`.
-fn launch_shape(
-    src: &DeviceBuffer<U32x4>,
-    out: &DeviceBuffer<u32>,
-    kernel: &'static str,
-) -> Result<(u64, u32, LaunchConfig1D), GpuError> {
-    let refuse = |detail: String| GpuError::KernelLaunch { kernel, detail };
-    let threads = u32::try_from(out.len())
+/// A probe kernel prepared for a number of threads; launch it as often as needed.
+pub struct ProbeLaunch(Box<LaunchFn>);
+
+/// What a prepared launch runs: the source vectors and the output slots on a stream.
+type LaunchFn =
+    dyn Fn(&CudaStream, &DeviceBuffer<U32x4>, &mut DeviceBuffer<u32>) -> Result<(), GpuError>;
+
+impl ProbeLaunch {
+    /// Launches the kernel over all of `src`, writing `threads` slots of `out` (the launch is
+    /// refused if `out` is shorter). Asynchronous: ordered on `stream`.
+    pub fn launch(
+        &self,
+        stream: &CudaStream,
+        src: &DeviceBuffer<U32x4>,
+        out: &mut DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        (self.0)(stream, src, out)
+    }
+}
+
+fn launch_error(kernel: &'static str, error: &dyn std::fmt::Display) -> GpuError {
+    GpuError::KernelLaunch {
+        kernel,
+        detail: error.to_string(),
+    }
+}
+
+/// One thread per slot: a non-zero multiple of [`BLOCK_THREADS`] that fits 32 bits.
+fn launch_config(kernel: &'static str, threads: usize) -> Result<LaunchConfig1D, GpuError> {
+    let threads = u32::try_from(threads)
         .ok()
         .filter(|t| *t > 0 && t % BLOCK_THREADS == 0)
         .ok_or_else(|| {
-            refuse(format!(
-                "the output has {} slots; it needs a non-zero multiple of {BLOCK_THREADS} that fits 32 bits",
-                out.len()
-            ))
+            launch_error(
+                kernel,
+                &format!(
+                    "{threads} threads; it needs a non-zero multiple of {BLOCK_THREADS} that fits 32 bits"
+                ),
+            )
         })?;
-    let config = LaunchConfig1D::new(threads / BLOCK_THREADS, BLOCK_THREADS, 0);
-    Ok((src.len() as u64, threads, config))
+    Ok(LaunchConfig1D::new(
+        threads / BLOCK_THREADS,
+        BLOCK_THREADS,
+        0,
+    ))
 }
