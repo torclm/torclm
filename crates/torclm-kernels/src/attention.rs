@@ -40,7 +40,8 @@ pub const HEAD_DIM: usize = 128;
 
 /// The longest chain of rounded FP32 operations in one score: the product, the 5 levels of the
 /// butterfly over a warp's 32 lanes, the 3 additions of the 4 warp sums in order, and the
-/// multiplication by `scale`.
+/// multiplication by `scale`. The scale is an `f32` the caller also gives the float64
+/// reference (as `f64::from`), so there is no further rounding of the scale itself.
 pub const SCORE_DEPTH: usize = 1 + 5 + 3 + 1;
 
 /// This module in the [registry](crate::registry).

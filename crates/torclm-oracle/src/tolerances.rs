@@ -1,0 +1,165 @@
+//! The tolerances: twice the spread between two correct references.
+//!
+//! The first reference is `transformers` with `eager` attention, decoded token by token (a
+//! prompt pass, then one-token steps). The second is the same weights with `sdpa` attention, in
+//! the same shape: the prompt prefilled, then the first reference's greedy ids fed one at a time
+//! with the KV cache (teacher-forced). Each metric
+//! below is the largest difference between them; a candidate that differs from the first
+//! reference by more than twice that is not within what two correct implementations of this
+//! model do to each other.
+
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::files::{OracleError, OracleFile, PositionScores};
+use crate::rule::{PLAUSIBLE_LOGPROB, UNCERTAIN_GAP, corpus_nll_diff};
+
+/// The measured spread between two references (the unit is natural-log probability).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spread {
+    /// Largest |gap_ref − gap_second| over the uncertain positions (reference gap below
+    /// [`UNCERTAIN_GAP`]), on the reference's top-1 and top-2 ids.
+    pub gap_shift: f64,
+    /// Largest clause (c) difference over all positions.
+    pub top1: f64,
+    /// Largest clause (d) value over prompts (plausible reference ids only).
+    pub mean_abs: f64,
+    /// Largest clause (e) value over prompts.
+    pub nll: f64,
+    /// The clause (f) value: the NLL difference over all positions of all prompts together.
+    pub nll_corpus: f64,
+}
+
+/// The tolerances of the rule (see [`crate::rule`]).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct Tolerances {
+    /// δ: the near-tie width.
+    pub delta: f64,
+    /// ε: the top-1 log-probability tolerance.
+    pub epsilon: f64,
+    /// ε̄_mean: the per-prompt mean difference over the reference's top-20.
+    pub epsilon_mean: f64,
+    /// ε̄_nll: the per-prompt NLL difference.
+    pub epsilon_nll: f64,
+    /// ε_nll_corpus: the NLL difference over all positions of all prompts together.
+    pub epsilon_nll_corpus: f64,
+}
+
+/// Measures the second reference (its teacher-forced fields) against the first, prompt by prompt.
+/// The two slices must hold the same prompts in the same order.
+pub fn spread(reference: &[OracleFile], second: &[OracleFile]) -> Result<Spread, OracleError> {
+    let bad = |m: String| OracleError::Inconsistent(m);
+    if reference.len() != second.len() {
+        return Err(bad(format!(
+            "{} reference files, {} second files",
+            reference.len(),
+            second.len()
+        )));
+    }
+    let mut out = Spread {
+        gap_shift: 0.0,
+        top1: 0.0,
+        mean_abs: 0.0,
+        nll: 0.0,
+        nll_corpus: 0.0,
+    };
+    for (r, s) in reference.iter().zip(second) {
+        if r.id != s.id || r.input_ids != s.input_ids {
+            return Err(bad(format!(
+                "{}: the two references differ in prompt",
+                r.id
+            )));
+        }
+        let Some(tf) = &s.teacher_forced else {
+            return Err(bad(format!(
+                "{}: the second reference has no teacher_forced field",
+                s.id
+            )));
+        };
+        if tf.ids != r.greedy_ids {
+            return Err(bad(format!(
+                "{}: the second reference was not fed the first's greedy ids",
+                s.id
+            )));
+        }
+        let same_ids = tf.reference_top_ids.len() == r.top_logprobs.len()
+            && tf
+                .reference_top_ids
+                .iter()
+                .zip(&r.top_logprobs)
+                .all(|(ids, top)| {
+                    ids.len() == top.len() && ids.iter().zip(top).all(|(a, b)| *a == b.0)
+                })
+            && tf.scores.len() == r.top_logprobs.len();
+        if !same_ids {
+            return Err(bad(format!(
+                "{}: the second reference scored other ids than the first's top-20",
+                s.id
+            )));
+        }
+        let (mut sum, mut count, mut nll_r, mut nll_s) = (0.0, 0_usize, 0.0, 0.0);
+        for (i, (top, sc)) in r.top_logprobs.iter().zip(&tf.scores).enumerate() {
+            let own = &sc.of_reference_top;
+            let gap_ref = top[0].1 - top[1].1;
+            if gap_ref < UNCERTAIN_GAP {
+                out.gap_shift = out.gap_shift.max((gap_ref - (own[0] - own[1])).abs());
+            }
+            out.top1 = out.top1.max((top[0].1 - own[0]).abs());
+            for (&(_, a), &b) in top.iter().zip(own) {
+                if a > PLAUSIBLE_LOGPROB {
+                    sum += (a - b).abs();
+                    count += 1;
+                }
+            }
+            let at = top
+                .iter()
+                .position(|&(id, _)| id == r.greedy_ids[i])
+                .unwrap_or(0);
+            nll_r -= top[at].1;
+            nll_s -= own[at];
+        }
+        let n = r.greedy_ids.len() as f64;
+        if count > 0 {
+            out.mean_abs = out.mean_abs.max(sum / count as f64);
+        }
+        out.nll = out.nll.max(((nll_r - nll_s) / n).abs());
+    }
+    let scores: Vec<&[PositionScores]> = second
+        .iter()
+        .filter_map(|s| s.teacher_forced.as_ref().map(|t| t.scores.as_slice()))
+        .collect();
+    out.nll_corpus = corpus_nll_diff(reference, &scores);
+    Ok(out)
+}
+
+/// Twice each spread. A spread of exactly zero is refused: it would make the tolerance a demand
+/// for bit-identical results, which is not what the two references showed.
+pub fn tolerances(spread: &Spread) -> Result<Tolerances, OracleError> {
+    let twice = |value: f64, metric: &'static str| {
+        if value == 0.0 {
+            Err(OracleError::ZeroSpread { metric })
+        } else {
+            Ok(2.0 * value)
+        }
+    };
+    Ok(Tolerances {
+        delta: twice(spread.gap_shift, "gap_shift")?,
+        epsilon: twice(spread.top1, "top1")?,
+        epsilon_mean: twice(spread.mean_abs, "mean_abs")?,
+        epsilon_nll: twice(spread.nll, "nll")?,
+        epsilon_nll_corpus: twice(spread.nll_corpus, "nll_corpus")?,
+    })
+}
+
+/// Reads the four tolerances from a file written by `cargo xtask oracle-tolerances`.
+pub fn read_tolerances(path: &Path) -> Result<Tolerances, OracleError> {
+    let bytes = std::fs::read(path).map_err(|source| OracleError::Io {
+        path: path.into(),
+        source,
+    })?;
+    serde_json::from_slice(&bytes).map_err(|source| OracleError::Parse {
+        path: path.into(),
+        source,
+    })
+}

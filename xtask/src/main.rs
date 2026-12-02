@@ -1,5 +1,5 @@
 //! `cargo xtask rules` checks the repository's structural rules; `cargo xtask gpu-checks` runs
-//! the GPU checks on the GPU machine.
+//! the GPU checks on the GPU machine; `cargo xtask oracle-tolerances` derives the oracle tolerances.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,8 +9,12 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("rules") => run_rules(),
         Some("gpu-checks") => run_gpu_checks(&args[1..]),
+        Some("oracle-tolerances") => xtask::tolerances::run(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask rules | gpu-checks --host <ssh target> [...]");
+            eprintln!(
+                "usage: cargo xtask rules | gpu-checks --host <ssh target> [...] | \
+                 oracle-tolerances --reference <dir> --second <dir> --out <file>"
+            );
             ExitCode::from(2)
         }
     }

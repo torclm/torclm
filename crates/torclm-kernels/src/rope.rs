@@ -12,8 +12,26 @@
 //!
 //! Rounding mirrors the model, which applies `(x * cos) + (rotate_half(x) * sin)` on BF16
 //! tensors: each product is rounded to BF16, then their sum is rounded to BF16, three roundings.
-//! A product of two BF16 values is exact in FP32, and so is a sum of two BF16 values whose
-//! exponents are close, so the result equals the float64 reference bit for bit.
+//! The kernel equals the float64 reference bit for bit, for this reason:
+//!
+//! - A product of two BF16 values (8 significant bits each) has at most 16 significant bits, so
+//!   it is exact in FP32 (24); its rounding to BF16 is then the same in FP32 and in float64.
+//! - The sum of two BF16 values whose exponents differ by at most 16 fits in FP32 exactly, so
+//!   FP32 and float64 hold the same number and round it to BF16 identically.
+//! - With a larger gap the FP32 sum is rounded first, then to BF16: a double rounding. It is
+//!   innocuous here because the FP32 precision (24 bits) is at least twice the BF16 precision
+//!   plus one (`24 >= 2 * 8 + 1`): the first rounding cannot move a value across a BF16
+//!   rounding boundary or onto a tie (Figueroa, "When is double rounding innocuous?", 1995).
+//!
+//! Caveat: this assumes normal FP32 products. An FP32 subnormal product, or a lowering of the
+//! multiply that flushes subnormals to zero (`.ftz`), would break the first point; products of
+//! real activations and table values do not reach that range (below about 1e-38).
+//!
+//! Positions are validated on the CPU by [`RopePositions`]: no position twice in one launch,
+//! always (two rows with one position would write one cache slot from two threads, the property
+//! the kernel's safety relies on), and each below the capacity (except for the constructor that
+//! exists to test the kernel's own range check). The kernel checks the range itself, as a
+//! launch contract cannot see device memory.
 
 use std::sync::Arc;
 
@@ -138,8 +156,8 @@ mod kernels {
             // SAFETY: row < rows and head < kv_heads, so from + half < rows * kv_heads *
             // head_dim <= k.len() and v.len(); position < capacity, so to + half < capacity *
             // kv_heads * head_dim <= k_cache.len() and v_cache.len() (launch contract). The
-            // rows of one launch have distinct positions (the caller's contract), so only this
-            // thread writes these four values.
+            // rows of one launch have distinct positions (the invariant of `RopePositions`, the only
+            // way the host launcher gets positions), so only this thread writes these four values.
             unsafe {
                 let (a, b) = (
                     k.get_unchecked(from).to_f32(),
@@ -172,6 +190,100 @@ mod kernels {
     }
 }
 
+/// The first problem with `positions` for a cache of `capacity` slots, if any, as text naming
+/// the index and the value: a position at or past `capacity`, or one that appears twice.
+#[doc(hidden)] // the pure check behind `RopePositions::new`, public only so its unit tests can run
+pub fn check_positions(positions: &[u32], capacity: usize) -> Result<(), String> {
+    if let Some((index, &position)) = positions
+        .iter()
+        .enumerate()
+        .find(|&(_, &p)| p as usize >= capacity)
+    {
+        return Err(format!(
+            "position {position} at index {index} is not below the capacity {capacity}"
+        ));
+    }
+    check_distinct(positions)
+}
+
+/// The first position that appears twice, as text naming the value and both indices.
+fn check_distinct(positions: &[u32]) -> Result<(), String> {
+    let mut sorted: Vec<(u32, usize)> = positions.iter().copied().zip(0..).collect();
+    sorted.sort_unstable();
+    match sorted.windows(2).find(|w| w[0].0 == w[1].0) {
+        Some(pair) => Err(format!(
+            "position {} appears at indices {} and {}",
+            pair[0].0, pair[0].1, pair[1].1
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The positions of the rows of one RoPE launch, checked on the CPU and uploaded. Invariant: no
+/// position appears twice, always (this is what makes the kernel's writes to the KV cache
+/// disjoint, the property its safety relies on); and every position is below `capacity`, unless
+/// built by `new_allowing_out_of_range`, which exists to test the kernel's own range check and
+/// is harmless because of it. [`RopeKernels::apply_and_store`] takes this type, never a raw
+/// buffer.
+pub struct RopePositions {
+    buffer: DeviceBuffer<u32>,
+    capacity: usize,
+}
+
+impl RopePositions {
+    /// Checks `positions` against `capacity` ([`check_positions`]) and uploads them, waiting for
+    /// the copy. Refused with [`GpuError::KernelLaunch`] naming the offending index and value.
+    pub fn new(stream: &CudaStream, positions: &[u32], capacity: usize) -> Result<Self, GpuError> {
+        check_positions(positions, capacity).map_err(Self::refusal)?;
+        Self::upload(stream, positions, capacity)
+    }
+
+    /// Like [`new`](Self::new) but accepting positions at or past `capacity`, which the kernel
+    /// ignores: it exists to check that the kernel's own range check works. Duplicates are still
+    /// refused (they are what could make the kernel's writes race).
+    #[doc(hidden)] // only for checking the kernel's own range check; the duplicate check stays
+    pub fn new_allowing_out_of_range(
+        stream: &CudaStream,
+        positions: &[u32],
+        capacity: usize,
+    ) -> Result<Self, GpuError> {
+        check_distinct(positions).map_err(Self::refusal)?;
+        Self::upload(stream, positions, capacity)
+    }
+
+    fn refusal(detail: String) -> GpuError {
+        GpuError::KernelLaunch {
+            kernel: "rope_apply_and_store",
+            detail,
+        }
+    }
+
+    fn upload(stream: &CudaStream, positions: &[u32], capacity: usize) -> Result<Self, GpuError> {
+        let buffer = DeviceBuffer::from_host(stream, positions)
+            .map_err(GpuError::driver("uploading the positions"))?;
+        // The copy must finish before the kernel reads (GB10 copy rule).
+        stream
+            .synchronize()
+            .map_err(GpuError::driver("waiting for the positions"))?;
+        Ok(Self { buffer, capacity })
+    }
+
+    /// The number of rows.
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// True when there are no rows.
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    /// The capacity these positions were checked against.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
 /// The RoPE kernel, loaded on a device.
 pub struct RopeKernels {
     module: kernels::LoadedModule,
@@ -195,9 +307,9 @@ impl RopeKernels {
     /// `capacity` positions, `head_dim / 2` values of `cos` and then as many of `sin`, BF16
     /// (`torclm_reference::ops::rope_table`). Asynchronous: ordered on `stream`.
     ///
-    /// A position at or past `capacity` writes nothing for its row (callers refuse such
-    /// positions first). Two rows must not have the same position: both would write the same
-    /// cache slot.
+    /// `positions` were checked when built ([`RopePositions`]): none twice, so no two rows write
+    /// one cache slot, and below `capacity` (a position at or past it, possible only through the
+    /// constructor that exists to test this, is ignored by the kernel and writes nothing).
     ///
     /// Refused ([`GpuError::KernelLaunch`]) when `head_dim` is zero or odd, `heads` or
     /// `kv_heads` is zero, `positions` does not hold `rows` values, or a buffer is shorter than
@@ -209,7 +321,7 @@ impl RopeKernels {
         q: &DeviceBuffer<Bf16>,
         k: &DeviceBuffer<Bf16>,
         v: &DeviceBuffer<Bf16>,
-        positions: &DeviceBuffer<u32>,
+        positions: &RopePositions,
         table: &DeviceBuffer<Bf16>,
         rows: usize,
         heads: usize,
@@ -233,6 +345,12 @@ impl RopeKernels {
             return Err(launch_error(format!(
                 "{} positions for {rows} rows",
                 positions.len()
+            )));
+        }
+        if positions.capacity() != capacity {
+            return Err(launch_error(format!(
+                "positions checked against a capacity of {}, launched with {capacity}",
+                positions.capacity()
             )));
         }
         // Sizes in u64 with overflow checks: a size that overflows is refused, not wrapped.
@@ -278,7 +396,7 @@ impl RopeKernels {
                 q,
                 k,
                 v,
-                positions,
+                &positions.buffer,
                 table,
                 rows as u64,
                 heads as u64,
