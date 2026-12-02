@@ -20,3 +20,23 @@ shared_bytes = 0
 registers = 8
 local_bytes = 0
 shared_bytes = 0
+
+[embed_gather_rows]
+registers = 14
+local_bytes = 0
+shared_bytes = 0
+
+[add_apply]
+registers = 12
+local_bytes = 0
+shared_bytes = 0
+
+[swiglu_apply]
+registers = 20
+local_bytes = 0
+shared_bytes = 0
+
+[rmsnorm_rows]
+registers = 26
+local_bytes = 0
+shared_bytes = 32

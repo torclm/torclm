@@ -10,10 +10,14 @@
 //! file, one `INFO`, one `MODULES` entry and one field of [`registry::Kernels`], and the checks
 //! refuse a kernel that is missing from any of them.
 
+pub mod add;
 pub mod bandwidth;
 mod bf16;
+pub mod embed;
 pub mod probe;
 pub mod registry;
+pub mod rmsnorm;
+pub mod swiglu;
 pub mod view;
 
 pub use bf16::Bf16;

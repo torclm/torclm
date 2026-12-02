@@ -24,6 +24,21 @@ impl Bf16 {
     pub fn to_f32(self) -> f32 {
         f32::from_bits(u32::from(self.0) << 16)
     }
+
+    /// The nearest BF16 value to `x`, ties to even (the rounding PyTorch uses for `.to(bfloat16)`).
+    /// Kernels use it at every mirrored rounding point. An `f32` past the largest BF16 value
+    /// becomes infinity, as the rounding says; a NaN stays a (quiet) NaN.
+    pub fn from_f32(x: f32) -> Self {
+        let bits = x.to_bits();
+        if x.is_nan() {
+            // NaN: keep the sign and the top payload bits, and make sure it stays a NaN.
+            return Self(((bits >> 16) as u16) | 0x0040);
+        }
+        // Add half of the dropped 16 bits, less one when the kept lowest bit is even (so an exact
+        // tie rounds to even), then drop them. A carry into the exponent is the right result.
+        let rounded = bits + 0x7fff + ((bits >> 16) & 1);
+        Self((rounded >> 16) as u16)
+    }
 }
 
 // SAFETY: `Bf16` is `repr(transparent)` over `u16`: plain `Copy` data with no padding, no
