@@ -3,17 +3,26 @@
 #
 #   toolchain/run.sh cargo xtask rules
 #   toolchain/run.sh --gpu cargo oxide run ...        # needs the `full` image and an NVIDIA machine
+#   toolchain/run.sh --gpu --no-network target/release/torclm-gpu-checks   # run built code with no network
+#
+# Only the repository (and a cargo download cache volume) is mounted: never a home folder.
+# Build with network, run without: `--no-network` is for running code, not for `cargo` fetches.
 #
 # TORCLM_TOOLCHAIN_IMAGE selects the image (default: torclm-toolchain:ci, or :full with --gpu).
 set -euo pipefail
 
 gpu=0
-if [[ "${1:-}" == "--gpu" ]]; then
-  gpu=1
+network=()
+while [[ "${1:-}" == --* ]]; do
+  case "$1" in
+    --gpu) gpu=1 ;;
+    --no-network) network=(--network none) ;;
+    *) break ;;
+  esac
   shift
-fi
+done
 if [[ $# -eq 0 ]]; then
-  echo "usage: toolchain/run.sh [--gpu] <command> [args...]" >&2
+  echo "usage: toolchain/run.sh [--gpu] [--no-network] <command> [args...]" >&2
   exit 2
 fi
 
@@ -33,7 +42,7 @@ fi
 
 # Run as the caller so files in the repository stay theirs; the cargo download cache is a
 # named volume (the image's own CARGO_HOME holds only the pinned tools).
-exec docker run --rm ${tty[@]+"${tty[@]}"} ${extra[@]+"${extra[@]}"} \
+exec docker run --rm ${tty[@]+"${tty[@]}"} ${extra[@]+"${extra[@]}"} ${network[@]+"${network[@]}"} \
   --user "$(id -u):$(id -g)" \
   -e HOME=/tmp/home \
   -e CARGO_HOME=/cargo-cache \

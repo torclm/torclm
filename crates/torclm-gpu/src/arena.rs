@@ -64,12 +64,13 @@ impl ArenaLayout {
             .next
             .checked_next_multiple_of(ALIGNMENT)
             .unwrap_or(u64::MAX);
-        let remaining = self.capacity.saturating_sub(offset);
-        if bytes > remaining {
+        // An aligned offset past the end leaves nothing, even for a zero-byte request.
+        let remaining = self.capacity.checked_sub(offset);
+        if remaining.is_none_or(|left| bytes > left) {
             return Err(ArenaError::Full {
                 name: name.to_string(),
                 requested: bytes,
-                remaining,
+                remaining: remaining.unwrap_or(0),
             });
         }
         let region = Region { offset, bytes };
@@ -102,7 +103,10 @@ impl Arena {
         context
             .bind_to_thread()
             .map_err(|e| refused(e.to_string()))?;
-        // SAFETY: the device context is bound to this thread just above.
+        // SAFETY: the device context is bound to this thread just above. A request larger than
+        // the device can back is refused by the driver with CUDA_ERROR_OUT_OF_MEMORY (cuda-core's
+        // contract only says "must not exceed available device memory"); the arena relies on that
+        // refusal and reports it as `ArenaAllocation`.
         let ptr = unsafe { memory::malloc_sync(len) }.map_err(|e| refused(e.to_string()))?;
         // SAFETY: `ptr` is a fresh `cuMemAlloc` allocation of `len` bytes in `context`; the
         // buffer takes ownership and frees it with `cuMemFree` on drop.
@@ -129,11 +133,15 @@ impl Arena {
     }
 
     /// The device address of the start of `region`.
-    pub fn device_ptr(&self, region: &Region) -> u64 {
-        self.buffer.cu_deviceptr() + region.offset
+    ///
+    /// Fails if `region` does not lie inside this arena, so the address is always one the arena
+    /// owns for `region.bytes` bytes.
+    pub fn device_ptr(&self, region: &Region) -> Result<u64, GpuError> {
+        self.check_region(region)?;
+        Ok(self.buffer.cu_deviceptr() + region.offset)
     }
 
-    /// Checks that `region` lies inside this arena (copies call this before touching memory).
+    /// Checks that `region` lies inside this arena (copies and `device_ptr` call this).
     pub(crate) fn check_region(&self, region: &Region) -> Result<(), GpuError> {
         let inside = region
             .offset

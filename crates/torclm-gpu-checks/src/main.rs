@@ -28,6 +28,8 @@ fn main() -> ExitCode {
         info.l2_bytes >> 20,
     );
 
+    println!("INFO libcuda in use: {}", loaded_libcuda());
+
     let mut failed = false;
     for (name, check) in checks::all() {
         match check(&gpu, &scratch) {
@@ -56,4 +58,17 @@ fn scratch_dir() -> std::path::PathBuf {
         }
     }
     std::env::temp_dir()
+}
+
+/// The path of the driver library this process loaded, from its memory map: which driver ran.
+fn loaded_libcuda() -> String {
+    std::fs::read_to_string("/proc/self/maps")
+        .ok()
+        .and_then(|maps| {
+            maps.lines()
+                .filter_map(|line| line.split_whitespace().nth(5))
+                .find(|path| path.contains("libcuda.so"))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "unknown".to_string())
 }

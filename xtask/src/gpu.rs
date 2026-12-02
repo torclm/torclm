@@ -1,9 +1,12 @@
 //! `cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--remote-dir <dir>]`
 //!
 //! Copies the working tree to the GPU machine, then, in one ssh session, takes the given lock
-//! files, builds `torclm-gpu-checks` in the toolchain image and runs it twice: inside the image
-//! (`toolchain/run.sh --gpu`) and on the machine's own driver with PTX JIT disabled, which is the
-//! run that proves the precompiled kernels work on the stock driver.
+//! files, builds `torclm-gpu-checks` in the toolchain image and runs it twice, both times in the
+//! image with no network and no home folder: once as it is, once with `CUDA_DISABLE_PTX_JIT=1`,
+//! which proves the precompiled kernels work without JIT. The `full` image holds no CUDA
+//! forward-compatibility libraries, so the driver library in use is the machine's own (the NVIDIA
+//! container runtime mounts it); each run prints the library path and driver version it used.
+//! Only what git does not ignore is copied to the machine.
 //!
 //! The machine comes from `--host` (write `--host "$TORCLM_GPU_HOST"`): the repository never
 //! names it and xtask reads no environment variable. Pass one `--lock` per lock file the machine
@@ -46,11 +49,32 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         }
     }
     let host = host.ok_or_else(|| format!("--host is required\n{USAGE}"))?;
+    if host.is_empty() || host.starts_with('-') {
+        return Err(format!(
+            "--host must be an ssh target, not `{host}`\n{USAGE}"
+        ));
+    }
+    check_remote_dir(&remote_dir)?;
     Ok(Options {
         host,
         locks,
         remote_dir,
     })
+}
+
+/// `--remote-dir` is wiped and refilled by `rsync --delete`, so it must be a plain relative path
+/// below the remote home: no empty name, `.`, `..`, absolute path or `~`.
+fn check_remote_dir(dir: &str) -> Result<(), String> {
+    let plain = !dir.is_empty()
+        && !dir.starts_with(['/', '~', '-'])
+        && dir.split('/').all(|part| !matches!(part, "" | "." | ".."));
+    if plain {
+        Ok(())
+    } else {
+        Err(format!(
+            "--remote-dir must be a plain relative path such as `torclm`, not `{dir}`"
+        ))
+    }
 }
 
 /// Quotes `path` for the remote shell; a leading `~/` becomes `"$HOME"/`.
@@ -81,10 +105,15 @@ pub fn remote_script(options: &Options) -> String {
     }
     script += "toolchain/run.sh --gpu cargo oxide build --arch sm_121a --materialize-cubin \
                -- --release -p torclm-gpu-checks\n";
-    script += "echo '== in the toolchain image =='\n";
-    script += "toolchain/run.sh --gpu target/release/torclm-gpu-checks --scratch-dir target\n";
-    script += "echo '== on the host driver, PTX JIT disabled =='\n";
-    script += "CUDA_DISABLE_PTX_JIT=1 target/release/torclm-gpu-checks --scratch-dir target\n";
+    // Both passes run whatever happens to the first, and the script fails if either does.
+    script += "status=0\n";
+    script += "echo '== in the toolchain image, no network =='\n";
+    script += "toolchain/run.sh --gpu --no-network target/release/torclm-gpu-checks \
+               --scratch-dir target || status=1\n";
+    script += "echo '== in the toolchain image, no network, PTX JIT disabled =='\n";
+    script += "toolchain/run.sh --gpu --no-network env CUDA_DISABLE_PTX_JIT=1 \
+               target/release/torclm-gpu-checks --scratch-dir target || status=1\n";
+    script += "exit $status\n";
     script
 }
 
@@ -98,10 +127,10 @@ pub fn run(root: &std::path::Path, args: &[String]) -> ExitCode {
         }
     };
     let source = format!("{}/", root.display());
-    let destination = format!("{}:{}/", options.host, options.remote_dir);
+    let destination = format!("{}:{}/", options.host, quote(&options.remote_dir));
     // The macOS rsync has no `--mkpath`, so the directory is made first.
     let made = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", &options.host, "mkdir", "-p"])
+        .args(["-o", "BatchMode=yes", "--", &options.host, "mkdir", "-p"])
         .arg(quote(&options.remote_dir))
         .status();
     if !matches!(made, Ok(s) if s.success()) {
@@ -110,14 +139,9 @@ pub fn run(root: &std::path::Path, args: &[String]) -> ExitCode {
     }
     let synced = Command::new("rsync")
         .args(["-a", "--delete"])
-        .args([
-            "--exclude",
-            "target",
-            "--exclude",
-            ".git",
-            "--exclude",
-            ".superpowers",
-        ])
+        // What git ignores (build output, local files, anything private) stays here.
+        .args(["--exclude", "/target", "--exclude", "/.git"])
+        .arg("--filter=:- .gitignore")
         .args([&source, &destination])
         .status();
     if !matches!(synced, Ok(s) if s.success()) {
@@ -126,7 +150,7 @@ pub fn run(root: &std::path::Path, args: &[String]) -> ExitCode {
     }
 
     let child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", &options.host, "bash", "-s"])
+        .args(["-o", "BatchMode=yes", "--", &options.host, "bash", "-s"])
         .stdin(Stdio::piped())
         .spawn();
     let Ok(mut child) = child else {

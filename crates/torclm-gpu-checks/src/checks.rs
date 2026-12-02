@@ -1,8 +1,11 @@
-//! The checks. Each takes the open GPU and returns `Err(detail)` on failure.
+//! The checks. Each takes the open GPU and a scratch directory, and returns `Err(detail)` on
+//! failure.
 
-use std::fs::File;
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use torclm_gpu::{Arena, Gpu, GpuError, copy_file_to_device, copy_to_host};
 
@@ -13,43 +16,95 @@ pub type Check = (&'static str, fn(&Gpu, &Path) -> Result<(), String>);
 pub fn all() -> Vec<Check> {
     vec![
         ("copy_round_trip", copy_round_trip),
+        (
+            "copy_of_a_short_file_is_refused",
+            copy_of_a_short_file_is_refused,
+        ),
+        (
+            "copy_range_overflow_is_refused",
+            copy_range_overflow_is_refused,
+        ),
         ("arena_too_big_is_refused", arena_too_big_is_refused),
     ]
 }
 
 const MIB: u64 = 1 << 20;
 const FILE_BYTES: u64 = 600 * MIB;
+/// Where in the file the copied range starts: not a multiple of anything useful.
+const FILE_OFFSET: u64 = 4099;
 
 /// The byte at position `i` of the test pattern: not periodic at chunk or page boundaries.
 fn pattern(i: u64) -> u8 {
     (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8
 }
 
-/// A temporary file that is deleted when dropped.
-struct TempFile(PathBuf);
+/// A private directory under the scratch directory, removed with its contents when dropped.
+/// Its name is made from the process id and the clock, and it is created with `create_dir`
+/// (which fails on anything already there, a symbolic link included) with mode 0700.
+struct PrivateDir(PathBuf);
 
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+impl PrivateDir {
+    fn new(scratch: &Path) -> Result<Self, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = scratch.join(format!("gpu-check-{}-{nanos:x}", std::process::id()));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|e| format!("create scratch directory: {e}"))?;
+        Ok(Self(path))
+    }
+
+    /// Creates a new file `name` in the directory, failing if it exists.
+    fn create(&self, name: &str) -> Result<File, String> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.0.join(name))
+            .map_err(|e| format!("create {name}: {e}"))
+    }
+
+    fn open(&self, name: &str) -> Result<File, String> {
+        File::open(self.0.join(name)).map_err(|e| format!("open {name}: {e}"))
     }
 }
 
-fn copy_round_trip(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
-    let path = TempFile(scratch.join(format!("torclm-gpu-check-{}.bin", std::process::id())));
-    {
-        let mut out = File::create(&path.0).map_err(|e| format!("create file: {e}"))?;
-        // `pattern` depends on the absolute position, so each MiB block is built from its own range.
-        for m in 0..FILE_BYTES / MIB {
-            let block: Vec<u8> = (m * MIB..(m + 1) * MIB).map(pattern).collect();
-            out.write_all(&block)
-                .map_err(|e| format!("write file: {e}"))?;
-        }
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
-    let file = File::open(&path.0).map_err(|e| format!("open file: {e}"))?;
+}
 
+/// Writes `len` bytes of the pattern, as it would be at positions `0..len` of the file.
+fn write_pattern(mut out: File, len: u64) -> Result<(), String> {
+    // `pattern` depends on the absolute position, so each MiB block is built from its own range.
+    let mut start = 0;
+    while start < len {
+        let end = (start + MIB).min(len);
+        let block: Vec<u8> = (start..end).map(pattern).collect();
+        out.write_all(&block)
+            .map_err(|e| format!("write file: {e}"))?;
+        start = end;
+    }
+    Ok(())
+}
+
+fn copy_round_trip(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
+    let dir = PrivateDir::new(scratch)?;
+    write_pattern(dir.create("weights.bin")?, FILE_OFFSET + FILE_BYTES)?;
+    let file = dir.open("weights.bin")?;
+
+    // A small leading region pushes the tested region to arena offset 256, and the copy starts
+    // at an unaligned file offset: offset bugs on either side change the bytes read back.
     let mut arena = Arena::new(gpu, FILE_BYTES + MIB).map_err(|e| e.to_string())?;
+    arena.alloc("lead", 1).map_err(|e| e.to_string())?;
     let region = arena.alloc("test", FILE_BYTES).map_err(|e| e.to_string())?;
-    let stats = copy_file_to_device(gpu, &arena, &region, &file, 0).map_err(|e| e.to_string())?;
+    if region.offset != 256 {
+        return Err(format!("region starts at {}, expected 256", region.offset));
+    }
+    let stats =
+        copy_file_to_device(gpu, &arena, &region, &file, FILE_OFFSET).map_err(|e| e.to_string())?;
     if stats.bytes != FILE_BYTES {
         return Err(format!(
             "copied {} bytes, expected {FILE_BYTES}",
@@ -67,16 +122,46 @@ fn copy_round_trip(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
     if back.len() as u64 != FILE_BYTES {
         return Err(format!("read back {} bytes", back.len()));
     }
-    match back
+    let wrong = back
         .iter()
         .enumerate()
-        .find(|&(i, &b)| b != pattern(i as u64))
-    {
+        .find(|&(i, &b)| b != pattern(i as u64 + FILE_OFFSET));
+    match wrong {
         None => Ok(()),
         Some((i, &b)) => Err(format!(
             "byte {i} is {b:#04x}, expected {:#04x}",
-            pattern(i as u64)
+            pattern(i as u64 + FILE_OFFSET)
         )),
+    }
+}
+
+fn copy_of_a_short_file_is_refused(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
+    let dir = PrivateDir::new(scratch)?;
+    write_pattern(dir.create("short.bin")?, MIB)?;
+    let file = dir.open("short.bin")?;
+    let mut arena = Arena::new(gpu, 4 * MIB).map_err(|e| e.to_string())?;
+    let region = arena.alloc("test", 2 * MIB).map_err(|e| e.to_string())?;
+    match copy_file_to_device(gpu, &arena, &region, &file, 0) {
+        Err(GpuError::FileTooShort {
+            offset: 0,
+            requested,
+            file_len,
+        }) if requested == 2 * MIB && file_len == MIB => Ok(()),
+        Err(other) => Err(format!("wrong error: {other}")),
+        Ok(_) => Err("a 1 MiB file filled a 2 MiB region".to_string()),
+    }
+}
+
+fn copy_range_overflow_is_refused(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
+    let dir = PrivateDir::new(scratch)?;
+    write_pattern(dir.create("any.bin")?, MIB)?;
+    let file = dir.open("any.bin")?;
+    let mut arena = Arena::new(gpu, MIB).map_err(|e| e.to_string())?;
+    let region = arena.alloc("test", 4096).map_err(|e| e.to_string())?;
+    match copy_file_to_device(gpu, &arena, &region, &file, u64::MAX - 10) {
+        Err(GpuError::FileRangeOverflow { .. }) => Ok(()),
+        Err(other) => Err(format!("wrong error: {other}")),
+        Ok(_) => Err("an overflowing file range was accepted".to_string()),
     }
 }
 

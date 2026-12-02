@@ -64,9 +64,35 @@ pub enum GpuError {
         detail: String,
     },
 
-    /// Reading the weights file failed.
-    #[error("cannot read the file to copy: {0}")]
-    Io(#[from] std::io::Error),
+    /// The file range to copy does not exist as a number: `offset + bytes` overflows.
+    #[error("file range of {bytes} bytes at offset {offset} overflows a 64-bit offset")]
+    FileRangeOverflow {
+        /// The file offset requested.
+        offset: u64,
+        /// The number of bytes requested.
+        bytes: u64,
+    },
+
+    /// The file ends before the requested range does.
+    #[error("the file is {file_len} bytes long; cannot read {requested} bytes at offset {offset}")]
+    FileTooShort {
+        /// The file offset requested.
+        offset: u64,
+        /// The number of bytes requested in all.
+        requested: u64,
+        /// The file's length.
+        file_len: u64,
+    },
+
+    /// Reading the file failed.
+    #[error("cannot read the file at offset {offset}: {source}")]
+    FileRead {
+        /// The file offset of the failed read.
+        offset: u64,
+        /// The operating system's error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 impl GpuError {

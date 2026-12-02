@@ -61,7 +61,13 @@ fn script_takes_the_locks_before_building_and_runs_twice() {
         "{script}"
     );
     assert!(at("oxide build") < at("CUDA_DISABLE_PTX_JIT=1"));
-    assert!(script.contains("toolchain/run.sh --gpu target/release/torclm-gpu-checks"));
+    assert!(
+        script.contains("toolchain/run.sh --gpu --no-network target/release/torclm-gpu-checks")
+    );
+    assert!(script.contains("--no-network env CUDA_DISABLE_PTX_JIT=1"));
+    // A failing first pass must not stop the second, and must still fail the script.
+    assert_eq!(script.matches("|| status=1").count(), 2, "{script}");
+    assert!(script.trim_end().ends_with("exit $status"));
     assert!(script.contains("--arch sm_121a --materialize-cubin"));
 }
 
@@ -73,4 +79,26 @@ fn quoting_survives_a_single_quote() {
         remote_dir: "it's".into(),
     };
     assert!(remote_script(&o).contains(r"cd 'it'\''s'"));
+}
+
+#[test]
+fn remote_dir_must_be_a_plain_relative_path() {
+    for bad in [
+        "", ".", "..", "~", "~/x", "/", "/etc", "a/..", "../a", "a//b", "a/./b", "a/", "-o", "./a",
+    ] {
+        let err = parse_args(&args(&["--host", "h", "--remote-dir", bad])).unwrap_err();
+        assert!(err.contains("--remote-dir"), "`{bad}`: {err}");
+    }
+    for good in ["torclm", "work/torclm", "a b", "it's"] {
+        assert!(
+            parse_args(&args(&["--host", "h", "--remote-dir", good])).is_ok(),
+            "{good}"
+        );
+    }
+}
+
+#[test]
+fn host_cannot_be_an_option() {
+    assert!(parse_args(&args(&["--host", "-oProxyCommand=x"])).is_err());
+    assert!(parse_args(&args(&["--host", ""])).is_err());
 }

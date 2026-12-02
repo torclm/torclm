@@ -19,7 +19,7 @@ const CHUNK_BYTES: u64 = 256 << 20;
 pub struct CopyStats {
     /// Bytes copied.
     pub bytes: u64,
-    /// Wall-clock seconds, including reading the file.
+    /// Wall-clock seconds of the copy loop: reading the file included, the staging allocation not.
     pub seconds: f64,
 }
 
@@ -35,40 +35,55 @@ pub fn copy_file_to_device(
     offset: u64,
 ) -> Result<CopyStats, GpuError> {
     arena.check_region(region)?;
-    let started = Instant::now();
-    if region.bytes > 0 {
-        let context = gpu.context();
-        let stream = gpu.stream();
-        let chunk = region.bytes.min(CHUNK_BYTES);
-        let mut staging = PinnedHostBuffer::<u8>::zeroed(context, chunk as usize)
-            .map_err(GpuError::driver("allocating the pinned staging buffer"))?;
-        context
-            .bind_to_thread()
-            .map_err(GpuError::driver("binding the context"))?;
+    // Checked once: every `offset + done` below is at most `end`, so none can overflow.
+    let end = offset
+        .checked_add(region.bytes)
+        .ok_or(GpuError::FileRangeOverflow {
+            offset,
+            bytes: region.bytes,
+        })?;
+    if region.bytes == 0 {
+        return Ok(CopyStats {
+            bytes: 0,
+            seconds: 0.0,
+        });
+    }
+    let context = gpu.context();
+    let stream = gpu.stream();
+    let device_start = arena.device_ptr(region)?;
+    let chunk = region.bytes.min(CHUNK_BYTES);
+    let mut staging = PinnedHostBuffer::<u8>::zeroed(context, chunk as usize)
+        .map_err(GpuError::driver("allocating the pinned staging buffer"))?;
+    context
+        .bind_to_thread()
+        .map_err(GpuError::driver("binding the context"))?;
 
-        let mut done = 0u64;
-        while done < region.bytes {
-            let n = (region.bytes - done).min(chunk);
-            file.read_exact_at(&mut staging.as_mut_slice()[..n as usize], offset + done)?;
-            // SAFETY: `check_region` showed `region` lies inside the arena, so `done + n <=
-            // region.bytes` bytes at `device_ptr(region) + done` are allocated; `staging` holds
-            // `n` readable bytes and is neither dropped nor written until the synchronize below
-            // returns; `stream` belongs to the context bound above.
-            unsafe {
-                memory::memcpy_htod_async(
-                    arena.device_ptr(region) + done,
-                    staging.as_ptr(),
-                    n as usize,
-                    stream.cu_stream(),
-                )
-            }
-            .map_err(GpuError::driver("copying a chunk to the device"))?;
-            stream
-                .synchronize()
-                .map_err(GpuError::driver("synchronizing after a chunk"))?;
-            drop_cached_pages(file, offset + done, n);
-            done += n;
+    // The timer starts after the staging buffer is allocated and zero-filled: it measures the copy.
+    let started = Instant::now();
+    let mut done = 0u64;
+    while done < region.bytes {
+        let n = (region.bytes - done).min(chunk);
+        let at = offset + done;
+        file.read_exact_at(&mut staging.as_mut_slice()[..n as usize], at)
+            .map_err(|e| read_error(file, e, at, offset, end))?;
+        // SAFETY: `check_region` showed `region` lies inside the arena, so `done + n <=
+        // region.bytes` bytes at `device_start + done` are allocated; `staging` holds `n`
+        // readable bytes and is neither dropped nor written until the synchronize below
+        // returns; `stream` belongs to the context bound above.
+        unsafe {
+            memory::memcpy_htod_async(
+                device_start + done,
+                staging.as_ptr(),
+                n as usize,
+                stream.cu_stream(),
+            )
         }
+        .map_err(GpuError::driver("copying a chunk to the device"))?;
+        stream
+            .synchronize()
+            .map_err(GpuError::driver("synchronizing after a chunk"))?;
+        drop_cached_pages(file, at, n);
+        done += n;
     }
     Ok(CopyStats {
         bytes: region.bytes,
@@ -76,23 +91,46 @@ pub fn copy_file_to_device(
     })
 }
 
+/// A failed read: a short file gets an error that says how long the file is.
+fn read_error(file: &File, e: std::io::Error, at: u64, offset: u64, end: u64) -> GpuError {
+    if e.kind() == std::io::ErrorKind::UnexpectedEof
+        && let Ok(meta) = file.metadata()
+    {
+        return GpuError::FileTooShort {
+            offset,
+            requested: end - offset,
+            file_len: meta.len(),
+        };
+    }
+    GpuError::FileRead {
+        offset: at,
+        source: e,
+    }
+}
+
 /// Copies `region` back to host memory and returns once the bytes are there. For checks.
 pub fn copy_to_host(gpu: &Gpu, arena: &Arena, region: &Region) -> Result<Vec<u8>, GpuError> {
-    arena.check_region(region)?;
-    let mut host = vec![0u8; region.bytes as usize];
+    let device_start = arena.device_ptr(region)?;
+    // `device_ptr` showed the region lies inside the arena, whose size fits `usize`.
+    let len = usize::try_from(region.bytes).map_err(|_| GpuError::RegionOutsideArena {
+        offset: region.offset,
+        bytes: region.bytes,
+        capacity: arena.capacity(),
+    })?;
+    let mut host = vec![0u8; len];
     if host.is_empty() {
         return Ok(host);
     }
     gpu.context()
         .bind_to_thread()
         .map_err(GpuError::driver("binding the context"))?;
-    // SAFETY: `check_region` showed `region.bytes` device bytes are allocated at the source;
+    // SAFETY: `device_ptr` showed `region.bytes` device bytes are allocated at the source;
     // `host` has exactly that many writable bytes and is not touched until the synchronize
     // below returns; the stream belongs to the bound context.
     unsafe {
         memory::memcpy_dtoh_async(
             host.as_mut_ptr(),
-            arena.device_ptr(region),
+            device_start,
             host.len(),
             gpu.stream().cu_stream(),
         )
