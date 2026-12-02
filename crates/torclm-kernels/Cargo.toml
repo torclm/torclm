@@ -1,0 +1,15 @@
+[package]
+name = "torclm-kernels"
+description = "TorcLM GPU kernels, written in Rust (cuda-oxide)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cuda-device.workspace = true
+
+[lints]
+workspace = true

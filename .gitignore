@@ -1,0 +1,27 @@
+/target
+**/*.rs.bk
+
+# Secrets and key material never enter the repository.
+.env
+.env.*
+*.pem
+*.key
+id_*
+*.p12
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+
+# Local agent working files
+.superpowers/
+
+# cuda-oxide build outputs
+.oxide-artifacts/
+.*.oxide-pipeline.lock
+*.oxide-pipeline.lock
+/*.kernels
+/*.options
+/*.target
+/*.ll

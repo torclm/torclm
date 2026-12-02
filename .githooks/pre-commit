@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Block a commit that stages a secret. Fail closed: no gitleaks, no commit.
+# Enable with: git config core.hooksPath .githooks
+set -euo pipefail
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks is not installed, so the commit is refused (no secret may reach the history)." >&2
+  echo "  Install it (macOS: brew install gitleaks; Linux: https://github.com/gitleaks/gitleaks/releases) and retry." >&2
+  echo "  Never bypass this hook with --no-verify." >&2
+  exit 1
+fi
+
+root="$(git rev-parse --show-toplevel)"
+if ! gitleaks git --staged --redact --no-banner --config "${root}/.gitleaks.toml" "${root}"; then
+  echo "pre-commit: gitleaks found a possible secret in the staged changes; commit refused." >&2
+  echo "  Remove the secret (and rotate it if it was real). If it is a false positive, add a" >&2
+  echo "  commented, justified allowlist entry to .gitleaks.toml. Never use --no-verify." >&2
+  exit 1
+fi

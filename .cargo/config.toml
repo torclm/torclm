@@ -1,0 +1,6 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[env]
+# cuda-oxide drives rustc internals, which need the nightly-feature gate on a stable toolchain.
+RUSTC_BOOTSTRAP = "1"

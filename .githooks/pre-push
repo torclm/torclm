@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Block a push that carries a secret in any commit being pushed. Fail closed.
+# Reads the ref updates from stdin (githooks(5)): <local ref> <local sha> <remote ref> <remote sha>.
+set -euo pipefail
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-push: gitleaks is not installed, so the push is refused (no secret may leave this machine)." >&2
+  echo "  Install it (macOS: brew install gitleaks; Linux: https://github.com/gitleaks/gitleaks/releases) and retry." >&2
+  echo "  Never bypass this hook with --no-verify." >&2
+  exit 1
+fi
+
+root="$(git rev-parse --show-toplevel)"
+zero="0000000000000000000000000000000000000000"
+
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  [[ -z "${local_sha}" || "${local_sha}" == "${zero}" ]] && continue # deleting a ref pushes no commit
+  if [[ "${remote_sha}" == "${zero}" ]]; then
+    range="${local_sha} --not --remotes" # new branch: every commit the remote does not have yet
+  else
+    range="${remote_sha}..${local_sha}"
+  fi
+  echo "pre-push: scanning ${range}" >&2
+  if ! gitleaks git --redact --no-banner --config "${root}/.gitleaks.toml" --log-opts="${range}" "${root}"; then
+    echo "pre-push: gitleaks found a possible secret in the commits being pushed; push refused." >&2
+    echo "  Rewrite the history to remove it (and rotate the secret if it was real). Never use --no-verify." >&2
+    exit 1
+  fi
+done

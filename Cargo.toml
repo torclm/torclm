@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/torclm-kernels",
+    "crates/torclm-gpu",
+    "crates/torclm-model",
+    "crates/torclm-api",
+    "crates/torclm-cli",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+repository = "https://github.com/torclm/torclm"
+publish = false
+
+[workspace.dependencies]
+# cuda-rust (cuda-oxide v0.5.0), pinned to one revision.
+cuda-device = { version = "0.5.0", git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = 3

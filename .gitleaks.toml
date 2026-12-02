@@ -1,0 +1,6 @@
+# gitleaks configuration: the default rules, nothing more.
+# Any allowlist entry added here needs a written reason next to it.
+title = "TorcLM"
+
+[extend]
+useDefault = true

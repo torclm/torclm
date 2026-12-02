@@ -1,0 +1,211 @@
+//! Each test builds a small tree in a temporary directory and checks it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use xtask::rules::{Rule, check};
+
+/// A temporary directory, removed on drop.
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new() -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("torclm-rules-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Tree(dir)
+    }
+
+    fn file(&self, rel: &str, content: &str) -> &Self {
+        let path = self.0.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+        self
+    }
+
+    fn rules(&self) -> Vec<Rule> {
+        check(&self.0).into_iter().map(|v| v.rule).collect()
+    }
+
+    fn root(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn lines(n: usize) -> String {
+    "let x = 1;\n".repeat(n)
+}
+
+#[test]
+fn model_name_outside_models_is_flagged() {
+    let t = Tree::new();
+    t.file("crates/torclm-engine/src/lib.rs", "// qwen\n");
+    assert_eq!(t.rules(), [Rule::ModelName]);
+
+    let t = Tree::new();
+    t.file("models/qwen3/src/lib.rs", "// qwen\n");
+    assert_eq!(t.rules(), []);
+}
+
+#[test]
+fn model_name_is_case_insensitive_and_reports_the_line() {
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-api/src/lib.rs",
+        "fn a() {}\nconst S: &str = \"Gemma\";\n",
+    );
+    let v = check(t.root());
+    assert_eq!(v.len(), 1);
+    assert_eq!((v[0].line, v[0].rule), (2, Rule::ModelName));
+    assert!(v[0].detail.contains("gemma"));
+}
+
+#[test]
+fn model_name_scans_rs_files_only() {
+    let t = Tree::new();
+    t.file("crates/torclm-api/README.md", "Works with qwen.\n");
+    t.file("docs/models.toml", "name = \"llama\"\n");
+    assert_eq!(t.rules(), []);
+}
+
+#[test]
+fn model_name_is_exempt_in_tests_and_oracles() {
+    let t = Tree::new();
+    t.file("crates/torclm-api/tests/chat.rs", "// qwen\n");
+    t.file("crates/torclm-api/tests/fixtures/qwen.rs", "// qwen\n");
+    t.file("oracles/llama/gen.rs", "// llama\n");
+    t.file("target/debug/build/x.rs", "// qwen\n");
+    assert_eq!(t.rules(), []);
+}
+
+#[test]
+fn unsafe_outside_allowed_crates_is_flagged() {
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-model/src/lib.rs",
+        "fn f() { unsafe { g() } }\n",
+    );
+    assert_eq!(t.rules(), [Rule::Unsafe]);
+
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-gpu/src/lib.rs",
+        "fn f() { unsafe { g() } }\n",
+    );
+    t.file(
+        "crates/torclm-kernels/src/lib.rs",
+        "fn f() { unsafe { g() } }\n",
+    );
+    assert_eq!(t.rules(), []);
+}
+
+#[test]
+fn unsafe_in_a_comment_or_a_longer_word_is_not_flagged() {
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-model/src/lib.rs",
+        "// no unsafe here\n#![forbid(unsafe_code)]\nfn unsafely() {}\n",
+    );
+    assert_eq!(t.rules(), []);
+}
+
+#[test]
+fn env_read_outside_config_is_flagged() {
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-api/src/lib.rs",
+        "fn f() { let _ = std::env::var(\"X\"); }\n",
+    );
+    t.file(
+        "crates/torclm-gpu/src/lib.rs",
+        "fn f() { let _ = env::var_os(\"X\"); }\n",
+    );
+    assert_eq!(t.rules(), [Rule::EnvRead, Rule::EnvRead]);
+
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-cli/src/config.rs",
+        "fn f() { let _ = std::env::var(\"X\"); }\n",
+    );
+    t.file(
+        "crates/torclm-api/tests/env.rs",
+        "fn f() { let _ = std::env::var(\"X\"); }\n",
+    );
+    assert_eq!(t.rules(), []);
+}
+
+#[test]
+fn long_file_is_flagged() {
+    let t = Tree::new();
+    t.file("crates/torclm-model/src/long.rs", &lines(601));
+    let v = check(t.root());
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].rule, Rule::FileTooLong);
+
+    let t = Tree::new();
+    t.file("crates/torclm-model/src/ok.rs", &lines(600));
+    t.file("crates/torclm-model/tests/big.rs", &lines(900));
+    assert_eq!(t.rules(), []);
+}
+
+#[test]
+fn generated_file_may_be_long() {
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-model/src/table.rs",
+        &format!("// @generated\n{}", lines(900)),
+    );
+    assert_eq!(t.rules(), []);
+}
+
+#[test]
+fn kernel_without_module_prefix_is_flagged() {
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-kernels/src/probe.rs",
+        "#[kernel]\npub fn read_all(x: u32) {}\n",
+    );
+    assert_eq!(t.rules(), [Rule::KernelPrefix]);
+
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-kernels/src/probe.rs",
+        "#[kernel]\npub fn probe_read_all(x: u32) {}\n",
+    );
+    assert_eq!(t.rules(), []);
+}
+
+#[test]
+fn kernel_prefix_sees_through_attributes_and_docs() {
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-kernels/src/gemv.rs",
+        "/// docs\n#[kernel]\n#[launch_bounds(256)]\n/// more docs\npub fn bf16(x: u32) {}\n",
+    );
+    assert_eq!(t.rules(), [Rule::KernelPrefix]);
+}
+
+#[test]
+fn violations_are_sorted_by_path_then_line() {
+    let t = Tree::new();
+    t.file("crates/torclm-b/src/lib.rs", "// qwen\n");
+    t.file("crates/torclm-a/src/lib.rs", "\n// llama\n// qwen\n");
+    let v = check(t.root());
+    let got: Vec<_> = v.iter().map(|v| (v.path.clone(), v.line)).collect();
+    assert_eq!(
+        got,
+        [
+            (PathBuf::from("crates/torclm-a/src/lib.rs"), 2),
+            (PathBuf::from("crates/torclm-a/src/lib.rs"), 3),
+            (PathBuf::from("crates/torclm-b/src/lib.rs"), 1),
+        ]
+    );
+}
