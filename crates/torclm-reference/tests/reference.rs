@@ -96,9 +96,9 @@ fn bounds_follow_their_formulas() {
     // 1.0 + 3 steps of 2^-7 stays in [1, 2): three steps of 2^-7.
     assert_eq!(bounds::swiglu(1.0), 3.0 / 128.0);
     assert_eq!(bounds::rms_norm(1.0), 3.0 / 128.0);
-    assert_eq!(bounds::rope(1.0, 2.0), bounds::dot_output(1.0, 2, 2.0));
-    let a = bounds::attention(1.0, 2.0, 3.0, 10);
-    let want = 1.0 / 128.0 + 4.0 * (bounds::dot(128, 3.0) + 12.0 * u);
+    assert_eq!(bounds::rope(), 0.0);
+    let a = bounds::attention(1.0, 2.0, 3.0, 10, 10);
+    let want = 1.0 / 128.0 + 4.0 * (bounds::dot(10, 3.0) + 12.0 * u);
     assert_eq!(a, want);
 }
 
@@ -222,7 +222,16 @@ fn rope_table_is_built_in_fp32_like_the_reference_implementation() {
 #[test]
 fn attention_single_key_returns_v() {
     // One head, head_dim 2, context 1: the softmax is 1, so the output is round(v).
-    let out = ops::attention(&[1.0, 1.0], &[0.5, 0.25], &[1.0 + P8, 2.0], 1, 1, 2, 0);
+    let out = ops::attention(
+        &[1.0, 1.0],
+        &[0.5, 0.25],
+        &[1.0 + P8, 2.0],
+        1,
+        1,
+        2,
+        0,
+        1.0 / 2f64.sqrt(),
+    );
     assert_eq!(out.out, [1.0, 2.0]);
     assert_eq!(out.max_abs_v, [2.0]);
     // |1 * 0.5| + |1 * 0.25|, times 1 / sqrt(2).
@@ -234,12 +243,12 @@ fn attention_is_causal() {
     let q = [1.0, 0.0, 0.5, 0.5];
     let mut k = [1.0, 0.0, 0.0, 1.0];
     let mut v = [1.0, 2.0, 3.0, 4.0];
-    let before = ops::attention(&q, &k, &v, 1, 1, 2, 0);
+    let before = ops::attention(&q, &k, &v, 1, 1, 2, 0, 1.0 / 2f64.sqrt());
     k[2] = 2.0;
     k[3] = -1.0;
     v[2] = 100.0;
     v[3] = -100.0;
-    let after = ops::attention(&q, &k, &v, 1, 1, 2, 0);
+    let after = ops::attention(&q, &k, &v, 1, 1, 2, 0, 1.0 / 2f64.sqrt());
     assert_eq!(
         before.out[..2],
         after.out[..2],
@@ -264,7 +273,7 @@ fn attention_maps_heads_to_key_value_heads_and_positions_from_first_position() {
     v[(kv_heads + 1) * d + 1] = 6.0;
     v[2 * kv_heads * d] = 3.0;
     v[2 * kv_heads * d + d + 1] = 6.0;
-    let out = ops::attention(&q, &k, &v, heads, kv_heads, d, first);
+    let out = ops::attention(&q, &k, &v, heads, kv_heads, d, first, 1.0);
     // kv 0 averages [3,0], [0,0], [3,0] = [2, 0]; kv 1 averages [0,0], [0,6], [0,6] = [0, 4].
     assert_eq!(out.out, [2.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 4.0]);
     assert_eq!(out.max_abs_v, [3.0, 3.0, 6.0, 6.0]);
@@ -273,7 +282,7 @@ fn attention_maps_heads_to_key_value_heads_and_positions_from_first_position() {
 #[test]
 #[should_panic(expected = "do not divide")]
 fn attention_refuses_heads_that_do_not_divide() {
-    ops::attention(&[0.0; 6], &[0.0; 4], &[0.0; 4], 3, 2, 2, 0);
+    ops::attention(&[0.0; 6], &[0.0; 4], &[0.0; 4], 3, 2, 2, 0, 1.0);
 }
 
 #[test]
@@ -286,4 +295,59 @@ fn three_step_bounds_count_at_the_largest_reachable_value() {
     assert!(bounds::swiglu(want) > 3.0 * bf16::ulp(want));
     // Symmetric in sign.
     assert_eq!(bounds::swiglu(-want), bounds::swiglu(want));
+}
+
+#[test]
+fn rope_rounds_each_product_then_the_sum_like_the_model() {
+    // head_dim 2, one pair, table entry (c, s). Over a grid of BF16 inputs, the three-rounding
+    // result equals `round(round(a c) - round(b s))` everywhere, and differs from a single
+    // rounding of `a c - b s` on some inputs: the rule is not a no-op.
+    let table = ops::rope_table(4, 10_000.0, &[1]);
+    let (c, s) = (table[0], table[2]);
+    let mut differing = 0;
+    for ia in 1..200 {
+        for ib in 1..200 {
+            let (a, b) = (
+                bf16::round(f64::from(ia) * 0.0371),
+                bf16::round(f64::from(ib) * 0.0529),
+            );
+            let got = ops::rope(&[a, 0.0, b, 0.0], 1, 4, &table);
+            let want = bf16::round(bf16::round(a * c) - bf16::round(b * s));
+            assert_eq!(got[0], want, "a = {a}, b = {b}");
+            let one_rounding = bf16::round(a * c - b * s);
+            differing += usize::from(want != one_rounding);
+        }
+    }
+    assert!(differing > 0, "three roundings never differ from one");
+}
+
+#[test]
+fn rope_at_a_nonzero_position_tells_rotate_half_from_interleaved() {
+    // With a non-trivial table, pairing (i, i + half) and pairing (2i, 2i + 1) give different
+    // vectors, so a kernel that pairs the wrong elements cannot pass a test at position >= 1.
+    let table = ops::rope_table(4, 10_000.0, &[1]);
+    let x = [1.0, 2.0, 3.0, 4.0];
+    let half = ops::rope(&x, 1, 4, &table);
+    let (c, s) = (&table[..2], &table[2..]);
+    let interleaved = [
+        bf16::round(bf16::round(x[0] * c[0]) - bf16::round(x[1] * s[0])),
+        bf16::round(bf16::round(x[1] * c[0]) + bf16::round(x[0] * s[0])),
+        bf16::round(bf16::round(x[2] * c[1]) - bf16::round(x[3] * s[1])),
+        bf16::round(bf16::round(x[3] * c[1]) + bf16::round(x[2] * s[1])),
+    ];
+    assert_ne!(half, interleaved);
+}
+
+#[test]
+fn attention_uses_the_scale_it_is_given() {
+    // One head, head_dim 1, two positions: q = 1, keys 0 and 2, values 0 and 8. The score of the
+    // second key is 2 * scale; the weight of the second key is e^(2s) / (1 + e^(2s)).
+    let q = [1.0];
+    let (k, v) = ([0.0, 2.0], [0.0, 8.0]);
+    for scale in [0.5, 1.0] {
+        let got = ops::attention(&q, &k, &v, 1, 1, 1, 1, scale);
+        let w = (2.0 * scale).exp();
+        assert_eq!(got.out, [bf16::round(8.0 * w / (1.0 + w))]);
+        assert_eq!(got.max_abs_score_terms, [2.0 * scale]);
+    }
 }

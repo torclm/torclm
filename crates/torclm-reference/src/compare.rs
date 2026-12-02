@@ -141,24 +141,33 @@ pub mod bounds {
         3.0 * ulp(want.abs() + 3.0 * ulp(want))
     }
 
-    /// RoPE, `round(a c - b s)` with the BF16 table values `c`, `s` shared by kernel and
-    /// reference: a product of two BF16 values is exact in FP32 (8 + 8 significant bits), so the
-    /// only FP32 rounding is the subtraction; depth 2 is kept as a safe over-estimate (it also
-    /// covers a kernel that fuses or reorders the two terms), `sum_abs = |a c| + |b s|`.
-    pub fn rope(want: f64, sum_abs: f64) -> f64 {
-        dot_output(want, 2, sum_abs)
+    /// RoPE, `round(round(a c) + round(rot s))` (two products rounded to BF16, then their sum, as
+    /// the model does): a product of two BF16 values is exact in FP32 (8 + 8 significant bits)
+    /// and so is the sum of two BF16 values whose exponents differ by at most 16 (past that the
+    /// smaller one cannot move the BF16 result, whatever the FP32 sum rounds to), so the kernel
+    /// reproduces the reference bit for bit: zero.
+    pub fn rope() -> f64 {
+        0.0
     }
 
     /// An attention output over `context` keys: one step at the result plus the weighted error of
-    /// the scores (a `head_dim`-long dot product each, through the softmax, which can double it)
-    /// and of the probability sum, times the largest `|v|`. The score depth is taken as the
-    /// worst case, a serial sum over `head_dim = 128` terms; `max_abs_score_terms` is the sum
-    /// of the magnitudes of the scaled score products (scale included, as
-    /// [`crate::ops::Attention`] reports it).
-    pub fn attention(want: f64, max_abs_v: f64, max_abs_score_terms: f64, context: usize) -> f64 {
+    /// the scores (through the softmax, which can double it) and of the probability sum, times
+    /// the largest `|v|`. A score is a `head_dim`-long dot product whose longest chain of
+    /// rounded operations the kernel states as `score_depth` (the multiply, the tree of the
+    /// reduction, the scale), not a serial worst case; `max_abs_score_terms` is the sum of the
+    /// magnitudes of the scaled score products (scale included, as [`crate::ops::Attention`]
+    /// reports it). The probabilities and the weighted values are summed serially over the
+    /// context, whence `(context + 2)` roundings.
+    pub fn attention(
+        want: f64,
+        max_abs_v: f64,
+        max_abs_score_terms: f64,
+        score_depth: usize,
+        context: usize,
+    ) -> f64 {
         ulp(want)
             + 2.0
                 * max_abs_v
-                * (dot(128, max_abs_score_terms) + (context as f64 + 2.0) * UNIT_ROUNDOFF)
+                * (dot(score_depth, max_abs_score_terms) + (context as f64 + 2.0) * UNIT_ROUNDOFF)
     }
 }

@@ -86,8 +86,13 @@ pub fn rope_table(head_dim: usize, theta: f64, positions: &[usize]) -> Vec<f64> 
 }
 
 /// Rotary embedding (rotate-half pairing: element `i` with `i + head_dim / 2`) of `x`, laid out
-/// `[token][head][head_dim]`, with the table of [`rope_table`] for the same tokens. Each output
-/// is `round(a c - b s)` (and `round(b c + a s)`): one rounding of the float64 result.
+/// `[token][head][head_dim]`, with the table of [`rope_table`] for the same tokens.
+///
+/// It rounds the way the Hugging Face model does, which applies `(x * cos) + (rotate_half(x) *
+/// sin)` on BF16 tensors: each of the two products is rounded to BF16, then their sum is rounded
+/// to BF16 (three roundings). Per pair `(a, b) = (x[i], x[i + half])` that is
+/// `round(round(a c) - round(b s))` and `round(round(b c) + round(a s))`; the minus sign is
+/// `rotate_half`'s negation of the second half, exact in any rounding mode.
 pub fn rope(x: &[f64], heads: usize, head_dim: usize, table: &[f64]) -> Vec<f64> {
     let half = head_dim / 2;
     let tokens = table.len() / head_dim;
@@ -100,8 +105,8 @@ pub fn rope(x: &[f64], heads: usize, head_dim: usize, table: &[f64]) -> Vec<f64>
             let base = (t * heads + h) * head_dim;
             for i in 0..half {
                 let (a, b) = (x[base + i], x[base + half + i]);
-                out[base + i] = round(a * cos[i] - b * sin[i]);
-                out[base + half + i] = round(b * cos[i] + a * sin[i]);
+                out[base + i] = round(round(a * cos[i]) + round(-b * sin[i]));
+                out[base + half + i] = round(round(b * cos[i]) + round(a * sin[i]));
             }
         }
     }
@@ -124,12 +129,15 @@ pub struct Attention {
 /// Causal grouped-query attention. `q` is `[token][heads][head_dim]`, `k` and `v` are
 /// `[position][kv_heads][head_dim]` for positions `0..first_position + tokens`; token `t` attends
 /// to positions `0..=first_position + t`, and head `h` uses key/value head `h / (heads /
-/// kv_heads)`. Scores and probabilities stay in float64 (the kernels keep them in FP32 and
+/// kv_heads)`. `scale` multiplies each score (`1 / sqrt(head_dim)` for the served model); the
+/// kernels take it as an `f32` and a check passes `f64::from` of that same value, so both sides
+/// use one number. Scores and probabilities stay in float64 (the kernels keep them in FP32 and
 /// compute `exp` with an FP32 `expf` within a few ulps; the bound covers the difference); the
 /// output is rounded to BF16 once.
 ///
 /// # Panics
 /// If `heads` is not a multiple of `kv_heads`, or the slices do not have the stated sizes.
+#[allow(clippy::too_many_arguments)]
 pub fn attention(
     q: &[f64],
     k: &[f64],
@@ -138,6 +146,7 @@ pub fn attention(
     kv_heads: usize,
     head_dim: usize,
     first_position: usize,
+    scale: f64,
 ) -> Attention {
     assert!(
         kv_heads > 0 && heads.is_multiple_of(kv_heads),
@@ -148,7 +157,6 @@ pub fn attention(
     assert!(k.len() >= (first_position + tokens) * kv_heads * head_dim);
     assert_eq!(k.len(), v.len());
     let group = heads / kv_heads;
-    let scale = 1.0 / (head_dim as f64).sqrt();
     let mut result = Attention {
         out: Vec::with_capacity(q.len()),
         max_abs_v: Vec::new(),

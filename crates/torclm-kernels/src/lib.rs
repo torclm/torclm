@@ -11,12 +11,14 @@
 //! refuse a kernel that is missing from any of them.
 
 pub mod add;
+pub mod attention;
 pub mod bandwidth;
 mod bf16;
 pub mod embed;
 pub mod probe;
 pub mod registry;
 pub mod rmsnorm;
+pub mod rope;
 pub mod swiglu;
 pub mod view;
 

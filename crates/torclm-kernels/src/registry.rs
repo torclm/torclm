@@ -11,9 +11,11 @@ use cuda_core::CudaContext;
 use torclm_gpu::{GpuError, KernelResources};
 
 use crate::add::{self, AddKernels};
+use crate::attention::{self, AttentionKernels};
 use crate::embed::{self, EmbedKernels};
 use crate::probe::{self, ProbeKernels};
 use crate::rmsnorm::{self, RmsnormKernels};
+use crate::rope::{self, RopeKernels};
 use crate::swiglu::{self, SwigluKernels};
 use crate::view::{self, ViewKernels};
 
@@ -34,6 +36,8 @@ pub const MODULES: &[ModuleInfo] = &[
     add::INFO,
     swiglu::INFO,
     rmsnorm::INFO,
+    rope::INFO,
+    attention::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -50,6 +54,10 @@ pub struct Kernels {
     pub swiglu: SwigluKernels,
     /// RMSNorm.
     pub rmsnorm: RmsnormKernels,
+    /// RoPE with the KV-cache write.
+    pub rope: RopeKernels,
+    /// The reference attention.
+    pub attention: AttentionKernels,
 }
 
 impl Kernels {
@@ -62,6 +70,8 @@ impl Kernels {
             add: AddKernels::load(ctx)?,
             swiglu: SwigluKernels::load(ctx)?,
             rmsnorm: RmsnormKernels::load(ctx)?,
+            rope: RopeKernels::load(ctx)?,
+            attention: AttentionKernels::load(ctx)?,
         })
     }
 
@@ -73,6 +83,8 @@ impl Kernels {
         all.extend(self.add.resources()?);
         all.extend(self.swiglu.resources()?);
         all.extend(self.rmsnorm.resources()?);
+        all.extend(self.rope.resources()?);
+        all.extend(self.attention.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }
