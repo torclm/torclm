@@ -5,6 +5,7 @@
 #   toolchain/run.sh --gpu cargo oxide run ...        # needs the `full` image and an NVIDIA machine
 #   toolchain/run.sh --gpu --no-network target/release/torclm-gpu-checks   # run built code with no network
 #   toolchain/run.sh --gpu --profile nsys profile ...  # a profiler run (see below)
+#   toolchain/run.sh --name <name> ...                 # name the container, so a caller can `docker kill` it
 #   toolchain/run.sh --gpu --no-network --mount-ro /abs/dir target/release/torclm-gpu-checks --model-dir /abs/dir/x
 #
 # `--profile` adds the SYS_ADMIN capability, which Nsight Systems needs to collect GPU data. It
@@ -25,12 +26,21 @@ set -euo pipefail
 gpu=0
 profile=0
 network=()
+name=()
 mounts=()
 while [[ "${1:-}" == --* ]]; do
   case "$1" in
     --gpu) gpu=1 ;;
     --profile) profile=1 ;;
     --no-network) network=(--network none) ;;
+    --name)
+      if [[ ! "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+        echo "toolchain/run.sh: --name needs a plain container name, not '${2:-}'" >&2
+        exit 2
+      fi
+      name=(--name "$2")
+      shift
+      ;;
     --mount-ro)
       # Resolve links and `.`/`..` first, then judge the real folder: it must exist, and must be
       # neither the root, nor the home folder, nor any folder that contains the home folder.
@@ -63,7 +73,7 @@ while [[ "${1:-}" == --* ]]; do
   shift
 done
 if [[ $# -eq 0 ]]; then
-  echo "usage: toolchain/run.sh [--gpu [--profile]] [--no-network] [--mount-ro <dir>]... <command> [args...]" >&2
+  echo "usage: toolchain/run.sh [--gpu [--profile]] [--no-network] [--name <name>] [--mount-ro <dir>]... <command> [args...]" >&2
   exit 2
 fi
 
@@ -90,7 +100,9 @@ fi
 
 # Run as the caller so files in the repository stay theirs; the cargo download cache is a
 # named volume (the image's own CARGO_HOME holds only the pinned tools).
-exec docker run --rm ${tty[@]+"${tty[@]}"} ${extra[@]+"${extra[@]}"} ${network[@]+"${network[@]}"} ${mounts[@]+"${mounts[@]}"} \
+# --init: a small init is process 1, so a TERM sent to the container reaches the program as an
+# ordinary process (a program that is process 1 ignores signals it does not handle itself).
+exec docker run --rm --init ${tty[@]+"${tty[@]}"} ${extra[@]+"${extra[@]}"} ${network[@]+"${network[@]}"} ${name[@]+"${name[@]}"} ${mounts[@]+"${mounts[@]}"} \
   --user "$(id -u):$(id -g)" \
   -e HOME=/tmp/home \
   -e CARGO_HOME=/cargo-cache \
