@@ -222,7 +222,16 @@ fn rope_table_is_built_in_fp32_like_the_reference_implementation() {
 #[test]
 fn attention_single_key_returns_v() {
     // One head, head_dim 2, context 1: the softmax is 1, so the output is round(v).
-    let out = ops::attention(&[1.0, 1.0], &[0.5, 0.25], &[1.0 + P8, 2.0], 1, 1, 2, 0);
+    let out = ops::attention(
+        &[1.0, 1.0],
+        &[0.5, 0.25],
+        &[1.0 + P8, 2.0],
+        1,
+        1,
+        2,
+        0,
+        1.0 / 2f64.sqrt(),
+    );
     assert_eq!(out.out, [1.0, 2.0]);
     assert_eq!(out.max_abs_v, [2.0]);
     // |1 * 0.5| + |1 * 0.25|, times 1 / sqrt(2).
@@ -234,12 +243,12 @@ fn attention_is_causal() {
     let q = [1.0, 0.0, 0.5, 0.5];
     let mut k = [1.0, 0.0, 0.0, 1.0];
     let mut v = [1.0, 2.0, 3.0, 4.0];
-    let before = ops::attention(&q, &k, &v, 1, 1, 2, 0);
+    let before = ops::attention(&q, &k, &v, 1, 1, 2, 0, 1.0 / 2f64.sqrt());
     k[2] = 2.0;
     k[3] = -1.0;
     v[2] = 100.0;
     v[3] = -100.0;
-    let after = ops::attention(&q, &k, &v, 1, 1, 2, 0);
+    let after = ops::attention(&q, &k, &v, 1, 1, 2, 0, 1.0 / 2f64.sqrt());
     assert_eq!(
         before.out[..2],
         after.out[..2],
@@ -264,7 +273,7 @@ fn attention_maps_heads_to_key_value_heads_and_positions_from_first_position() {
     v[(kv_heads + 1) * d + 1] = 6.0;
     v[2 * kv_heads * d] = 3.0;
     v[2 * kv_heads * d + d + 1] = 6.0;
-    let out = ops::attention(&q, &k, &v, heads, kv_heads, d, first);
+    let out = ops::attention(&q, &k, &v, heads, kv_heads, d, first, 1.0);
     // kv 0 averages [3,0], [0,0], [3,0] = [2, 0]; kv 1 averages [0,0], [0,6], [0,6] = [0, 4].
     assert_eq!(out.out, [2.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 4.0]);
     assert_eq!(out.max_abs_v, [3.0, 3.0, 6.0, 6.0]);
@@ -273,7 +282,7 @@ fn attention_maps_heads_to_key_value_heads_and_positions_from_first_position() {
 #[test]
 #[should_panic(expected = "do not divide")]
 fn attention_refuses_heads_that_do_not_divide() {
-    ops::attention(&[0.0; 6], &[0.0; 4], &[0.0; 4], 3, 2, 2, 0);
+    ops::attention(&[0.0; 6], &[0.0; 4], &[0.0; 4], 3, 2, 2, 0, 1.0);
 }
 
 #[test]
@@ -327,4 +336,18 @@ fn rope_at_a_nonzero_position_tells_rotate_half_from_interleaved() {
         bf16::round(bf16::round(x[3] * c[1]) + bf16::round(x[2] * s[1])),
     ];
     assert_ne!(half, interleaved);
+}
+
+#[test]
+fn attention_uses_the_scale_it_is_given() {
+    // One head, head_dim 1, two positions: q = 1, keys 0 and 2, values 0 and 8. The score of the
+    // second key is 2 * scale; the weight of the second key is e^(2s) / (1 + e^(2s)).
+    let q = [1.0];
+    let (k, v) = ([0.0, 2.0], [0.0, 8.0]);
+    for scale in [0.5, 1.0] {
+        let got = ops::attention(&q, &k, &v, 1, 1, 1, 1, scale);
+        let w = (2.0 * scale).exp();
+        assert_eq!(got.out, [bf16::round(8.0 * w / (1.0 + w))]);
+        assert_eq!(got.max_abs_score_terms, [2.0 * scale]);
+    }
 }
