@@ -9,7 +9,11 @@
 //! Accumulation depth, for the error bound of the sum of squares (`gamma(depth)` of
 //! `torclm_reference::compare::bounds`): the square (1), the terms one thread adds
 //! ([`terms_per_thread`]), the 5 levels of the butterfly, and the 7 additions across the eight
-//! warps: [`sum_depth`].
+//! warps: [`sum_depth`]. Four more roundings follow in the inverse (the divide by the width, the
+//! addition of `eps`, the square root and the final `1 /`); they are negligible next to the
+//! sixteenth of a BF16 step that the unit test of the depth leaves as margin, and so they are
+//! not counted. `1 / sqrt` is the same function as `rsqrt` but not the same value: `rsqrt` as a
+//! hardware instruction is approximate, this is two correctly rounded operations.
 
 use std::sync::Arc;
 
@@ -22,6 +26,9 @@ use crate::registry::ModuleInfo;
 
 /// Threads in a block: the kernel's `block = (256, 1, 1)`, kept equal by hand. Eight warps.
 pub const BLOCK_THREADS: u32 = 256;
+
+/// Warps in a block: one partial sum each in shared memory.
+const WARPS: usize = BLOCK_THREADS as usize / 32;
 
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
@@ -36,6 +43,8 @@ pub fn terms_per_thread(width: usize) -> usize {
 
 /// The longest chain of rounded FP32 operations in the sum of squares of a row of `width`: the
 /// square, the thread's own terms, 5 butterfly levels and 7 additions across the eight warps.
+/// The four roundings of the inverse that follow (divide, `+ eps`, `sqrt`, `1 /`) are left out:
+/// negligible against the margin the unit test of the depth keeps (a sixteenth of a BF16 step).
 pub fn sum_depth(width: usize) -> usize {
     1 + terms_per_thread(width) + 5 + 7
 }
@@ -63,7 +72,7 @@ mod kernels {
         mut out: DisjointSlice<Bf16>,
     ) {
         /// One partial sum per warp.
-        static mut WARP_SUMS: SharedArray<f32, 8> = SharedArray::UNINIT;
+        static mut WARP_SUMS: SharedArray<f32, WARPS> = SharedArray::UNINIT;
 
         let row = thread::blockIdx_x() as u64;
         // The same for every thread of the block, so the barrier below is reached by all.
@@ -84,15 +93,15 @@ mod kernels {
         }
         let warp_sum = warp::reduce_sum_f32(acc);
         if warp::lane_id() == 0 {
-            // SAFETY: tid < 256 (the exact block of the launch contract), so tid / 32 < 8; one
+            // SAFETY: tid < 256 (the exact block of the launch contract), so tid / 32 < WARPS; one
             // lane per warp writes its own slot, and the barrier below orders it before any read.
             unsafe { WARP_SUMS[tid / 32] = warp_sum };
         }
         thread::sync_threads();
         let mut total = 0.0f32;
         let mut w = 0usize;
-        while w < 8 {
-            // SAFETY: w < 8; every slot was written before the barrier, and none is written after.
+        while w < WARPS {
+            // SAFETY: w < WARPS; every slot was written before the barrier, and none is written after.
             total += unsafe { WARP_SUMS[w] };
             w += 1;
         }

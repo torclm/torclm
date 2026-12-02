@@ -9,7 +9,7 @@ use torclm_kernels::swiglu::SwigluKernels;
 use torclm_reference::compare::bounds;
 use torclm_reference::ops;
 
-use super::{ceiling_gb_s, text, zeroed};
+use super::{EPS, ceiling_gb_s, text, zeroed};
 use crate::checks::PrivateDir;
 use crate::kit::{
     bench, download, exact_in_fp32, expect_pass, expect_planted, random_bf16, small_integers,
@@ -100,8 +100,6 @@ pub(super) fn swiglu_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
 }
 
 // ---- rmsnorm --------------------------------------------------------------------------------
-
-const EPS: f32 = 1e-6;
 
 /// `rows` rows of `width` integers whose mean square is exactly 4 (`eps = 0` then gives
 /// `rsqrt(4) = 0.5`, exact): every row starts as all twos (square 4) and some groups keep
@@ -256,6 +254,8 @@ pub(super) fn rmsnorm_weight_from_arena_view(gpu: &Gpu, scratch: &Path) -> Resul
     Ok(())
 }
 
+/// Bytes moved: two inputs read, one output written. FLOP: 5 a value (`exp` counted as one, the
+/// addition, the divide, the two multiplies), a convention rather than a throughput claim.
 pub(super) fn swiglu_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let n = 4096 * FFN;
     let kernels = SwigluKernels::load(gpu.context()).map_err(text)?;
@@ -265,7 +265,7 @@ pub(super) fn swiglu_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     bench(
         "swiglu_apply 4096 x 12288",
         3 * 2 * n as u64,
-        0,
+        5 * n as u64,
         ceiling_gb_s(gpu)?,
         &mut || {
             kernels.swiglu(gpu.stream(), &gate, &up, &mut out, n)?;
@@ -276,6 +276,10 @@ pub(super) fn swiglu_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     )
 }
 
+/// Bytes moved: the input read and the output written; the input is read twice by the kernel and
+/// counted once, the second read being a cache hit (the weight, 8 KB, is negligible). FLOP: per
+/// value the square, the addition into the sum, the multiply by the inverse and by the weight,
+/// 4 operations (the per-row work is negligible).
 pub(super) fn rmsnorm_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let (rows, width) = (4096, 4096);
     let kernels = RmsnormKernels::load(gpu.context()).map_err(text)?;
@@ -286,7 +290,7 @@ pub(super) fn rmsnorm_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     bench(
         "rmsnorm_rows 4096 x 4096",
         bytes,
-        0,
+        4 * (rows * width) as u64,
         ceiling_gb_s(gpu)?,
         &mut || {
             kernels.rmsnorm(gpu.stream(), &x, &weight, &mut out, rows, width, EPS)?;

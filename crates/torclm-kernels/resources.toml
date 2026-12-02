@@ -22,7 +22,7 @@ local_bytes = 0
 shared_bytes = 0
 
 [embed_gather_rows]
-registers = 16
+registers = 14
 local_bytes = 0
 shared_bytes = 0
 
