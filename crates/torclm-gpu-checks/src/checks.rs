@@ -54,6 +54,7 @@ pub fn all() -> Vec<Check> {
     checks.extend(crate::kernels_rows::all());
     checks.extend(crate::kernels_attention::all());
     checks.extend(crate::kernels_gemm::all());
+    checks.extend(crate::kernels_gemv::all());
     checks
 }
 

@@ -14,6 +14,7 @@ use crate::add::{self, AddKernels};
 use crate::attention::{self, AttentionKernels};
 use crate::embed::{self, EmbedKernels};
 use crate::gemm::{self, GemmKernels};
+use crate::gemv::{self, GemvKernels};
 use crate::probe::{self, ProbeKernels};
 use crate::rmsnorm::{self, RmsnormKernels};
 use crate::rope::{self, RopeKernels};
@@ -40,6 +41,7 @@ pub const MODULES: &[ModuleInfo] = &[
     rope::INFO,
     attention::INFO,
     gemm::INFO,
+    gemv::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -62,6 +64,8 @@ pub struct Kernels {
     pub attention: AttentionKernels,
     /// The reference GEMM.
     pub gemm: GemmKernels,
+    /// The decode GEMV, reference and fast.
+    pub gemv: GemvKernels,
 }
 
 impl Kernels {
@@ -77,6 +81,7 @@ impl Kernels {
             rope: RopeKernels::load(ctx)?,
             attention: AttentionKernels::load(ctx)?,
             gemm: GemmKernels::load(ctx)?,
+            gemv: GemvKernels::load(ctx)?,
         })
     }
 
@@ -91,6 +96,7 @@ impl Kernels {
         all.extend(self.rope.resources()?);
         all.extend(self.attention.resources()?);
         all.extend(self.gemm.resources()?);
+        all.extend(self.gemv.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }

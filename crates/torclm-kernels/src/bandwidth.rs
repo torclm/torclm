@@ -1,16 +1,21 @@
-//! The streaming read ceiling: the best read bandwidth the probe kernels reach, which every
-//! decode kernel is held against.
+//! The streaming read ceiling: the best read bandwidth the probe kernels and the decode GEMV
+//! reach, which every decode kernel is held against.
 //!
 //! The figure is measured, never assumed: each streaming kernel reads a buffer of device memory
 //! once per run, at each grid size in [`BLOCKS_PER_SM`], and the time of every timed run is
 //! kept so the caller picks the statistic (the ceiling uses the best, the checks a median). The
 //! result of every kernel is compared with the CPU fold of the data, so a wrong kernel cannot
-//! report a speed.
+//! report a speed. The fast GEMV ([`GEMV_KERNEL`]) joins the probes: it is a kernel that does
+//! real work on what it reads, and if it reads faster than a probe, that is the ceiling. Its
+//! weight is a matrix of small integers, so every sum is exact in FP32 and the CPU computes
+//! each output with no tolerance.
 
 use cuda_core::DeviceBuffer;
 use cuda_device::vector::U32x4;
 use torclm_gpu::{Gpu, GpuError};
 
+use crate::Bf16;
+use crate::gemv::GemvKernels;
 use crate::probe::{BLOCK_THREADS, ProbeKernels, STREAMING_KERNELS};
 
 /// How a streaming measurement is made.
@@ -27,12 +32,19 @@ pub struct StreamingConfig {
 /// The grid sizes tried for each kernel: blocks of [`BLOCK_THREADS`] threads per multiprocessor.
 pub const BLOCKS_PER_SM: [u32; 3] = [8, 16, 32];
 
+/// The name the GEMV's run goes by in the results.
+pub const GEMV_KERNEL: &str = "gemv_fast";
+
+/// The row length (`k`) of the GEMV's weight in the measurement.
+const GEMV_K: usize = 4096;
+
 /// The timed runs of one kernel at one grid size.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamingRun {
     /// The kernel's name.
     pub kernel: &'static str,
-    /// The grid size.
+    /// The grid size (for the GEMV, whose grid depends on its rows, the whole grid spread over
+    /// the multiprocessors, rounded up).
     pub blocks_per_sm: u32,
     /// Bytes read per run.
     pub bytes: usize,
@@ -148,7 +160,92 @@ pub fn measure_streaming(
             });
         }
     }
+    drop(src);
+    runs.push(measure_gemv(gpu, config)?);
     Ok(runs)
+}
+
+/// The integer in `-8..=7` that the GEMV's data takes from word `i`.
+fn small(i: u64) -> i32 {
+    (word(i) & 15) as i32 - 8
+}
+
+/// The fast GEMV over a weight of `config.bytes` bytes (rows of [`GEMV_K`] values), timed as the
+/// probes are. `bytes` is the weight, `x` and `y`. Every output is compared with the exact sum:
+/// a sum of at most 4,096 products of integers up to 8 is below 2^24, which FP32 adds in any
+/// order without a rounding, so the result is the BF16 rounding of the integer.
+fn measure_gemv(gpu: &Gpu, config: StreamingConfig) -> Result<StreamingRun, GpuError> {
+    let stream = gpu.stream();
+    let n = config.bytes / (2 * GEMV_K);
+    let to_bf16 = |v: i32| Bf16::from_f32(v as f32);
+    let x: Vec<i32> = (0..GEMV_K as u64).map(|j| small(j + (1 << 40))).collect();
+    let mut want = Vec::with_capacity(n);
+    let mut host = Vec::with_capacity(n * GEMV_K);
+    for row in 0..n as u64 {
+        let mut sum = 0i32;
+        for (j, xj) in x.iter().enumerate() {
+            let w = small(row * GEMV_K as u64 + j as u64);
+            host.push(to_bf16(w));
+            sum += w * xj;
+        }
+        want.push(to_bf16(sum));
+    }
+    let w = DeviceBuffer::from_host(stream, &host)
+        .map_err(GpuError::driver("uploading the GEMV weight"))?;
+    let x = DeviceBuffer::from_host(stream, &x.iter().copied().map(to_bf16).collect::<Vec<_>>())
+        .map_err(GpuError::driver("uploading the GEMV input"))?;
+    let mut y = DeviceBuffer::<Bf16>::zeroed(stream, n)
+        .map_err(GpuError::driver("allocating the GEMV output"))?;
+    // GB10 copy rule: synchronize before the data is used.
+    stream
+        .synchronize()
+        .map_err(GpuError::driver("waiting for the upload"))?;
+    drop(host);
+    let kernels = GemvKernels::load(gpu.context())?;
+    let start = gpu
+        .context()
+        .new_event()
+        .map_err(GpuError::driver("creating an event"))?;
+    let stop = gpu
+        .context()
+        .new_event()
+        .map_err(GpuError::driver("creating an event"))?;
+    let mut times_ms = Vec::with_capacity(config.runs);
+    for run in 0..config.warmup + config.runs {
+        start
+            .record(stream)
+            .map_err(GpuError::driver("timing a run"))?;
+        kernels.fast(stream, &x, &w, n, GEMV_K, &mut y)?;
+        stop.record(stream)
+            .map_err(GpuError::driver("timing a run"))?;
+        if run >= config.warmup {
+            times_ms.push(
+                start
+                    .elapsed_ms(&stop)
+                    .map_err(GpuError::driver("timing a run"))?,
+            );
+        }
+    }
+    let got = y
+        .to_host_vec(stream)
+        .map_err(GpuError::driver("reading the GEMV output"))?;
+    if let Some(row) = (0..n).find(|&r| got[r] != want[r]) {
+        return Err(GpuError::ResultMismatch {
+            kernel: GEMV_KERNEL,
+            detail: format!(
+                "output {row} is {:#06x}, expected {:#06x}",
+                got[row].to_bits(),
+                want[row].to_bits()
+            ),
+        });
+    }
+    Ok(StreamingRun {
+        kernel: GEMV_KERNEL,
+        blocks_per_sm: (n.div_ceil(crate::gemv::ROWS_PER_BLOCK) as u32)
+            .div_ceil(gpu.info().sm_count),
+        bytes: 2 * (n * GEMV_K + GEMV_K + n),
+        times_ms,
+    })
 }
 
 /// The best run of each kernel (its best grid size), in kernel order.
