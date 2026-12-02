@@ -1,1 +1,25 @@
-//! TorcLM GPU runtime: device, memory and launch (stub).
+//! TorcLM GPU runtime: the device check, the memory plan, one arena of device memory, and
+//! synchronized, chunked copies of a file into it.
+//!
+//! The machine is described by what it must offer (compute capability 12.1, a CUDA 13.0 driver
+//! or newer), never by a product name. Memory is planned from `MemAvailable` in `/proc/meminfo`:
+//! `cudaMemGetInfo` misreports on a unified-memory machine and is never used for planning.
+//!
+//! Layers, each in its own file: [`memory`] and [`arena`] are pure arithmetic and bookkeeping
+//! (testable without a GPU); [`device`], [`arena::Arena`] and [`copy`] are the only places that
+//! call the CUDA driver.
+
+pub mod arena;
+pub mod copy;
+pub mod device;
+mod error;
+pub mod memory;
+
+pub use arena::{Arena, ArenaError, ArenaLayout, Region};
+pub use copy::{CopyStats, copy_file_to_device, copy_to_host};
+pub use device::{DeviceInfo, Gpu, check_device};
+pub use error::GpuError;
+pub use memory::{
+    DEFAULT_HOST_RESERVE_BYTES, MemoryPlan, MemoryRequest, PlanError, mem_available_bytes,
+    parse_mem_available, plan,
+};

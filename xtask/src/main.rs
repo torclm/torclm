@@ -1,17 +1,27 @@
-//! `cargo xtask rules`: check the repository's structural rules.
+//! `cargo xtask rules` checks the repository's structural rules; `cargo xtask gpu-checks` runs
+//! the GPU checks on the GPU machine.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let task = std::env::args().nth(1);
-    match task.as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         Some("rules") => run_rules(),
+        Some("gpu-checks") => run_gpu_checks(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask rules");
+            eprintln!("usage: cargo xtask rules | gpu-checks --host <ssh target> [...]");
             ExitCode::from(2)
         }
     }
+}
+
+fn run_gpu_checks(args: &[String]) -> ExitCode {
+    let Some(root) = workspace_root() else {
+        eprintln!("xtask: no workspace root found above the current directory");
+        return ExitCode::from(2);
+    };
+    xtask::gpu::run(&root, args)
 }
 
 fn run_rules() -> ExitCode {

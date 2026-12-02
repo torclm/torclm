@@ -1,0 +1,81 @@
+//! The runtime's error type.
+
+use cuda_core::DriverError;
+
+/// What can go wrong in the GPU runtime. Messages say what is required and what was found.
+#[derive(Debug, thiserror::Error)]
+pub enum GpuError {
+    /// The GPU's compute capability is not the supported one.
+    #[error(
+        "this GPU has compute capability {}.{}; TorcLM needs compute capability 12.1",
+        .found.0, .found.1
+    )]
+    UnsupportedDevice {
+        /// The `(major, minor)` capability found.
+        found: (u32, u32),
+    },
+
+    /// The installed CUDA driver is older than the supported one.
+    #[error(
+        "the CUDA driver supports up to CUDA {}; TorcLM needs a CUDA {} driver or newer",
+        cuda_version(*.found), cuda_version(*.required)
+    )]
+    DriverTooOld {
+        /// The version the driver reports (`major * 1000 + minor * 10`).
+        found: u32,
+        /// The version required, in the same encoding.
+        required: u32,
+    },
+
+    /// A CUDA driver call failed.
+    #[error("CUDA driver call failed while {context}: {source}")]
+    Driver {
+        /// What the runtime was doing.
+        context: &'static str,
+        /// The driver's error.
+        #[source]
+        source: DriverError,
+    },
+
+    /// The device allocation behind the arena failed.
+    #[error("cannot allocate {bytes} bytes of device memory for the arena: {driver_message}")]
+    ArenaAllocation {
+        /// The size requested.
+        bytes: u64,
+        /// The driver's message.
+        driver_message: String,
+    },
+
+    /// A region does not lie inside the arena it is used with.
+    #[error("region of {bytes} bytes at offset {offset} does not fit an arena of {capacity} bytes")]
+    RegionOutsideArena {
+        /// The region's offset.
+        offset: u64,
+        /// The region's size.
+        bytes: u64,
+        /// The arena's capacity.
+        capacity: u64,
+    },
+
+    /// `/proc/meminfo` could not be read or has no `MemAvailable` line.
+    #[error("cannot read MemAvailable from /proc/meminfo: {detail}")]
+    MemInfo {
+        /// What went wrong.
+        detail: String,
+    },
+
+    /// Reading the weights file failed.
+    #[error("cannot read the file to copy: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl GpuError {
+    pub(crate) fn driver(context: &'static str) -> impl FnOnce(DriverError) -> Self {
+        move |source| Self::Driver { context, source }
+    }
+}
+
+/// `13000` as `13.0`.
+fn cuda_version(v: u32) -> String {
+    format!("{}.{}", v / 1000, (v % 1000) / 10)
+}

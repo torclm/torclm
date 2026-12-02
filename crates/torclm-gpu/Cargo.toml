@@ -1,12 +1,17 @@
 [package]
 name = "torclm-gpu"
-description = "TorcLM: GPU runtime (stub)."
+description = "TorcLM: GPU runtime (device check, memory plan, arena, synchronized copies)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[dependencies]
+cuda-core.workspace = true
+rustix.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

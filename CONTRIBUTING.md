@@ -70,4 +70,6 @@ Keep a pull request to one thing. Write the title and description for a reader w
 
 CPU checks run on GitHub for every pull request, with no secrets. GPU tests need a GB10 machine and run on the maintainers' hardware, started by a maintainer on a commit that has been reviewed. Code from outside is never built or run on that hardware before review: Rust build scripts and macros run at build time, so a build is a run. There is no self-hosted runner on this repository.
 
+On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target> [--lock <file>]...` from a laptop: it copies the tree over, builds `torclm-gpu-checks` in the `full` image and runs it twice (in the image, then on the machine's own driver with `CUDA_DISABLE_PTX_JIT=1`), holding the lock files given with `--lock` throughout. The machine's address is passed on the command line, never written in the repository.
+
 The maintainers merge changes to kernels, architecture, public interfaces, dependencies and CI.

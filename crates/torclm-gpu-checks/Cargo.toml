@@ -1,0 +1,15 @@
+[package]
+name = "torclm-gpu-checks"
+description = "TorcLM: checks that need a GPU; prints PASS or FAIL per check."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+torclm-gpu = { path = "../torclm-gpu" }
+
+[lints]
+workspace = true

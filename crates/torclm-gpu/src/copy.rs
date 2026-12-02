@@ -1,0 +1,116 @@
+//! Copies between a file, pinned host memory and the arena.
+//!
+//! GB10 rule: every host-to-device copy synchronizes before the data is used, so each chunk is
+//! followed by a stream synchronize (which also makes the staging buffer safe to refill).
+
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::time::Instant;
+
+use cuda_core::{PinnedHostBuffer, memory};
+
+use crate::{Arena, Gpu, GpuError, Region};
+
+/// Bytes read and copied at a time, and the size of the pinned staging buffer: 256 MiB.
+const CHUNK_BYTES: u64 = 256 << 20;
+
+/// What a copy moved and how long it took.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CopyStats {
+    /// Bytes copied.
+    pub bytes: u64,
+    /// Wall-clock seconds, including reading the file.
+    pub seconds: f64,
+}
+
+/// Reads `region.bytes` bytes of `file` starting at `offset` into `region`, in 256 MiB chunks
+/// through one pinned staging buffer (allocated once per call). After each chunk the stream is
+/// synchronized and the chunk's file pages are dropped from the page cache, so the weights are
+/// not held in memory twice. A file shorter than the range is an error.
+pub fn copy_file_to_device(
+    gpu: &Gpu,
+    arena: &Arena,
+    region: &Region,
+    file: &File,
+    offset: u64,
+) -> Result<CopyStats, GpuError> {
+    arena.check_region(region)?;
+    let started = Instant::now();
+    if region.bytes > 0 {
+        let context = gpu.context();
+        let stream = gpu.stream();
+        let chunk = region.bytes.min(CHUNK_BYTES);
+        let mut staging = PinnedHostBuffer::<u8>::zeroed(context, chunk as usize)
+            .map_err(GpuError::driver("allocating the pinned staging buffer"))?;
+        context
+            .bind_to_thread()
+            .map_err(GpuError::driver("binding the context"))?;
+
+        let mut done = 0u64;
+        while done < region.bytes {
+            let n = (region.bytes - done).min(chunk);
+            file.read_exact_at(&mut staging.as_mut_slice()[..n as usize], offset + done)?;
+            // SAFETY: `check_region` showed `region` lies inside the arena, so `done + n <=
+            // region.bytes` bytes at `device_ptr(region) + done` are allocated; `staging` holds
+            // `n` readable bytes and is neither dropped nor written until the synchronize below
+            // returns; `stream` belongs to the context bound above.
+            unsafe {
+                memory::memcpy_htod_async(
+                    arena.device_ptr(region) + done,
+                    staging.as_ptr(),
+                    n as usize,
+                    stream.cu_stream(),
+                )
+            }
+            .map_err(GpuError::driver("copying a chunk to the device"))?;
+            stream
+                .synchronize()
+                .map_err(GpuError::driver("synchronizing after a chunk"))?;
+            drop_cached_pages(file, offset + done, n);
+            done += n;
+        }
+    }
+    Ok(CopyStats {
+        bytes: region.bytes,
+        seconds: started.elapsed().as_secs_f64(),
+    })
+}
+
+/// Copies `region` back to host memory and returns once the bytes are there. For checks.
+pub fn copy_to_host(gpu: &Gpu, arena: &Arena, region: &Region) -> Result<Vec<u8>, GpuError> {
+    arena.check_region(region)?;
+    let mut host = vec![0u8; region.bytes as usize];
+    if host.is_empty() {
+        return Ok(host);
+    }
+    gpu.context()
+        .bind_to_thread()
+        .map_err(GpuError::driver("binding the context"))?;
+    // SAFETY: `check_region` showed `region.bytes` device bytes are allocated at the source;
+    // `host` has exactly that many writable bytes and is not touched until the synchronize
+    // below returns; the stream belongs to the bound context.
+    unsafe {
+        memory::memcpy_dtoh_async(
+            host.as_mut_ptr(),
+            arena.device_ptr(region),
+            host.len(),
+            gpu.stream().cu_stream(),
+        )
+    }
+    .map_err(GpuError::driver("copying a region to the host"))?;
+    gpu.stream()
+        .synchronize()
+        .map_err(GpuError::driver("synchronizing after the copy to the host"))?;
+    Ok(host)
+}
+
+/// Tells the kernel the page cache may drop `len` bytes of `file` from `offset`. A hint: if the
+/// file system ignores or refuses it, the copy is still correct, so the result is not an error.
+fn drop_cached_pages(file: &File, offset: u64, len: u64) {
+    let _ = rustix::fs::fadvise(
+        file,
+        offset,
+        std::num::NonZeroU64::new(len),
+        rustix::fs::Advice::DontNeed,
+    );
+}
