@@ -56,8 +56,9 @@ docker run --rm --gpus all --network none --user "$(id -u):$(id -g)" -e HOME=/tm
 
 `<HF_HUB_CACHE>` is the Hugging Face hub cache folder (`hub/` inside the Hugging Face cache
 directory, where `hf download` puts it). The script refuses to write into an
-existing folder. The generator starts no worker processes and uses no multi-GPU communication,
-so the container needs no `--ipc=host`; if PyTorch warns about shared memory on your machine, add
-`--shm-size=1g`. When the revision, `transformers` or the base image changes, the folder name or
+existing folder. The generator starts no worker
+processes and uses no multi-GPU communication, so the container needs no `--ipc=host`: the NVIDIA
+banner that suggests it can be ignored (a run without it gave identical results, byte for byte).
+If PyTorch fails for lack of shared memory on your machine, add `--shm-size=1g`. When the revision, `transformers` or the base image changes, the folder name or
 the manifest tells them apart: write a new folder, never edit an old one. Maintainers use the
 GPU-machine and lock procedure in `CONTRIBUTING.md` for the run.
