@@ -1,6 +1,6 @@
 [package]
 name = "torclm-model"
-description = "TorcLM: model layer (safetensors checkpoints and weight loading)."
+description = "TorcLM: model layer (checkpoints, weight loading, the family interface and shared blocks)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,14 +9,17 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+cuda-core.workspace = true
 rustix.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 torclm-gpu = { path = "../torclm-gpu" }
+torclm-kernels = { path = "../torclm-kernels" }
 
 [dev-dependencies]
+torclm-reference = { path = "../torclm-reference" }
 tempfile.workspace = true
 
 [lints]

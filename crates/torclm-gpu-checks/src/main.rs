@@ -9,6 +9,7 @@ mod kernels_gemv;
 mod kernels_rows;
 mod kit;
 mod load_check;
+mod model_state;
 mod probe;
 
 use std::path::Path;

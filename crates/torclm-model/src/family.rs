@@ -1,0 +1,119 @@
+//! What a model family provides, and how a step runs through it.
+//!
+//! A family declares its configuration ([`ModelShape`]), the state each layer keeps
+//! ([`StateSpec`]), how to check a checkpoint against itself, and how to [`bind`](Family::bind)
+//! its loaded weights into a [`Forward`]. The forward pass is written by the family, in three
+//! parts (embed, a range of layers, head) so a layer check can stop early and a later pipeline
+//! split can cut between layers; [`forward`] runs all three. Families live under `models/`;
+//! nothing here knows one by name.
+
+use std::ops::Range;
+use std::path::Path;
+
+use torclm_gpu::{Arena, Gpu};
+use torclm_kernels::registry::Kernels;
+
+use crate::{Checkpoint, KvCache, ModelError, StateSpec, StepBatch, WeightMap, Workspace};
+
+/// The numbers a family reads from its configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelShape {
+    /// Width of the residual stream.
+    pub hidden: usize,
+    /// Decoder layers.
+    pub layers: usize,
+    /// Query heads.
+    pub heads: usize,
+    /// Key/value heads.
+    pub kv_heads: usize,
+    /// Values per head.
+    pub head_dim: usize,
+    /// Width of the feed-forward layer.
+    pub intermediate: usize,
+    /// Embedding rows and logits.
+    pub vocab: usize,
+    /// The longest context the model supports.
+    pub max_positions: usize,
+}
+
+/// Everything a step touches besides the model's own weights: the device, the kernels, the
+/// arena that holds the weights, and the two buffers a step writes (KV cache, workspace).
+pub struct Run<'a> {
+    /// The device.
+    pub gpu: &'a Gpu,
+    /// The loaded kernels.
+    pub kernels: &'a Kernels,
+    /// The weights: a family takes views of its regions from here at each call.
+    pub arena: &'a Arena,
+    /// The request's KV cache.
+    pub kv: &'a mut KvCache,
+    /// The activation buffers.
+    pub ws: &'a mut Workspace,
+}
+
+/// A family's forward pass over a bound model. The batch's ids and positions must be on the
+/// device: [`forward`] uploads them first; a caller that does not use `forward` (a layer check)
+/// must call [`Workspace::upload_batch`] before `embed`. The blocks refuse a step whose
+/// uploaded rows differ from the rows they are asked to compute.
+pub trait Forward {
+    /// Looks up the embeddings of the batch's tokens into the residual stream.
+    fn embed(&self, run: &mut Run<'_>, batch: &StepBatch) -> Result<(), ModelError>;
+
+    /// Runs the decoder layers in `layers` over the residual stream, writing their keys and
+    /// values into the KV cache.
+    fn layers(
+        &self,
+        run: &mut Run<'_>,
+        batch: &StepBatch,
+        layers: Range<usize>,
+    ) -> Result<(), ModelError>;
+
+    /// The head: gather the logit rows (`gather_logit_rows`), apply the final norm to those
+    /// rows, then `lm_head` into `ws.logits`; rows of `logits` follow `batch.logit_rows()`.
+    /// (RMSNorm is per row, so gathering first is bit-identical to norming every row, and far
+    /// cheaper on a prefill.)
+    fn head(&self, run: &mut Run<'_>, batch: &StepBatch) -> Result<(), ModelError>;
+}
+
+/// One step: uploads and checks the batch against the cache, then embeds, runs the first
+/// `layer_count` layers and the head.
+pub fn forward(
+    model: &dyn Forward,
+    run: &mut Run<'_>,
+    batch: &StepBatch,
+    layer_count: usize,
+) -> Result<(), ModelError> {
+    run.ws.upload_batch(run.gpu, batch, run.kv.capacity())?;
+    model.embed(run, batch)?;
+    model.layers(run, batch, 0..layer_count)?;
+    model.head(run, batch)
+}
+
+/// A model family.
+pub trait Family {
+    /// The model's numbers.
+    fn shape(&self) -> &ModelShape;
+
+    /// The state each layer keeps per request.
+    fn state_spec(&self) -> StateSpec;
+
+    /// Refuses a checkpoint whose tensors do not match this family's configuration (a missing,
+    /// extra or misshaped tensor, a dtype it does not implement), naming it. Reads headers only:
+    /// it runs before any GPU allocation.
+    fn check_weights(&self, ckpt: &Checkpoint) -> Result<(), ModelError>;
+
+    /// Binds the loaded weights into a forward pass. It keeps the weights' regions, never a
+    /// borrow of the arena: views are taken from `Run::arena` at each call.
+    fn bind(&self, gpu: &Gpu, weights: &WeightMap) -> Result<Box<dyn Forward>, ModelError>;
+}
+
+/// How a family announces itself: the `architectures` of a `config.json` it handles, and how to
+/// open a model folder as that family.
+pub struct FamilyEntry {
+    /// The family's name.
+    pub name: &'static str,
+    /// The `architectures` values (of `config.json`) it handles.
+    pub architectures: &'static [&'static str],
+    /// Reads the folder's configuration into a family.
+    pub open: fn(&Path) -> Result<Box<dyn Family>, ModelError>,
+}

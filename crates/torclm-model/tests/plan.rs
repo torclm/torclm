@@ -1,0 +1,95 @@
+//! The memory request counts weights, the KV cache and the workspace, and refuses before any
+//! allocation.
+
+use torclm_gpu::{PlanError, plan};
+use torclm_model::plan::{check_context, run_request};
+use torclm_model::{
+    Dtype, LayerState, MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace,
+};
+
+const SHAPE: ModelShape = ModelShape {
+    hidden: 4096,
+    layers: 36,
+    heads: 32,
+    kv_heads: 8,
+    head_dim: 128,
+    intermediate: 12288,
+    vocab: 151_936,
+    max_positions: 40_960,
+};
+
+fn spec() -> StateSpec {
+    StateSpec {
+        layers: vec![
+            LayerState::FullAttentionKv {
+                kv_heads: 8,
+                head_dim: 128,
+                dtype: Dtype::BF16,
+            };
+            36
+        ],
+    }
+}
+
+#[test]
+fn run_request_counts_kv_and_workspace() {
+    assert_eq!(spec().bytes_per_token(), 147_456);
+
+    let weights = 16_380_000_000;
+    let request = run_request(weights, &spec(), &SHAPE, 4096);
+    assert_eq!(request.weights, weights);
+    assert_eq!(request.state, 603_979_776);
+    assert_eq!(request.workspace, 548_487_168);
+    assert_eq!(
+        request.workspace,
+        Workspace::bytes(&SHAPE, 4096, MAX_LOGIT_ROWS)
+    );
+
+    let reserve = 8 << 30;
+    let needed = request.total();
+    assert_eq!(needed, weights + 603_979_776 + 548_487_168);
+    // Exactly enough fits; one byte short is refused with the three numbers.
+    assert!(plan(needed + reserve, reserve, request).is_ok());
+    assert_eq!(
+        plan(needed + reserve - 1, reserve, request),
+        Err(PlanError::DoesNotFit {
+            needed,
+            usable: needed - 1,
+            reserve
+        })
+    );
+}
+
+#[test]
+fn a_longer_context_costs_more_state_and_workspace() {
+    let short = run_request(0, &spec(), &SHAPE, 1000);
+    let long = run_request(0, &spec(), &SHAPE, 2000);
+    assert_eq!(long.state, 2 * short.state);
+    assert!(long.workspace > short.workspace);
+}
+
+#[test]
+fn context_is_checked_against_the_model() {
+    assert!(check_context(&SHAPE, 40_960).is_ok());
+    for bad in [0, 40_961] {
+        assert!(matches!(
+            check_context(&SHAPE, bad),
+            Err(ModelError::Shape {
+                block: "context",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn sizes_that_overflow_are_never_planned() {
+    let huge = ModelShape {
+        hidden: usize::MAX / 2,
+        ..SHAPE
+    };
+    assert_eq!(Workspace::bytes(&huge, 4096, MAX_LOGIT_ROWS), u64::MAX);
+    let request = run_request(0, &spec(), &SHAPE, usize::MAX);
+    assert_eq!(request.state, u64::MAX);
+    assert!(plan(1 << 40, 0, request).is_err());
+}

@@ -149,3 +149,38 @@ pub enum LoadError {
     #[error(transparent)]
     Gpu(#[from] GpuError),
 }
+
+/// What can go wrong building or running a model step: a checkpoint problem, a refused batch, a
+/// shape that does not fit a block, or the GPU runtime failing.
+#[derive(Debug, thiserror::Error)]
+pub enum ModelError {
+    /// The checkpoint could not be read or loaded.
+    #[error(transparent)]
+    Load(#[from] LoadError),
+
+    /// The GPU runtime failed (or refused a launch).
+    #[error(transparent)]
+    Gpu(#[from] GpuError),
+
+    /// The step batch is not valid.
+    #[error(transparent)]
+    Batch(#[from] crate::BatchError),
+
+    /// A block was given buffers or sizes that do not fit each other.
+    #[error("{block}: {detail}")]
+    Shape {
+        /// The block (`linear`, `rope_and_store`, ...), or `workspace` / `kv_cache`.
+        block: &'static str,
+        /// What does not fit, with the numbers.
+        detail: String,
+    },
+
+    /// A generation setting could not be read (the stop tokens).
+    #[error("{path}: {detail}")]
+    Generation {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong.
+        detail: String,
+    },
+}
