@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::Command;
 
 use xtask::gpu::{
-    LOCKS_HELD, MARKER, Manifest, Options, build_manifest, lock_script, parse_args, prepare_script,
-    remote_script,
+    GO, LOCKS_HELD, MARKER, Manifest, Options, build_manifest, lock_script, parse_args,
+    prepare_script, remote_script, session,
 };
 
 fn args(list: &[&str]) -> Vec<String> {
@@ -76,10 +76,23 @@ fn locks_come_first_then_the_folder_is_prepared() {
         "{script}"
     );
     // Nothing touches the folder before every lock is held, and the laptop is told only after.
-    assert!(at("flock 9") < at("d='src/torclm'"));
-    assert!(at("flock 9") < at("mkdir -p"));
+    assert!(at("flock 9") < at("ls -A"));
+    assert!(at("flock 9") < at("touch"));
     assert!(at("touch") < at(LOCKS_HELD));
-    assert!(script.trim_end().ends_with(&format!("echo '{LOCKS_HELD}'")));
+    // The folder's own lock comes first, whatever the machine locks are, and is a sibling file.
+    assert!(at("exec 7>>\"$d.torclm-lock\"") < at("flock 7"));
+    assert!(at("flock 7") < at("exec 8>>"));
+    assert!(at("flock 7") < at("flock 8"));
+    // Then the laptop is told, and the machine waits a bounded time for the go line.
+    assert!(at(LOCKS_HELD) < at("read -r -t 900 go"));
+    assert!(script.contains(&format!("[ \"$go\" = '{GO}' ]")));
+    assert!(
+        script
+            .trim_end()
+            .ends_with("echo 'gpu-checks: no go from the laptop' >&2; exit 1; }")
+    );
+    // Without --lock the folder lock still exists.
+    assert!(lock_script(&options()).contains("flock 7"));
     // The locks are not in the second part: they belong to the session.
     assert!(!remote_script(&o, &manifest()).contains("flock"));
 }
@@ -104,9 +117,20 @@ fn script_verifies_then_builds_then_runs_twice() {
     assert!(at("oxide build") < at("target/release/torclm-gpu-checks"));
     assert!(at("oxide build") < at("CUDA_DISABLE_PTX_JIT=1"));
     assert!(
-        script.contains("toolchain/run.sh --gpu --no-network target/release/torclm-gpu-checks")
+        script.contains(
+            "toolchain/run.sh --gpu --name \"$run_id-run\" --no-network target/release/torclm-gpu-checks"
+        )
     );
     assert!(script.contains("--no-network env CUDA_DISABLE_PTX_JIT=1"));
+    // Every container is named after the run and killed when the shell ends, however it ends.
+    assert!(script.contains("trap cleanup EXIT"));
+    assert!(script.contains("trap 'exit 129' HUP PIPE INT TERM"));
+    assert!(script.contains("docker kill"));
+    assert!(at("trap cleanup EXIT") < at("cargo fetch"));
+    assert_eq!(
+        script.matches("toolchain/run.sh").count(),
+        script.matches("--name \"$run_id-").count()
+    );
     // A failing first pass must not stop the second, and must still fail the script.
     assert_eq!(script.matches("|| status=1").count(), 2, "{script}");
     assert!(script.trim_end().ends_with("exit $status"));
@@ -134,16 +158,25 @@ fn lock_script_waits_for_the_locks_before_touching_the_folder() {
         locks: vec!["a.lock".into(), "b.lock".into()],
         ..options()
     };
-    let run = || {
-        Command::new("bash")
-            .arg("-c")
-            .arg(lock_script(&o))
+    // The script reads the go line from stdin, as in the session; `go` is what is sent.
+    let run = |go: &str| {
+        use std::io::Write;
+        let mut child = Command::new("bash")
+            .arg("-s")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .current_dir(&work)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-            .output()
-            .unwrap()
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(lock_script(&o).as_bytes()).unwrap();
+        stdin.write_all(go.as_bytes()).unwrap();
+        drop(stdin);
+        child.wait_with_output().unwrap()
     };
-    let ok = run();
+    let ok = run(&format!("{GO}\n"));
     let out = String::from_utf8_lossy(&ok.stdout);
     assert!(ok.status.success(), "{out}");
     let lines: Vec<&str> = out.lines().collect();
@@ -151,6 +184,7 @@ fn lock_script_waits_for_the_locks_before_touching_the_folder() {
         lines,
         [
             "gpu-checks: waiting for the locks",
+            "flock 7",
             "flock 8",
             "flock 9",
             LOCKS_HELD
@@ -160,10 +194,143 @@ fn lock_script_waits_for_the_locks_before_touching_the_folder() {
     // A lock that cannot be taken stops the script: the folder is not touched, nothing is said.
     std::fs::remove_dir_all(work.join("torclm")).unwrap();
     std::fs::write(dir.path().join("held-by-someone"), "").unwrap();
-    let blocked = run();
+    let blocked = run(&format!("{GO}\n"));
     assert!(!blocked.status.success());
     assert!(!String::from_utf8_lossy(&blocked.stdout).contains(LOCKS_HELD));
     assert!(!work.join("torclm").exists());
+    // Anything but the go line (here: EOF, as when the laptop is gone) ends the script with an
+    // error, which releases the locks.
+    std::fs::remove_file(dir.path().join("held-by-someone")).unwrap();
+    let no_go = run("");
+    assert!(!no_go.status.success());
+    assert!(String::from_utf8_lossy(&no_go.stderr).contains("no go from the laptop"));
+    let wrong = run("something else\n");
+    assert!(!wrong.status.success());
+}
+
+/// The laptop side, with fake `ssh` and `rsync` that log what they are asked to do.
+#[cfg(unix)]
+mod protocol {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Fake tools in `dir`; the log is `dir/log`. The fake ssh reads its stdin like the remote
+    /// shell: it says the locks are held after the first part (unless `dir/no-ready` exists),
+    /// logs the first line of the second part, and logs when stdin closes.
+    fn fakes(dir: &Path) -> (String, String) {
+        let log = dir.join("log");
+        let write = |name: &str, body: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let ssh = write(
+            "ssh",
+            format!(
+                "#!/bin/bash\necho \"ssh $*\" >> '{log}'\n\
+                 while IFS= read -r line; do\n\
+                 \x20 case \"$line\" in\n\
+                 \x20   \"echo '{held}'\") [ -e '{no}' ] && exit 1; echo ready >> '{log}'; echo '{held}'; break ;;\n\
+                 \x20 esac\n\
+                 done\n\
+                 while IFS= read -r line; do case \"$line\" in 'IFS= read -r -t'*) break ;; esac; done\n\
+                 IFS= read -r first && echo \"first line: $first\" >> '{log}'\n\
+                 cat > /dev/null\necho 'stdin closed' >> '{log}'\n",
+                log = log.display(),
+                held = LOCKS_HELD,
+                no = dir.join("no-ready").display(),
+            ),
+        );
+        let rsync = write(
+            "rsync",
+            format!(
+                "#!/bin/bash\necho \"rsync $*\" >> '{log}'\n[ -e '{fail}' ] && exit 23\nexit 0\n",
+                log = log.display(),
+                fail = dir.join("rsync-fails").display(),
+            ),
+        );
+        (ssh, rsync)
+    }
+
+    fn logged(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    fn position(log: &[String], prefix: &str) -> usize {
+        log.iter()
+            .position(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}` in {log:?}"))
+    }
+
+    #[test]
+    fn rsync_runs_after_the_locks_and_the_go_line_comes_after_rsync() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, rsync) = fakes(dir.path());
+        let code = session(&options(), &manifest(), dir.path(), &ssh, &rsync);
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        let log = logged(dir.path());
+        assert!(position(&log, "ready") < position(&log, "rsync"), "{log:?}");
+        assert!(
+            position(&log, "rsync") < position(&log, "first line"),
+            "{log:?}"
+        );
+        assert_eq!(
+            log[position(&log, "first line")],
+            format!("first line: {GO}")
+        );
+        assert!(position(&log, "first line") < position(&log, "stdin closed"));
+        // Both ssh and rsync's ssh notice a dead connection; rsync times out.
+        let ssh_call = &log[position(&log, "ssh ")];
+        assert!(
+            ssh_call.contains("ServerAliveInterval=15 -o ServerAliveCountMax=4"),
+            "{ssh_call}"
+        );
+        let rsync_call = &log[position(&log, "rsync ")];
+        assert!(rsync_call.contains("--timeout=120"), "{rsync_call}");
+        assert!(
+            rsync_call.contains("ssh -o BatchMode=yes -o ServerAliveInterval=15"),
+            "{rsync_call}"
+        );
+    }
+
+    #[test]
+    fn a_failed_rsync_drops_stdin_without_sending_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, rsync) = fakes(dir.path());
+        std::fs::write(dir.path().join("rsync-fails"), "").unwrap();
+        let code = session(&options(), &manifest(), dir.path(), &ssh, &rsync);
+        assert_ne!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        let log = logged(dir.path());
+        assert!(
+            position(&log, "rsync") < position(&log, "stdin closed"),
+            "{log:?}"
+        );
+        assert!(!log.iter().any(|l| l.starts_with("first line")), "{log:?}");
+    }
+
+    #[test]
+    fn rsync_never_runs_if_the_locks_are_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, rsync) = fakes(dir.path());
+        std::fs::write(dir.path().join("no-ready"), "").unwrap();
+        let code = session(&options(), &manifest(), dir.path(), &ssh, &rsync);
+        assert_ne!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        assert!(!logged(dir.path()).iter().any(|l| l.starts_with("rsync")));
+    }
 }
 
 #[test]
@@ -175,7 +342,7 @@ fn quoting_survives_a_single_quote() {
         mounts: vec![],
         model_dir: None,
     };
-    assert!(remote_script(&o, &manifest()).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
+    assert!(lock_script(&o).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
 
 #[test]
@@ -302,9 +469,14 @@ fn model_dir_must_be_plain_and_inside_a_mount() {
 fn fetch_has_the_network_and_no_gpu_build_has_neither() {
     let script = remote_script(&options(), &manifest());
     let fetch = script.lines().find(|l| l.contains("cargo fetch")).unwrap();
-    assert_eq!(fetch, "toolchain/run.sh cargo fetch --locked");
+    assert_eq!(
+        fetch,
+        "toolchain/run.sh --name \"$run_id-fetch\" cargo fetch --locked"
+    );
     let build = script.lines().find(|l| l.contains("oxide build")).unwrap();
-    assert!(build.starts_with("toolchain/run.sh --no-network env CARGO_NET_OFFLINE=true "));
+    assert!(build.starts_with(
+        "toolchain/run.sh --name \"$run_id-build\" --no-network env CARGO_NET_OFFLINE=true "
+    ));
     assert!(!build.contains("--gpu"), "{build}");
     assert!(build.contains("--release --locked -p torclm-gpu-checks"));
 }
@@ -471,7 +643,7 @@ fn verification_catches_a_changed_file() {
     std::fs::write(tree.join("b.rs"), "// b\n").unwrap();
     let m = build_manifest(&tree).unwrap();
     let full = remote_script(&options(), &m);
-    let verify = &full[..full.find("toolchain/run.sh cargo fetch").unwrap()];
+    let verify = &full[..full.find("toolchain/run.sh --name").unwrap()];
     let run = || {
         Command::new("bash")
             .arg("-c")

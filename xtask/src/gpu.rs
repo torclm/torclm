@@ -30,8 +30,13 @@
 //! it into place. It needs no long-lived session but doubles the disk use, loses the `rsync`
 //! delta (the build cache in `target` must be kept across runs), and still needs the swap and
 //! verification under the locks; holding the session is simpler and closes the window completely.
-//! This protects users of the same folder only as far as they use this task: each concurrent
-//! user should still pass their own `--remote-dir`.
+//! The folder has its own lock, `<remote-dir>.torclm-lock` (a sibling file outside the rsync
+//! target), taken first whatever `--lock` says, so the window is closed even with no shared
+//! machine lock. The machine locks must be passed in the same order by everyone, or two runs can
+//! wait for each other. The session cannot hold the locks forever: the remote shell waits at most
+//! 15 minutes for the laptop's go line, ssh and rsync detect a dead connection (about a minute),
+//! and the containers of a run are named after it and killed when its shell ends. Each concurrent
+//! user should still pass their own `--remote-dir`; an older checkout copies outside the locks.
 //!
 //! The copy is verified. Before anything runs, the laptop lists every file it sends as
 //! `sha256  path` (the manifest), the machine checks each file against that list with
@@ -54,6 +59,25 @@ use sha2::{Digest, Sha256};
 
 /// File that marks a remote folder as one this task may wipe and refill.
 pub const MARKER: &str = ".torclm-sync";
+
+/// The line the laptop sends first in the second part of the session. The first part ends by
+/// waiting for it, for at most [`GO_TIMEOUT_SECONDS`]: a laptop that goes silent (lid closed, lost
+/// Wi-Fi without a TCP reset) must not hold the locks for hours.
+pub const GO: &str = "gpu-checks: go";
+
+/// How long the machine waits for [`GO`] while holding the locks: far more than a copy takes.
+pub const GO_TIMEOUT_SECONDS: u32 = 900;
+
+/// ssh options for the session and for rsync's ssh: no prompts, and a dead connection is noticed
+/// (and the remote shell ended, releasing the locks) after about a minute.
+const SSH_OPTIONS: [&str; 6] = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=4",
+];
 
 /// The line the machine prints once it holds every lock and has prepared the folder: the laptop
 /// starts the copy only after reading it.
@@ -278,13 +302,22 @@ pub fn prepare_script(options: &Options) -> String {
     )
 }
 
-/// The first part of the session, run before the copy: take every lock, then prepare the folder
-/// (see [`prepare_script`]) and print [`LOCKS_HELD`]. One file descriptor per lock file, from 8
-/// up, each locked in the order given; opened for append, so a lock file is never truncated.
+/// The first part of the session, run before the copy: take the folder's own lock, then every
+/// machine lock, then prepare the folder (see [`prepare_script`]), print [`LOCKS_HELD`] and wait
+/// for [`GO`].
+///
+/// The folder lock (`<remote-dir>.torclm-lock`, a sibling file outside the rsync target, descriptor
+/// 7) is always taken, first and whatever `--lock` says, so two runs on one folder take turns even
+/// if no machine lock is given. The machine locks use descriptors from 8 up, each locked in the
+/// order given, opened for append so a lock file is never truncated. Every user must pass the
+/// machine locks in the same order, or two runs can wait for each other.
 pub fn lock_script(options: &Options) -> String {
     let mut script = String::from("set -euo pipefail\n");
+    script += &format!("d={}\n", quote(&options.remote_dir));
+    script += "echo 'gpu-checks: waiting for the locks'\n";
+    script += "mkdir -p \"$(dirname -- \"$d\")\"\n";
+    script += "exec 7>>\"$d.torclm-lock\"\nflock 7\n";
     if !options.locks.is_empty() {
-        script += "echo 'gpu-checks: waiting for the locks'\n";
         let opens: Vec<String> = options
             .locks
             .iter()
@@ -298,6 +331,10 @@ pub fn lock_script(options: &Options) -> String {
     }
     script += &prepare_script(options);
     script += &format!("echo '{LOCKS_HELD}'\n");
+    script += &format!(
+        "IFS= read -r -t {GO_TIMEOUT_SECONDS} go && [ \"$go\" = '{GO}' ] || \
+         {{ echo 'gpu-checks: no go from the laptop' >&2; exit 1; }}\n"
+    );
     script
 }
 
@@ -307,7 +344,13 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
     let mut script = String::from("set -euo pipefail\n");
     script += &format!("cd {}\n", quote(&options.remote_dir));
     // The copy must be exactly what the laptop listed, before anything is built or run.
-    script += "manifest=\"$(mktemp)\"\ntrap 'rm -f \"$manifest\"' EXIT\n";
+    // Every container is named after this run and killed when the shell ends for any reason, so a
+    // dead laptop cannot leave a GPU container running after the locks are released.
+    script += "run_id=\"torclm-gpu-checks-$$-$(date +%s)\"\n\
+               manifest=\"$(mktemp)\"\n\
+               cleanup() { rm -f \"$manifest\"; docker ps -q 2>/dev/null --filter \"name=^$run_id-\" | xargs -r docker kill >/dev/null 2>&1 || true; }\n\
+               trap cleanup EXIT\n\
+               trap 'exit 129' HUP PIPE INT TERM\n";
     script += &format!(
         "cat > \"$manifest\" <<'TORCLM_MANIFEST'\n{}TORCLM_MANIFEST\n",
         manifest.text
@@ -323,8 +366,8 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
         manifest.files, manifest.digest
     );
     // Fetch with the network and no GPU; build with neither.
-    script += "toolchain/run.sh cargo fetch --locked\n";
-    script += "toolchain/run.sh --no-network env CARGO_NET_OFFLINE=true cargo oxide build \
+    script += "toolchain/run.sh --name \"$run_id-fetch\" cargo fetch --locked\n";
+    script += "toolchain/run.sh --name \"$run_id-build\" --no-network env CARGO_NET_OFFLINE=true cargo oxide build \
                --arch sm_121a --materialize-cubin -- --release --locked -p torclm-gpu-checks\n";
     // Both passes run whatever happens to the first, and the script fails if either does.
     script += "status=0\n";
@@ -339,12 +382,12 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
         .map_or(String::new(), |d| format!(" --model-dir {}", quote(d)));
     script += "echo '== in the toolchain image, no network =='\n";
     script += &format!(
-        "toolchain/run.sh --gpu --no-network {mounts}target/release/torclm-gpu-checks \
+        "toolchain/run.sh --gpu --name \"$run_id-run\" --no-network {mounts}target/release/torclm-gpu-checks \
          --scratch-dir target{model} || status=1\n"
     );
     script += "echo '== in the toolchain image, no network, PTX JIT disabled =='\n";
     script += &format!(
-        "toolchain/run.sh --gpu --no-network {mounts}env CUDA_DISABLE_PTX_JIT=1 \
+        "toolchain/run.sh --gpu --name \"$run_id-nojit\" --no-network {mounts}env CUDA_DISABLE_PTX_JIT=1 \
          target/release/torclm-gpu-checks --scratch-dir target{model} || status=1\n"
     );
     script += &format!(
@@ -389,10 +432,22 @@ pub fn run(root: &Path, args: &[String]) -> ExitCode {
         "gpu-checks: sending {} files, manifest sha256 {}",
         manifest.files, manifest.digest
     );
-    // One ssh session holds the locks from before the copy to the end of the last run (see the
-    // module documentation). Its shell reads the script from stdin, in two parts.
-    let child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "--", &options.host, "bash", "-s"])
+    session(&options, &manifest, root, "ssh", "rsync")
+}
+
+/// The whole session with the machine, using the given `ssh` and `rsync` programs (the tests pass
+/// fakes): one ssh session holds the locks from before the copy to the end of the last run (see
+/// the module documentation). Its shell reads the script from stdin, in two parts.
+pub fn session(
+    options: &Options,
+    manifest: &Manifest,
+    root: &Path,
+    ssh: &str,
+    rsync: &str,
+) -> ExitCode {
+    let child = Command::new(ssh)
+        .args(SSH_OPTIONS)
+        .args(["--", &options.host, "bash", "-s"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn();
@@ -415,7 +470,7 @@ pub fn run(root: &Path, args: &[String]) -> ExitCode {
         }
     });
     let sent = stdin
-        .write_all(lock_script(&options).as_bytes())
+        .write_all(lock_script(options).as_bytes())
         .and_then(|()| stdin.flush());
     if sent.is_err() || held_rx.recv().is_err() {
         return abort(
@@ -430,8 +485,15 @@ pub fn run(root: &Path, args: &[String]) -> ExitCode {
     // name is limited to characters that need no quoting anyway.
     let source = format!("{}/", root.display());
     let destination = format!("{}:{}/", options.host, options.remote_dir);
-    let synced = Command::new("rsync")
-        .args(["-a", "--delete", "-e", "ssh -o BatchMode=yes"])
+    let synced = Command::new(rsync)
+        // A stalled copy ends instead of holding the locks.
+        .args([
+            "-a",
+            "--delete",
+            "--timeout=120",
+            "-e",
+            &format!("ssh {}", SSH_OPTIONS.join(" ")),
+        ])
         // The marker is not in the source, so --delete would remove it: protect it.
         .arg(format!("--filter=P /{MARKER}"))
         // What git ignores (build output, local files, anything private) stays here.
@@ -443,7 +505,7 @@ pub fn run(root: &Path, args: &[String]) -> ExitCode {
         return abort(stdin, child, reader, "rsync to the GPU machine failed");
     }
     let sent = stdin
-        .write_all(remote_script(&options, &manifest).as_bytes())
+        .write_all(format!("{GO}\n{}", remote_script(options, manifest)).as_bytes())
         .and_then(|()| stdin.flush());
     if sent.is_err() {
         return abort(stdin, child, reader, "ssh closed before reading the script");
