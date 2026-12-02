@@ -52,16 +52,17 @@ The last line compiles the kernels to cubins, which needs no GPU: it is how CI p
 - no `unsafe` outside `torclm-kernels` and `torclm-gpu`;
 - no environment-variable reads outside `crates/torclm-cli/src/config.rs` (tests excepted);
 - no `.rs` file over 600 lines (tests and generated files excepted);
-- every `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` is named `<module>_…`.
+- every `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` is named `<module>_…`;
+- every `.rs` file and folder can be read (an unreadable one is a violation, not a skip).
 
 Fix the code rather than the rule. If a rule is wrong, change it in its own pull request and say why.
 
 ## What every change must include
 
 - **A kernel** (new or changed):
-  - a parity test against a float64 reference, over the shapes the engine serves and the edge sizes, with a planted failing case that proves the test can fail;
+  - a parity test against a float64 reference (`crates/torclm-reference`, the kit in [docs/kernels.md](docs/kernels.md)), over the shapes the engine serves and the edge sizes, with a planted failing case that proves the test can fail;
   - a micro-benchmark in microseconds and GB/s or FLOP/s, set against the kernel's roofline;
-  - an entry in the resource gate (registers, spills, local memory);
+  - an entry in the registry (`crates/torclm-kernels/src/registry.rs`) and in the resource gate (registers, spills, local memory; `local_bytes` is 0);
   - a short note in plain words saying what it does and why.
 - **An engine change**: tests. Behaviour that matters (batching, caching, preemption, sampling) gets a test that would fail without it.
 - **A lossy option** (anything that trades output quality for speed or memory): the measured gain, the measured quality change, and the command that produced both. It stays off by default until it passes the published quality test.
@@ -76,14 +77,16 @@ Keep a pull request to one thing. Write the title and description for a reader w
 
 CPU checks run on GitHub for every pull request, with no secrets. GPU tests need a GB10 machine and run on the maintainers' hardware, started by a maintainer on a commit that has been reviewed. Code from outside is never built or run on that hardware before review: Rust build scripts and macros run at build time, so a build is a run. There is no self-hosted runner on this repository.
 
-On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target> [--lock <file>]...` from a laptop. It does this, in order:
+On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--only <prefix>]` from a laptop. It does this, in order:
 
 1. Lists every file git keeps (tracked, or untracked and not ignored) with its SHA-256: the manifest. It prints the manifest's digest, which is the receipt of exactly what was sent.
-2. Prepares the remote folder (`--remote-dir`, default `torclm`, a relative path of letters, digits, `.`, `_`, `-` and `/`). Because the copy uses `rsync --delete`, the folder must not exist, or be empty, or hold the marker file `.torclm-sync` that an earlier sync wrote there; any other folder is refused, so a mistyped `--remote-dir` cannot wipe a folder that matters. The marker is written on the first sync.
-3. Copies the files, then checks every one against the manifest with `sha256sum -c` on the machine (it checks every file) and aborts on any difference, before any lock is taken.
-4. Takes the lock files given with `--lock`, in order, and holds them throughout (they are opened for append, never truncated).
+2. Takes the locks, in this order: first a lock that belongs to the remote folder itself (`<remote-dir>.torclm-lock`, a sibling file outside the copied tree, always taken, whatever `--lock` says; the folder's parent is made just before, which is harmless), then the lock files given with `--lock`, in the order given (opened for append, never truncated). It waits for them if another run holds them. They are held, by one ssh session, until the last run ends: the copy, the verification, the build and the runs all happen under them, so no other run of this task on the same folder can change it in between. A `--remote-dir` inside a folder that carries the `.torclm-sync` marker is refused. What bounds the time they are held: the session has no terminal, so a dropped connection sends the machine no signal; a watchdog in the remote shell notices within about 5 seconds that the sshd session is gone, ends the shell, kills the containers of the run and frees the locks (the watchdog fires when the machine's sshd session ends, that is when the laptop's ssh exits or the connection resets; a connection that dies silently counts as the silent case below, bounded by the step time limits). Before the copy, the machine gives up if the laptop sends no go line within 15 minutes, and the laptop stops `rsync` when the session ends. After the go line, a run that is alive but silent is bounded by the time limits (fetch 20 minutes, build 60, each run 30), after which the step's container is killed before the next step starts; a machine-side sshd `ClientAliveInterval` (a host setting, not part of this repository) would shorten that case.
+3. Prepares the remote folder (`--remote-dir`, default `torclm`, a relative path of letters, digits, `.`, `_`, `-` and `/`). Because the copy uses `rsync --delete`, the folder must not exist, or be empty, or hold the marker file `.torclm-sync` that an earlier sync wrote there; any other folder is refused, so a mistyped `--remote-dir` cannot wipe a folder that matters. The marker is written on the first sync.
+4. Copies the files, then checks every one against the manifest with `sha256sum -c` on the machine and aborts on any difference.
 5. Fetches the dependencies in the `ci` image (`cargo fetch --locked`, with network, no GPU), then builds `torclm-gpu-checks` in the same image with no network and no GPU (`CARGO_NET_OFFLINE=true`, `--locked`).
 6. Runs the checks twice in the `full` image with no network (once as they are, once with `CUDA_DISABLE_PTX_JIT=1`; the image holds no compatibility libraries, so the machine's own driver is used).
+
+**Each concurrent user should pass their own `--remote-dir`** (for example `torclm-<branch>`). The folder lock makes two runs on the same folder take turns, so neither builds the other's tree, but a shared folder still means one run wipes the other's `target` build cache, and a run from a checkout older than this change copies outside the locks and can still change the folder under a newer run. **Every user must pass the same `--lock` files in the same order** (the maintainers' order for the machine), or two runs can each hold one lock and wait for the other's. The folder lock is always first, so it never takes part in such a cycle.
 
 So the `ci` and `full` images must both exist on the machine. To load a real checkpoint too, pass `--mount-ro <folder>` (the folder holding the model, mounted read-only at the same path in the container; repeatable) and `--model-dir <folder>` (the checkpoint, inside a mounted folder; both are plain absolute paths, checked): the `load_checkpoint_round_trip` check then loads it, compares three tensors with the file bytes and prints the file-read and device-copy times separately. Without `--model-dir` that check is skipped. The machine's address is passed on the command line, never written in the repository. [docs/checks.md](docs/checks.md) explains the design.
 
@@ -95,7 +98,7 @@ The checks include the kernels: each is compared with a CPU result (and a plante
 
 `torclm check` (device, driver, memory, streaming ceiling), `torclm inspect <model-dir>`, `torclm load <model-dir>` and `torclm tokenize <model-dir> --messages <file>` print plain text, one fact a line, and exit 0 when done, 1 on failure, 2 when the model does not fit in memory, 3 on unsupported hardware or driver, 64 on a wrong command line. `TORCLM_HOST_RESERVE_GIB` (whole GiB, default 8; 0 is accepted with a warning) changes the memory kept for the system. With no NVIDIA driver or no supported GPU, `check`, `load` exit 3 with a message saying so.
 
-The commands that read a model (`inspect`, `load`, `tokenize`) need the model folder visible to the container: add `--mount-ro <folder holding the model>` to the `toolchain/run.sh` line. `check` reads no model and needs no mount. If the model's files are links (the Hugging Face cache links snapshots into `blobs/`), mount the folder that also holds the link targets, for example the cache's `hub` folder, and pass the snapshot path as the model folder.
+The commands that read a model (`inspect`, `load`, `tokenize`) need the model folder visible to the container: add `--mount-ro <folder holding the model>` to the `toolchain/run.sh` line. `check` reads no model and needs no mount. `--mount-ro` refuses any folder with a component starting with `.` (`~/.ssh`, `~/.config`, ...), except inside the Hugging Face cache, `~/.cache/huggingface`. If the model's files are links (the Hugging Face cache links snapshots into `blobs/`), mount the folder that also holds the link targets, for example the cache's `hub` folder, and pass the snapshot path as the model folder.
 
 The streaming probe of `check` links the GPU kernels, which only `cargo oxide` can link, so it is behind the `kernels` feature, off for plain `cargo build` and `cargo test`. On the GPU machine:
 

@@ -22,6 +22,10 @@ jobs:
     env:
       GITLEAKS_VERSION: "8.30.1"
       GITLEAKS_SHA256: "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+      # The model revision the reference outputs in oracles/ were made from, and the SHA-256 of the
+      # two files of it the tests read, committed next to the references.
+      QWEN3_8B_REVISION: "b968826d9c46dd6066d109eabc6255188de91218"
+      QWEN3_8B_HASHES: "oracles/qwen3-8b/b968826d9c46dd6066d109eabc6255188de91218/tokenizer-files.sha256"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,6 +69,50 @@ jobs:
 
       - name: CPU tests
         run: toolchain/run.sh cargo test --workspace --exclude torclm-kernels
+
+      - name: Cache the Qwen3-8B tokenizer files
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/qwen3-8b-tokenizer
+          key: qwen3-8b-tokenizer-${{ env.QWEN3_8B_REVISION }}-${{ hashFiles(env.QWEN3_8B_HASHES) }}
+
+      # Only the files the tests read, from the pinned revision, each checked against the committed
+      # SHA-256 (also after a cache restore). No secret, no token; nothing is committed.
+      - name: Fetch the Qwen3-8B tokenizer files (SHA-256 checked)
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/qwen3-8b-tokenizer"
+          mkdir -p "${dir}"
+          while read -r _ name; do
+            if [[ ! -f "${dir}/${name}" ]]; then
+              curl -fsSL --retry 3 -o "${dir}/${name}" \
+                "https://huggingface.co/Qwen/Qwen3-8B/resolve/${QWEN3_8B_REVISION}/${name}"
+            fi
+          done < "${QWEN3_8B_HASHES}"
+          if ! (cd "${dir}" && sha256sum --strict -c "${GITHUB_WORKSPACE}/${QWEN3_8B_HASHES}"); then
+            echo "::error::a Qwen3-8B tokenizer file does not match the SHA-256 committed in ${QWEN3_8B_HASHES}"
+            exit 1
+          fi
+          echo "TORCLM_TEST_MODEL_DIR=${dir}" >> "${GITHUB_ENV}"
+
+      # The byte-exact tests against the reference outputs in oracles/. They pass silently when the
+      # folder is missing, so a "skipped" message fails this step.
+      - name: Oracle tests (tokenizer and chat template, byte-exact)
+        run: |
+          set -euo pipefail
+          toolchain/run.sh --mount-ro "${TORCLM_TEST_MODEL_DIR}" \
+            env TORCLM_TEST_MODEL_DIR="${TORCLM_TEST_MODEL_DIR}" \
+            cargo test -p torclm-api -- --nocapture 2>&1 | tee "${RUNNER_TEMP}/oracle-tests.log"
+          if grep -q '^skipped:' "${RUNNER_TEMP}/oracle-tests.log"; then
+            echo "::error::the oracle tests were skipped"
+            exit 1
+          fi
+          ran="$(grep -cE '^test (template_matches_oracle|tokens_match_oracle|decode_round_trips_greedy|control_token_typed_by_a_user_is_the_control_token) \.\.\. ok$' "${RUNNER_TEMP}/oracle-tests.log")"
+          echo "oracle tests that ran and passed: ${ran}"
+          if [[ "${ran}" -ne 4 ]]; then
+            echo "::error::expected 4 oracle tests to run, saw ${ran}"
+            exit 1
+          fi
 
       - name: Licences and advisories
         run: toolchain/run.sh cargo deny check

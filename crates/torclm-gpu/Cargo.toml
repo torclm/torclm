@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
 cuda-core.workspace = true
 rustix.workspace = true
 thiserror.workspace = true

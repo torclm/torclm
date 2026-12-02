@@ -5,6 +5,15 @@
 //! `<module>_<what>` (checked by `cargo xtask rules`). The resources `ptxas` gives each kernel
 //! (registers, local and shared memory) are pinned in `resources.toml` and checked by
 //! `cargo xtask gpu-checks`.
+//!
+//! Every module with kernels lists itself in the [`registry`]; adding a kernel module is one
+//! file, one `INFO`, one `MODULES` entry and one field of [`registry::Kernels`], and the checks
+//! refuse a kernel that is missing from any of them.
 
 pub mod bandwidth;
+mod bf16;
 pub mod probe;
+pub mod registry;
+pub mod view;
+
+pub use bf16::Bf16;

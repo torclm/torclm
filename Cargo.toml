@@ -4,6 +4,7 @@ members = [
     "crates/torclm-kernels",
     "crates/torclm-gpu",
     "crates/torclm-gpu-checks",
+    "crates/torclm-reference",
     "crates/torclm-model",
     "crates/torclm-api",
     "crates/torclm-cli",
@@ -31,11 +32,12 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 thiserror = "2"
+bytemuck = "1"
 serde_json = "1"
 safetensors = "0.8"
 tempfile = "3"
 sha2 = "0.10"
-tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 minijinja = { version = "3.1.0", features = ["preserve_order", "serde", "loop_controls"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 
