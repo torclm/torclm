@@ -67,3 +67,22 @@ fn zero_byte_request_past_the_end_is_refused() {
         }
     );
 }
+
+#[test]
+fn padded_size_rounds_each_size_up_to_the_alignment() {
+    use torclm_gpu::padded_size;
+    assert_eq!(padded_size([]), Some(0));
+    assert_eq!(
+        padded_size([0, 1, 255, 256, 257]),
+        Some(256 + 256 + 256 + 512)
+    );
+    assert_eq!(padded_size([u64::MAX]), None);
+    assert_eq!(padded_size([u64::MAX - 255, 1]), None);
+    // It is exactly what the layout uses: the last region ends at the padded size minus padding.
+    let sizes = [3u64, 1, 700, 256];
+    let mut layout = ArenaLayout::new(padded_size(sizes).unwrap());
+    for (i, bytes) in sizes.into_iter().enumerate() {
+        let region = layout.alloc(&i.to_string(), bytes).unwrap();
+        assert_eq!(region.offset % 256, 0);
+    }
+}

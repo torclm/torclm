@@ -66,7 +66,10 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     }
     check_remote_dir(&remote_dir)?;
     for mount in &mounts {
-        check_mount(mount)?;
+        check_folder("--mount-ro", mount)?;
+    }
+    if let Some(dir) = &model_dir {
+        check_model_dir(dir, &mounts)?;
     }
     Ok(Options {
         host,
@@ -92,16 +95,36 @@ fn check_remote_dir(dir: &str) -> Result<(), String> {
     }
 }
 
-/// A mount is an absolute path (or `~/` below the remote home) that `docker --mount` and the
-/// shell read as one plain path: no `:` or `,`, and not the home folder itself.
-fn check_mount(dir: &str) -> Result<(), String> {
-    let rest = dir.strip_prefix("~/").unwrap_or(dir);
-    let absolute = dir.starts_with("~/") && !rest.is_empty() || dir.starts_with('/') && dir != "/";
-    if absolute && !dir.contains([':', ',']) {
+/// A mount or model folder is an absolute path (or `~/` below the remote home) that
+/// `docker --mount` and the shell read as one plain path: no `:` or `,`, no empty, `.` or `..`
+/// component, so it cannot name the root, the home folder or one of its parents.
+fn check_folder(flag: &str, dir: &str) -> Result<(), String> {
+    let rest = dir.strip_prefix("~/").or_else(|| dir.strip_prefix('/'));
+    let plain =
+        rest.is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")));
+    if plain && !dir.contains([':', ',']) {
         Ok(())
     } else {
         Err(format!(
-            "--mount-ro must be an absolute folder (or `~/` below the remote home) without `:` or `,`, not `{dir}`"
+            "{flag} must be a plain absolute folder (or `~/` below the remote home) without `:`, `,`, `.` or `..`, not `{dir}`"
+        ))
+    }
+}
+
+/// The model folder must be a mounted folder or inside one (compared as written).
+fn check_model_dir(model_dir: &str, mounts: &[String]) -> Result<(), String> {
+    check_folder("--model-dir", model_dir)?;
+    let inside = mounts.iter().any(|m| {
+        model_dir == m
+            || model_dir
+                .strip_prefix(m.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+    });
+    if inside {
+        Ok(())
+    } else {
+        Err(format!(
+            "--model-dir `{model_dir}` must be inside a folder given with --mount-ro, or the container cannot see it"
         ))
     }
 }

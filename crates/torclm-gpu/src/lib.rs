@@ -15,8 +15,9 @@ pub mod device;
 mod error;
 pub mod memory;
 pub mod resources;
+mod segments;
 
-pub use arena::{Arena, ArenaError, ArenaLayout, Region};
+pub use arena::{ALIGNMENT, Arena, ArenaError, ArenaLayout, Region, padded_size};
 pub use copy::{CopyStats, copy_file_to_device, copy_to_host};
 pub use device::{DeviceInfo, Gpu, check_device};
 pub use error::GpuError;
@@ -25,3 +26,4 @@ pub use memory::{
     parse_mem_available, plan,
 };
 pub use resources::{KernelResources, kernel_resources};
+pub use segments::{Segment, Stager};

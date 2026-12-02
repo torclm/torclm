@@ -16,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 
 use safetensors::tensor::Metadata;
 use serde::Deserialize;
+use torclm_gpu::padded_size;
 
 use crate::LoadError;
 
@@ -129,6 +130,12 @@ impl Checkpoint {
         })
     }
 
+    /// Arena space the weights need once loaded: each tensor's size rounded up to the arena's
+    /// 256-byte alignment, summed (`u64::MAX` if that overflows, which no arena can satisfy).
+    pub fn device_bytes(&self) -> u64 {
+        padded_size(self.tensors.values().map(|t| t.bytes)).unwrap_or(u64::MAX)
+    }
+
     /// The sum of every tensor's bytes. Each is at most its file's length, so the sum does not
     /// overflow for any real checkpoint; it saturates rather than wraps.
     pub fn total_bytes(&self) -> u64 {
@@ -156,7 +163,7 @@ fn read_sharded(index: &Path, dir: &Path) -> Result<BTreeMap<String, TensorInfo>
         path: index.to_path_buf(),
         detail,
     };
-    let file = open(index)?;
+    let file = open_regular(index)?;
     let len = file.metadata().map_err(|e| io(index, e))?.len();
     if len > MAX_INDEX_BYTES {
         return Err(bad_index(format!(
@@ -225,7 +232,7 @@ fn read_header(path: &Path) -> Result<Vec<TensorInfo>, LoadError> {
         path: path.to_path_buf(),
         detail,
     };
-    let file = open(path)?;
+    let file = open_regular(path)?;
     let file_len = file.metadata().map_err(|e| io(path, e))?.len();
     if file_len < LENGTH_FIELD_BYTES {
         return Err(bad(format!(
@@ -253,6 +260,11 @@ fn read_header(path: &Path) -> Result<Vec<TensorInfo>, LoadError> {
     file.read_exact_at(&mut header, LENGTH_FIELD_BYTES)
         .map_err(|e| io(path, e))?;
 
+    if let Some(key) = duplicate_key(&header) {
+        return Err(bad(format!(
+            "the header lists `{key}` twice (a JSON parser would silently keep the last)"
+        )));
+    }
     let metadata: Metadata =
         serde_json::from_slice(&header).map_err(|e| header_error(path, &header, e.to_string()))?;
     let mut declared: Vec<(String, safetensors::tensor::TensorInfo)> = metadata
@@ -263,6 +275,7 @@ fn read_header(path: &Path) -> Result<Vec<TensorInfo>, LoadError> {
     declared.sort_by_key(|(_, info)| info.data_offsets);
 
     let mut tensors = Vec::with_capacity(declared.len());
+    let mut data_end_max = 0u64;
     for (name, info) in declared {
         let dtype = Dtype::from_safetensors(info.dtype).ok_or_else(|| LoadError::UnknownDtype {
             path: path.to_path_buf(),
@@ -302,6 +315,7 @@ fn read_header(path: &Path) -> Result<Vec<TensorInfo>, LoadError> {
                 file_len,
             });
         }
+        data_end_max = data_end_max.max(data_end);
         tensors.push(TensorInfo {
             name,
             dtype,
@@ -311,7 +325,43 @@ fn read_header(path: &Path) -> Result<Vec<TensorInfo>, LoadError> {
             bytes,
         });
     }
+    // The data section must end where the file does: trailing bytes mean a wrong or damaged file.
+    if data_end_max.max(data_start) != file_len {
+        return Err(bad(format!(
+            "the tensors end at byte {} but the file has {file_len} bytes (trailing data)",
+            data_end_max.max(data_start)
+        )));
+    }
     Ok(tensors)
+}
+
+/// The first top-level key that appears twice in the JSON object `header`, if any. The JSON
+/// parser behind `Metadata` keeps the last of two equal keys without a word.
+fn duplicate_key(header: &[u8]) -> Option<String> {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+    struct Keys(Option<String>);
+    impl<'de> Visitor<'de> for &mut Keys {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut seen = BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                map.next_value::<IgnoredAny>()?;
+                if !seen.insert(key.clone()) && self.0.is_none() {
+                    self.0 = Some(key);
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut keys = Keys(None);
+    // A header that does not parse is reported by the caller's own parse; only duplicates here.
+    serde_json::Deserializer::from_slice(header)
+        .deserialize_map(&mut keys)
+        .ok()?;
+    keys.0
 }
 
 /// Turns a failed header parse into the most useful error: an unknown dtype names its tensor,
@@ -339,8 +389,21 @@ fn header_error(path: &Path, header: &[u8], detail: String) -> LoadError {
     }
 }
 
-fn open(path: &Path) -> Result<File, LoadError> {
-    File::open(path).map_err(|source| {
+/// Opens a regular file (after symbolic links). The check comes before the open: opening a FIFO
+/// would block forever.
+pub(crate) fn open_regular(path: &Path) -> Result<File, LoadError> {
+    let meta = std::fs::metadata(path).map_err(|source| not_found_or_io(path, source))?;
+    if !meta.is_file() {
+        return Err(io(
+            path,
+            std::io::Error::new(ErrorKind::InvalidInput, "not a regular file"),
+        ));
+    }
+    File::open(path).map_err(|source| not_found_or_io(path, source))
+}
+
+fn not_found_or_io(path: &Path, source: std::io::Error) -> LoadError {
+    {
         if source.kind() == ErrorKind::NotFound {
             LoadError::MissingFile {
                 path: path.to_path_buf(),
@@ -348,7 +411,7 @@ fn open(path: &Path) -> Result<File, LoadError> {
         } else {
             io(path, source)
         }
-    })
+    }
 }
 
 fn io(path: &Path, source: std::io::Error) -> LoadError {

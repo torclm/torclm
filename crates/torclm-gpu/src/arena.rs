@@ -9,7 +9,15 @@ use std::sync::Arc;
 use crate::{Gpu, GpuError};
 
 /// Every region starts at a multiple of this many bytes.
-const ALIGNMENT: u64 = 256;
+pub const ALIGNMENT: u64 = 256;
+
+/// The arena space needed by regions of these sizes: each size rounded up to [`ALIGNMENT`],
+/// summed. `None` if the total does not fit 64 bits.
+pub fn padded_size(sizes: impl IntoIterator<Item = u64>) -> Option<u64> {
+    sizes.into_iter().try_fold(0u64, |total, bytes| {
+        total.checked_add(bytes.checked_next_multiple_of(ALIGNMENT)?)
+    })
+}
 
 /// A byte range of the arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -12,7 +12,7 @@ use cuda_core::{PinnedHostBuffer, memory};
 use crate::{Arena, Gpu, GpuError, Region};
 
 /// Bytes read and copied at a time, and the size of the pinned staging buffer: 256 MiB.
-const CHUNK_BYTES: u64 = 256 << 20;
+pub(crate) const CHUNK_BYTES: u64 = 256 << 20;
 
 /// What a copy moved and how long it took.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,7 +106,13 @@ pub fn copy_file_to_device(
 }
 
 /// A failed read: a short file gets an error that says how long the file is.
-fn read_error(file: &File, e: std::io::Error, at: u64, offset: u64, end: u64) -> GpuError {
+pub(crate) fn read_error(
+    file: &File,
+    e: std::io::Error,
+    at: u64,
+    offset: u64,
+    end: u64,
+) -> GpuError {
     if e.kind() == std::io::ErrorKind::UnexpectedEof
         && let Ok(meta) = file.metadata()
     {
@@ -158,7 +164,7 @@ pub fn copy_to_host(gpu: &Gpu, arena: &Arena, region: &Region) -> Result<Vec<u8>
 
 /// Tells the kernel the page cache may drop `len` bytes of `file` from `offset`. A hint: if the
 /// file system ignores or refuses it, the copy is still correct, so the result is not an error.
-fn drop_cached_pages(file: &File, offset: u64, len: u64) {
+pub(crate) fn drop_cached_pages(file: &File, offset: u64, len: u64) {
     let _ = rustix::fs::fadvise(
         file,
         offset,

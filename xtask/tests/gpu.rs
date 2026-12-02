@@ -128,7 +128,10 @@ fn mounts_and_model_dir_are_read() {
 
 #[test]
 fn mounts_must_be_absolute_and_safe_for_docker() {
-    for bad in ["", "rel/dir", "~", "/a:b", "/a,b", "-v", "~/a:b"] {
+    for bad in [
+        "", "rel/dir", "~", "/", "//", "~/", "~/..", "~/.", "~/a/..", "/home/..", "/a/./b",
+        "/a//b", "/a/", "/a:b", "/a,b", "-v", "~/a:b",
+    ] {
         assert!(
             parse_args(&args(&["--host", "h", "--mount-ro", bad])).is_err(),
             "`{bad}` was accepted"
@@ -161,4 +164,34 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
     // The build step gets neither: it needs no model and keeps its mounts minimal.
     let build = script.lines().find(|l| l.contains("oxide build")).unwrap();
     assert!(!build.contains("--mount-ro"), "{build}");
+}
+
+#[test]
+fn model_dir_must_be_plain_and_inside_a_mount() {
+    let with = |mount: &str, model: &str| {
+        parse_args(&args(&[
+            "--host",
+            "h",
+            "--mount-ro",
+            mount,
+            "--model-dir",
+            model,
+        ]))
+    };
+    assert!(with("~/hub", "~/hub").is_ok());
+    assert!(with("~/hub", "~/hub/a/b").is_ok());
+    for bad in [
+        "~/hub2",
+        "~/hubby/a",
+        "~/other",
+        "/etc",
+        "~/hub/../x",
+        "~/hub/.",
+        "~/hub//a",
+        "~",
+    ] {
+        assert!(with("~/hub", bad).is_err(), "`{bad}` was accepted");
+    }
+    // A model folder without any mount cannot be seen by the container.
+    assert!(parse_args(&args(&["--host", "h", "--model-dir", "~/hub"])).is_err());
 }

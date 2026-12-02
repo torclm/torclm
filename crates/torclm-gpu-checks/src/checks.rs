@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use torclm_gpu::{Arena, Gpu, GpuError, copy_file_to_device, copy_to_host};
+use torclm_model::{Checkpoint, load};
 
 /// A check: its name and the function that runs it.
 pub type Check = (&'static str, fn(&Gpu, &Path) -> Result<(), String>);
@@ -25,6 +26,7 @@ pub fn all() -> Vec<Check> {
             copy_range_overflow_is_refused,
         ),
         ("arena_too_big_is_refused", arena_too_big_is_refused),
+        ("load_odd_sizes_round_trip", load_odd_sizes_round_trip),
     ];
     checks.extend(crate::probe::all());
     checks
@@ -177,4 +179,61 @@ fn arena_too_big_is_refused(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     Arena::new(gpu, MIB)
         .map(drop)
         .map_err(|e| format!("small arena after the refusal: {e}"))
+}
+
+/// Tensors of odd byte sizes, one straddling the 256 MiB chunk boundary, written as a safetensors
+/// file, loaded, and read back: each must sit at a 256-byte aligned device offset and hold exactly
+/// its bytes (a neighbour's byte in the wrong place would show).
+fn load_odd_sizes_round_trip(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
+    // Name, byte count; the first is 2 bytes short of one chunk so "b" crosses the boundary.
+    let tensors: [(&str, u64); 6] = [
+        ("a", 256 * MIB - 2),
+        ("b", 5),
+        ("c", 1),
+        ("d", 3),
+        ("e", 100_003),
+        ("f", 1),
+    ];
+    let mut header = String::from("{");
+    let mut begin = 0u64;
+    for (i, (name, bytes)) in tensors.iter().enumerate() {
+        let sep = if i == 0 { "" } else { "," };
+        header += &format!(
+            "{sep}\"{name}\":{{\"dtype\":\"U8\",\"shape\":[{bytes}],\"data_offsets\":[{begin},{}]}}",
+            begin + bytes
+        );
+        begin += bytes;
+    }
+    header += "}";
+    let dir = PrivateDir::new(scratch)?;
+    let mut file = dir.create("model.safetensors")?;
+    let io = |e: std::io::Error| format!("write the model file: {e}");
+    file.write_all(&(header.len() as u64).to_le_bytes())
+        .map_err(io)?;
+    file.write_all(header.as_bytes()).map_err(io)?;
+    let data: Vec<u8> = (0..begin).map(pattern).collect();
+    file.write_all(&data).map_err(io)?;
+    drop(file);
+
+    let ckpt = Checkpoint::open(&dir.0).map_err(|e| e.to_string())?;
+    let mut arena = Arena::new(gpu, ckpt.device_bytes()).map_err(|e| e.to_string())?;
+    let (weights, _) = load(&ckpt, gpu, &mut arena).map_err(|e| e.to_string())?;
+    let mut at = 0usize;
+    for (name, bytes) in tensors {
+        let (region, _) = &weights.entries[name];
+        if region.offset % 256 != 0 {
+            return Err(format!(
+                "tensor `{name}` sits at device offset {}",
+                region.offset
+            ));
+        }
+        let on_device = copy_to_host(gpu, &arena, region).map_err(|e| e.to_string())?;
+        if on_device != data[at..at + bytes as usize] {
+            return Err(format!(
+                "tensor `{name}` ({bytes} bytes) differs from the file"
+            ));
+        }
+        at += bytes as usize;
+    }
+    Ok(())
 }

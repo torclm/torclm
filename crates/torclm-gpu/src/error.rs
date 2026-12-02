@@ -89,6 +89,13 @@ pub enum GpuError {
         bytes: u64,
     },
 
+    /// A list of segments to copy is out of order or overlaps.
+    #[error("invalid copy segments: {detail}")]
+    InvalidSegments {
+        /// What is wrong.
+        detail: String,
+    },
+
     /// The file ends before the requested range does.
     #[error("the file is {file_len} bytes long; cannot read {requested} bytes at offset {offset}")]
     FileTooShort {

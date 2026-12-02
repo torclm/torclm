@@ -418,3 +418,91 @@ fn directory_without_a_checkpoint_says_so() {
         Err(LoadError::NoCheckpoint { .. })
     ));
 }
+
+#[test]
+fn trailing_bytes_after_the_last_tensor_are_bad_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.safetensors");
+    write_file(&path, &[u8_tensor("a", 16)]);
+    let mut file = File::options().append(true).open(&path).unwrap();
+    file.write_all(&[0; 3]).unwrap();
+    match Checkpoint::open(dir.path()) {
+        Err(LoadError::BadHeader { detail, .. }) => {
+            assert!(detail.contains("trailing"), "{detail}")
+        }
+        other => panic!("expected BadHeader, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_header_with_no_tensors_and_extra_data_is_bad_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut file = File::create(dir.path().join("model.safetensors")).unwrap();
+    write_header(&mut file, &json!({}));
+    file.write_all(&[1, 2]).unwrap();
+    drop(file);
+    assert!(matches!(
+        Checkpoint::open(dir.path()),
+        Err(LoadError::BadHeader { .. })
+    ));
+}
+
+#[test]
+fn duplicate_tensor_names_in_a_header_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // Written by hand: a JSON value cannot hold two equal keys.
+    let header = br#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(header);
+    bytes.extend_from_slice(&[0, 0]);
+    std::fs::write(dir.path().join("model.safetensors"), bytes).unwrap();
+    match Checkpoint::open(dir.path()) {
+        Err(LoadError::BadHeader { detail, .. }) => {
+            assert!(detail.contains("`a` twice"), "{detail}")
+        }
+        other => panic!("expected BadHeader, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_shard_that_is_not_a_regular_file_is_refused_without_opening_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // A directory stands in for a FIFO: both are not regular files, and neither is opened.
+    std::fs::create_dir(dir.path().join("model.safetensors")).unwrap();
+    match Checkpoint::open(dir.path()) {
+        Err(LoadError::Io { source, .. }) => {
+            assert!(
+                source.to_string().contains("not a regular file"),
+                "{source}"
+            );
+        }
+        other => panic!("expected Io, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_shard_does_not_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("model.safetensors");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    if !matches!(made, Ok(s) if s.success()) {
+        return; // no mkfifo here
+    }
+    assert!(matches!(
+        Checkpoint::open(dir.path()),
+        Err(LoadError::Io { .. })
+    ));
+}
+
+#[test]
+fn device_bytes_pads_each_tensor_to_256() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        &dir.path().join("model.safetensors"),
+        &[u8_tensor("a", 3), u8_tensor("b", 1), u8_tensor("c", 300)],
+    );
+    let ckpt = Checkpoint::open(dir.path()).unwrap();
+    assert_eq!(ckpt.total_bytes(), 304);
+    assert_eq!(ckpt.device_bytes(), 256 + 256 + 512);
+}

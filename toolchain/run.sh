@@ -11,8 +11,9 @@
 # widens what the container may do, so it is for profiler runs only, never for builds or checks.
 #
 # `--mount-ro <dir>` (repeatable) makes one more folder visible, read-only, at the same absolute
-# path inside the container: for data the run reads, such as a model folder. The folder must be an
-# existing absolute path without `:` or `,`, and never a home folder itself.
+# path inside the container: for data the run reads, such as a model folder. The folder is
+# resolved first (links, `.`, `..`) and its real path is mounted, so pass the real path to the
+# program too. It must exist, hold no `:` or `,`, and must not be the root, the home folder or a parent of it.
 #
 # Only the repository (and a cargo download cache volume) is mounted, plus what `--mount-ro` adds.
 # Build with network, run without: `--no-network` is for running code, not for `cargo` fetches.
@@ -30,9 +31,15 @@ while [[ "${1:-}" == --* ]]; do
     --profile) profile=1 ;;
     --no-network) network=(--network none) ;;
     --mount-ro)
-      dir="${2:-}"
-      if [[ "${dir}" != /* || "${dir}" == *[:,]* || ! -d "${dir}" || "${dir}" == "${HOME}" ]]; then
-        echo "toolchain/run.sh: --mount-ro needs an existing absolute folder (no ':' or ','), not a home folder: '${dir}'" >&2
+      # Resolve links and `.`/`..` first, then judge the real folder: it must exist, and must be
+      # neither the root, nor the home folder, nor any folder that contains the home folder.
+      dir="$(cd -P -- "${2:-}" 2>/dev/null && pwd -P)" || {
+        echo "toolchain/run.sh: --mount-ro: no such folder: '${2:-}'" >&2
+        exit 2
+      }
+      home="$(cd -P -- "${HOME}" && pwd -P)"
+      if [[ "${dir}" != /* || "${dir}" == *[:,]* || "${home}/" == "${dir%/}/"* ]]; then
+        echo "toolchain/run.sh: --mount-ro refuses the root, the home folder, its parents and paths with ':' or ',': '${2:-}' is '${dir}'" >&2
         exit 2
       fi
       mounts+=(--mount "type=bind,src=${dir},dst=${dir},readonly")
