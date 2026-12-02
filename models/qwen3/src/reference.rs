@@ -51,6 +51,29 @@ pub fn layer_f64(
     positions: &[u32],
     table: &[f64],
 ) -> Vec<f64> {
+    layer_f64_parts(c, w, x, positions, table).out
+}
+
+/// The two addends of a layer's last residual add, and its result (all BF16 values).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerParts {
+    /// The residual stream after attention, `h`.
+    pub residual: Vec<f64>,
+    /// The feed-forward output, `a` (the down projection).
+    pub mlp: Vec<f64>,
+    /// The layer's output, `round(h + a)`.
+    pub out: Vec<f64>,
+}
+
+/// [`layer_f64`], keeping the addends of the last residual add: the layer check derives its
+/// bound from them and reports them.
+pub fn layer_f64_parts(
+    c: &Qwen3Config,
+    w: &LayerWeightsF64,
+    x: &[f64],
+    positions: &[u32],
+    table: &[f64],
+) -> LayerParts {
     let (hidden, head_dim, inter) = (c.hidden_size, c.head_dim, c.intermediate_size);
     let (heads, kv_heads) = (c.num_attention_heads, c.num_key_value_heads);
     let (q_width, kv_width) = (heads * head_dim, kv_heads * head_dim);
@@ -95,7 +118,11 @@ pub fn layer_f64(
     let up = ops::matmul_t(&normed, &w.up_proj, rows, hidden, inter).0;
     let act = ops::swiglu(&gate, &up);
     let down = ops::matmul_t(&act, &w.down_proj, rows, inter, hidden).0;
-    ops::add(&x, &down)
+    LayerParts {
+        out: ops::add(&x, &down),
+        residual: x,
+        mlp: down,
+    }
 }
 
 /// The logits of the rows `logit_rows` of the sequence `tokens` at `positions`: embedding, every
