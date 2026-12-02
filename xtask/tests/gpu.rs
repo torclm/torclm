@@ -154,8 +154,8 @@ fn mounts_and_model_dir_are_read() {
 #[test]
 fn mounts_must_be_absolute_and_safe_for_docker() {
     for bad in [
-        "", "rel/dir", "~", "/", "//", "~/", "~/..", "~/.", "~/a/..", "/opt/..", "/a/./b",
-        "/a//b", "/a/", "/a:b", "/a,b", "-v", "~/a:b",
+        "", "rel/dir", "~", "/", "//", "~/", "~/..", "~/.", "~/a/..", "/opt/..", "/a/./b", "/a//b",
+        "/a/", "/a:b", "/a,b", "-v", "~/a:b",
     ] {
         assert!(
             parse_args(&args(&["--host", "h", "--mount-ro", bad])).is_err(),
