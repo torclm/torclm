@@ -15,6 +15,7 @@ pub mod attention;
 pub mod bandwidth;
 mod bf16;
 pub mod embed;
+pub mod gemm;
 pub mod probe;
 pub mod registry;
 pub mod rmsnorm;

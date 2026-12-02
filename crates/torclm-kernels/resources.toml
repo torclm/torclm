@@ -50,3 +50,8 @@ shared_bytes = 0
 registers = 40
 local_bytes = 0
 shared_bytes = 32
+
+[gemm_reference]
+registers = 35
+local_bytes = 0
+shared_bytes = 2176
