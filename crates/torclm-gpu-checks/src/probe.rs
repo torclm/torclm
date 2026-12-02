@@ -150,10 +150,13 @@ fn probe_bandwidth(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     for run in measure_streaming(gpu, config).map_err(|e| e.to_string())? {
         let median_ms = run.median_ms().ok_or("no timed run")?;
         println!(
-            "INFO {}: {:.1} GB/s over 1 GiB ({} blocks a SM, median of {RUNS} runs, {median_ms:.3} ms)",
+            "INFO {}: {:.1} GB/s over 1 GiB ({}, median of {RUNS} runs, {median_ms:.3} ms)",
             run.kernel,
             run.gb_per_s(median_ms),
-            run.blocks_per_sm,
+            run.blocks_per_sm.map_or_else(
+                || "its own grid".to_string(),
+                |b| format!("{b} blocks a SM")
+            ),
         );
     }
     Ok(())

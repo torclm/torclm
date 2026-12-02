@@ -154,22 +154,22 @@ mod tests {
     #[test]
     fn a_kernel_in_a_subfolder_is_found_and_must_be_registered() {
         let nested = (
-            "gemv/inner.rs".to_string(),
-            "#[cuda_module]\nmod k {\n    #[kernel]\n    pub fn gemv_bf16() {}\n}\n".to_string(),
+            "scan/inner.rs".to_string(),
+            "#[cuda_module]\nmod k {\n    #[kernel]\n    pub fn scan_bf16() {}\n}\n".to_string(),
         );
         let mut files = sources();
         files.push(nested.clone());
         let problems = registration_problems(&files, MODULES);
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("gemv") && problems[0].contains("not in MODULES"));
+        assert!(problems[0].contains("scan") && problems[0].contains("not in MODULES"));
         // Registered with the kernel, the same file is accepted; registered without it, not.
         let with = [ModuleInfo {
-            name: "gemv",
-            kernels: &["gemv_bf16"],
+            name: "scan",
+            kernels: &["scan_bf16"],
         }];
         assert!(registration_problems(std::slice::from_ref(&nested), &with).is_empty());
         let without = [ModuleInfo {
-            name: "gemv",
+            name: "scan",
             kernels: &[],
         }];
         assert_eq!(registration_problems(&[nested], &without).len(), 1);

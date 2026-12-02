@@ -55,3 +55,8 @@ shared_bytes = 32
 registers = 35
 local_bytes = 0
 shared_bytes = 2176
+
+[gemv_reference]
+registers = 36
+local_bytes = 0
+shared_bytes = 0

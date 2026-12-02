@@ -54,7 +54,7 @@ Every kernel module lists itself in `crates/torclm-kernels/src/registry.rs` (`Mo
 
 ## Kernels
 
-The two probe kernels (`probe.rs`) read a large buffer once and measure the streaming bandwidth that every decode kernel is held against. The first four kernels below are the row kernels of the forward pass: each works on rows of BF16 values, reads and writes BF16, and computes in FP32. Their checks are in `crates/torclm-gpu-checks/src/kernels_rows/`; resources are pinned in `resources.toml`. Each kernel is its own readable reference (a gather, an add and a pointwise function have no faster variant yet whose result would need comparing with a simpler one), and the float64 reference is `torclm_reference::ops`. Device buffers are passed as `&DeviceBuffer<Bf16>`, which is also what `Arena::view_as` gives, so weights in an arena region need no copy. The `Bf16` wrapper (`#[repr(transparent)]` over `u16`) is accepted by cuda-oxide as a kernel parameter element, `&[Bf16]` and `DisjointSlice<Bf16>`; `Bf16::from_f32` (round to nearest, ties to even) is the one rounding the kernels use.
+The two probe kernels (`probe.rs`) read a large buffer once and measure the streaming bandwidth that every decode kernel is held against; the decode GEMV (`gemv_reference`) joins them in that measurement, over the same bytes, so the day's ceiling is the best run of the three and may come from the GEMV itself (the checks print which kernel set it). The first four kernels below are the row kernels of the forward pass: each works on rows of BF16 values, reads and writes BF16, and computes in FP32. Their checks are in `crates/torclm-gpu-checks/src/kernels_rows/`; resources are pinned in `resources.toml`. Each kernel is its own readable reference (a gather, an add and a pointwise function have no faster variant yet whose result would need comparing with a simpler one), and the float64 reference is `torclm_reference::ops`. Device buffers are passed as `&DeviceBuffer<Bf16>`, which is also what `Arena::view_as` gives, so weights in an arena region need no copy. The `Bf16` wrapper (`#[repr(transparent)]` over `u16`) is accepted by cuda-oxide as a kernel parameter element, `&[Bf16]` and `DisjointSlice<Bf16>`; `Bf16::from_f32` (round to nearest, ties to even) is the one rounding the kernels use.
 
 ### `embed_gather_rows`: embedding lookup
 
@@ -125,6 +125,97 @@ Exactness: `gemm_exact_inputs` uses integers up to 32 at `k` = 12,288 (40 x 200 
 Checks: `gemm_matches_cpu` runs the four projections (`n` x `k` of 4,096 x 4,096, 1,024 x 4,096, 12,288 x 4,096 and 4,096 x 12,288) at `m` of 1, 17, 1,143 and 4,096; `lm_head` (151,936 x 4,096) at `m` of 1 (full: all 151,936 columns, the weight streamed), 17 and 64 (sampled); and edges (17 x 33 x 4,104, 5 x 7 x 8, 1 x 1 x 8, 16 x 16 x 16, 31 x 15 x 24). Each is compared in full against float64 when `m * n * k` is at most 2^31 and the weight at most 2^27 values; otherwise on 4,096 sampled outputs, rows 0 and `m - 1` and 30 evenly spaced, columns 0 and `n - 1` and 126 evenly spaced, each a full float64 dot product (only those rows of `x` and rows of `w` are kept in float64, so `lm_head` never is held whole; `lm_head` at `m` = 1 is nevertheless checked in full, every column: its weight is generated in chunks and each chunk is multiplied by the single row of `x` in float64 before it is dropped). Planted fault: after the reference is made, the weight is re-uploaded with one value changed (row 777, position 2,053) and the same comparator must stop in that output column. `gemm_refuses_k_not_multiple_of_8`: `k` of 4,100 gives `KernelLaunch` and the output keeps its values; `gemm_refuses_bad_shapes`: `k` zero, a short `x`, `w` or `y`, too many rows and `n * k` overflowing and more than the maximum rows. Resources: 35 registers, no local memory, 2,176 bytes of shared memory (two 16 x 17 FP32 tiles).
 
 Speed: on the day it was written, 1.5 to 1.6 TFLOP/s at `m` = 1,143 for each projection and for `lm_head` at 64 rows (see the `INFO bench` lines; the percentage of the streaming ceiling means little for a product that is bound by arithmetic and shared memory, not by DRAM). A layer's prefill of 1,143 tokens is then about 0.3 s of GEMM. Tensor cores and register tiles are M4's work.
+
+### `gemv_reference`: the decode matrix-vector product
+
+What it computes: `y = w . x` for one row of activations: `w` of `n x k` (a weight stored `[out,
+in]`, row-major, so a row of `w` is one output's weights), `x` of `k` values, `y` of `n`, BF16 in,
+FP32 accumulation, BF16 out, one rounding per output. It is every projection of a layer and
+`lm_head` at decode, where a token reads each weight once and does almost nothing with it: this is
+the kernel that sets decode speed, and it is held against the streaming ceiling, not a FLOP rate.
+Buffers are `&DeviceBuffer<Bf16>`, so a weight in an arena region is passed as it is.
+
+How it is built (`crates/torclm-kernels/src/gemv.rs`): one warp per output row, eight rows per
+256-thread block. Lane `l` reads the row in 16-byte words (eight BF16 values), words `l`, `l + 32`,
+`l + 64`, ..., one word at a time, and adds the eight products of each to its own accumulator one
+after the other (a BF16 widens to FP32 by moving its bits to the top half; the product of two is
+exact in FP32, so only the additions round). The 32 lane sums are added by a butterfly (xor 16, 8,
+4, 2, 1) and lane 0 rounds the result to BF16 and writes it. `lane_order_sum` in the checks is the
+same order on the CPU, in FP32, and the kernel must equal it bit for bit: FP32 addition is not
+associative, so the order of the additions is part of what the kernel computes, and a later kernel
+that keeps this order (a faster load pattern) will be bit-identical to this one, while one that
+changes it (a second reduction level, a split of `k` across blocks) is held to float64 only, with
+its own depth.
+
+Contract: `k` must be a multiple of 8 and non-zero, `x` and `w` must start on a 16-byte boundary
+(the kernel reads 16-byte words; arena regions are 256-byte aligned, but a hand-built `Region`
+viewed as BF16 can start on any 2-byte boundary, so the launcher checks the address, and
+`gemv_refuses_bad_shapes` views regions at offsets 2 and 8 for `x` and for `w` and expects the
+refusal), buffers at least `k`, `n * k` and `n` values long; refused otherwise with `KernelLaunch`.
+`n` zero launches nothing.
+
+Depth: a lane adds at most `ceil(k / 8 / 32) * 8` products one after the other and the butterfly
+adds five more times (`gemv::accumulation_depth`: 133 at `k` = 4,096, 389 at 12,288). Bound:
+`dot_output(want, depth, sum_abs)`.
+
+Checks: `gemv_matches_cpu` compares every output of the five served shapes (`n` x `k` of 4,096 x
+4,096, 1,024 x 4,096, 12,288 x 4,096, 4,096 x 12,288 and `lm_head` 151,936 x 4,096) and the edges (1
+x 4,096, 33 x 4,096, 33 x 4,104, 5 x 8, 7 x 24) with float64; the weight of `lm_head` is generated
+in chunks of rows and each chunk is multiplied by `x` in float64 before it is dropped.
+`gemv_equals_the_cpu_order`: bound zero against `lane_order_sum` on every output of those shapes (a
+CPU test shows that order differs from a serial sum on most rows, so the check is not vacuous).
+`gemv_exact_inputs` uses integers up to 32 at `k` = 12,288 (200 outputs), 4,104 and 8, where every
+sum is exact in any order and the output must equal the BF16 rounding of the exact sum, bound zero:
+one 16-byte word dropped or counted twice moves a sum by 8 products, which the random bound at this
+`k` would hide (a CPU test checks that this case sees a dropped or doubled word at the first, the
+last and an interior word). Planted fault: after the reference is made, one weight is overwritten
+(row 777, a position past 2,053 where `x` is large) and the same comparator must stop at that
+output. `gemv_refuses_bad_shapes`: `k` zero or 12, short `x`, `w`, `y`, `n * k` overflowing and a
+misaligned `x` or `w` give `KernelLaunch` and the output keeps its values. Resources: 36 registers,
+no local and no shared memory.
+
+Speed (`gemv_bench`, `INFO bench` lines): the time of one launch, median of 20 batches of 8 launches
+after 2 warm-up batches, the weight rotated through copies totalling at least 256 MiB so each launch
+reads it from memory as decode does; bytes are the weight, `x` and `y`. On the day it was written,
+one run of the check, with the day's ceiling at 244.9 GB/s (set by `probe_read_all` at 32 blocks a
+multiprocessor over 256 MiB, not by the GEMV, so the percentages are against a different kernel;
+`torclm check`, over 1 GiB, measured 234.9 GB/s for the GEMV against 234.7 for the best probe, so
+there the GEMV itself set the ceiling by 0.2 GB/s):
+
+| `n` x `k` | time | GB/s | of the ceiling |
+| --- | --- | --- | --- |
+| 4,096 x 4,096 | 142.0 us | 236.4 | 96.5% |
+| 1,024 x 4,096 | 38.1 us | 220.7 | 90.1% |
+| 12,288 x 4,096 | 423.5 us | 237.8 | 97.1% |
+| 4,096 x 12,288 | 426.5 us | 236.1 | 96.4% |
+| 151,936 x 4,096 | 5,311.7 us | 234.4 | 95.7% |
+
+From these figures the seven projections of a layer take about 1.6 ms, so the weights alone bound a
+decode step of 36 layers to about 64 ms (36 x 1.6 ms, plus 5.3 ms for `lm_head`). The shortest shape
+sits lower. Against the day's ceiling (244.9 GB/s) the bytes of each shape take
+34.3 us (1,024 x 4,096), 137.2 us (4,096 x 4,096), 411.1 us (12,288 x 4,096 and 4,096 x 12,288) and
+5,084 us (`lm_head`); the measured times exceed that by 3.8 us (11%) on the shortest shape, and by
+4.8, 12.4, 15.4 and 228 us (3.5, 3.0, 3.7 and 4.5%) on the large ones. A fixed cost per launch and a
+proportional loss cannot be separated from these five points, so no model is claimed. As estimates:
+the key and value projections cost about 0.3 ms per token at this excess over 36 layers (2 x 36 x
+3.8 to 4.5 us), and merging the K and V weights into one 2,048 x 4,096 launch would recover part of
+it, a change for later.
+
+Why M2 has no fast GEMV: the plan asked for a second kernel, with the same order of additions and
+four 16-byte loads in flight per lane (hence bit-identical), kept only if faster on every shape. It
+was written and measured, and it was not: against the figures above it was 0 to 0.7% ahead on four
+shapes and 2% ahead on 1,024 x 4,096 in one run, level in others, and once 0.14% behind, over 15
+timings, which is noise, so it was dropped, and the rule was not loosened to keep it. The streaming
+probes say the same: the one-load-at-a-time probe and the four-loads-in-flight probe both read 1 GiB
+at 232 to 233 GB/s. The reference is kept as it is written, with a cast of the `&[Bf16]` it is given
+to 16-byte words, a host check of the 16-byte alignment and a SAFETY line; a typed `U32x4` view of
+the buffer was considered instead and rejected for M2 (it needs `AnyBitPattern` on a foreign type,
+and every caller would have to re-type its buffers). The likely reading (not profiled): the
+reference, which asks for a word at a time in the source, already keeps enough requests in flight,
+because many warps are resident on each multiprocessor and the compiler overlaps loads itself (36
+registers: it holds more than one word). A batched decode (several sequences at once, M3/M4) turns
+the product into a small matrix-matrix one that reuses each weight word, and may justify a faster
+kernel then, checked against this one.
 
 ### What the benchmarks say
 
