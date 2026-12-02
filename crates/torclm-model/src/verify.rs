@@ -39,6 +39,13 @@ pub fn verify_tensor(
         .ok_or_else(|| LoadError::UnknownTensor {
             tensor: name.to_string(),
         })?;
+    if region.bytes != info.bytes {
+        return Err(LoadError::TensorSizeMismatch {
+            tensor: name.to_string(),
+            region_bytes: region.bytes,
+            file_bytes: info.bytes,
+        });
+    }
     let on_device = copy_to_host(gpu, arena, region)?;
     let io = |source| LoadError::Io {
         path: info.file.clone(),

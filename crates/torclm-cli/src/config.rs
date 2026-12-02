@@ -51,6 +51,12 @@ impl Config {
                         "{RESERVE_VARIABLE} is {gib}; the largest accepted is {MAX_RESERVE_GIB} GiB"
                     )));
                 }
+                if gib == 0 {
+                    eprintln!(
+                        "warning: {RESERVE_VARIABLE} is 0: nothing is kept for the system, so a \
+                         load can starve it of memory"
+                    );
+                }
                 gib << 30
             }
         };

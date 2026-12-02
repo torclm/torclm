@@ -17,6 +17,10 @@ An engine that runs a language model on one machine, kernels included, written i
 
 The plan is in [docs/design.md](docs/design.md).
 
+## The command
+
+`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`) and shows how a conversation is tokenized (`torclm tokenize`). How to build and run it is in [CONTRIBUTING.md](CONTRIBUTING.md#the-torclm-command).
+
 ## How it is built
 
 AI agents write the code. A human maintainer directs the work and reviews it. "Designed for humans" is a requirement, not a slogan: each subsystem has a short note in plain words, each milestone ends with a walkthrough a person can follow, and a slower, readable reference path stays beside every fast kernel.

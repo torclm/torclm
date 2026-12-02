@@ -8,7 +8,7 @@ use torclm_model::{Checkpoint, load, verify_tensor};
 
 use crate::config::Config;
 use crate::error::CliError;
-use crate::fmt::{gb, gb_per_s, gib};
+use crate::fmt::{gb_per_s, size};
 use crate::inspect::memory_request;
 
 /// Runs the command.
@@ -17,21 +17,21 @@ pub fn run(dir: &Path, config: &Config) -> Result<(), CliError> {
     println!(
         "checkpoint: {} tensors, {}",
         ckpt.tensors.len(),
-        gb(ckpt.total_bytes())
+        size(ckpt.total_bytes())
     );
     let available = mem_available_bytes()?;
     let memory_plan = plan(available, config.host_reserve_bytes, memory_request(&ckpt))?;
-    println!("MemAvailable: {}", gib(memory_plan.available));
-    println!("kept for the system: {}", gib(memory_plan.reserve));
+    println!("MemAvailable: {}", size(memory_plan.available));
+    println!("kept for the system: {}", size(memory_plan.reserve));
     println!(
         "device memory planned: {}",
-        gib(memory_plan.request.total())
+        size(memory_plan.request.total())
     );
 
     let gpu = Gpu::open(0)?;
     let mut arena = Arena::new(&gpu, memory_plan.request.total())?;
     let (weights, stats) = load(&ckpt, &gpu, &mut arena)?;
-    println!("loaded: {}", gb(stats.bytes));
+    println!("loaded: {}", size(stats.bytes));
     println!("load time: {:.2} s", stats.seconds);
     println!(
         "load speed: {:.2} GB/s",

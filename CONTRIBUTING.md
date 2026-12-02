@@ -78,7 +78,7 @@ The checks include the kernels: each is compared with a CPU result (and a plante
 
 ### The `torclm` command
 
-`torclm check` (device, driver, memory, streaming ceiling), `torclm inspect <model-dir>`, `torclm load <model-dir>` and `torclm tokenize <model-dir> --messages <file>` print plain text, one fact a line, and exit 0 when done, 1 on failure, 2 when the model does not fit in memory, 3 on unsupported hardware or driver, 64 on a wrong command line. `TORCLM_HOST_RESERVE_GIB` (whole GiB, default 8) changes the memory kept for the system.
+`torclm check` (device, driver, memory, streaming ceiling), `torclm inspect <model-dir>`, `torclm load <model-dir>` and `torclm tokenize <model-dir> --messages <file>` print plain text, one fact a line, and exit 0 when done, 1 on failure, 2 when the model does not fit in memory, 3 on unsupported hardware or driver, 64 on a wrong command line. `TORCLM_HOST_RESERVE_GIB` (whole GiB, default 8; 0 is accepted with a warning) changes the memory kept for the system. With no NVIDIA driver or no supported GPU, `check`, `load` exit 3 with a message saying so.
 
 The streaming probe of `check` links the GPU kernels, which only `cargo oxide` can link, so it is behind the `kernels` feature, off for plain `cargo build` and `cargo test`. On the GPU machine:
 

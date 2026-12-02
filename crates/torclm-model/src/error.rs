@@ -120,6 +120,20 @@ pub enum LoadError {
         len: u64,
     },
 
+    /// A tensor's device region and its file description disagree on its size: the load map is
+    /// not trustworthy.
+    #[error(
+        "tensor `{tensor}` has {region_bytes} bytes on the device but {file_bytes} in its file"
+    )]
+    TensorSizeMismatch {
+        /// The tensor.
+        tensor: String,
+        /// Bytes of its device region.
+        region_bytes: u64,
+        /// Bytes the file says it has.
+        file_bytes: u64,
+    },
+
     /// A tensor asked for is not in the weight map.
     #[error("no tensor named `{tensor}` in the loaded weights")]
     UnknownTensor {

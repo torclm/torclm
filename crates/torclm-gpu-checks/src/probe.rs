@@ -4,11 +4,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use cuda_core::{CudaStream, DeviceBuffer};
+use cuda_core::DeviceBuffer;
 use cuda_device::vector::U32x4;
 use serde::Deserialize;
-use torclm_gpu::{Gpu, GpuError, KernelResources};
-use torclm_kernels::probe::{BLOCK_THREADS, KERNEL_NAMES, ProbeKernels, ProbeLaunch};
+use torclm_gpu::{Gpu, KernelResources};
+use torclm_kernels::bandwidth::{StreamingConfig, measure_streaming};
+use torclm_kernels::probe::{
+    BLOCK_THREADS, KERNEL_NAMES, Prepare, ProbeKernels, STREAMING_KERNELS,
+};
 
 use crate::checks::Check;
 
@@ -21,29 +24,6 @@ pub fn all() -> Vec<Check> {
         ("probe_bandwidth", probe_bandwidth),
     ]
 }
-
-/// A probe launcher: the two kernels have the same signature.
-type Launch = fn(
-    &ProbeKernels,
-    &CudaStream,
-    &DeviceBuffer<U32x4>,
-    &mut DeviceBuffer<u32>,
-) -> Result<(), GpuError>;
-
-/// The kernels under test, by name.
-const KERNELS: [(&str, Launch); 2] = [
-    ("probe_read_all", ProbeKernels::read_all),
-    ("probe_read_unrolled", ProbeKernels::read_unrolled),
-];
-
-/// Prepares a probe for a thread count.
-type Prepare = fn(&ProbeKernels, usize) -> Result<ProbeLaunch, GpuError>;
-
-/// The same kernels, prepared once for a thread count (for timing).
-const PREPARE: [(&str, Prepare); 2] = [
-    ("probe_read_all", ProbeKernels::prepare_read_all),
-    ("probe_read_unrolled", ProbeKernels::prepare_read_unrolled),
-];
 
 const MIB: usize = 1 << 20;
 
@@ -74,11 +54,11 @@ fn upload(gpu: &Gpu, words: &[u32]) -> Result<DeviceBuffer<u32>, String> {
     Ok(buffer)
 }
 
-/// Runs `launch` over `data` with `threads` threads and returns the slots it wrote.
+/// Prepares and runs a kernel over `data` with `threads` threads and returns the slots it wrote.
 fn run(
     gpu: &Gpu,
     kernels: &ProbeKernels,
-    launch: Launch,
+    prepare: Prepare,
     data: DeviceBuffer<u32>,
     threads: usize,
 ) -> Result<Vec<u32>, String> {
@@ -87,7 +67,9 @@ fn run(
         .map_err(|_| "the buffer does not divide into 16-byte vectors".to_string())?;
     let stream = gpu.stream();
     let mut out = DeviceBuffer::<u32>::zeroed(stream, threads).map_err(|e| e.to_string())?;
-    launch(kernels, stream, &src, &mut out).map_err(|e| e.to_string())?;
+    prepare(kernels, threads)
+        .and_then(|launch| launch.launch(stream, &src, &mut out))
+        .map_err(|e| e.to_string())?;
     let slots = out.to_host_vec(stream).map_err(|e| e.to_string())?;
     stream.synchronize().map_err(|e| e.to_string())?;
     Ok(slots)
@@ -116,11 +98,11 @@ fn probe_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         (40_003, 4 * BLOCK_THREADS as usize),
         (100, 2 * BLOCK_THREADS as usize),
     ];
-    for (name, launch) in KERNELS {
+    for (name, prepare) in STREAMING_KERNELS {
         for (vectors, threads) in shapes {
             let host = words(vectors);
             let want = cpu_slots(&host, threads);
-            let got = run(gpu, &kernels, launch, upload(gpu, &host)?, threads)?;
+            let got = run(gpu, &kernels, prepare, upload(gpu, &host)?, threads)?;
             if let Some(diff) = first_difference(&got, &want) {
                 return Err(format!(
                     "{name}, {vectors} vectors, {threads} threads: {diff}"
@@ -139,14 +121,14 @@ fn probe_planted_fault_fails(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     // The word that is flipped on the device, after the CPU reference was made.
     const FLIPPED: usize = 12_345;
     let fault_slot = (FLIPPED / 4) % threads;
-    for (name, launch) in KERNELS {
+    for (name, prepare) in STREAMING_KERNELS {
         let mut data = upload(gpu, &host)?;
         let mut corrupted = host.clone();
         corrupted[FLIPPED] ^= 1 << 17;
         data.copy_from_host(gpu.stream(), &corrupted)
             .map_err(|e| e.to_string())?;
         gpu.stream().synchronize().map_err(|e| e.to_string())?;
-        let got = run(gpu, &kernels, launch, data, threads)?;
+        let got = run(gpu, &kernels, prepare, data, threads)?;
         if first_difference(&got, &want).is_none() {
             return Err(format!("{name}: the comparison missed a flipped bit"));
         }
@@ -215,56 +197,23 @@ fn resources_match_pins(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 }
 
 /// Information, not a verdict: the read bandwidth of each kernel over 1 GiB, for a few grid
-/// sizes. It fails only if a kernel gives a wrong result or does not launch.
+/// sizes (the same measurement `torclm check` makes, with more runs and a median). It fails only
+/// if a kernel gives a wrong result or does not launch.
 fn probe_bandwidth(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    const BYTES: usize = 1 << 30;
-    const WARMUP: usize = 5;
     const RUNS: usize = 20;
-    let kernels = ProbeKernels::load(gpu.context()).map_err(|e| e.to_string())?;
-    let stream = gpu.stream();
-    let host = words(BYTES / 16);
-    let want = host.iter().fold(0, |a, w| a ^ w);
-    let src = upload(gpu, &host)?
-        .cast_chunks::<U32x4>()
-        .map_err(|_| "cast".to_string())?;
-    drop(host);
-    let start = gpu.context().new_event().map_err(|e| e.to_string())?;
-    let stop = gpu.context().new_event().map_err(|e| e.to_string())?;
-    for (name, prepare) in PREPARE {
-        for blocks_per_sm in [8, 16, 32] {
-            let threads = (gpu.info().sm_count * blocks_per_sm * BLOCK_THREADS) as usize;
-            let mut out =
-                DeviceBuffer::<u32>::zeroed(stream, threads).map_err(|e| e.to_string())?;
-            // Prepared once, so the timed window holds the kernel and little else.
-            let launch = prepare(&kernels, threads).map_err(|e| e.to_string())?;
-            let mut times = Vec::with_capacity(RUNS);
-            for run in 0..WARMUP + RUNS {
-                start.record(stream).map_err(|e| e.to_string())?;
-                launch
-                    .launch(stream, &src, &mut out)
-                    .map_err(|e| e.to_string())?;
-                stop.record(stream).map_err(|e| e.to_string())?;
-                if run >= WARMUP {
-                    times.push(start.elapsed_ms(&stop).map_err(|e| e.to_string())?);
-                }
-            }
-            times.sort_by(f32::total_cmp);
-            let median_ms = f64::from(times[RUNS / 2]);
-            let got = out
-                .to_host_vec(stream)
-                .map_err(|e| e.to_string())?
-                .iter()
-                .fold(0, |a, w| a ^ w);
-            if got != want {
-                return Err(format!(
-                    "{name}: the fold of 1 GiB is {got:#010x}, expected {want:#010x}"
-                ));
-            }
-            println!(
-                "INFO {name}: {:.1} GB/s over 1 GiB ({blocks_per_sm} blocks a SM, median of {RUNS} runs, {median_ms:.3} ms)",
-                BYTES as f64 / (median_ms * 1e6),
-            );
-        }
+    let config = StreamingConfig {
+        bytes: 1 << 30,
+        warmup: 5,
+        runs: RUNS,
+    };
+    for run in measure_streaming(gpu, config).map_err(|e| e.to_string())? {
+        let median_ms = run.median_ms().ok_or("no timed run")?;
+        println!(
+            "INFO {}: {:.1} GB/s over 1 GiB ({} blocks a SM, median of {RUNS} runs, {median_ms:.3} ms)",
+            run.kernel,
+            run.gb_per_s(median_ms),
+            run.blocks_per_sm,
+        );
     }
     Ok(())
 }

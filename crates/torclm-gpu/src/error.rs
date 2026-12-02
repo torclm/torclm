@@ -27,6 +27,16 @@ pub enum GpuError {
         required: u32,
     },
 
+    /// There is no usable NVIDIA GPU: no driver library, no device, or the driver cannot start.
+    #[error(
+        "no supported GPU found ({detail}); TorcLM needs a GPU with compute capability 12.1 \
+         and a CUDA 13.0 driver or newer"
+    )]
+    NoGpu {
+        /// What was found instead.
+        detail: String,
+    },
+
     /// A CUDA driver call failed.
     #[error("CUDA driver call failed while {context}: {source}")]
     Driver {

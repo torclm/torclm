@@ -2,7 +2,9 @@
 
 use torclm_gpu::{Gpu, mem_available_bytes};
 #[cfg(feature = "kernels")]
-use torclm_kernels::bandwidth::{StreamingConfig, ceiling, measure_streaming};
+use torclm_kernels::bandwidth::{
+    BLOCKS_PER_SM, StreamingConfig, best_per_kernel, ceiling, measure_streaming,
+};
 
 use crate::error::CliError;
 use crate::fmt::{cuda_version, gib};
@@ -44,7 +46,9 @@ pub fn run() -> Result<(), CliError> {
     streaming_ceiling(&gpu)
 }
 
-/// Measures every streaming kernel and prints each result and the ceiling, the best of them.
+/// Measures every streaming kernel and prints each one's best figure and the ceiling, the best
+/// of them. The method, exactly: at each of the grid sizes, 2 warm-up runs then 10 timed runs
+/// over 1 GiB; a kernel's figure is its fastest timed run over all grid sizes.
 #[cfg(feature = "kernels")]
 fn streaming_ceiling(gpu: &Gpu) -> Result<(), CliError> {
     let config = StreamingConfig {
@@ -52,19 +56,25 @@ fn streaming_ceiling(gpu: &Gpu) -> Result<(), CliError> {
         warmup: WARMUP,
         runs: RUNS,
     };
-    let results = measure_streaming(gpu, config)?;
-    for r in &results {
+    let runs = measure_streaming(gpu, config)?;
+    println!(
+        "streaming method: {} timed runs after {WARMUP} warm-ups at each of {} grid sizes, over {}",
+        RUNS,
+        BLOCKS_PER_SM.len(),
+        gib(BYTES as u64)
+    );
+    for r in best_per_kernel(&runs) {
+        let best = r.best_gb_per_s().unwrap_or(0.0);
         println!(
-            "streaming {}: {:.1} GB/s ({} blocks a multiprocessor)",
-            r.kernel, r.gb_per_s, r.blocks_per_sm
+            "streaming {}: {best:.1} GB/s (fastest run, {} blocks a multiprocessor)",
+            r.kernel, r.blocks_per_sm
         );
     }
-    let best = ceiling(&results).ok_or_else(|| CliError::failed("no streaming kernel ran"))?;
+    let top = ceiling(&runs).ok_or_else(|| CliError::failed("no streaming kernel ran"))?;
     println!(
-        "streaming ceiling: {:.1} GB/s, from {} (best of {RUNS} runs over {}, after {WARMUP} warm-ups)",
-        best.gb_per_s,
-        best.kernel,
-        gib(BYTES as u64)
+        "streaming ceiling: {:.1} GB/s, from {}",
+        top.best_gb_per_s().unwrap_or(0.0),
+        top.kernel
     );
     Ok(())
 }

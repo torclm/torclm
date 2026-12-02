@@ -50,13 +50,12 @@ pub struct Gpu {
 impl Gpu {
     /// Opens device `ordinal` and refuses it unless [`check_device`] accepts it.
     pub fn open(ordinal: usize) -> Result<Gpu, GpuError> {
-        let context = CudaContext::new(ordinal).map_err(GpuError::driver("opening the device"))?;
-        let (major, minor) = context
-            .compute_capability()
-            .map_err(GpuError::driver("reading the compute capability"))?;
+        // The driver and the device are judged before a context is made, so a machine that
+        // cannot run TorcLM is told so in these terms, not by a generic driver failure.
         let driver_cuda_version = driver_cuda_version()?;
-        let compute_capability = (major.max(0) as u32, minor.max(0) as u32);
+        let compute_capability = device_compute_capability(ordinal)?;
         check_device(compute_capability, driver_cuda_version)?;
+        let context = CudaContext::new(ordinal).map_err(GpuError::driver("opening the device"))?;
 
         let info = DeviceInfo {
             name: context
@@ -119,8 +118,28 @@ impl Gpu {
     }
 }
 
-/// The newest CUDA version the installed driver supports.
+/// The newest CUDA version the installed driver supports. Needs no context.
+///
+/// A missing driver library is [`GpuError::NoGpu`]; a driver of an older CUDA major than the one
+/// the bindings were built for is [`GpuError::DriverTooOld`] (the bindings refuse to load it, and
+/// say which version it was).
 fn driver_cuda_version() -> Result<u32, GpuError> {
+    match cuda_core::sys::cuda_driver_load_error() {
+        Some(cuda_core::sys::DynLoadError::RuntimeTooOld {
+            runtime_version, ..
+        }) => {
+            return Err(GpuError::DriverTooOld {
+                found: *runtime_version,
+                required: REQUIRED_DRIVER_CUDA_VERSION,
+            });
+        }
+        Some(error) => {
+            return Err(GpuError::NoGpu {
+                detail: error.to_string(),
+            });
+        }
+        None => {}
+    }
     let mut version: std::ffi::c_int = 0;
     // SAFETY: `version` is a valid, writable int for the duration of the call, and
     // `cuDriverGetVersion` needs no context.
@@ -132,4 +151,52 @@ fn driver_cuda_version() -> Result<u32, GpuError> {
         });
     }
     Ok(version.max(0) as u32)
+}
+
+/// The `(major, minor)` compute capability of device `ordinal`, read without making a context.
+fn device_compute_capability(ordinal: usize) -> Result<(u32, u32), GpuError> {
+    use cuda_core::sys;
+    let no_gpu = |what: &str, code: sys::cudaError_enum| GpuError::NoGpu {
+        detail: format!("{what}: {}", DriverError(code)),
+    };
+    // SAFETY: `cuInit` takes no pointer and needs no context.
+    let result = unsafe { sys::cuInit(0) };
+    if result != sys::cudaError_enum_CUDA_SUCCESS {
+        return Err(no_gpu("the CUDA driver did not start", result));
+    }
+    let mut count: std::ffi::c_int = 0;
+    // SAFETY: `count` is a valid, writable int for the call; no context is needed.
+    let result = unsafe { sys::cuDeviceGetCount(&mut count) };
+    if result != sys::cudaError_enum_CUDA_SUCCESS {
+        return Err(no_gpu("counting the devices", result));
+    }
+    if count <= 0 || ordinal >= count as usize {
+        return Err(GpuError::NoGpu {
+            detail: format!("the driver reports {count} devices; device {ordinal} was asked for"),
+        });
+    }
+    let mut device: sys::CUdevice = 0;
+    // SAFETY: `device` is a valid, writable handle for the call, and `ordinal` was checked
+    // against the device count; no context is needed.
+    let result = unsafe { sys::cuDeviceGet(&mut device, ordinal as std::ffi::c_int) };
+    if result != sys::cudaError_enum_CUDA_SUCCESS {
+        return Err(no_gpu("selecting the device", result));
+    }
+    let attribute = |which| -> Result<u32, GpuError> {
+        let mut value: std::ffi::c_int = 0;
+        // SAFETY: `value` is a valid, writable int for the call, `device` was just returned by
+        // the driver, and no context is needed.
+        let result = unsafe { sys::cuDeviceGetAttribute(&mut value, which, device) };
+        if result != sys::cudaError_enum_CUDA_SUCCESS {
+            return Err(GpuError::Driver {
+                context: "reading the compute capability",
+                source: DriverError(result),
+            });
+        }
+        Ok(value.max(0) as u32)
+    };
+    Ok((
+        attribute(sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
+        attribute(sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
+    ))
 }

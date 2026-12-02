@@ -2,7 +2,8 @@
 //! decode kernel is held against.
 //!
 //! The figure is measured, never assumed: each streaming kernel reads a buffer of device memory
-//! once per run, over a few grid sizes, and the best time of its runs gives its bandwidth. The
+//! once per run, at each grid size in [`BLOCKS_PER_SM`], and the time of every timed run is
+//! kept so the caller picks the statistic (the ceiling uses the best, the checks a median). The
 //! result of every kernel is compared with the CPU fold of the data, so a wrong kernel cannot
 //! report a speed.
 
@@ -10,40 +11,62 @@ use cuda_core::{DeviceBuffer, DriverError};
 use cuda_device::vector::U32x4;
 use torclm_gpu::{Gpu, GpuError};
 
-use crate::probe::{BLOCK_THREADS, ProbeKernels, ProbeLaunch};
+use crate::probe::{BLOCK_THREADS, ProbeKernels, STREAMING_KERNELS};
 
 /// How a streaming measurement is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamingConfig {
     /// Bytes read per run; a multiple of 16.
     pub bytes: usize,
-    /// Runs that are not timed.
+    /// Runs that are not timed, at each grid size.
     pub warmup: usize,
-    /// Timed runs; the best of them counts.
+    /// Timed runs at each grid size.
     pub runs: usize,
 }
 
-/// The bandwidth one streaming kernel reached.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct StreamingResult {
+/// The grid sizes tried for each kernel: blocks of [`BLOCK_THREADS`] threads per multiprocessor.
+pub const BLOCKS_PER_SM: [u32; 3] = [8, 16, 32];
+
+/// The timed runs of one kernel at one grid size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamingRun {
     /// The kernel's name.
     pub kernel: &'static str,
-    /// Billions of bytes per second at the best run of the best grid.
-    pub gb_per_s: f64,
-    /// The grid size that gave it: blocks of [`BLOCK_THREADS`] threads per multiprocessor.
+    /// The grid size.
     pub blocks_per_sm: u32,
+    /// Bytes read per run.
+    pub bytes: usize,
+    /// The time of each timed run, in milliseconds, in run order.
+    pub times_ms: Vec<f32>,
 }
 
-/// The grid sizes tried for each kernel.
-const BLOCKS_PER_SM: [u32; 3] = [8, 16, 32];
+impl StreamingRun {
+    /// Billions of bytes per second for a run of `ms` milliseconds.
+    pub fn gb_per_s(&self, ms: f64) -> f64 {
+        self.bytes as f64 / (ms * 1e6)
+    }
 
-type Prepare = fn(&ProbeKernels, usize) -> Result<ProbeLaunch, GpuError>;
+    /// The fastest run's time, `None` if no run was timed.
+    pub fn best_ms(&self) -> Option<f64> {
+        self.times_ms
+            .iter()
+            .copied()
+            .min_by(f32::total_cmp)
+            .map(f64::from)
+    }
 
-/// Every streaming kernel, prepared by name.
-const KERNELS: [(&str, Prepare); 2] = [
-    ("probe_read_all", ProbeKernels::prepare_read_all),
-    ("probe_read_unrolled", ProbeKernels::prepare_read_unrolled),
-];
+    /// The median run's time (the upper middle for an even count), `None` if no run was timed.
+    pub fn median_ms(&self) -> Option<f64> {
+        let mut sorted = self.times_ms.clone();
+        sorted.sort_by(f32::total_cmp);
+        sorted.get(sorted.len() / 2).copied().map(f64::from)
+    }
+
+    /// Bandwidth of the fastest run.
+    pub fn best_gb_per_s(&self) -> Option<f64> {
+        self.best_ms().map(|ms| self.gb_per_s(ms))
+    }
+}
 
 fn driver(context: &'static str) -> impl FnOnce(DriverError) -> GpuError {
     move |source| GpuError::Driver { context, source }
@@ -55,12 +78,12 @@ fn word(i: u64) -> u32 {
     (x ^ (x >> 29)) as u32
 }
 
-/// Measures every streaming kernel, one result each, in the order of
-/// [`KERNEL_NAMES`](crate::probe::KERNEL_NAMES).
+/// Runs every streaming kernel at every grid size: one [`StreamingRun`] each, kernels in the
+/// order of [`STREAMING_KERNELS`], grid sizes in the order of [`BLOCKS_PER_SM`].
 pub fn measure_streaming(
     gpu: &Gpu,
     config: StreamingConfig,
-) -> Result<Vec<StreamingResult>, GpuError> {
+) -> Result<Vec<StreamingRun>, GpuError> {
     let kernels = ProbeKernels::load(gpu.context())?;
     let stream = gpu.stream();
     let host: Vec<u32> = (0..(config.bytes / 4) as u64).map(word).collect();
@@ -86,22 +109,21 @@ pub fn measure_streaming(
         .new_event()
         .map_err(driver("creating an event"))?;
 
-    let mut results = Vec::new();
-    for (kernel, prepare) in KERNELS {
-        let mut best: Option<StreamingResult> = None;
+    let mut runs = Vec::new();
+    for (kernel, prepare) in STREAMING_KERNELS {
         for blocks_per_sm in BLOCKS_PER_SM {
             let threads = (gpu.info().sm_count * blocks_per_sm * BLOCK_THREADS) as usize;
             let mut out = DeviceBuffer::<u32>::zeroed(stream, threads)
                 .map_err(driver("allocating the probe output"))?;
+            // Prepared once, so the timed window holds the kernel and little else.
             let launch = prepare(&kernels, threads)?;
-            let mut best_ms = f32::INFINITY;
+            let mut times_ms = Vec::with_capacity(config.runs);
             for run in 0..config.warmup + config.runs {
                 start.record(stream).map_err(driver("timing a run"))?;
                 launch.launch(stream, &src, &mut out)?;
                 stop.record(stream).map_err(driver("timing a run"))?;
                 if run >= config.warmup {
-                    let ms = start.elapsed_ms(&stop).map_err(driver("timing a run"))?;
-                    best_ms = best_ms.min(ms);
+                    times_ms.push(start.elapsed_ms(&stop).map_err(driver("timing a run"))?);
                 }
             }
             let got = out
@@ -115,44 +137,78 @@ pub fn measure_streaming(
                     detail: format!("the fold of the data is {got:#010x}, expected {want:#010x}"),
                 });
             }
-            let gb_per_s = config.bytes as f64 / (f64::from(best_ms) * 1e6);
-            if best.is_none_or(|b| gb_per_s > b.gb_per_s) {
-                best = Some(StreamingResult {
-                    kernel,
-                    gb_per_s,
-                    blocks_per_sm,
-                });
-            }
+            runs.push(StreamingRun {
+                kernel,
+                blocks_per_sm,
+                bytes: config.bytes,
+                times_ms,
+            });
         }
-        results.extend(best);
     }
-    Ok(results)
+    Ok(runs)
 }
 
-/// The best of the results: the streaming ceiling.
-pub fn ceiling(results: &[StreamingResult]) -> Option<StreamingResult> {
-    results
-        .iter()
-        .copied()
-        .max_by(|a, b| a.gb_per_s.total_cmp(&b.gb_per_s))
+/// The best run of each kernel (its best grid size), in kernel order.
+pub fn best_per_kernel(runs: &[StreamingRun]) -> Vec<&StreamingRun> {
+    let mut best: Vec<&StreamingRun> = Vec::new();
+    for run in runs {
+        match best.iter_mut().find(|b| b.kernel == run.kernel) {
+            Some(b) if run.best_gb_per_s() > b.best_gb_per_s() => *b = run,
+            Some(_) => {}
+            None => best.push(run),
+        }
+    }
+    best
+}
+
+/// The streaming ceiling: the run with the highest bandwidth.
+pub fn ceiling(runs: &[StreamingRun]) -> Option<&StreamingRun> {
+    runs.iter().max_by(|a, b| {
+        a.best_gb_per_s()
+            .unwrap_or(0.0)
+            .total_cmp(&b.best_gb_per_s().unwrap_or(0.0))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn result(kernel: &'static str, gb_per_s: f64) -> StreamingResult {
-        StreamingResult {
+    fn run(kernel: &'static str, blocks_per_sm: u32, times_ms: &[f32]) -> StreamingRun {
+        StreamingRun {
             kernel,
-            gb_per_s,
-            blocks_per_sm: 16,
+            blocks_per_sm,
+            bytes: 1_000_000,
+            times_ms: times_ms.to_vec(),
         }
     }
 
     #[test]
-    fn the_ceiling_is_the_best_kernel() {
-        let results = [result("a", 230.0), result("b", 241.5), result("c", 12.0)];
-        assert_eq!(ceiling(&results).unwrap().kernel, "b");
+    fn statistics_come_from_the_kept_times() {
+        let r = run("a", 8, &[5.0, 1.0, 3.0]);
+        assert_eq!(r.best_ms(), Some(1.0));
+        assert_eq!(r.median_ms(), Some(3.0));
+        assert_eq!(r.best_gb_per_s(), Some(1.0));
+        assert_eq!(run("a", 8, &[]).best_ms(), None);
+    }
+
+    #[test]
+    fn the_ceiling_is_the_best_run_and_each_kernel_keeps_its_best_grid() {
+        let runs = [
+            run("a", 8, &[2.0]),
+            run("a", 16, &[1.5]),
+            run("b", 8, &[1.0]),
+            run("b", 16, &[4.0]),
+        ];
+        let top = ceiling(&runs).unwrap();
+        assert_eq!((top.kernel, top.blocks_per_sm), ("b", 8));
+        let best = best_per_kernel(&runs);
+        assert_eq!(
+            best.iter()
+                .map(|r| (r.kernel, r.blocks_per_sm))
+                .collect::<Vec<_>>(),
+            [("a", 16), ("b", 8)]
+        );
         assert!(ceiling(&[]).is_none());
     }
 }

@@ -41,3 +41,17 @@ fn messages_name_requirements_not_products() {
         }
     }
 }
+
+#[test]
+fn no_gpu_message_says_what_is_needed() {
+    let message = GpuError::NoGpu {
+        detail: "no driver library".to_string(),
+    }
+    .to_string();
+    assert!(message.contains("no supported GPU found"), "{message}");
+    assert!(message.contains("no driver library"), "{message}");
+    assert!(
+        message.contains("12.1") && message.contains("13.0"),
+        "{message}"
+    );
+}

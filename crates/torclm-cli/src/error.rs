@@ -1,7 +1,7 @@
 //! What a command can fail with, and the exit code each failure gets.
 //!
 //! Exit codes: 0 done, 1 failed, 2 the model does not fit in memory, 3 unsupported hardware or
-//! driver, 64 wrong command line.
+//! driver (including no GPU at all), 64 wrong command line.
 
 use std::fmt::Display;
 
@@ -46,9 +46,9 @@ impl CliError {
 impl From<GpuError> for CliError {
     fn from(e: GpuError) -> Self {
         match e {
-            GpuError::UnsupportedDevice { .. } | GpuError::DriverTooOld { .. } => {
-                CliError::Unsupported(e.to_string())
-            }
+            GpuError::UnsupportedDevice { .. }
+            | GpuError::DriverTooOld { .. }
+            | GpuError::NoGpu { .. } => CliError::Unsupported(e.to_string()),
             other => CliError::Failed(other.to_string()),
         }
     }
@@ -89,6 +89,11 @@ mod tests {
             required: 13000,
         }));
         assert_eq!(too_old.exit_code(), 3);
+        let none = CliError::from(GpuError::NoGpu {
+            detail: "no driver library".to_string(),
+        });
+        assert_eq!(none.exit_code(), 3);
+        assert!(none.message().contains("no supported GPU found"));
         assert_eq!(
             CliError::from(PlanError::DoesNotFit {
                 needed: 2,

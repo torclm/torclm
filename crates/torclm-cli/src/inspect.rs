@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use torclm_gpu::{MemoryRequest, mem_available_bytes, plan};
+use torclm_gpu::{ALIGNMENT, MemoryRequest, mem_available_bytes, plan};
 use torclm_model::Checkpoint;
 
 use crate::config::Config;
 use crate::error::CliError;
-use crate::fmt::{gb, gib};
+use crate::fmt::size;
 
 /// What loading the weights asks of memory. The runtime of this milestone keeps no cache and
 /// no activations, so the weights (each tensor padded to the arena's alignment) are the request.
@@ -38,18 +38,18 @@ pub fn report(ckpt: &Checkpoint, available: u64, reserve: u64) -> (String, bool)
     };
     line(format!("tensors: {}", ckpt.tensors.len()));
     for (dtype, (count, bytes)) in &by_dtype {
-        line(format!("dtype {dtype}: {count} tensors, {}", gb(*bytes)));
+        line(format!("dtype {dtype}: {count} tensors, {}", size(*bytes)));
     }
-    line(format!("total: {}", gb(ckpt.total_bytes())));
+    line(format!("total: {}", size(ckpt.total_bytes())));
     line(format!(
-        "device size, each tensor padded to 256 bytes: {}",
-        gb(request.weights)
+        "device size, each tensor padded to {ALIGNMENT} bytes: {}",
+        size(request.weights)
     ));
-    line(format!("MemAvailable: {}", gib(available)));
-    line(format!("kept for the system: {}", gib(reserve)));
+    line(format!("MemAvailable: {}", size(available)));
+    line(format!("kept for the system: {}", size(reserve)));
     line(format!(
         "usable: {}",
-        gib(available.saturating_sub(reserve))
+        size(available.saturating_sub(reserve))
     ));
     let fits = match plan(available, reserve, request) {
         Ok(_) => {

@@ -19,7 +19,19 @@ use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 pub const BLOCK_THREADS: u32 = 256;
 
 /// The names of the probe kernels, in the order [`ProbeKernels::resources`] reports them.
-pub const KERNEL_NAMES: [&str; 2] = ["probe_read_all", "probe_read_unrolled"];
+pub const KERNEL_NAMES: [&str; 2] = [STREAMING_KERNELS[0].0, STREAMING_KERNELS[1].0];
+
+/// Prepares a probe kernel for a thread count; see [`ProbeKernels::prepare_read_all`].
+pub type Prepare = fn(&ProbeKernels, usize) -> Result<ProbeLaunch, GpuError>;
+
+/// The one table of streaming kernels: name and preparer. Everything that runs every probe
+/// kernel (the bandwidth measurement, the checks) goes through it; [`KERNEL_NAMES`] is derived
+/// from it, and `cargo xtask gpu-checks` compares that list with the `#[kernel]` functions of
+/// this file.
+pub const STREAMING_KERNELS: [(&str, Prepare); 2] = [
+    ("probe_read_all", ProbeKernels::prepare_read_all),
+    ("probe_read_unrolled", ProbeKernels::prepare_read_unrolled),
+];
 
 #[cuda_module]
 mod kernels {
