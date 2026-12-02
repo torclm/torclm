@@ -92,7 +92,9 @@ fi
 
 # Run as the caller so files in the repository stay theirs; the cargo download cache is a
 # named volume (the image's own CARGO_HOME holds only the pinned tools).
-exec docker run --rm ${tty[@]+"${tty[@]}"} ${extra[@]+"${extra[@]}"} ${network[@]+"${network[@]}"} ${name[@]+"${name[@]}"} ${mounts[@]+"${mounts[@]}"} \
+# --init: a small init is process 1, so a TERM sent to the container reaches the program as an
+# ordinary process (a program that is process 1 ignores signals it does not handle itself).
+exec docker run --rm --init ${tty[@]+"${tty[@]}"} ${extra[@]+"${extra[@]}"} ${network[@]+"${network[@]}"} ${name[@]+"${name[@]}"} ${mounts[@]+"${mounts[@]}"} \
   --user "$(id -u):$(id -g)" \
   -e HOME=/tmp/home \
   -e CARGO_HOME=/cargo-cache \

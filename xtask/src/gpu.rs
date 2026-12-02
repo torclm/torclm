@@ -37,17 +37,23 @@
 //! target. The machine locks must be passed in the same order by everyone, or two runs can wait
 //! for each other.
 //!
-//! What bounds the time the locks are held, exactly: before the copy, the remote shell waits at
-//! most 15 minutes for the laptop's go line, and the laptop kills `rsync` if the session ends;
-//! ssh and rsync notice a dead connection in about a minute. After the go line the locks are
-//! freed when the run ends or hits its time limit: every container step runs under `timeout`
-//! (fetch 20 min, build 60 min, each run 30 min), in the background with the shell waiting, so a
-//! signal (the session ending delivers HUP or PIPE) interrupts the wait at once and the shell's
-//! cleanup kills the containers of the run, which are named after it. A silent laptop with a
-//! connection that never resets is not noticed by the machine (no pseudo-terminal, and a
-//! machine-side sshd `ClientAliveInterval`, a host setting not in this repository, would shorten
-//! that case); the time limits are the bound. Each concurrent user should still pass their own
-//! `--remote-dir`; an older checkout copies outside the locks.
+//! What bounds the time the locks are held, exactly. The session is `ssh ... bash -s` without a
+//! terminal, so a dropped connection sends the remote shell no HUP, and a PIPE only at its next
+//! write. A watchdog in the shell therefore looks every 5 seconds whether the sshd session that
+//! started it is still there, and ends the shell when it is not. Before the copy, the shell also
+//! gives up if the laptop sends no go line within 15 minutes, and the laptop stops `rsync` (it
+//! polls every 0.1 s) when the session ends; ssh and rsync notice a dead connection in about a
+//! minute. After the go line, every container step runs under `timeout` (fetch 20 min, build 60
+//! min, each run 30 min), in the background with the shell waiting, so a signal interrupts the
+//! wait at once. The shell's cleanup then kills the run's containers, which are named after it,
+//! and the locks are freed. A step that fails or times out also has its own container killed
+//! before the next step starts (stopping the `docker` client does not stop the container; the
+//! container runs with `--init` so a TERM reaches the program). So: an ended session is detected
+//! within about 5 seconds by the watchdog (or at the next write), the run's containers are killed
+//! and the locks are freed; a session that is alive but silent is bounded only by the time
+//! limits (a machine-side sshd `ClientAliveInterval`, a host setting outside this repository,
+//! would shorten that). Each concurrent user should still pass their own `--remote-dir`; an
+//! older checkout copies outside the locks.
 //!
 //! The copy is verified. Before anything runs, the laptop lists every file it sends as
 //! `sha256  path` (the manifest), the machine checks each file against that list with
@@ -66,7 +72,9 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
-use sha2::{Digest, Sha256};
+mod manifest;
+
+pub use manifest::{Manifest, build_manifest};
 
 /// File that marks a remote folder as one this task may wipe and refill.
 pub const MARKER: &str = ".torclm-sync";
@@ -230,78 +238,6 @@ fn quote(path: &str) -> String {
     }
 }
 
-/// What the laptop sends: every file as `sha256  path`, sorted, and the digest of that list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Manifest {
-    /// One `sha256  path` line per file, in the format `sha256sum -c` reads.
-    pub text: String,
-    /// Number of files listed.
-    pub files: usize,
-    /// SHA-256 of `text`: the receipt of exactly which tree was sent.
-    pub digest: String,
-}
-
-/// Lists the files git would keep (tracked or not ignored) under `root` and hashes them.
-pub fn build_manifest(root: &Path) -> Result<Manifest, String> {
-    let listed = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if !listed.status.success() {
-        return Err("git ls-files failed".into());
-    }
-    let mut paths: Vec<String> = listed
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|p| !p.is_empty())
-        .map(|p| String::from_utf8(p.to_vec()).map_err(|_| "a file name is not UTF-8".to_string()))
-        .collect::<Result<_, _>>()?;
-    paths.sort();
-    paths.dedup();
-    let mut text = String::new();
-    let mut files = 0;
-    for path in paths {
-        if path.contains(['\n', '\r', '\\']) {
-            return Err(format!(
-                "file name `{}` has a newline, carriage return or backslash, which a manifest cannot carry",
-                path.escape_debug()
-            ));
-        }
-        let full = root.join(&path);
-        match std::fs::symlink_metadata(&full) {
-            // Tracked but deleted in the working tree: not sent.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("cannot read `{path}`: {e}")),
-            Ok(meta) if !meta.is_file() => {
-                return Err(format!(
-                    "`{path}` is not a regular file (a link or a folder): the verified copy sends regular files only"
-                ));
-            }
-            Ok(_) => {}
-        }
-        let mut file =
-            std::fs::File::open(&full).map_err(|e| format!("cannot read `{path}`: {e}"))?;
-        let mut hasher = Sha256::new();
-        std::io::copy(&mut file, &mut hasher).map_err(|e| format!("cannot read `{path}`: {e}"))?;
-        text += &format!("{:x}  {path}\n", hasher.finalize());
-        files += 1;
-    }
-    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-    Ok(Manifest {
-        text,
-        files,
-        digest,
-    })
-}
-
 /// The script that runs on the machine before the copy: refuse a folder that is not ours, make it
 /// and mark it. Exit code 3 means refused.
 pub fn prepare_script(options: &Options) -> String {
@@ -366,29 +302,50 @@ pub fn lock_script(options: &Options) -> String {
     script
 }
 
-/// Shell definitions for the second part: the run's name, its cleanup and the `step` function.
+/// Seconds between two looks of the watchdog at the session (see [`prelude`]).
+pub const WATCHDOG_SECONDS: u32 = 5;
+
+/// [`prelude_with`] at the normal watchdog interval.
+pub fn prelude() -> String {
+    prelude_with(WATCHDOG_SECONDS)
+}
+
+/// Shell definitions for the second part: the run's name, its cleanup, a watchdog and the `step`
+/// function.
 ///
 /// Every container is named after the run and killed when the shell ends for any reason, so a dead
-/// laptop cannot leave a GPU container running after the locks are released. `step <name> <limit>
-/// <command>...` runs the command under `timeout` in the background and waits for it: bash runs
-/// traps only between foreground commands, but a trapped signal interrupts `wait` at once. A
-/// timeout is reported as such and its status returned.
-pub fn prelude() -> String {
+/// laptop cannot leave a GPU container running after the locks are released.
+///
+/// The session is `ssh ... bash -s` without a terminal, so a dropped connection delivers no HUP,
+/// and a PIPE only at the next write. A watchdog therefore looks every `interval` seconds whether
+/// the shell's parent (the sshd session) is still there, and sends the shell a HUP when it is not.
+///
+/// `step <name> <limit> <container> <command>...` runs the command under `timeout` in the
+/// background and waits for it: bash runs traps only between foreground commands, but a trapped
+/// signal interrupts `wait` at once. A timeout is reported as such. When the step fails or times
+/// out, its own container (`<run>-<container>`) is killed before the function returns: stopping
+/// the client does not stop the container, and the next step must not start beside it.
+pub fn prelude_with(interval: u32) -> String {
     r#"run_id="torclm-gpu-checks-$$-$(date +%s)"
 manifest="$(mktemp)"
 cleanup() { rm -f "$manifest"; kill $(jobs -p) 2>/dev/null || true; docker ps -q 2>/dev/null --filter "name=^$run_id-" | xargs -r docker kill >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 trap 'exit 129' HUP PIPE INT TERM
+shell=$$ parent=$PPID
+( while sleep INTERVAL; do
+    if ! kill -0 "$parent" 2>/dev/null || [ "$(ps -o ppid= -p "$shell" 2>/dev/null | tr -d ' ')" != "$parent" ]; then kill -HUP "$shell" 2>/dev/null; exit 0; fi
+  done ) >/dev/null 2>&1 </dev/null &
 step() {
-  local name="$1" limit="$2" rc=0
-  shift 2
+  local name="$1" limit="$2" container="$3" rc=0
+  shift 3
   timeout -k 30 "$limit" "$@" &
   wait $! || rc=$?
+  if [ "$rc" -ne 0 ]; then docker kill "$run_id-$container" >/dev/null 2>&1 || true; fi
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then echo "gpu-checks: $name timed out after $limit s" >&2; fi
   return "$rc"
 }
 "#
-    .to_string()
+    .replace("INTERVAL", &interval.to_string())
 }
 
 /// The second part of the session, sent after the copy while the locks are still held: verify the
@@ -414,8 +371,8 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
     );
     // Fetch with the network and no GPU; build with neither.
     script += &format!(
-        "step fetch {FETCH_LIMIT} toolchain/run.sh --name \"$run_id-fetch\" cargo fetch --locked\n\
-         step build {BUILD_LIMIT} toolchain/run.sh --name \"$run_id-build\" --no-network \
+        "step fetch {FETCH_LIMIT} fetch toolchain/run.sh --name \"$run_id-fetch\" cargo fetch --locked\n\
+         step build {BUILD_LIMIT} build toolchain/run.sh --name \"$run_id-build\" --no-network \
          env CARGO_NET_OFFLINE=true cargo oxide build --arch sm_121a --materialize-cubin -- \
          --release --locked -p torclm-gpu-checks\n"
     );
@@ -432,12 +389,12 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
         .map_or(String::new(), |d| format!(" --model-dir {}", quote(d)));
     script += "echo '== in the toolchain image, no network =='\n";
     script += &format!(
-        "step run {RUN_LIMIT} toolchain/run.sh --gpu --name \"$run_id-run\" --no-network {mounts}\
+        "step run {RUN_LIMIT} run toolchain/run.sh --gpu --name \"$run_id-run\" --no-network {mounts}\
          target/release/torclm-gpu-checks --scratch-dir target{model} || status=1\n"
     );
     script += "echo '== in the toolchain image, no network, PTX JIT disabled =='\n";
     script += &format!(
-        "step run-without-jit {RUN_LIMIT} toolchain/run.sh --gpu --name \"$run_id-nojit\" \
+        "step run-without-jit {RUN_LIMIT} nojit toolchain/run.sh --gpu --name \"$run_id-nojit\" \
          --no-network {mounts}env CUDA_DISABLE_PTX_JIT=1 \
          target/release/torclm-gpu-checks --scratch-dir target{model} || status=1\n"
     );

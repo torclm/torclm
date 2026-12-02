@@ -5,7 +5,7 @@ use std::process::Command;
 
 use xtask::gpu::{
     GO, LOCKS_HELD, MARKER, Manifest, Options, build_manifest, lock_script, parse_args, prelude,
-    prepare_script, remote_script, session,
+    prelude_with, prepare_script, remote_script, session,
 };
 
 fn args(list: &[&str]) -> Vec<String> {
@@ -118,7 +118,7 @@ fn script_verifies_then_builds_then_runs_twice() {
     assert!(at("oxide build") < at("CUDA_DISABLE_PTX_JIT=1"));
     assert!(
         script.contains(
-            "step run 1800 toolchain/run.sh --gpu --name \"$run_id-run\" --no-network target/release/torclm-gpu-checks"
+            "step run 1800 run toolchain/run.sh --gpu --name \"$run_id-run\" --no-network target/release/torclm-gpu-checks"
         )
     );
     assert!(script.contains("--no-network env CUDA_DISABLE_PTX_JIT=1"));
@@ -500,11 +500,11 @@ fn fetch_has_the_network_and_no_gpu_build_has_neither() {
     let fetch = script.lines().find(|l| l.contains("cargo fetch")).unwrap();
     assert_eq!(
         fetch,
-        "step fetch 1200 toolchain/run.sh --name \"$run_id-fetch\" cargo fetch --locked"
+        "step fetch 1200 fetch toolchain/run.sh --name \"$run_id-fetch\" cargo fetch --locked"
     );
     let build = script.lines().find(|l| l.contains("oxide build")).unwrap();
     assert!(build.starts_with(
-        "step build 3600 toolchain/run.sh --name \"$run_id-build\" --no-network env CARGO_NET_OFFLINE=true "
+        "step build 3600 build toolchain/run.sh --name \"$run_id-build\" --no-network env CARGO_NET_OFFLINE=true "
     ));
     assert!(!build.contains("--gpu"), "{build}");
     assert!(build.contains("--release --locked -p torclm-gpu-checks"));
@@ -777,7 +777,7 @@ fn a_signal_interrupts_a_running_step_and_cleans_up() {
     let out = Command::new("bash")
         .arg("-c")
         .arg(script(
-            "status=0\nstep thing 5 timedout || status=$?\necho status=$status\n",
+            "status=0\nstep thing 5 c timedout || status=$?\necho status=$status\n",
         ))
         .env("PATH", &path)
         .output()
@@ -789,7 +789,7 @@ fn a_signal_interrupts_a_running_step_and_cleans_up() {
     // A TERM while a step runs: the shell ends within a moment, not after the step.
     let mut child = Command::new("bash")
         .arg("-c")
-        .arg(script("step long 600 sleep 30\n"))
+        .arg(script("step long 600 c sleep 30\n"))
         .env("PATH", &path)
         .spawn()
         .unwrap();
@@ -808,4 +808,108 @@ fn a_signal_interrupts_a_running_step_and_cleans_up() {
         "{calls}"
     );
     assert!(calls.contains("xargs -r docker kill"), "{calls}");
+}
+
+/// With a fake `timeout` and `docker`: a step that fails or times out has its own container
+/// killed before the next step starts.
+#[cfg(unix)]
+#[test]
+fn a_timed_out_step_kills_its_container_before_the_next_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let bin = fake_bin(dir.path(), &log);
+    let script = format!(
+        "set -euo pipefail\n{}status=0\nstep first 5 one timedout || status=1\necho next-step >> '{}'\n\
+         step second 5 two true || status=1\n",
+        prelude(),
+        log.display()
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let kill = calls.find("docker kill torclm-gpu-checks-").expect(&calls);
+    assert!(
+        calls[kill..].lines().next().unwrap().ends_with("-one"),
+        "{calls}"
+    );
+    assert!(kill < calls.find("next-step").unwrap(), "{calls}");
+    // The step that succeeded has no container killed by `step` (the final cleanup only lists).
+    assert!(!calls.contains("-two"), "{calls}");
+}
+
+/// A session that ends without any signal (a dropped connection with no terminal) is noticed by
+/// the watchdog: the shell ends and the cleanup runs within a couple of intervals.
+#[cfg(unix)]
+#[test]
+fn the_watchdog_ends_the_shell_when_its_parent_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let bin = fake_bin(dir.path(), &log);
+    let script = format!(
+        "set -euo pipefail\n{}step long 600 c sleep 30\n",
+        prelude_with(1)
+    );
+    let script_file = dir.path().join("inner.sh");
+    std::fs::write(&script_file, script).unwrap();
+    // The outer shell is the "sshd session": it starts the inner shell and exits.
+    let outer = format!(
+        "bash '{}' > /dev/null 2>&1 < /dev/null &\nsleep 1\n",
+        script_file.display()
+    );
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(outer)
+        .env("PATH", &bin)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let started = std::time::Instant::now();
+    loop {
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        if calls.contains("xargs -r docker kill") {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "the shell was not ended by the watchdog: {calls}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// A directory of fake `timeout`, `docker` and `xargs` that log their calls; returns a PATH.
+#[cfg(unix)]
+fn fake_bin(dir: &Path, log: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let tool = |name: &str, body: String| {
+        let path = bin.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    tool(
+        "timeout",
+        "#!/bin/bash\nshift 3\nif [ \"$1\" = timedout ]; then exit 124; fi\nexec \"$@\"\n".into(),
+    );
+    tool(
+        "docker",
+        format!(
+            "#!/bin/bash\necho \"docker $*\" >> '{}'\nif [ \"$1\" = ps ]; then echo c1; fi\n",
+            log.display()
+        ),
+    );
+    tool(
+        "xargs",
+        format!(
+            "#!/bin/bash\ncat > /dev/null\necho \"xargs $*\" >> '{}'\n",
+            log.display()
+        ),
+    );
+    format!("{}:/usr/bin:/bin", bin.display())
 }
