@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Gpu, GpuError};
+use torclm_gpu::{Arena, Gpu, GpuError, Region};
 use torclm_kernels::Bf16;
 use torclm_kernels::gemv::{GemvKernels, accumulation_depth};
 use torclm_reference::bf16;
@@ -38,9 +38,8 @@ const SHAPES: [(usize, usize); 5] = [
 ];
 
 /// Edge sizes: one row, a row count that is not a multiple of the 8 rows of a block, a `k` whose
-/// 513 words leave lane 0 with one more than the others (and the odd words of the fast kernel's
-/// four-word rounds), the smallest `k` (one word, so 31 lanes add nothing), and a `k` of three
-/// words.
+/// 513 words leave lane 0 with one more than the others, the smallest `k` (one word, so 31 lanes
+/// add nothing), and a `k` of three words.
 const EDGES: [(usize, usize); 5] = [(1, 4096), (33, 4096), (33, 4104), (5, 8), (7, 24)];
 
 /// Every check of the GEMV, in the order they run.
@@ -275,9 +274,10 @@ fn gemv_planted_weight(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A `k` that is zero or not a multiple of 8, a short buffer, and an overflowing size are refused
-/// with `KernelLaunch` and nothing runs (the output keeps its values); an empty product launches
-/// nothing; and a valid launch still runs after all those refusals.
+/// A `k` that is zero or not a multiple of 8, a short buffer, an overflowing size and an `x` or
+/// `w` that is not on a 16-byte boundary are refused with `KernelLaunch` and nothing runs (the
+/// output keeps its values); an empty product launches nothing; and a valid launch still runs
+/// after all those refusals.
 fn gemv_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = GemvKernels::load(gpu.context()).map_err(text)?;
     let (n, k) = (6usize, 16usize);
@@ -312,12 +312,64 @@ fn gemv_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
             &sentinel,
             &|_| 0.0,
         )?;
+        misaligned_views_are_refused(gpu, name, launch, &kernels, &sentinel)?;
         launch(&kernels, s, &x, &w, 0, k, &mut y).map_err(text)?;
         // And a valid launch still runs.
         launch(&kernels, s, &x, &w, n, k, &mut y).map_err(text)?;
         s.synchronize().map_err(text)?;
     }
     Ok(())
+}
+
+/// `Region` has public fields and `Arena::view_as::<Bf16>` checks 2-byte alignment only, so a
+/// hand-built region at offset 2 or 8 gives the launcher a buffer off a 16-byte boundary: for `x`
+/// and for `w`, the launcher must refuse it with `KernelLaunch` and leave the output alone; the
+/// same region at offset 16 is accepted.
+fn misaligned_views_are_refused(
+    gpu: &Gpu,
+    name: &str,
+    launch: Launch,
+    kernels: &GemvKernels,
+    sentinel: &[f64],
+) -> Result<(), String> {
+    const MIB: u64 = 1 << 20;
+    let (n, k) = (sentinel.len(), 16usize);
+    let arena = Arena::new(gpu, MIB).map_err(text)?;
+    let view = |offset: u64, values: usize| {
+        let region = Region {
+            offset,
+            bytes: 2 * values as u64,
+        };
+        arena.view_as::<Bf16>(gpu, &region).map_err(text)
+    };
+    // Aligned views of the right sizes, to put beside the misaligned one.
+    let (x_ok, w_ok) = (view(1024, k)?, view(2048, n * k)?);
+    let mut y = upload(gpu, sentinel)?;
+    let s = gpu.stream();
+    for offset in [2u64, 8] {
+        let (x_bad, w_bad) = (view(4096 + offset, k)?, view(8192 + offset, n * k)?);
+        for (what, result) in [
+            ("x", launch(kernels, s, &x_bad, &w_ok, n, k, &mut y)),
+            ("w", launch(kernels, s, &x_ok, &w_bad, n, k, &mut y)),
+        ] {
+            if !matches!(result, Err(GpuError::KernelLaunch { .. })) {
+                return Err(format!(
+                    "{name}: {what} at offset {offset} was not refused with KernelLaunch: {result:?}"
+                ));
+            }
+        }
+    }
+    s.synchronize().map_err(text)?;
+    expect_pass(
+        &format!("{name} output after the misaligned launches"),
+        &download(gpu, &y)?,
+        sentinel,
+        &|_| 0.0,
+    )?;
+    // The same regions on a 16-byte boundary are fine.
+    let (x_16, w_16) = (view(4096 + 16, k)?, view(8192 + 16, n * k)?);
+    launch(kernels, s, &x_16, &w_16, n, k, &mut y).map_err(text)?;
+    s.synchronize().map_err(text)
 }
 
 /// Launches in a timed batch, and distinct weights the batch rotates through: more bytes than
@@ -463,8 +515,8 @@ mod tests {
     }
 
     /// The exact-input case at k 12,288 changes the sum of nearly every output when one 16-byte
-    /// word (eight products) is dropped or counted twice, at the first word, the last, and one
-    /// that a fast-kernel round of four would handle at its end: the check for a wrong loop.
+    /// word (eight products) is dropped or counted twice, at the first word, the last and an
+    /// interior word: the check for a wrong loop.
     #[test]
     fn the_exact_case_sees_a_dropped_or_doubled_word() {
         let (n, k) = (200usize, 12_288usize);

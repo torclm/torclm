@@ -43,9 +43,9 @@ const GEMV_K: usize = 4096;
 pub struct StreamingRun {
     /// The kernel's name.
     pub kernel: &'static str,
-    /// The grid size (for the GEMV, whose grid depends on its rows, the whole grid spread over
-    /// the multiprocessors, rounded up).
-    pub blocks_per_sm: u32,
+    /// The grid size, in blocks per multiprocessor; `None` for the GEMV, whose grid is its own
+    /// (one block per eight rows).
+    pub blocks_per_sm: Option<u32>,
     /// Bytes read per run.
     pub bytes: usize,
     /// The time of each timed run, in milliseconds, in run order.
@@ -154,7 +154,7 @@ pub fn measure_streaming(
             }
             runs.push(StreamingRun {
                 kernel,
-                blocks_per_sm,
+                blocks_per_sm: Some(blocks_per_sm),
                 bytes: config.bytes,
                 times_ms,
             });
@@ -177,6 +177,16 @@ fn small(i: u64) -> i32 {
 fn measure_gemv(gpu: &Gpu, config: StreamingConfig) -> Result<StreamingRun, GpuError> {
     let stream = gpu.stream();
     let n = config.bytes / (2 * GEMV_K);
+    if n == 0 {
+        return Err(GpuError::KernelLaunch {
+            kernel: GEMV_KERNEL,
+            detail: format!(
+                "{} bytes hold no row of {GEMV_K} BF16 values; the measurement needs at least {}",
+                config.bytes,
+                2 * GEMV_K
+            ),
+        });
+    }
     let to_bf16 = |v: i32| Bf16::from_f32(v as f32);
     let x: Vec<i32> = (0..GEMV_K as u64).map(|j| small(j + (1 << 40))).collect();
     let mut want = Vec::with_capacity(n);
@@ -241,8 +251,7 @@ fn measure_gemv(gpu: &Gpu, config: StreamingConfig) -> Result<StreamingRun, GpuE
     }
     Ok(StreamingRun {
         kernel: GEMV_KERNEL,
-        blocks_per_sm: (n.div_ceil(crate::gemv::ROWS_PER_BLOCK) as u32)
-            .div_ceil(gpu.info().sm_count),
+        blocks_per_sm: None,
         bytes: 2 * (n * GEMV_K + GEMV_K + n),
         times_ms,
     })
@@ -277,7 +286,7 @@ mod tests {
     fn run(kernel: &'static str, blocks_per_sm: u32, times_ms: &[f32]) -> StreamingRun {
         StreamingRun {
             kernel,
-            blocks_per_sm,
+            blocks_per_sm: Some(blocks_per_sm),
             bytes: 1_000_000,
             times_ms: times_ms.to_vec(),
         }
@@ -301,13 +310,13 @@ mod tests {
             run("b", 16, &[4.0]),
         ];
         let top = ceiling(&runs).unwrap();
-        assert_eq!((top.kernel, top.blocks_per_sm), ("b", 8));
+        assert_eq!((top.kernel, top.blocks_per_sm), ("b", Some(8)));
         let best = best_per_kernel(&runs);
         assert_eq!(
             best.iter()
                 .map(|r| (r.kernel, r.blocks_per_sm))
                 .collect::<Vec<_>>(),
-            [("a", 16), ("b", 8)]
+            [("a", Some(16)), ("b", Some(8))]
         );
         assert!(ceiling(&[]).is_none());
     }

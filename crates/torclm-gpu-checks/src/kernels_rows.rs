@@ -163,9 +163,16 @@ pub(crate) fn ceiling_gb_s(gpu: &Gpu) -> Result<f64, String> {
         runs: 5,
     };
     let runs = measure_streaming(gpu, config).map_err(text)?;
-    let best = ceiling(&runs)
-        .and_then(|run| run.best_gb_per_s())
-        .ok_or("no streaming run")?;
+    let top = ceiling(&runs).ok_or("no streaming run")?;
+    let best = top.best_gb_per_s().ok_or("no streaming run")?;
+    println!(
+        "INFO the day's streaming ceiling: {best:.1} GB/s, from {} ({}, 256 MiB)",
+        top.kernel,
+        top.blocks_per_sm.map_or_else(
+            || "its own grid".to_string(),
+            |b| format!("{b} blocks a SM")
+        )
+    );
     Ok(*CEILING.get_or_init(|| best))
 }
 

@@ -103,11 +103,13 @@ mod kernels {
             return;
         }
         let words = k / WORD_VALUES;
-        // SAFETY: for both pointers, the host launcher refuses a buffer that is not 16-byte aligned
-        // and a `k` that is not a multiple of 8, so every word read below starts on a 16-byte
-        // boundary; row * k + k <= n * k <= w.len() and k <= x.len() (launch contract) keep
-        // every word inside its buffer: word `c < words` of the row ends at row * k + 8 (c + 1)
-        // <= row * k + k.
+        // SAFETY: for both pointers, the host launcher refuses a buffer that is not 16-byte
+        // aligned and a `k` that is not a multiple of 8, so every word read below starts on a
+        // 16-byte boundary. row * k + k <= n * k <= w.len() and k <= x.len() (launch contract)
+        // keep every word inside its buffer: word `c < words` of the row ends at
+        // row * k + 8 (c + 1) <= row * k + k. (A typed `U32x4` view of the buffer was the
+        // alternative: it needs `AnyBitPattern` on a foreign type and every caller re-typing its
+        // buffers; this cast, the host check and this line are the M2 choice.)
         let (x_words, w_words) = unsafe {
             (
                 x.as_ptr().cast::<U32x4>(),
@@ -151,9 +153,11 @@ impl GemvKernels {
     /// (one row per output), `x` has `k` values and `y` `n`. Asynchronous: ordered on `stream`.
     ///
     /// Refused ([`GpuError::KernelLaunch`]) when `k` is zero or not a multiple of 8, `x` or `w`
-    /// does not start on a 16-byte boundary (the kernels read 16-byte words; the arena's
-    /// regions are 256-byte aligned), `n` is too big for one grid, or a buffer is shorter than
-    /// it needs (`x`: `k`, `w`: `n * k`, `y`: `n`). With `n` zero nothing is launched.
+    /// does not start on a 16-byte boundary (the kernel reads 16-byte words; the arena's
+    /// regions are 256-byte aligned, but a hand-built `Region` viewed as BF16 can start on any
+    /// 2-byte boundary, so this refusal is reachable), `n` is too big for one grid, or a buffer
+    /// is shorter than it needs (`x`: `k`, `w`: `n * k`, `y`: `n`). With `n` zero nothing is
+    /// launched.
     pub fn reference(
         &self,
         stream: &CudaStream,
