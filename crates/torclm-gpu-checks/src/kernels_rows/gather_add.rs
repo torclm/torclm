@@ -44,14 +44,18 @@ fn upload_table(gpu: &Gpu, rows: usize, width: usize) -> Result<DeviceBuffer<Bf1
     Ok(buffer)
 }
 
-/// `rows` ids below `vocab`, the first the last row of the table and (from two rows on) the last
-/// id 0: both ends of the id range.
+/// `rows` ids below `vocab`: the first is the last row of the table, from two rows on the last
+/// is 0 (both ends of the id range), and from four rows on rows 1 and 2 name the same id (a
+/// repeat).
 fn make_ids(rows: usize, vocab: usize, seed: u64) -> Vec<u32> {
     let mut state = seed;
     let mut ids: Vec<u32> = (0..rows)
         .map(|_| (splitmix(&mut state) % vocab as u64) as u32)
         .collect();
     ids[0] = (vocab - 1) as u32;
+    if rows >= 4 {
+        ids[2] = ids[1];
+    }
     if rows >= 2 {
         ids[rows - 1] = 0;
     }
@@ -79,7 +83,7 @@ pub(super) fn embed_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String
     let kernels = EmbedKernels::load(gpu.context()).map_err(text)?;
     let stream = gpu.stream();
     let table = upload_table(gpu, VOCAB, HIDDEN)?;
-    // One id at each end of the table, then 17 and 1143 rows that hold both and repeats.
+    // One id at each end of the table, then 17 and 1143 rows that hold both ends and a repeat.
     let cases = [
         vec![(VOCAB - 1) as u32],
         vec![0],
@@ -100,8 +104,8 @@ pub(super) fn embed_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String
     }
 
     // The planted fault, on a small table: one value of the table is changed after the reference
-    // was made, and the gather must differ at that column of every row that uses that id, the
-    // first being the first such row.
+    // was made. The comparator's first mismatch must be that column of the first row using that
+    // id, and every row using the id must differ at that column (checked below).
     const ROWS: usize = 64;
     const FAULTY_ID: u32 = 5;
     const COLUMN: usize = 1234;
@@ -125,13 +129,22 @@ pub(super) fn embed_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String
             &mut out,
         )
         .map_err(text)?;
+    let got = download(gpu, &out)?;
     expect_planted(
         "embed planted table value",
-        &download(gpu, &out)?,
+        &got,
         &want,
         &|_| bounds::exact(),
         &|i| i % HIDDEN == COLUMN && ids[i / HIDDEN] == FAULTY_ID,
-    )
+    )?;
+    for (r, _) in ids.iter().enumerate().filter(|&(_, &id)| id == FAULTY_ID) {
+        if got[r * HIDDEN + COLUMN] == want[r * HIDDEN + COLUMN] {
+            return Err(format!(
+                "embed planted table value: row {r} uses the id and did not differ"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn embed_out_of_range_id_writes_nothing(
@@ -228,9 +241,7 @@ pub(super) fn add_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
     )
 }
 
-/// The memory moved is counted once per value read from or written to device memory.
-/// The memory moved is counted once per value read from or written to device memory; a value
-/// read twice by a kernel (the RMSNorm input) is counted once, the second read being a cache hit.
+/// Bytes moved: the gathered values read and written. A gather does no arithmetic (0 FLOP).
 pub(super) fn embed_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let rows = 4096;
     let kernels = EmbedKernels::load(gpu.context()).map_err(text)?;
@@ -252,6 +263,7 @@ pub(super) fn embed_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     )
 }
 
+/// Bytes moved: two inputs read, one output written. One FP32 addition per element.
 pub(super) fn add_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let n = 4096 * 4096;
     let kernels = AddKernels::load(gpu.context()).map_err(text)?;

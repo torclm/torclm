@@ -6,8 +6,8 @@
 //! exact, bound zero) and a planted fault that the same comparator must catch at the planted
 //! place. Information only: a micro-benchmark of each at its largest served shape.
 
-mod embed;
-mod norm;
+mod gather_add;
+mod swiglu_norm;
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -27,22 +27,22 @@ use crate::kit::{random_bf16, upload};
 /// Every check of the row kernels, in the order they run.
 pub fn all() -> Vec<Check> {
     vec![
-        ("embed_matches_cpu", embed::embed_matches_cpu),
+        ("embed_matches_cpu", gather_add::embed_matches_cpu),
         (
             "embed_out_of_range_id_writes_nothing",
-            embed::embed_out_of_range_id_writes_nothing,
+            gather_add::embed_out_of_range_id_writes_nothing,
         ),
-        ("embed_bench", embed::embed_bench),
-        ("add_matches_cpu", embed::add_matches_cpu),
-        ("add_bench", embed::add_bench),
-        ("swiglu_matches_cpu", norm::swiglu_matches_cpu),
-        ("swiglu_bench", norm::swiglu_bench),
-        ("rmsnorm_matches_cpu", norm::rmsnorm_matches_cpu),
+        ("embed_bench", gather_add::embed_bench),
+        ("add_matches_cpu", gather_add::add_matches_cpu),
+        ("add_bench", gather_add::add_bench),
+        ("swiglu_matches_cpu", swiglu_norm::swiglu_matches_cpu),
+        ("swiglu_bench", swiglu_norm::swiglu_bench),
+        ("rmsnorm_matches_cpu", swiglu_norm::rmsnorm_matches_cpu),
         (
             "rmsnorm_weight_from_arena_view",
-            norm::rmsnorm_weight_from_arena_view,
+            swiglu_norm::rmsnorm_weight_from_arena_view,
         ),
-        ("rmsnorm_bench", norm::rmsnorm_bench),
+        ("rmsnorm_bench", swiglu_norm::rmsnorm_bench),
         ("rows_refuse_wrong_lengths", rows_refuse_wrong_lengths),
     ]
 }
@@ -61,7 +61,7 @@ pub(crate) fn zeroed(gpu: &Gpu, n: usize) -> Result<DeviceBuffer<Bf16>, String> 
     DeviceBuffer::<Bf16>::zeroed(gpu.stream(), n).map_err(text)
 }
 
-/// Smaller than the checks'' own EPS use: the value the model uses (`rms_norm_eps` of 1e-6).
+/// The `rms_norm_eps` of the served model, used by every RMSNorm check.
 pub(crate) const EPS: f32 = 1e-6;
 
 // ---- refusals -------------------------------------------------------------------------------
@@ -110,6 +110,11 @@ fn rows_refuse_wrong_lengths(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     refused(
         "embed, output too short",
         embed.gather_rows(stream, &eight, 4, 2, &ids, &mut out4),
+    )?;
+    let many = upload_ids(gpu, &vec![0; torclm_kernels::embed::MAX_ROWS as usize + 1])?;
+    refused(
+        "embed, more rows than a grid holds",
+        embed.gather_rows(stream, &eight, 4, 2, &many, &mut out8),
     )?;
     refused(
         "embed, width zero",

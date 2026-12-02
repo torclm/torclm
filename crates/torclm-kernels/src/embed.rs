@@ -6,8 +6,10 @@
 
 use std::sync::Arc;
 
-use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig2D};
+use cuda_device::thread::Runtime2DIndex;
 use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread};
+use cuda_host::RowWidth;
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
@@ -16,6 +18,9 @@ use crate::registry::ModuleInfo;
 /// Threads in a block: the kernel's `block = (256, 1, 1)`, kept equal by hand (the attribute
 /// takes literals).
 pub const BLOCK_THREADS: u32 = 256;
+
+/// Most rows one launch can gather: the grid's y dimension.
+pub const MAX_ROWS: u32 = 65_535;
 
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
@@ -27,15 +32,17 @@ pub const INFO: ModuleInfo = ModuleInfo {
 mod kernels {
     use super::*;
 
-    /// One block per output row. Block `r` copies row `ids[r]` of `table` (rows of `width`
-    /// values) to row `r` of `out`: thread `t` copies values `t`, `t + 256`, and so on.
+    /// One thread per output value: the thread at column `c` of row `r` of the grid copies value
+    /// `c` of row `ids[r]` of `table` to value `c` of row `r` of `out` (rows of `width` values).
+    /// The output is a `DisjointSlice` indexed by (row, column) with the row width bound by the
+    /// host, so the write is the safe `get_mut`.
     ///
     /// An id at or past `rows_in_table` writes nothing: the CPU has already refused such an
     /// id, and a launch contract cannot see device memory, so the kernel checks it too. The
     /// output row is then left as it was.
     #[kernel]
     #[launch_contract(
-        domain = 1,
+        domain = 2,
         block = (256, 1, 1),
         requires = (table.len() >= rows_in_table * width, out.len() >= ids.len() * width)
     )]
@@ -44,10 +51,13 @@ mod kernels {
         width: u64,
         rows_in_table: u64,
         ids: &[u32],
-        mut out: DisjointSlice<Bf16>,
+        mut out: DisjointSlice<Bf16, Runtime2DIndex>,
     ) {
-        let row = thread::blockIdx_x() as usize;
-        if row >= ids.len() {
+        let Some(idx) = thread::index_2d_runtime(&out) else {
+            return;
+        };
+        let (row, col) = (idx.row(), idx.col());
+        if row >= ids.len() || col as u64 >= width {
             return;
         }
         // SAFETY: row < ids.len(), checked just above.
@@ -55,14 +65,12 @@ mod kernels {
         if id >= rows_in_table {
             return;
         }
-        let (width, src, dst) = (width as usize, (id * width) as usize, row * width as usize);
-        let mut j = thread::threadIdx_x() as usize;
-        while j < width {
-            // SAFETY: id < rows_in_table, so src + j < rows_in_table * width <= table.len()
-            // (launch contract); row < ids.len(), so dst + j < ids.len() * width <= out.len().
-            // Only this block writes row `row`, and each of its threads different values.
-            unsafe { *out.get_unchecked_mut(dst + j) = *table.get_unchecked(src + j) };
-            j += BLOCK_THREADS as usize;
+        // SAFETY: id < rows_in_table and col < width, so id * width + col < rows_in_table * width
+        // <= table.len() (launch contract).
+        let value = unsafe { *table.get_unchecked((id * width) as usize + col) };
+        // Each thread owns the cell (row, col); `None` past the end of `out`.
+        if let Some(cell) = out.get_mut(idx) {
+            *cell = value;
         }
     }
 }
@@ -105,12 +113,23 @@ impl EmbedKernels {
         if width == 0 {
             return Err(launch_error("the row width is zero".to_string()));
         }
+        // The grid is (blocks across a row, rows); a grid has at most 65,535 rows.
         let rows = u32::try_from(ids.len())
-            .map_err(|_| launch_error(format!("{} ids do not fit one grid", ids.len())))?;
+            .ok()
+            .filter(|&r| r <= MAX_ROWS)
+            .ok_or_else(|| {
+                launch_error(format!(
+                    "{} ids; a launch holds at most {MAX_ROWS}",
+                    ids.len()
+                ))
+            })?;
+        let row_width = u32::try_from(width)
+            .map_err(|_| launch_error(format!("row width {width} does not fit 32 bits")))?;
         if rows == 0 {
             return Ok(());
         }
-        let config = LaunchConfig1D::new(rows, BLOCK_THREADS, 0);
+        let blocks_across = row_width.div_ceil(BLOCK_THREADS);
+        let config = LaunchConfig2D::new((blocks_across, rows), (BLOCK_THREADS, 1), 0);
         let prepared = self
             .module
             .prepare_embed_gather_rows(config)
@@ -123,7 +142,7 @@ impl EmbedKernels {
                 width as u64,
                 rows_in_table as u64,
                 ids,
-                out,
+                RowWidth::new(out, row_width),
             )
             .map_err(|e| launch_error(e.to_string()))
     }
