@@ -104,7 +104,7 @@ fn bench_reports_a_kernel(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 }
 
 /// The next splitmix64 output.
-fn splitmix(state: &mut u64) -> u64 {
+pub(crate) fn splitmix(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

@@ -51,6 +51,7 @@ pub fn all() -> Vec<Check> {
     checks.push(("resources_match_pins", crate::gate::resources_match_pins));
     checks.extend(crate::kit::all());
     checks.extend(crate::probe::all());
+    checks.extend(crate::kernels_rows::all());
     checks
 }
 
@@ -67,10 +68,10 @@ fn pattern(i: u64) -> u8 {
 /// A private directory under the scratch directory, removed with its contents when dropped.
 /// Its name is made from the process id and the clock, and it is created with `create_dir`
 /// (which fails on anything already there, a symbolic link included) with mode 0700.
-struct PrivateDir(PathBuf);
+pub(crate) struct PrivateDir(PathBuf);
 
 impl PrivateDir {
-    fn new(scratch: &Path) -> Result<Self, String> {
+    pub(crate) fn new(scratch: &Path) -> Result<Self, String> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -83,7 +84,7 @@ impl PrivateDir {
     }
 
     /// Creates a new file `name` in the directory, failing if it exists.
-    fn create(&self, name: &str) -> Result<File, String> {
+    pub(crate) fn create(&self, name: &str) -> Result<File, String> {
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -91,7 +92,7 @@ impl PrivateDir {
             .map_err(|e| format!("create {name}: {e}"))
     }
 
-    fn open(&self, name: &str) -> Result<File, String> {
+    pub(crate) fn open(&self, name: &str) -> Result<File, String> {
         File::open(self.0.join(name)).map_err(|e| format!("open {name}: {e}"))
     }
 }

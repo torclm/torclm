@@ -10,7 +10,11 @@ use std::sync::Arc;
 use cuda_core::CudaContext;
 use torclm_gpu::{GpuError, KernelResources};
 
+use crate::add::{self, AddKernels};
+use crate::embed::{self, EmbedKernels};
 use crate::probe::{self, ProbeKernels};
+use crate::rmsnorm::{self, RmsnormKernels};
+use crate::swiglu::{self, SwigluKernels};
 use crate::view::{self, ViewKernels};
 
 /// What a kernel module declares about itself.
@@ -23,7 +27,14 @@ pub struct ModuleInfo {
 }
 
 /// Every kernel module.
-pub const MODULES: &[ModuleInfo] = &[probe::INFO, view::INFO];
+pub const MODULES: &[ModuleInfo] = &[
+    probe::INFO,
+    view::INFO,
+    embed::INFO,
+    add::INFO,
+    swiglu::INFO,
+    rmsnorm::INFO,
+];
 
 /// Every module's kernels, loaded on one device.
 pub struct Kernels {
@@ -31,6 +42,14 @@ pub struct Kernels {
     pub probe: ProbeKernels,
     /// The word-copy kernel that exercises arena views.
     pub view: ViewKernels,
+    /// The embedding gather.
+    pub embed: EmbedKernels,
+    /// The residual add.
+    pub add: AddKernels,
+    /// SwiGLU.
+    pub swiglu: SwigluKernels,
+    /// RMSNorm.
+    pub rmsnorm: RmsnormKernels,
 }
 
 impl Kernels {
@@ -39,6 +58,10 @@ impl Kernels {
         Ok(Self {
             probe: ProbeKernels::load(ctx)?,
             view: ViewKernels::load(ctx)?,
+            embed: EmbedKernels::load(ctx)?,
+            add: AddKernels::load(ctx)?,
+            swiglu: SwigluKernels::load(ctx)?,
+            rmsnorm: RmsnormKernels::load(ctx)?,
         })
     }
 
@@ -46,6 +69,10 @@ impl Kernels {
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
         let mut all = self.probe.resources()?;
         all.extend(self.view.resources()?);
+        all.extend(self.embed.resources()?);
+        all.extend(self.add.resources()?);
+        all.extend(self.swiglu.resources()?);
+        all.extend(self.rmsnorm.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }
