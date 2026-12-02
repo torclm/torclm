@@ -305,9 +305,10 @@ pub fn lock_script(options: &Options) -> String {
 /// Seconds between two looks of the watchdog at the session (see [`prelude`]).
 pub const WATCHDOG_SECONDS: u32 = 5;
 
-/// [`prelude_with`] at the normal watchdog interval.
-pub fn prelude() -> String {
-    prelude_with(WATCHDOG_SECONDS)
+/// [`prelude_with`] at the normal watchdog interval; `lock_fds` is the number of lock descriptors
+/// (the folder lock and the machine locks).
+pub fn prelude(lock_fds: usize) -> String {
+    prelude_with(WATCHDOG_SECONDS, lock_fds)
 }
 
 /// Shell definitions for the second part: the run's name, its cleanup, a watchdog and the `step`
@@ -325,7 +326,10 @@ pub fn prelude() -> String {
 /// signal interrupts `wait` at once. A timeout is reported as such. When the step fails or times
 /// out, its own container (`<run>-<container>`) is killed before the function returns: stopping
 /// the client does not stop the container, and the next step must not start beside it.
-pub fn prelude_with(interval: u32) -> String {
+pub fn prelude_with(interval: u32, lock_fds: usize) -> String {
+    // The watchdog must not inherit the lock descriptors (7 and up): it would keep the locks after
+    // the run ends, until its sleep returns.
+    let close: String = (7..7 + lock_fds).map(|fd| format!(" {fd}>&-")).collect();
     r#"run_id="torclm-gpu-checks-$$-$(date +%s)"
 manifest="$(mktemp)"
 cleanup() { rm -f "$manifest"; kill $(jobs -p) 2>/dev/null || true; docker ps -q 2>/dev/null --filter "name=^$run_id-" | xargs -r docker kill >/dev/null 2>&1 || true; }
@@ -334,7 +338,7 @@ trap 'exit 129' HUP PIPE INT TERM
 shell=$$ parent=$PPID
 ( while sleep INTERVAL; do
     if ! kill -0 "$parent" 2>/dev/null || [ "$(ps -o ppid= -p "$shell" 2>/dev/null | tr -d ' ')" != "$parent" ]; then kill -HUP "$shell" 2>/dev/null; exit 0; fi
-  done ) >/dev/null 2>&1 </dev/null &
+  done ) >/dev/null 2>&1 </dev/null CLOSE &
 step() {
   local name="$1" limit="$2" container="$3" rc=0
   shift 3
@@ -346,6 +350,7 @@ step() {
 }
 "#
     .replace("INTERVAL", &interval.to_string())
+    .replace(" CLOSE", &close)
 }
 
 /// The second part of the session, sent after the copy while the locks are still held: verify the
@@ -354,7 +359,7 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
     let mut script = String::from("set -euo pipefail\n");
     script += &format!("cd {}\n", quote(&options.remote_dir));
     // The copy must be exactly what the laptop listed, before anything is built or run.
-    script += &prelude();
+    script += &prelude(1 + options.locks.len());
     script += &format!(
         "cat > \"$manifest\" <<'TORCLM_MANIFEST'\n{}TORCLM_MANIFEST\n",
         manifest.text

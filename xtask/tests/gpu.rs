@@ -770,7 +770,7 @@ fn a_signal_interrupts_a_running_step_and_cleans_up() {
             log.display()
         ),
     );
-    let script = |body: &str| format!("set -euo pipefail\n{}{body}", prelude());
+    let script = |body: &str| format!("set -euo pipefail\n{}{body}", prelude(0));
     let path = format!("{}:/usr/bin:/bin", bin.display());
 
     // A timeout is reported, and its status goes to the caller.
@@ -821,7 +821,7 @@ fn a_timed_out_step_kills_its_container_before_the_next_step() {
     let script = format!(
         "set -euo pipefail\n{}status=0\nstep first 5 one timedout || status=1\necho next-step >> '{}'\n\
          step second 5 two true || status=1\n",
-        prelude(),
+        prelude(0),
         log.display()
     );
     let out = Command::new("bash")
@@ -852,7 +852,7 @@ fn the_watchdog_ends_the_shell_when_its_parent_is_gone() {
     let bin = fake_bin(dir.path(), &log);
     let script = format!(
         "set -euo pipefail\n{}step long 600 c sleep 30\n",
-        prelude_with(1)
+        prelude_with(1, 0)
     );
     let script_file = dir.path().join("inner.sh");
     std::fs::write(&script_file, script).unwrap();
@@ -912,4 +912,88 @@ fn fake_bin(dir: &Path, log: &Path) -> String {
         ),
     );
     format!("{}:/usr/bin:/bin", bin.display())
+}
+
+/// The processes that hold `file` open: `lsof` where there is one, else a scan of `/proc`.
+#[cfg(unix)]
+fn holders(file: &Path) -> Vec<String> {
+    if let Ok(out) = Command::new("lsof").arg("-t").arg(file).output() {
+        return String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(String::from)
+            .collect();
+    }
+    let mut found = vec![];
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        for fd in std::fs::read_dir(entry.path().join("fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if std::fs::read_link(fd.path()).is_ok_and(|t| t == file) {
+                found.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    found
+}
+
+/// The watchdog does not inherit the lock descriptors: once the shell has exited, nothing holds
+/// the lock file, even though the watchdog's sleep is still running.
+#[cfg(unix)]
+#[test]
+fn the_watchdog_does_not_hold_the_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("lock");
+    let log = dir.path().join("log");
+    let bin = fake_bin(dir.path(), &log);
+    let script = format!(
+        "set -euo pipefail\nexec 7>>'{}'\n{}true\n",
+        lock.display(),
+        prelude_with(30, 1)
+    );
+    let status = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .env("PATH", &bin)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(holders(&lock), Vec::<String>::new());
+}
+
+/// With a live parent the watchdog stays quiet over several intervals.
+#[cfg(unix)]
+#[test]
+fn the_watchdog_is_quiet_while_the_parent_lives() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let bin = fake_bin(dir.path(), &log);
+    let script = format!(
+        "set -euo pipefail\n{}step slow 60 c sleep 3\n",
+        prelude_with(1, 0)
+    );
+    let status = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .env("PATH", &bin)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status:?}");
+}
+
+/// Each step's container argument is the suffix of the `--name` its command gives the container.
+#[test]
+fn every_step_names_the_container_it_kills() {
+    let script = remote_script(&options(), &manifest());
+    let steps: Vec<&str> = script.lines().filter(|l| l.starts_with("step ")).collect();
+    assert_eq!(steps.len(), 4, "{steps:?}");
+    for line in steps {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let container = words[3];
+        assert!(
+            line.contains(&format!("--name \"$run_id-{container}\"")),
+            "{line}"
+        );
+    }
 }
