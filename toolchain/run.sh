@@ -33,7 +33,12 @@ while [[ "${1:-}" == --* ]]; do
     --mount-ro)
       # Resolve links and `.`/`..` first, then judge the real folder: it must exist, and must be
       # neither the root, nor the home folder, nor any folder that contains the home folder.
-      dir="$(cd -P -- "${2:-}" 2>/dev/null && pwd -P)" || {
+      unset CDPATH # with it set, `cd` prints the target and the resolved value doubles
+      if [[ "${2:-}" != /* ]]; then
+        echo "toolchain/run.sh: --mount-ro needs an absolute folder, not '${2:-}'" >&2
+        exit 2
+      fi
+      dir="$(cd -P -- "$2" 2>/dev/null && pwd -P)" || {
         echo "toolchain/run.sh: --mount-ro: no such folder: '${2:-}'" >&2
         exit 2
       }

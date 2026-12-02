@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::ErrorKind;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use safetensors::tensor::Metadata;
@@ -389,17 +389,24 @@ fn header_error(path: &Path, header: &[u8], detail: String) -> LoadError {
     }
 }
 
-/// Opens a regular file (after symbolic links). The check comes before the open: opening a FIFO
-/// would block forever.
+/// Opens a regular file (after symbolic links). The file is opened with `O_NONBLOCK`, so a FIFO
+/// (or anything swapped in for the file at that moment) does not block the open, and then the open
+/// handle itself is checked: there is no gap between checking and opening.
 pub(crate) fn open_regular(path: &Path) -> Result<File, LoadError> {
-    let meta = std::fs::metadata(path).map_err(|source| not_found_or_io(path, source))?;
+    let non_blocking = i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).unwrap_or(0);
+    let file = File::options()
+        .read(true)
+        .custom_flags(non_blocking)
+        .open(path)
+        .map_err(|source| not_found_or_io(path, source))?;
+    let meta = file.metadata().map_err(|source| io(path, source))?;
     if !meta.is_file() {
         return Err(io(
             path,
             std::io::Error::new(ErrorKind::InvalidInput, "not a regular file"),
         ));
     }
-    File::open(path).map_err(|source| not_found_or_io(path, source))
+    Ok(file)
 }
 
 fn not_found_or_io(path: &Path, source: std::io::Error) -> LoadError {

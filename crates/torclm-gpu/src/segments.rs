@@ -90,6 +90,23 @@ fn pieces(segments: &[Segment], first: &mut usize, chunk_start: u64, chunk_end: 
     out
 }
 
+/// Issues the copies of one chunk, then synchronizes. If an issue fails, the copies already
+/// issued may still be reading the staging buffer, so the stream is synchronized (best effort;
+/// the issue error is the one reported) before the error is returned.
+fn issue_then_synchronize<E>(
+    pieces: &[Piece],
+    mut issue: impl FnMut(&Piece) -> Result<(), E>,
+    mut synchronize: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    for piece in pieces {
+        if let Err(e) = issue(piece) {
+            let _ = synchronize();
+            return Err(e);
+        }
+    }
+    synchronize()
+}
+
 /// One pinned staging buffer, reused for every file of a load.
 pub struct Stager {
     staging: PinnedHostBuffer<u8>,
@@ -144,28 +161,37 @@ impl Stager {
                 .map_err(|e| read_error(file, e, at, span_start, span_end))?;
             read_time += read_started.elapsed();
             let copy_started = Instant::now();
-            for piece in pieces(&segments, &mut first, at, at + n) {
-                let segment = &segments[piece.segment];
-                let device = arena.device_ptr(&segment.region)? + piece.region_at;
-                let source = &self.staging.as_slice()[piece.staging_at as usize..];
-                // SAFETY: `check_region` showed the region lies inside the arena, and
-                // `region_at + len <= region.bytes`, so `len` bytes at `device` are allocated;
-                // `source` holds at least `len` bytes (`staging_at + len <= n`) and the staging
-                // buffer is neither dropped nor written until the synchronize below returns; the
-                // stream belongs to the context bound above.
-                unsafe {
-                    memory::memcpy_htod_async(
-                        device,
-                        source.as_ptr(),
-                        piece.len as usize,
-                        stream.cu_stream(),
-                    )
-                }
-                .map_err(GpuError::driver("copying a piece to the device"))?;
-            }
-            stream
-                .synchronize()
-                .map_err(GpuError::driver("synchronizing after a chunk"))?;
+            let staging = &self.staging;
+            issue_then_synchronize(
+                &pieces(&segments, &mut first, at, at + n),
+                |piece| {
+                    let segment = &segments[piece.segment];
+                    let device = arena.device_ptr(&segment.region)? + piece.region_at;
+                    let source = &staging.as_slice()[piece.staging_at as usize..];
+                    // SAFETY: `check_region` showed the region lies inside the arena, and
+                    // `region_at + len <= region.bytes`, so `len` bytes at `device` are allocated;
+                    // `source` holds at least `len` bytes (`staging_at + len <= n`). The staging
+                    // buffer is borrowed here, so this call cannot drop it, and nothing writes it
+                    // until `issue_then_synchronize` has synchronized the stream: it does so
+                    // after the last piece and also on any error before returning, so no copy
+                    // issued here can still be reading the buffer when the caller regains it.
+                    // The stream belongs to the context bound above.
+                    unsafe {
+                        memory::memcpy_htod_async(
+                            device,
+                            source.as_ptr(),
+                            piece.len as usize,
+                            stream.cu_stream(),
+                        )
+                    }
+                    .map_err(GpuError::driver("copying a piece to the device"))
+                },
+                || {
+                    stream
+                        .synchronize()
+                        .map_err(GpuError::driver("synchronizing after a chunk"))
+                },
+            )?;
             copy_time += copy_started.elapsed();
             drop_cached_pages(file, at, n);
             at += n;
@@ -235,6 +261,62 @@ mod tests {
             }]
         );
         assert_eq!(first, 1);
+    }
+
+    #[test]
+    fn a_failed_issue_synchronizes_before_the_error_is_returned() {
+        let ps: Vec<Piece> = (0..4)
+            .map(|i| Piece {
+                segment: i,
+                staging_at: 0,
+                region_at: 0,
+                len: 1,
+            })
+            .collect();
+        let log = std::cell::RefCell::new(Vec::new());
+        let result = issue_then_synchronize(
+            &ps,
+            |p| {
+                log.borrow_mut().push(format!("issue {}", p.segment));
+                if p.segment == 2 {
+                    Err("issue failed")
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                log.borrow_mut().push("sync".to_string());
+                Err("sync failed too")
+            },
+        );
+        // The issue error wins, the later pieces are not issued, and the sync came after the
+        // last issued copy.
+        assert_eq!(result, Err("issue failed"));
+        assert_eq!(*log.borrow(), ["issue 0", "issue 1", "issue 2", "sync"]);
+    }
+
+    #[test]
+    fn success_synchronizes_once_after_every_piece() {
+        let ps = [Piece {
+            segment: 0,
+            staging_at: 0,
+            region_at: 0,
+            len: 1,
+        }; 3];
+        let log = std::cell::RefCell::new(Vec::new());
+        let result: Result<(), ()> = issue_then_synchronize(
+            &ps,
+            |_| {
+                log.borrow_mut().push("issue");
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("sync");
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(*log.borrow(), ["issue", "issue", "issue", "sync"]);
     }
 
     #[test]

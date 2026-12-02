@@ -804,6 +804,7 @@ dependencies = [
 name = "torclm-model"
 version = "0.0.0"
 dependencies = [
+ "rustix",
  "safetensors",
  "serde",
  "serde_json",
