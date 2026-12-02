@@ -1,0 +1,23 @@
+//! Reading TorcLM's reference outputs ("oracles") and the rule that compares against them.
+//!
+//! The reference outputs come from Hugging Face `transformers` (see `oracle/` in the repository).
+//! This crate has three parts:
+//!
+//! - [`files`]: the oracle folder as data ([`read_dir`], [`OracleFile`], [`Manifest`]);
+//! - [`rule`]: the comparison rule ([`free_run`], [`teacher_forced`]); its doc comment is the
+//!   rule, and `docs/checks.md` repeats it;
+//! - [`tolerances`]: the tolerances, derived from the gap between two references and written
+//!   down before TorcLM runs a forward pass ([`spread`], [`tolerances()`]).
+//!
+//! Nothing here touches a GPU.
+
+pub mod files;
+pub mod rule;
+pub mod tolerances;
+
+pub use files::{Manifest, OracleError, OracleFile, PositionScores, TeacherForced, read_dir};
+pub use rule::{
+    FreeRun, PLAUSIBLE_LOGPROB, TeacherForcedFailure, TeacherForcedReport, UNCERTAIN_GAP, free_run,
+    gap, teacher_forced, tied_set,
+};
+pub use tolerances::{Spread, Tolerances, read_tolerances, spread, tolerances};

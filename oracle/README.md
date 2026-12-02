@@ -24,7 +24,7 @@ project and is released with it under Apache-2.0.
 
 - Greedy decoding (`do_sample=False`), batch of one, bfloat16, 64 new tokens (fewer only at an
   end-of-sequence token).
-- Attention implementation `eager`: the plain attention maths, so a from-scratch kernel can be
+- Attention implementation `eager` by default (`--attention`): the plain attention maths, so a from-scratch kernel can be
   compared with the simplest possible reference.
 - `torch.use_deterministic_algorithms(True)` with `CUBLAS_WORKSPACE_CONFIG=:4096:8`.
 - The run happens in a container with the GPU, **no network**, `HF_HUB_OFFLINE=1`, the model cache
@@ -39,6 +39,28 @@ project and is released with it under Apache-2.0.
   compare token ids exactly and log-probabilities with a tolerance.
 - The image carries CUDA forward-compatibility libraries (CUDA 13.3 userspace on the R580
   kernel driver); the manifest's `cuda_runtime` and `driver` fields record both.
+
+## Second reference and options
+
+`--attention sdpa --teacher-forced-from <folder>` makes the **second reference**: the same weights
+with PyTorch's fused attention, plus a `teacher_forced` field per prompt. For it the prompt is
+prefilled and the first reference's greedy ids are fed back one at a time with the KV cache, the
+same shape as the first reference's own decoding, so the difference between the two is the
+attention implementation and not the matrix shapes. Its `greedy_ids` and `top_logprobs` are its own
+free decoding. `teacher_forced.top_logprobs` is its top 20 at each step and
+`teacher_forced.reference_top_logprobs` its log-probabilities of the first reference's top-20 ids,
+in the first reference's order. The tolerances are derived from the two (`cargo xtask
+oracle-tolerances`, see `docs/checks.md`).
+
+- `--reruns N` (default 2): everything is run N times and nothing is written unless the runs are
+  identical bit for bit; the manifest records `reruns` and `reruns_identical`.
+- Results are written to `<out>.tmp` and renamed at the end, so a failed run leaves nothing.
+- `--dump-hidden <prompt id> --dump-dir <folder>`: writes `hidden-<id>.safetensors` with
+  `embeddings` and `layer.<i>` for the 36 layers (BF16, `[tokens, 4096]`, taken with forward
+  hooks over the prompt's tokens) for finding the layer where an implementation departs. It is a
+  scratch file: keep it outside the repository, never commit it. Needs a writable folder mounted
+  for `--dump-dir`.
+- `python3 -m unittest discover -s oracle` checks the argument rules without a GPU.
 
 ## Regenerate (into a new folder)
 
