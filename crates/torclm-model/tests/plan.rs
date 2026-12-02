@@ -81,3 +81,15 @@ fn context_is_checked_against_the_model() {
         ));
     }
 }
+
+#[test]
+fn sizes_that_overflow_are_never_planned() {
+    let huge = ModelShape {
+        hidden: usize::MAX / 2,
+        ..SHAPE
+    };
+    assert_eq!(Workspace::bytes(&huge, 4096, MAX_LOGIT_ROWS), u64::MAX);
+    let request = run_request(0, &spec(), &SHAPE, usize::MAX);
+    assert_eq!(request.state, u64::MAX);
+    assert!(plan(1 << 40, 0, request).is_err());
+}

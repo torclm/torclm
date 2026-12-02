@@ -110,15 +110,54 @@ impl KvCache {
         self.layers.len()
     }
 
-    /// The K and V buffers of layer `i` (panics if there is no such layer).
-    pub fn layer(&self, i: usize) -> (&DeviceBuffer<Bf16>, &DeviceBuffer<Bf16>) {
+    /// Layer `i`'s state, to read (panics if there is no such layer). The handle is opaque: a
+    /// family passes it to the blocks and never looks inside, so how the state is stored can
+    /// change without changing the family.
+    pub fn layer(&self, i: usize) -> LayerKv<'_> {
         let (k, v) = &self.layers[i];
-        (k, v)
+        LayerKv {
+            k,
+            v,
+            capacity: self.capacity,
+        }
     }
 
-    /// The K and V buffers of layer `i`, to write (panics if there is no such layer).
-    pub fn layer_mut(&mut self, i: usize) -> (&mut DeviceBuffer<Bf16>, &mut DeviceBuffer<Bf16>) {
+    /// Layer `i`'s state, to write (panics if there is no such layer).
+    pub fn layer_mut(&mut self, i: usize) -> LayerKvMut<'_> {
         let (k, v) = &mut self.layers[i];
-        (k, v)
+        LayerKvMut {
+            k,
+            v,
+            capacity: self.capacity,
+        }
     }
+}
+
+/// One layer's keys and values for reading, with the number of positions they hold. Opaque:
+/// only the blocks ([`blocks::attention`](crate::blocks::attention)) open it.
+pub struct LayerKv<'a> {
+    pub(crate) k: &'a DeviceBuffer<Bf16>,
+    pub(crate) v: &'a DeviceBuffer<Bf16>,
+    pub(crate) capacity: usize,
+}
+
+impl<'a> LayerKv<'a> {
+    /// Positions held.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The two buffers, `(k, v)`, as plain values. A device check of the cache reads them; a
+    /// family does not.
+    pub fn buffers(&self) -> (&'a DeviceBuffer<Bf16>, &'a DeviceBuffer<Bf16>) {
+        (self.k, self.v)
+    }
+}
+
+/// One layer's keys and values for writing, with the number of positions they hold. Opaque:
+/// only the blocks ([`blocks::rope_and_store`](crate::blocks::rope_and_store)) open it.
+pub struct LayerKvMut<'a> {
+    pub(crate) k: &'a mut DeviceBuffer<Bf16>,
+    pub(crate) v: &'a mut DeviceBuffer<Bf16>,
+    pub(crate) capacity: usize,
 }

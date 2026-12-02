@@ -107,7 +107,8 @@ pub struct StepBatch {
 impl StepBatch {
     /// A batch of `rows`, with logits wanted for the rows at the indices `logit_rows`. Refused
     /// when it is empty, asks for more than [`MAX_LOGIT_ROWS`] logit rows or for a row that is
-    /// not there, mixes requests, or has positions that are not consecutive.
+    /// not there, mixes requests, or has positions that are not consecutive. A logit row asked
+    /// for twice is computed twice: harmless.
     pub fn new(rows: Vec<Row>, logit_rows: Vec<usize>) -> Result<StepBatch, BatchError> {
         if rows.is_empty() {
             return Err(BatchError::Empty);

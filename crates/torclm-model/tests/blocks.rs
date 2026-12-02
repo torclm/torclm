@@ -2,8 +2,8 @@
 
 use torclm_kernels::Bf16;
 use torclm_model::blocks::{
-    RopeLens, check_add, check_attention, check_gather_logit_rows, check_linear, check_lm_head,
-    check_rms_norm, check_rope_and_store,
+    RopeLens, check_add, check_attention, check_embed, check_gather_logit_rows, check_linear,
+    check_lm_head, check_rms_norm, check_rope_and_store,
 };
 use torclm_model::rope::rope_table;
 use torclm_model::{ModelError, ModelShape};
@@ -51,14 +51,16 @@ fn other_blocks_name_the_short_buffer() {
         max_positions: 64,
     };
     assert!(
-        detail(check_attention(&shape, 2, 16, 64, 255, 64), "attention").contains("cache has 255")
+        detail(check_attention(&shape, 2, 16, 64, 255, 2, 64), "attention")
+            .contains("cache has 255")
     );
-    assert!(check_attention(&shape, 2, 16, 64, 256, 64).is_ok());
+    assert!(check_attention(&shape, 2, 16, 64, 256, 2, 64).is_ok());
     let lens = RopeLens {
         q: 64,
         kv: 32,
         cache: 256,
         table: 127,
+        positions: 2,
     };
     assert!(
         detail(check_rope_and_store(&shape, 2, 16, lens), "rope_and_store")
@@ -66,6 +68,22 @@ fn other_blocks_name_the_short_buffer() {
     );
     let lens = RopeLens { table: 128, ..lens };
     assert!(check_rope_and_store(&shape, 2, 16, lens).is_ok());
+
+    // Positions uploaded for another step than the one computed are refused (attention, rope, embed).
+    assert!(
+        detail(check_attention(&shape, 2, 16, 64, 256, 1, 64), "attention")
+            .contains("1 positions on the device for a step of 2 rows")
+    );
+    let stale = RopeLens {
+        positions: 3,
+        ..lens
+    };
+    assert!(
+        detail(check_rope_and_store(&shape, 2, 16, stale), "rope_and_store")
+            .contains("3 positions")
+    );
+    assert!(detail(check_embed(2, 5, 10, 8, 80, 16), "embed").contains("5 ids"));
+    assert!(check_embed(2, 2, 10, 8, 80, 16).is_ok());
 }
 
 #[test]
@@ -82,4 +100,23 @@ fn rope_table_values() {
     assert_eq!(table[128 + 64].to_f32(), 0.83984375);
     // Higher i turn slower: the angle of i = 63 at position 1 is tiny, so cos rounds to 1.
     assert_eq!(table[128 + 63].to_f32(), 1.0);
+}
+
+/// The table the kernels read and the float64 reference agree bit for bit (both are BF16
+/// values of the same `f32` angles).
+#[test]
+fn rope_table_equals_the_reference() {
+    let ours = rope_table(1e6, 128, 40_960);
+    let positions = [0usize, 1, 1206, 40_959];
+    let want = torclm_reference::ops::rope_table(128, 1e6, &positions);
+    for (n, &position) in positions.iter().enumerate() {
+        for i in 0..128 {
+            let got = f64::from(ours[position * 128 + i].to_f32());
+            assert_eq!(
+                got.to_bits(),
+                want[n * 128 + i].to_bits(),
+                "position {position}, index {i}"
+            );
+        }
+    }
 }

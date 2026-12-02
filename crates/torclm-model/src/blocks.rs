@@ -19,7 +19,7 @@ use torclm_kernels::Bf16;
 use torclm_kernels::registry::Kernels;
 use torclm_kernels::rope::RopePositions;
 
-use crate::{MAX_LOGIT_ROWS, ModelError, ModelShape};
+use crate::{LayerKv, LayerKvMut, MAX_LOGIT_ROWS, ModelError, ModelShape};
 
 fn shape_error(block: &'static str, detail: String) -> ModelError {
     ModelError::Shape { block, detail }
@@ -46,28 +46,39 @@ fn holds(block: &'static str, what: &str, have: usize, needed: usize) -> Result<
 
 /// `ids` rows of a `[vocab][width]` table into `out`.
 pub fn check_embed(
+    rows: usize,
     ids: usize,
     vocab: usize,
     width: usize,
     table_len: usize,
     out_len: usize,
 ) -> Result<(), ModelError> {
+    if ids != rows {
+        return Err(shape_error(
+            "embed",
+            format!(
+                "{ids} ids on the device for a step of {rows} rows (was `upload_batch` called?)"
+            ),
+        ));
+    }
     holds("embed", "table", table_len, product("embed", vocab, width)?)?;
     holds("embed", "out", out_len, product("embed", ids, width)?)
 }
 
 /// Gathers the embedding of each id into a row of `out`. Ids at or past `vocab` write nothing:
 /// the batch refuses them first (`Workspace::upload_batch`), the kernel checks again.
+#[allow(clippy::too_many_arguments)]
 pub fn embed(
     gpu: &Gpu,
     kernels: &Kernels,
     table: &DeviceBuffer<Bf16>,
     vocab: usize,
     width: usize,
+    rows: usize,
     ids: &DeviceBuffer<u32>,
     out: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
-    check_embed(ids.len(), vocab, width, table.len(), out.len())?;
+    check_embed(rows, ids.len(), vocab, width, table.len(), out.len())?;
     Ok(kernels
         .embed
         .gather_rows(gpu.stream(), table, width, vocab, ids, out)?)
@@ -166,6 +177,8 @@ pub struct RopeLens {
     pub cache: usize,
     /// The angle table.
     pub table: usize,
+    /// The rows of the uploaded positions.
+    pub positions: usize,
 }
 
 /// `rows` tokens of `shape.heads` query heads and `shape.kv_heads` key/value heads, stored in a
@@ -177,6 +190,15 @@ pub fn check_rope_and_store(
     lens: RopeLens,
 ) -> Result<(), ModelError> {
     const B: &str = "rope_and_store";
+    if lens.positions != rows {
+        return Err(shape_error(
+            B,
+            format!(
+                "{} positions uploaded for a step of {rows} rows (was `upload_batch` called?)",
+                lens.positions
+            ),
+        ));
+    }
     let kv_width = product(B, shape.kv_heads, shape.head_dim)?;
     holds(
         B,
@@ -210,11 +232,15 @@ pub fn rope_and_store(
     positions: &RopePositions,
     table: &DeviceBuffer<Bf16>,
     q_out: &mut DeviceBuffer<Bf16>,
-    cache: (&mut DeviceBuffer<Bf16>, &mut DeviceBuffer<Bf16>),
+    cache: LayerKvMut<'_>,
 ) -> Result<(), ModelError> {
-    let (k_cache, v_cache) = cache;
-    let capacity = cache_capacity(shape, k_cache.len());
+    let LayerKvMut {
+        k: k_cache,
+        v: v_cache,
+        capacity,
+    } = cache;
     let lens = RopeLens {
+        positions: positions.len(),
         q: q.len().min(q_out.len()),
         kv: k.len().min(v.len()),
         cache: k_cache.len().min(v_cache.len()),
@@ -239,11 +265,6 @@ pub fn rope_and_store(
     )?)
 }
 
-/// Positions a cache buffer of `len` values holds.
-fn cache_capacity(shape: &ModelShape, len: usize) -> usize {
-    len / (shape.kv_heads * shape.head_dim).max(1)
-}
-
 // ---- attention -----------------------------------------------------------------------------
 
 /// `rows` queries of `shape.heads` heads against a cache of `capacity` positions.
@@ -253,9 +274,18 @@ pub fn check_attention(
     capacity: usize,
     q_len: usize,
     cache_len: usize,
+    positions_len: usize,
     out_len: usize,
 ) -> Result<(), ModelError> {
     const B: &str = "attention";
+    if positions_len != rows {
+        return Err(shape_error(
+            B,
+            format!(
+                "{positions_len} positions on the device for a step of {rows} rows (was `upload_batch` called?)"
+            ),
+        ));
+    }
     let q_values = product(B, rows, shape.heads * shape.head_dim)?;
     holds(B, "q", q_len, q_values)?;
     holds(B, "out", out_len, q_values)?;
@@ -277,18 +307,22 @@ pub fn attention(
     shape: &ModelShape,
     rows: usize,
     q: &DeviceBuffer<Bf16>,
-    cache: (&DeviceBuffer<Bf16>, &DeviceBuffer<Bf16>),
+    cache: LayerKv<'_>,
     positions: &DeviceBuffer<u32>,
     out: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
-    let (k_cache, v_cache) = cache;
-    let capacity = cache_capacity(shape, k_cache.len());
+    let LayerKv {
+        k: k_cache,
+        v: v_cache,
+        capacity,
+    } = cache;
     check_attention(
         shape,
         rows,
         capacity,
         q.len(),
         k_cache.len().min(v_cache.len()),
+        positions.len(),
         out.len(),
     )?;
     let scale = (1.0 / (shape.head_dim as f64).sqrt()) as f32;
@@ -393,6 +427,11 @@ pub fn check_gather_logit_rows(
 
 /// Copies the rows `logit_rows` of `src` (`rows` rows of `width`) into the first rows of `out`,
 /// in that order. It is the embedding gather over row numbers: no kernel of its own.
+///
+/// This is the first step of the head: gather the logit rows, apply the final norm to those
+/// rows, then [`lm_head`] into `ws.logits`. RMSNorm is per row, so gathering first gives the
+/// same bits as norming every row first, for far less work on a prefill. Rows of the logits
+/// follow `batch.logit_rows()` (a row asked for twice is computed twice: harmless).
 #[allow(clippy::too_many_arguments)]
 pub fn gather_logit_rows(
     gpu: &Gpu,

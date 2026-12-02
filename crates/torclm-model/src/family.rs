@@ -51,8 +51,10 @@ pub struct Run<'a> {
     pub ws: &'a mut Workspace,
 }
 
-/// A family's forward pass over a bound model. The batch's ids and positions are on the device
-/// ([`Workspace::upload_batch`], which [`forward`] calls first).
+/// A family's forward pass over a bound model. The batch's ids and positions must be on the
+/// device: [`forward`] uploads them first; a caller that does not use `forward` (a layer check)
+/// must call [`Workspace::upload_batch`] before `embed`. The blocks refuse a step whose
+/// uploaded rows differ from the rows they are asked to compute.
 pub trait Forward {
     /// Looks up the embeddings of the batch's tokens into the residual stream.
     fn embed(&self, run: &mut Run<'_>, batch: &StepBatch) -> Result<(), ModelError>;
@@ -66,7 +68,10 @@ pub trait Forward {
         layers: Range<usize>,
     ) -> Result<(), ModelError>;
 
-    /// The final norm and the output projection for the batch's logit rows, into the logits.
+    /// The head: gather the logit rows (`gather_logit_rows`), apply the final norm to those
+    /// rows, then `lm_head` into `ws.logits`; rows of `logits` follow `batch.logit_rows()`.
+    /// (RMSNorm is per row, so gathering first is bit-identical to norming every row, and far
+    /// cheaper on a prefill.)
     fn head(&self, run: &mut Run<'_>, batch: &StepBatch) -> Result<(), ModelError>;
 }
 

@@ -27,11 +27,11 @@ pub struct Workspace {
     pub stream_b: DeviceBuffer<Bf16>,
     /// A normalized copy of the stream, `rows x hidden`.
     pub normed: DeviceBuffer<Bf16>,
-    /// Queries, `rows x hidden`.
+    /// Queries, `rows x (heads * head_dim)`.
     pub q: DeviceBuffer<Bf16>,
-    /// Queries after the per-head norm and RoPE, `rows x hidden`.
+    /// Queries after the per-head norm and RoPE, `rows x (heads * head_dim)`.
     pub q_normed: DeviceBuffer<Bf16>,
-    /// The attention output, `rows x hidden`.
+    /// The attention output, `rows x (heads * head_dim)`.
     pub attn: DeviceBuffer<Bf16>,
     /// Keys, `rows x (kv_heads * head_dim)`.
     pub k: DeviceBuffer<Bf16>,
@@ -45,68 +45,83 @@ pub struct Workspace {
     pub up: DeviceBuffer<Bf16>,
     /// The activation `silu(gate) * up`, `rows x intermediate`.
     pub act: DeviceBuffer<Bf16>,
-    /// The token ids of the uploaded batch, one per row.
-    pub ids: DeviceBuffer<u32>,
-    /// The positions of the uploaded batch, one per row.
-    pub positions: DeviceBuffer<u32>,
     /// The rows that go to `lm_head`, `MAX_LOGIT_ROWS x hidden`.
     pub logit_in: DeviceBuffer<Bf16>,
     /// The logits, `MAX_LOGIT_ROWS x vocab`.
     pub logits: DeviceBuffer<Bf16>,
+    ids: DeviceBuffer<u32>,
+    positions: DeviceBuffer<u32>,
     shape: ModelShape,
     rows: usize,
+    batch_rows: usize,
     rope_positions: Option<RopePositions>,
 }
 
 impl Workspace {
-    /// Bytes the workspace takes for `rows` rows and `logit_rows` rows of logits: what
-    /// [`Workspace::new`] allocates, and what the memory plan counts.
+    /// The bytes the workspace takes for `rows` rows and `logit_rows` rows of logits: what
+    /// [`Workspace::new`] allocates, and what the memory plan counts. At most, plus a few KB per
+    /// step (the batch's index buffers and `RopePositions` are replaced at every step, with
+    /// exactly the rows of the batch). An overflow gives `u64::MAX`, which no plan accepts.
     pub fn bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> u64 {
-        let (rows, logit_rows) = (rows as u64, logit_rows as u64);
-        let kv = (shape.kv_heads * shape.head_dim) as u64;
-        let (hidden, inter, vocab) = (
-            shape.hidden as u64,
-            shape.intermediate as u64,
-            shape.vocab as u64,
-        );
-        let bf16_values =
-            rows * (6 * hidden + 3 * kv + 3 * inter) + logit_rows * hidden + logit_rows * vocab;
-        let u32_values = 2 * rows;
-        2 * bf16_values + 4 * u32_values
+        Self::checked_bytes(shape, rows, logit_rows).unwrap_or(u64::MAX)
     }
 
-    /// Allocates the workspace for steps of up to `rows` rows.
-    pub fn new(gpu: &Gpu, shape: &ModelShape, rows: usize) -> Result<Workspace, GpuError> {
-        let bf16 = |len: usize| {
-            DeviceBuffer::<Bf16>::zeroed(gpu.stream(), len)
+    fn checked_bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> Option<u64> {
+        let sizes = Sizes::new(shape, rows)?;
+        let logits = (logit_rows as u64)
+            .checked_mul((shape.hidden as u64).checked_add(shape.vocab as u64)?)?;
+        let bf16_values = sizes
+            .hidden
+            .checked_mul(3)?
+            .checked_add(sizes.heads.checked_mul(3)?)?
+            .checked_add(sizes.kv.checked_mul(3)?)?
+            .checked_add(sizes.inter.checked_mul(3)?)?
+            .checked_add(logits)?;
+        bf16_values
+            .checked_mul(2)?
+            .checked_add((rows as u64).checked_mul(8)?)
+    }
+
+    /// Allocates the workspace for steps of up to `rows` rows. Refused when `rows` is zero or
+    /// a size overflows.
+    pub fn new(gpu: &Gpu, shape: &ModelShape, rows: usize) -> Result<Workspace, ModelError> {
+        let sizes = (rows > 0)
+            .then_some(())
+            .and_then(|()| Sizes::new(shape, rows))
+            .ok_or_else(|| ModelError::Shape {
+                block: "workspace",
+                detail: format!("{rows} rows do not make a workspace"),
+            })?;
+        let to_len =
+            |n: u64| usize::try_from(n).expect("a size that fits u64 and was allocated fits usize");
+        let bf16 = |len: u64| {
+            DeviceBuffer::<Bf16>::zeroed(gpu.stream(), to_len(len))
                 .map_err(GpuError::driver("allocating the workspace"))
         };
         let words = |len: usize| {
             DeviceBuffer::<u32>::zeroed(gpu.stream(), len)
                 .map_err(GpuError::driver("allocating the workspace"))
         };
-        let hidden = rows * shape.hidden;
-        let kv = rows * shape.kv_heads * shape.head_dim;
-        let inter = rows * shape.intermediate;
         Ok(Workspace {
-            stream_a: bf16(hidden)?,
-            stream_b: bf16(hidden)?,
-            normed: bf16(hidden)?,
-            q: bf16(hidden)?,
-            q_normed: bf16(hidden)?,
-            attn: bf16(hidden)?,
-            k: bf16(kv)?,
-            k_normed: bf16(kv)?,
-            v: bf16(kv)?,
-            gate: bf16(inter)?,
-            up: bf16(inter)?,
-            act: bf16(inter)?,
+            stream_a: bf16(sizes.hidden)?,
+            stream_b: bf16(sizes.hidden)?,
+            normed: bf16(sizes.hidden)?,
+            q: bf16(sizes.heads)?,
+            q_normed: bf16(sizes.heads)?,
+            attn: bf16(sizes.heads)?,
+            k: bf16(sizes.kv)?,
+            k_normed: bf16(sizes.kv)?,
+            v: bf16(sizes.kv)?,
+            gate: bf16(sizes.inter)?,
+            up: bf16(sizes.inter)?,
+            act: bf16(sizes.inter)?,
             ids: words(rows)?,
             positions: words(rows)?,
-            logit_in: bf16(MAX_LOGIT_ROWS * shape.hidden)?,
-            logits: bf16(MAX_LOGIT_ROWS * shape.vocab)?,
+            logit_in: bf16((MAX_LOGIT_ROWS * shape.hidden) as u64)?,
+            logits: bf16((MAX_LOGIT_ROWS * shape.vocab) as u64)?,
             shape: *shape,
             rows,
+            batch_rows: 0,
             rope_positions: None,
         })
     }
@@ -140,14 +155,33 @@ impl Workspace {
             DeviceBuffer::from_host(gpu.stream(), host)
                 .map_err(GpuError::driver("uploading the batch"))
         };
-        // RopePositions refuses a position twice: the last guard before the cache writes.
-        self.rope_positions = Some(RopePositions::new(gpu.stream(), &positions, capacity)?);
-        self.ids = upload(&ids)?;
-        self.positions = upload(&positions)?;
+        // Everything is built first and assigned together: an error leaves the previous batch
+        // whole. RopePositions refuses a position twice, the last guard before cache writes.
+        let rope_positions = RopePositions::new(gpu.stream(), &positions, capacity)?;
+        let (ids, positions) = (upload(&ids)?, upload(&positions)?);
         gpu.stream()
             .synchronize()
             .map_err(GpuError::driver("waiting for the batch"))?;
+        self.batch_rows = rows.len();
+        self.ids = ids;
+        self.positions = positions;
+        self.rope_positions = Some(rope_positions);
         Ok(())
+    }
+
+    /// The token ids of the uploaded batch, one per row.
+    pub fn ids(&self) -> &DeviceBuffer<u32> {
+        &self.ids
+    }
+
+    /// The positions of the uploaded batch, one per row (the ones `rope_positions` validated).
+    pub fn positions(&self) -> &DeviceBuffer<u32> {
+        &self.positions
+    }
+
+    /// Rows of the uploaded batch (zero before the first upload).
+    pub fn batch_rows(&self) -> usize {
+        self.batch_rows
     }
 
     /// The validated positions of the uploaded batch, for the RoPE launch.
@@ -181,8 +215,9 @@ impl Workspace {
             .collect())
     }
 
-    /// The first `rows` rows of the logits, as `f32` rows of `vocab` values. Waits for the
-    /// work queued before it.
+    /// The first `rows` rows of the logits, as `f32` rows of `vocab` values: row `i` is the
+    /// logits of `batch.logit_rows()[i]`. Waits for the work queued before it. It copies all
+    /// `MAX_LOGIT_ROWS` rows of the buffer every time (fine for M2; a ranged read comes later).
     pub fn logits_to_host(&self, gpu: &Gpu, rows: usize) -> Result<Vec<Vec<f32>>, ModelError> {
         let wanted = self.check_rows("logits_to_host", rows, MAX_LOGIT_ROWS)? * self.shape.vocab;
         gpu.stream()
@@ -211,5 +246,30 @@ impl Workspace {
             });
         }
         Ok(rows)
+    }
+}
+
+/// Value counts of the activation buffers for `rows` rows.
+struct Sizes {
+    /// `rows x hidden`.
+    hidden: u64,
+    /// `rows x (heads * head_dim)`.
+    heads: u64,
+    /// `rows x (kv_heads * head_dim)`.
+    kv: u64,
+    /// `rows x intermediate`.
+    inter: u64,
+}
+
+impl Sizes {
+    fn new(shape: &ModelShape, rows: usize) -> Option<Sizes> {
+        let rows = rows as u64;
+        let per_row = |a: usize, b: usize| rows.checked_mul((a as u64).checked_mul(b as u64)?);
+        Some(Sizes {
+            hidden: per_row(shape.hidden, 1)?,
+            heads: per_row(shape.heads, shape.head_dim)?,
+            kv: per_row(shape.kv_heads, shape.head_dim)?,
+            inter: per_row(shape.intermediate, 1)?,
+        })
     }
 }

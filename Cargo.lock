@@ -1420,6 +1420,7 @@ dependencies = [
  "thiserror",
  "torclm-gpu",
  "torclm-kernels",
+ "torclm-reference",
 ]
 
 [[package]]

@@ -27,7 +27,7 @@ mod workspace;
 
 pub use batch::{BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, StepBatch};
 pub use family::{Family, FamilyEntry, Forward, ModelShape, Run, forward};
-pub use state::{KvCache, LayerState, StateSpec};
+pub use state::{KvCache, LayerKv, LayerKvMut, LayerState, StateSpec};
 pub use workspace::Workspace;
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};

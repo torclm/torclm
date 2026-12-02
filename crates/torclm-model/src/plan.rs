@@ -9,7 +9,7 @@ use crate::{MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace};
 /// What a run of `context` tokens needs beside the `weights` bytes: the state the family
 /// declares for every token of the context, and a workspace of `context` rows (in M2 a prompt
 /// is prefilled in one step; M3's chunked prefill shrinks it) and [`MAX_LOGIT_ROWS`] of logits.
-/// The KV cache and the workspace are their own device buffers, not part of the weight arena,
+/// An overflow saturates to `u64::MAX`, which no plan accepts. The KV cache and the workspace are their own device buffers, not part of the weight arena,
 /// but they are counted here all the same.
 pub fn run_request(
     weights: u64,
@@ -19,7 +19,7 @@ pub fn run_request(
 ) -> MemoryRequest {
     MemoryRequest {
         weights,
-        state: spec.bytes_per_token() * context as u64,
+        state: spec.bytes_per_token().saturating_mul(context as u64),
         workspace: Workspace::bytes(shape, context, MAX_LOGIT_ROWS),
     }
 }

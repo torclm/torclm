@@ -66,7 +66,7 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let mut ws = Workspace::new(gpu, &SHAPE, CONTEXT).map_err(|e| text(&e))?;
     let kv_bytes: u64 = (0..kv.layer_count())
         .map(|i| {
-            let (k, v) = kv.layer(i);
+            let (k, v) = kv.layer(i).buffers();
             ((k.len() + v.len()) * 2) as u64
         })
         .sum();
@@ -87,9 +87,9 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         .map_err(|e| text(&e))?;
     ws.upload_batch(gpu, &batch, kv.capacity())
         .map_err(|e| text(&e))?;
-    let ids = ws.ids.to_host_vec(gpu.stream()).map_err(|e| text(&e))?;
+    let ids = ws.ids().to_host_vec(gpu.stream()).map_err(|e| text(&e))?;
     let positions = ws
-        .positions
+        .positions()
         .to_host_vec(gpu.stream())
         .map_err(|e| text(&e))?;
     if ids != [9707, 11, 151_935] || positions != [0, 1, 2] {
@@ -108,6 +108,14 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         if ws.upload_batch(gpu, &batch, kv.capacity()).is_ok() {
             return Err(format!("{what} was accepted"));
         }
+    }
+    // The refused uploads left the previous batch whole.
+    let after = ws.ids().to_host_vec(gpu.stream()).map_err(|e| text(&e))?;
+    if after != [9707, 11, 151_935] || ws.batch_rows() != 3 {
+        return Err(format!("a refused upload changed the batch: ids {after:?}"));
+    }
+    if Workspace::new(gpu, &SHAPE, 0).is_ok() {
+        return Err("a workspace of zero rows was allocated".to_string());
     }
     drop((kv, ws));
 

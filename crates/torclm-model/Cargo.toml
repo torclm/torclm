@@ -19,6 +19,7 @@ torclm-gpu = { path = "../torclm-gpu" }
 torclm-kernels = { path = "../torclm-kernels" }
 
 [dev-dependencies]
+torclm-reference = { path = "../torclm-reference" }
 tempfile.workspace = true
 
 [lints]
