@@ -515,8 +515,8 @@ mod tests {
     }
 
     /// The exact-input case at k 12,288 changes the sum of nearly every output when one 16-byte
-    /// word (eight products) is dropped or counted twice, at the first word, the last and an interior
-    /// word: the check for a wrong loop.
+    /// word (eight products) is dropped or counted twice, at the first word, the last and an
+    /// interior word: the check for a wrong loop.
     #[test]
     fn the_exact_case_sees_a_dropped_or_doubled_word() {
         let (n, k) = (200usize, 12_288usize);
