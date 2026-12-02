@@ -436,6 +436,57 @@ fn mounts_must_be_absolute_and_safe_for_docker() {
 }
 
 #[test]
+fn hidden_folders_are_refused_except_the_huggingface_cache() {
+    for bad in [
+        "~/.ssh",
+        "~/.config/x",
+        "~/data/.hidden",
+        "/data/.hidden/x",
+        "/root/.ssh",
+        "~/.cache",
+        "~/.cache/other",
+        "~/.cache/huggingfacex",
+        "/data/.cache/huggingface",
+    ] {
+        assert!(
+            parse_args(&args(&["--host", "h", "--mount-ro", bad])).is_err(),
+            "`{bad}` was accepted"
+        );
+    }
+    for good in [
+        "~/.cache/huggingface",
+        "~/.cache/huggingface/hub",
+        "~/.cache/huggingface/hub/models--a--b/snapshots/x",
+        "~/data/visible",
+    ] {
+        assert!(
+            parse_args(&args(&["--host", "h", "--mount-ro", good])).is_ok(),
+            "`{good}` was refused"
+        );
+    }
+    let o = parse_args(&args(&[
+        "--host",
+        "h",
+        "--mount-ro",
+        "~/.cache/huggingface/hub",
+        "--model-dir",
+        "~/.cache/huggingface/hub/m",
+    ]));
+    assert!(o.is_ok());
+    assert!(
+        parse_args(&args(&[
+            "--host",
+            "h",
+            "--mount-ro",
+            "/d",
+            "--model-dir",
+            "/d/.x"
+        ]))
+        .is_err()
+    );
+}
+
+#[test]
 fn both_passes_mount_read_only_and_get_the_model_dir() {
     let o = Options {
         host: "h".into(),

@@ -14,7 +14,8 @@
 # `--mount-ro <dir>` (repeatable) makes one more folder visible, read-only, at the same absolute
 # path inside the container: for data the run reads, such as a model folder. The folder is
 # resolved first (links, `.`, `..`) and its real path is mounted, so pass the real path to the
-# program too. It must exist, hold no `:` or `,`, and must not be the root, the home folder or a parent of it.
+# program too. It must exist, hold no `:` or `,`, and must not be the root, the home folder or a parent of it, nor
+# have a component starting with `.` (`~/.ssh`, `~/.config`, ...), except inside `$HOME/.cache/huggingface`.
 #
 # Only the repository (and a cargo download cache volume) is mounted, plus what `--mount-ro` adds.
 # Fetch with network, then build and run without: `--no-network` is for building and running code, not for `cargo` fetches.
@@ -55,6 +56,13 @@ while [[ "${1:-}" == --* ]]; do
       home="$(cd -P -- "${HOME}" && pwd -P)"
       if [[ "${dir}" != /* || "${dir}" == *[:,]* || "${home}/" == "${dir%/}/"* ]]; then
         echo "toolchain/run.sh: --mount-ro refuses the root, the home folder, its parents and paths with ':' or ',': '${2:-}' is '${dir}'" >&2
+        exit 2
+      fi
+      # Hidden folders hold credentials and settings: refused, except inside the Hugging Face cache
+      # (both sides resolved physically, like the home checks).
+      hf="$(cd -P -- "${home}/.cache/huggingface" 2>/dev/null && pwd -P)" || hf=""
+      if [[ "${dir}/" == */.* && ( -z "${hf}" || ( "${dir}" != "${hf}" && "${dir}" != "${hf}/"* ) ) ]]; then
+        echo "toolchain/run.sh: --mount-ro refuses hidden folders (a component starting with '.') except inside ~/.cache/huggingface: '${2:-}' is '${dir}'" >&2
         exit 2
       fi
       mounts+=(--mount "type=bind,src=${dir},dst=${dir},readonly")
