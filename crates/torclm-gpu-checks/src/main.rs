@@ -2,6 +2,7 @@
 //! exits 1 if any fails. Run through `cargo xtask gpu-checks`.
 
 mod checks;
+mod probe;
 
 use std::process::ExitCode;
 

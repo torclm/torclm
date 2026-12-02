@@ -37,6 +37,22 @@ pub enum GpuError {
         source: DriverError,
     },
 
+    /// The module of compiled kernels could not be loaded.
+    #[error("cannot load the kernel module: {detail}")]
+    KernelModule {
+        /// What went wrong.
+        detail: String,
+    },
+
+    /// A kernel launch was refused (a contract was not met) or failed.
+    #[error("launch of kernel `{kernel}` failed: {detail}")]
+    KernelLaunch {
+        /// The kernel.
+        kernel: &'static str,
+        /// What went wrong.
+        detail: String,
+    },
+
     /// The device allocation behind the arena failed.
     #[error("cannot allocate {bytes} bytes of device memory for the arena: {driver_message}")]
     ArenaAllocation {

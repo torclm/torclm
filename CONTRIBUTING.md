@@ -73,3 +73,9 @@ CPU checks run on GitHub for every pull request, with no secrets. GPU tests need
 On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target> [--lock <file>]...` from a laptop: it copies over what git does not ignore, builds `torclm-gpu-checks` in the `full` image and runs it twice in the image, with no network (once as it is, once with `CUDA_DISABLE_PTX_JIT=1`; the image holds no compatibility libraries, so the machine's own driver is used), holding the lock files given with `--lock` throughout. The machine's address is passed on the command line, never written in the repository.
 
 The maintainers merge changes to kernels, architecture, public interfaces, dependencies and CI.
+
+The checks include the kernels: each is compared with a CPU result (and a planted fault must fail the comparison), and the registers, local memory and shared memory `ptxas` gives it are pinned in `crates/torclm-kernels/resources.toml`. A change that moves a pinned value fails with the old and new values; update the pin in the same change and say why. The run also prints, as information only, the read bandwidth each probe kernel reaches.
+
+### Profiling
+
+Nsight Systems needs one more capability in the container, so it has its own flag: `mkdir -p target/nsys && toolchain/run.sh --gpu --profile --no-network nsys profile --trace=cuda-sw -o target/nsys/run <binary>`. Keep `--trace=cuda-sw`: on a GB10 the default hardware tracing has been seen to drop kernels launched after the program had been idle on the GPU for several seconds (`Number of incomplete CUPTI events dropped` in the report's diagnostics), and software tracing did not. Profile files stay under `target/`.

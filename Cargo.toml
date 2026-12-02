@@ -22,8 +22,11 @@ publish = false
 # cuda-rust (cuda-oxide v0.5.0), pinned to one revision.
 cuda-core = { version = "0.5.0", git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
 cuda-device = { version = "0.5.0", git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
+cuda-host = { version = "0.5.0", git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
 
 # Maintained crates from crates.io.
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 thiserror = "2"
 

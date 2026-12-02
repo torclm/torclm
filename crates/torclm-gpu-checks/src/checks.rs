@@ -14,7 +14,7 @@ pub type Check = (&'static str, fn(&Gpu, &Path) -> Result<(), String>);
 
 /// Every check, in the order they run.
 pub fn all() -> Vec<Check> {
-    vec![
+    let mut checks: Vec<Check> = vec![
         ("copy_round_trip", copy_round_trip),
         (
             "copy_of_a_short_file_is_refused",
@@ -25,7 +25,9 @@ pub fn all() -> Vec<Check> {
             copy_range_overflow_is_refused,
         ),
         ("arena_too_big_is_refused", arena_too_big_is_refused),
-    ]
+    ];
+    checks.extend(crate::probe::all());
+    checks
 }
 
 const MIB: u64 = 1 << 20;

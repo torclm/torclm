@@ -1,0 +1,17 @@
+# What ptxas gives each kernel, pinned. `cargo xtask gpu-checks` (check `resources_match_pins`)
+# fails with the old and new values when one changes. Update a value only on purpose, in the
+# change that moves it, and say why in the commit message.
+#
+#   registers     per thread
+#   local_bytes   per thread; anything above zero is a register spill or a stack frame
+#   shared_bytes  per block, statically allocated
+
+[probe_read_all]
+registers = 18
+local_bytes = 0
+shared_bytes = 0
+
+[probe_read_unrolled]
+registers = 34
+local_bytes = 0
+shared_bytes = 0
