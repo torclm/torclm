@@ -1,0 +1,85 @@
+//! Block shape checks and the RoPE table, on the CPU.
+
+use torclm_kernels::Bf16;
+use torclm_model::blocks::{
+    RopeLens, check_add, check_attention, check_gather_logit_rows, check_linear, check_lm_head,
+    check_rms_norm, check_rope_and_store,
+};
+use torclm_model::rope::rope_table;
+use torclm_model::{ModelError, ModelShape};
+
+fn detail(result: Result<(), ModelError>, block: &str) -> String {
+    match result {
+        Err(ModelError::Shape { block: b, detail }) if b == block => detail,
+        other => panic!("expected a Shape error from {block}, got {other:?}"),
+    }
+}
+
+#[test]
+fn linear_shape_is_checked() {
+    let message = detail(check_linear(2, 4, 8, 15, 32, 8), "linear");
+    assert!(message.contains("x has 15 values, needs 16"), "{message}");
+    assert!(check_linear(2, 4, 8, 16, 32, 8).is_ok());
+    assert!(detail(check_linear(2, 4, 8, 16, 31, 8), "linear").contains("w has 31"));
+    assert!(detail(check_linear(2, 4, 8, 16, 32, 7), "linear").contains("y has 7"));
+    assert!(detail(check_linear(2, 4, 12, 24, 48, 8), "linear").contains("multiple of 8"));
+}
+
+#[test]
+fn other_blocks_name_the_short_buffer() {
+    assert!(detail(check_rms_norm(3, 8, 24, 7, 24), "rms_norm").contains("weight has 7"));
+    assert!(detail(check_add(10, 10, 9, 10), "add").contains("b has 9 values, needs 10"));
+    assert!(
+        detail(
+            check_gather_logit_rows(3, 8, &[3], 24, 8),
+            "gather_logit_rows"
+        )
+        .contains("logit row 3")
+    );
+    assert!(detail(check_lm_head(65, 8, 4, 520, 32, 260), "lm_head").contains("at most 64"));
+    assert!(detail(check_lm_head(1, 8, 4, 8, 31, 4), "lm_head").contains("w has 31"));
+    assert!(check_gather_logit_rows(3, 8, &[2, 0], 24, 16).is_ok());
+
+    let shape = ModelShape {
+        hidden: 16,
+        layers: 1,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 8,
+        intermediate: 32,
+        vocab: 10,
+        max_positions: 64,
+    };
+    assert!(
+        detail(check_attention(&shape, 2, 16, 64, 255, 64), "attention").contains("cache has 255")
+    );
+    assert!(check_attention(&shape, 2, 16, 64, 256, 64).is_ok());
+    let lens = RopeLens {
+        q: 64,
+        kv: 32,
+        cache: 256,
+        table: 127,
+    };
+    assert!(
+        detail(check_rope_and_store(&shape, 2, 16, lens), "rope_and_store")
+            .contains("table has 127")
+    );
+    let lens = RopeLens { table: 128, ..lens };
+    assert!(check_rope_and_store(&shape, 2, 16, lens).is_ok());
+}
+
+#[test]
+fn rope_table_values() {
+    let table = rope_table(1e6, 128, 2);
+    assert_eq!(table.len(), 2 * 128);
+    // Position 0: cos 1, sin 0 for every i.
+    for i in 0..64 {
+        assert_eq!(table[i], Bf16::from_f32(1.0));
+        assert_eq!(table[64 + i], Bf16::from_f32(0.0));
+    }
+    // Position 1, i = 0: the angle is 1 radian.
+    assert_eq!(table[128].to_f32(), 0.5390625);
+    assert_eq!(table[128 + 64].to_f32(), 0.83984375);
+    // Higher i turn slower: the angle of i = 63 at position 1 is tiny, so cos rounds to 1.
+    assert_eq!(table[128 + 63].to_f32(), 1.0);
+}

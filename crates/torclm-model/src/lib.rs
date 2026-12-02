@@ -5,14 +5,32 @@
 //! corrupt header or a tensor running past its file end is an error before anything is
 //! allocated. [`load`] then copies the weights into an arena.
 //!
+//! Above loading sits the minimal interface a model family implements ([`Family`], [`Forward`],
+//! the per-layer [`StateSpec`]), the [`StepBatch`] a step computes, the [`KvCache`] and
+//! [`Workspace`] it writes, the shared [`blocks`] (thin, shape-checked calls into the kernels)
+//! and the [`plan`] that counts all of it before anything is allocated.
+//!
 //! This crate holds no `unsafe`: the only unsafe code is in the GPU runtime it calls.
 
+mod batch;
+pub mod blocks;
 mod checkpoint;
 mod error;
+mod family;
+pub mod generation;
 mod load;
+pub mod plan;
+pub mod rope;
+mod state;
 mod verify;
+mod workspace;
+
+pub use batch::{BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, StepBatch};
+pub use family::{Family, FamilyEntry, Forward, ModelShape, Run, forward};
+pub use state::{KvCache, LayerState, StateSpec};
+pub use workspace::Workspace;
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};
-pub use error::LoadError;
+pub use error::{LoadError, ModelError};
 pub use load::{LoadStats, WeightMap, load};
 pub use verify::verify_tensor;

@@ -1411,6 +1411,7 @@ dependencies = [
 name = "torclm-model"
 version = "0.0.0"
 dependencies = [
+ "cuda-core",
  "rustix",
  "safetensors",
  "serde",
@@ -1418,6 +1419,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "torclm-gpu",
+ "torclm-kernels",
 ]
 
 [[package]]
