@@ -24,16 +24,24 @@ pub struct Options {
     pub locks: Vec<String>,
     /// Directory on the machine that receives the tree, relative to its home.
     pub remote_dir: String,
+    /// Folders on the machine to make visible, read-only, at the same path inside the container
+    /// (`--mount-ro`, repeatable): for example the folder holding a model.
+    pub mounts: Vec<String>,
+    /// Checkpoint folder on the machine for the load check (`--model-dir`); it must be inside a
+    /// mounted folder. Without it the load check is skipped.
+    pub model_dir: Option<String>,
 }
 
-const USAGE: &str =
-    "usage: cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--remote-dir <dir>]";
+const USAGE: &str = "usage: cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--remote-dir <dir>] \
+     [--mount-ro <dir>]... [--model-dir <dir>]";
 
 /// Parses the arguments after `gpu-checks`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut host = None;
     let mut locks = Vec::new();
     let mut remote_dir = "torclm".to_string();
+    let mut mounts = Vec::new();
+    let mut model_dir = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || {
@@ -45,6 +53,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--host" => host = Some(value()?),
             "--lock" => locks.push(value()?),
             "--remote-dir" => remote_dir = value()?,
+            "--mount-ro" => mounts.push(value()?),
+            "--model-dir" => model_dir = Some(value()?),
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -55,10 +65,15 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         ));
     }
     check_remote_dir(&remote_dir)?;
+    for mount in &mounts {
+        check_mount(mount)?;
+    }
     Ok(Options {
         host,
         locks,
         remote_dir,
+        mounts,
+        model_dir,
     })
 }
 
@@ -73,6 +88,20 @@ fn check_remote_dir(dir: &str) -> Result<(), String> {
     } else {
         Err(format!(
             "--remote-dir must be a plain relative path such as `torclm`, not `{dir}`"
+        ))
+    }
+}
+
+/// A mount is an absolute path (or `~/` below the remote home) that `docker --mount` and the
+/// shell read as one plain path: no `:` or `,`, and not the home folder itself.
+fn check_mount(dir: &str) -> Result<(), String> {
+    let rest = dir.strip_prefix("~/").unwrap_or(dir);
+    let absolute = dir.starts_with("~/") && !rest.is_empty() || dir.starts_with('/') && dir != "/";
+    if absolute && !dir.contains([':', ',']) {
+        Ok(())
+    } else {
+        Err(format!(
+            "--mount-ro must be an absolute folder (or `~/` below the remote home) without `:` or `,`, not `{dir}`"
         ))
     }
 }
@@ -107,12 +136,25 @@ pub fn remote_script(options: &Options) -> String {
                -- --release -p torclm-gpu-checks\n";
     // Both passes run whatever happens to the first, and the script fails if either does.
     script += "status=0\n";
+    let mounts: String = options
+        .mounts
+        .iter()
+        .map(|m| format!("--mount-ro {} ", quote(m)))
+        .collect();
+    let model = options
+        .model_dir
+        .as_ref()
+        .map_or(String::new(), |d| format!(" --model-dir {}", quote(d)));
     script += "echo '== in the toolchain image, no network =='\n";
-    script += "toolchain/run.sh --gpu --no-network target/release/torclm-gpu-checks \
-               --scratch-dir target || status=1\n";
+    script += &format!(
+        "toolchain/run.sh --gpu --no-network {mounts}target/release/torclm-gpu-checks \
+         --scratch-dir target{model} || status=1\n"
+    );
     script += "echo '== in the toolchain image, no network, PTX JIT disabled =='\n";
-    script += "toolchain/run.sh --gpu --no-network env CUDA_DISABLE_PTX_JIT=1 \
-               target/release/torclm-gpu-checks --scratch-dir target || status=1\n";
+    script += &format!(
+        "toolchain/run.sh --gpu --no-network {mounts}env CUDA_DISABLE_PTX_JIT=1 \
+         target/release/torclm-gpu-checks --scratch-dir target{model} || status=1\n"
+    );
     script += "exit $status\n";
     script
 }

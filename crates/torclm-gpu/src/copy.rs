@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cuda_core::{PinnedHostBuffer, memory};
 
@@ -21,6 +21,11 @@ pub struct CopyStats {
     pub bytes: u64,
     /// Wall-clock seconds of the copy loop: reading the file included, the staging allocation not.
     pub seconds: f64,
+    /// Of `seconds`, the time spent in `read` (file to pinned memory): from the page cache when
+    /// the file is cached, from the disk when it is not.
+    pub read_seconds: f64,
+    /// Of `seconds`, the time spent in the host-to-device copy and its synchronize.
+    pub copy_seconds: f64,
 }
 
 /// Reads `region.bytes` bytes of `file` starting at `offset` into `region`, in 256 MiB chunks
@@ -46,6 +51,8 @@ pub fn copy_file_to_device(
         return Ok(CopyStats {
             bytes: 0,
             seconds: 0.0,
+            read_seconds: 0.0,
+            copy_seconds: 0.0,
         });
     }
     let context = gpu.context();
@@ -60,12 +67,16 @@ pub fn copy_file_to_device(
 
     // The timer starts after the staging buffer is allocated and zero-filled: it measures the copy.
     let started = Instant::now();
+    let (mut read_time, mut copy_time) = (Duration::ZERO, Duration::ZERO);
     let mut done = 0u64;
     while done < region.bytes {
         let n = (region.bytes - done).min(chunk);
         let at = offset + done;
+        let read_started = Instant::now();
         file.read_exact_at(&mut staging.as_mut_slice()[..n as usize], at)
             .map_err(|e| read_error(file, e, at, offset, end))?;
+        read_time += read_started.elapsed();
+        let copy_started = Instant::now();
         // SAFETY: `check_region` showed `region` lies inside the arena, so `done + n <=
         // region.bytes` bytes at `device_start + done` are allocated; `staging` holds `n`
         // readable bytes and is neither dropped nor written until the synchronize below
@@ -82,12 +93,15 @@ pub fn copy_file_to_device(
         stream
             .synchronize()
             .map_err(GpuError::driver("synchronizing after a chunk"))?;
+        copy_time += copy_started.elapsed();
         drop_cached_pages(file, at, n);
         done += n;
     }
     Ok(CopyStats {
         bytes: region.bytes,
         seconds: started.elapsed().as_secs_f64(),
+        read_seconds: read_time.as_secs_f64(),
+        copy_seconds: copy_time.as_secs_f64(),
     })
 }
 

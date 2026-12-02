@@ -31,6 +31,8 @@ fn options_are_read() {
             host: "user@machine".into(),
             locks: vec!["/tmp/a.lock".into(), "~/b.lock".into()],
             remote_dir: "src/torclm".into(),
+            mounts: vec![],
+            model_dir: None,
         }
     );
 }
@@ -47,6 +49,8 @@ fn script_takes_the_locks_before_building_and_runs_twice() {
         host: "h".into(),
         locks: vec!["/tmp/a.lock".into(), "~/b.lock".into()],
         remote_dir: "src/torclm".into(),
+        mounts: vec![],
+        model_dir: None,
     };
     let script = remote_script(&o);
     let at = |needle: &str| {
@@ -77,6 +81,8 @@ fn quoting_survives_a_single_quote() {
         host: "h".into(),
         locks: vec![],
         remote_dir: "it's".into(),
+        mounts: vec![],
+        model_dir: None,
     };
     assert!(remote_script(&o).contains(r"cd 'it'\''s'"));
 }
@@ -101,4 +107,58 @@ fn remote_dir_must_be_a_plain_relative_path() {
 fn host_cannot_be_an_option() {
     assert!(parse_args(&args(&["--host", "-oProxyCommand=x"])).is_err());
     assert!(parse_args(&args(&["--host", ""])).is_err());
+}
+
+#[test]
+fn mounts_and_model_dir_are_read() {
+    let o = parse_args(&args(&[
+        "--host",
+        "h",
+        "--mount-ro",
+        "~/cache/hub",
+        "--mount-ro",
+        "/data",
+        "--model-dir",
+        "~/cache/hub/snap",
+    ]))
+    .unwrap();
+    assert_eq!(o.mounts, ["~/cache/hub", "/data"]);
+    assert_eq!(o.model_dir.as_deref(), Some("~/cache/hub/snap"));
+}
+
+#[test]
+fn mounts_must_be_absolute_and_safe_for_docker() {
+    for bad in ["", "rel/dir", "~", "/a:b", "/a,b", "-v", "~/a:b"] {
+        assert!(
+            parse_args(&args(&["--host", "h", "--mount-ro", bad])).is_err(),
+            "`{bad}` was accepted"
+        );
+    }
+}
+
+#[test]
+fn both_passes_mount_read_only_and_get_the_model_dir() {
+    let o = Options {
+        host: "h".into(),
+        locks: vec![],
+        remote_dir: "torclm".into(),
+        mounts: vec!["~/cache/hub".into()],
+        model_dir: Some("~/cache/hub/snap".into()),
+    };
+    let script = remote_script(&o);
+    assert_eq!(
+        script.matches("--mount-ro \"$HOME\"/'cache/hub' ").count(),
+        2,
+        "{script}"
+    );
+    assert_eq!(
+        script
+            .matches("--model-dir \"$HOME\"/'cache/hub/snap'")
+            .count(),
+        2,
+        "{script}"
+    );
+    // The build step gets neither: it needs no model and keeps its mounts minimal.
+    let build = script.lines().find(|l| l.contains("oxide build")).unwrap();
+    assert!(!build.contains("--mount-ro"), "{build}");
 }

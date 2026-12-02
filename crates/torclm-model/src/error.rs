@@ -1,0 +1,119 @@
+//! Errors from reading checkpoints and loading weights. Each names the file and, where one is
+//! involved, the tensor.
+
+use std::path::PathBuf;
+
+use torclm_gpu::{ArenaError, GpuError};
+
+/// What can go wrong reading a checkpoint or loading its weights.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    /// The directory holds neither `model.safetensors` nor `model.safetensors.index.json`.
+    #[error(
+        "no checkpoint in {dir}: expected `model.safetensors` or `model.safetensors.index.json`"
+    )]
+    NoCheckpoint {
+        /// The model directory.
+        dir: PathBuf,
+    },
+
+    /// A file the checkpoint needs does not exist (an index naming a shard that is not there).
+    #[error("checkpoint file {path} is missing")]
+    MissingFile {
+        /// The missing file.
+        path: PathBuf,
+    },
+
+    /// A safetensors header cannot be trusted: too short, too large, not JSON, offsets that do
+    /// not add up.
+    #[error("{path}: bad safetensors header: {detail}")]
+    BadHeader {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong.
+        detail: String,
+    },
+
+    /// A tensor's data would end after the end of its file (a truncated download, usually).
+    #[error("{path}: tensor `{tensor}` ends at byte {end} but the file has only {file_len} bytes")]
+    TensorOutOfBounds {
+        /// The file.
+        path: PathBuf,
+        /// The tensor.
+        tensor: String,
+        /// The byte just after the tensor's data, counted from the start of the file.
+        end: u64,
+        /// The file's length in bytes.
+        file_len: u64,
+    },
+
+    /// A tensor has a dtype this engine does not load (or one safetensors does not define).
+    #[error("{path}: tensor `{tensor}` has dtype `{dtype}`, which TorcLM does not load")]
+    UnknownDtype {
+        /// The file.
+        path: PathBuf,
+        /// The tensor.
+        tensor: String,
+        /// The dtype as the header spells it.
+        dtype: String,
+    },
+
+    /// `model.safetensors.index.json` cannot be read or has the wrong shape.
+    #[error("{path}: bad checkpoint index: {detail}")]
+    BadIndex {
+        /// The index file.
+        path: PathBuf,
+        /// What is wrong.
+        detail: String,
+    },
+
+    /// The index names a shard outside the model directory (absolute path, `..`, empty).
+    #[error("{index}: shard name `{shard}` is not a plain path inside the model directory")]
+    ShardOutsideDir {
+        /// The index file.
+        index: PathBuf,
+        /// The shard name as written.
+        shard: String,
+    },
+
+    /// The index lists a tensor that its shard does not contain.
+    #[error("{shard}: the index lists tensor `{tensor}` here but the shard does not contain it")]
+    TensorMissingFromShard {
+        /// The shard file.
+        shard: PathBuf,
+        /// The tensor.
+        tensor: String,
+    },
+
+    /// A shard contains a tensor that the index does not list for it.
+    #[error("{shard}: tensor `{tensor}` is in this shard but {}", match .mapped_to {
+        Some(other) => format!("the index maps it to `{other}`"),
+        None => "the index does not list it".to_string(),
+    })]
+    TensorNotInIndex {
+        /// The shard file.
+        shard: PathBuf,
+        /// The tensor.
+        tensor: String,
+        /// The shard the index names for the tensor, if it lists it at all.
+        mapped_to: Option<String>,
+    },
+
+    /// A file could not be read.
+    #[error("{path}: {source}")]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The operating system's error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The arena has no room for the weights (the memory plan should have refused first).
+    #[error(transparent)]
+    Arena(#[from] ArenaError),
+
+    /// The GPU runtime failed while copying.
+    #[error(transparent)]
+    Gpu(#[from] GpuError),
+}
