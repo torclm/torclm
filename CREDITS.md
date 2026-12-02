@@ -15,6 +15,7 @@ Format: `repo@sha:path`, the repository, the commit that was read, and the file.
 | A float64-referenced kernel contract with planted controls that must fail | `ashhart/TensorFold@f38491ee6bc12b856d409917e5fc4a8b2ca1f3a0:docs/kernel-contract.md` |
 | Sampling noise keyed by (seed, position, token id), so a drafted reply equals a plain one | `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold@3c1c460cc9e0d1aeee97060f99c76ea45c8de92d:patches/0008-mini-lazy-head.patch` |
 | Oracle vectors per checkpoint: fixed prompts, greedy continuations, top logprobs | `antirez/ds4@b3f50180ec2c7324892be1f50bc83555ccb8d5e7:tests/test-vectors/README.md` |
+| Comparing a candidate with a reference by top-k log-probability overlap, tolerant of near-ties, instead of exact text | `vllm-project/vllm@62d4bc3c7e33b1b6c906e233e6af2d3506c482ca:tests/models/utils.py` (`check_logprobs_close`) |
 | Kernel-test hygiene: float64 CPU reference, output canaries, compute-sanitizer as a release step | `antirez/ds4@b3f50180ec2c7324892be1f50bc83555ccb8d5e7:QA_BEFORE_RELEASES.md` |
 | A written "what every change must include" checklist | `jesdga95/basalt@584bf07c217abd88571b939c795c22b1d0a345de:CONTRIBUTING.md` |
 | Mechanical rules as scripts that fail CI | `jesdga95/basalt@584bf07c217abd88571b939c795c22b1d0a345de:tools/check_model_layering.sh` |

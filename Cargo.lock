@@ -1427,6 +1427,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "torclm-oracle"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "torclm-reference"
 version = "0.0.0"
 
@@ -1565,8 +1574,10 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "serde_json",
  "sha2",
  "tempfile",
+ "torclm-oracle",
 ]
 
 [[package]]

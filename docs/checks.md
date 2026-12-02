@@ -43,9 +43,20 @@ The GPU machine is a shared, private machine, so the task is built to do as litt
 
 Code from outside is never run this way before a maintainer has read it.
 
+## The oracle comparison rule (`crates/torclm-oracle`)
+
+TorcLM's output is compared with Hugging Face `transformers` (the oracles in `oracles/`, made by `oracle/generate.py`). Two correct implementations of a BF16 model do not give identical numbers, so the rule says how much they may differ, and the amount is **measured, not guessed**: a second reference (`sdpa` attention, the first reference's greedy ids fed back one at a time with the KV cache, so both have the same shape) is compared with the first, and each tolerance is twice the largest difference seen. The tolerances are in `oracles/qwen3-8b/tolerances-b968826d.json`, were committed before TorcLM ran any forward pass, and are never loosened: a change is a new file that says why. `cargo xtask oracle-tolerances` derives them and refuses to overwrite.
+
+- gap(i): the reference's top-1 log-probability minus its top-2 at generated position i. A **near-tie** is gap(i) < δ; its tied set is the reference's top-20 ids within δ of the top-1.
+- **Uncertain position**: reference gap < 1.0 nat. **Plausible token**: a reference top-20 id with log-probability > −10. Both thresholds were fixed by the owner before any measurement. BF16 logits are coarse at large magnitude, so the gap of a confident position and the tail of the top-20 move by whole steps without meaning anything; only uncertain positions say how close two ids must be to be tied, and only plausible tokens say how far a distribution moved.
+- **Free run**: ids equal exactly from position 0, except at a near-tie: there the candidate may pick the reference's own id (the comparison goes on) or another id of the tied set (the comparison stops there, a pass); an id outside the tied set fails. A candidate that stops early or goes on is a failure (`LengthMismatch`).
+- **Teacher-forced**, at every position: (a) the same top-1, or at a near-tie a top-1 in the tied set; (b) the reference's top-1 is in the candidate's top-20 and the candidate's top-1 is in the reference's top-20; (c) |reference top-1 log-probability − the candidate's log-probability of that id| ≤ ε. Per prompt: (d) the mean over positions and plausible tokens of |difference| ≤ ε̄_mean; (e) |NLL_ref − NLL_cand| ≤ ε̄_nll, NLL being the mean of −log-probability of the reference's greedy id. Over the whole corpus: (f) the same NLL difference over all positions of all prompts together ≤ ε_nll_corpus.
+- **Spreads** (second reference against the first): `gap_shift` = max |gap_ref − gap_second| over uncertain positions; `top1` = max of (c); `mean_abs` = max over prompts of (d); `nll` = max over prompts of (e); `nll_corpus` = the (f) value. δ, ε, ε̄_mean, ε̄_nll, ε_nll_corpus are twice those; a spread of zero is refused.
+- The rule's full text is the doc comment of `crates/torclm-oracle/src/rule.rs`. The top-k overlap idea is credited in `CREDITS.md`.
+
 ## Where the code is
 
-`xtask/src/rules.rs`, `xtask/src/gpu.rs`, `toolchain/run.sh`, `toolchain/Dockerfile`; the GPU checks in `crates/torclm-gpu-checks/src/` (`checks.rs`, `probe.rs`, `load_check.rs`). Tests of the task's arguments, scripts, manifest and verification are in `xtask/tests/gpu.rs`.
+`xtask/src/rules.rs`, `xtask/src/gpu.rs`, `xtask/src/tolerances.rs`, `crates/torclm-oracle/src/`, `toolchain/run.sh`, `toolchain/Dockerfile`; the GPU checks in `crates/torclm-gpu-checks/src/` (`checks.rs`, `probe.rs`, `load_check.rs`). Tests of the task's arguments, scripts, manifest and verification are in `xtask/tests/gpu.rs`.
 
 ## Not done yet
 
