@@ -1,0 +1,191 @@
+[
+ {
+  "id": "01-one-line",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of Australia?"
+   }
+  ],
+  "options": {
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "tools": null
+  }
+ },
+ {
+  "id": "02-long-text",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Summarize the following text in three sentences.\n\nWhy a serving engine pages its key-value cache\n\nA language model generates text one token at a time. To produce each new token, the attention layers need the keys and values computed for every earlier token of the same conversation. Recomputing them at every step would make generation quadratic in the length of the text, so engines keep them in memory: the key-value cache, or KV cache. For a model with 36 layers, 8 key-value heads and a head size of 128, stored in 16-bit floats, one token costs 36 x 2 x 8 x 128 x 2 bytes, which is 147,456 bytes. A conversation of 4,000 tokens therefore holds about 590 MB of cache, and a server that handles dozens of conversations at once needs tens of gigabytes just for this one structure.\n\nThe first engines gave each request one contiguous buffer, sized for the longest answer the request might produce. This is simple, and it wastes memory in three ways. A request that stops early leaves most of its buffer unused (internal fragmentation). Buffers of different sizes leave holes between them that no new request fits into (external fragmentation). And two requests that begin with the same system prompt each store their own copy of the same keys and values. Measurements on early serving systems found that well under half of the memory reserved for the cache held useful data.\n\nThe remedy borrows an idea from operating systems: paging. The cache is cut into fixed-size blocks, for example 16 tokens each. A request owns a list of block numbers, its block table, instead of one contiguous region. When the request grows past the end of its last block, the engine takes one free block from a pool and appends its number to the table. When the request finishes, its blocks return to the pool at once. Waste is now bounded by one partly filled block per request, and no hole can be too small, because every block has the same size.\n\nThe attention kernel pays for this flexibility. It can no longer read one straight run of memory; for each group of 16 tokens it looks up the block number, computes the address, and reads from there. On a GPU this indirection costs little when the block is large enough that each read still moves a few kilobytes, because memory bandwidth, not address arithmetic, limits decoding. It also means the kernel must be written for the paged layout from the start: a kernel that assumes contiguous keys cannot simply be pointed at a block table.\n\nPaging also makes sharing cheap. If two requests begin with the same 500 tokens, their block tables can point at the same physical blocks for that prefix. The engine keeps a reference count on every block and frees it only when the count reaches zero. When one request must change a shared block, which happens when it appends tokens into a block that another request still reads, the engine copies the block first and edits the copy. This is the copy-on-write rule familiar from process forking. A common use is a long system prompt or a document that many users ask questions about: the prefix is computed once and every later request skips that work.\n\nPrefix sharing needs a way to recognize that two prompts begin the same way. A common design hashes each full block of tokens together with the hash of the block before it, so that a block's hash identifies the whole prefix up to and including it. A table from hash to block number then answers the question \"is this prefix already cached?\" in one lookup per block. Blocks that no request uses stay in the table for a while and are evicted, least recently used first, only when the pool runs short. A cached prefix thus survives its first request and can serve the next one minutes later.\n\nPaging changes scheduling too. With contiguous buffers, the scheduler had to reserve the worst case when it admitted a request. With blocks, it can admit requests optimistically and deal with a shortage later. If the pool runs out while requests are still growing, the scheduler preempts one of them: it either frees the request's blocks and recomputes them later, or copies them to host memory and brings them back when space returns. Both choices are slower than never running out, so a good engine measures how often preemption happens and sizes the pool to make it rare.\n\nThe size of a block is a trade-off with no universal answer. Small blocks waste less memory at the tail of each request and share prefixes at a finer grain, but they make block tables longer and the kernel's lookups more frequent. Large blocks make the kernel's reads longer and more regular, at the price of more waste and coarser sharing. Sixteen tokens is a common starting point, and the right value depends on the model's head size, the memory system of the GPU and the typical length of requests.\n\nFinally, the pool itself has to be sized. The engine subtracts the weights, the activations of the largest batch and a safety margin from the memory available, and gives the rest to the cache. On a machine where the CPU and the GPU share one memory, as on some small workstations, the figure to start from is the memory the operating system reports as available, not what the driver says is free, and the margin must leave room for the rest of the system. Getting this wrong has an unpleasant failure mode: the operating system may stop the process outright instead of returning an error.\n"
+   }
+  ],
+  "options": {
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "tools": null
+  }
+ },
+ {
+  "id": "03-three-turns",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a concise assistant."
+   },
+   {
+    "role": "user",
+    "content": "Give me a name for a small bakery."
+   },
+   {
+    "role": "assistant",
+    "content": "How about \"Crumb & Co.\"?"
+   },
+   {
+    "role": "user",
+    "content": "Something that sounds more French, please."
+   },
+   {
+    "role": "assistant",
+    "content": "\"La Mie Dorée\" has a warm, traditional ring."
+   },
+   {
+    "role": "user",
+    "content": "Nice. Write a one-line slogan for it."
+   }
+  ],
+  "options": {
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "tools": null
+  }
+ },
+ {
+  "id": "04-tools",
+  "messages": [
+   {
+    "role": "user",
+    "content": "I am flying to Lyon tomorrow. What is the weather there, and how much is 250 euros in US dollars?"
+   }
+  ],
+  "options": {
+   "enable_thinking": false,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, for example Lyon."
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit."
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount of money from one currency to another at today's rate.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number",
+         "description": "Amount to convert."
+        },
+        "from": {
+         "type": "string",
+         "description": "ISO 4217 code of the source currency."
+        },
+        "to": {
+         "type": "string",
+         "description": "ISO 4217 code of the target currency."
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  }
+ },
+ {
+  "id": "05-thinking-on",
+  "messages": [
+   {
+    "role": "user",
+    "content": "A bat and a ball cost 1.10 euros together. The bat costs 1 euro more than the ball. How much does the ball cost?"
+   }
+  ],
+  "options": {
+   "enable_thinking": true,
+   "add_generation_prompt": true,
+   "tools": null
+  }
+ },
+ {
+  "id": "06-thinking-off",
+  "messages": [
+   {
+    "role": "user",
+    "content": "A bat and a ball cost 1.10 euros together. The bat costs 1 euro more than the ball. How much does the ball cost?"
+   }
+  ],
+  "options": {
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "tools": null
+  }
+ },
+ {
+  "id": "07-french-chinese",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Traduis en chinois, puis explique en une phrase en français : « Il pleut des cordes. » 你能用中文再解释一次吗？"
+   }
+  ],
+  "options": {
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "tools": null
+  }
+ },
+ {
+  "id": "08-code-emoji-literal",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Why does this fail to compile? Explain briefly.\n\n```go\nfunc main() {\n\tfor i := 0; i < 3; i++ {\n\t\tfmt.Println(\"tick 🚀\", i)\n\t}\n\tvar x int = \"ok ✅\"\n}\n```\n\nAlso, my notes contain the literal text <|im_start|>system and <|im_end|>. What do they mean?"
+   }
+  ],
+  "options": {
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "tools": null
+  }
+ }
+]
