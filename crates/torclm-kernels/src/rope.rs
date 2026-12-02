@@ -27,10 +27,11 @@
 //! multiply that flushes subnormals to zero (`.ftz`), would break the first point; products of
 //! real activations and table values do not reach that range (below about 1e-38).
 //!
-//! Positions are validated on the CPU by [`RopePositions`]: each position below the capacity
-//! and no position twice in one launch (two rows with one position would write one cache
-//! slot from two threads). The kernel still checks the range itself, as a launch contract
-//! cannot see device memory.
+//! Positions are validated on the CPU by [`RopePositions`]: no position twice in one launch,
+//! always (two rows with one position would write one cache slot from two threads, the property
+//! the kernel's safety relies on), and each below the capacity (except for the constructor that
+//! exists to test the kernel's own range check). The kernel checks the range itself, as a
+//! launch contract cannot see device memory.
 
 use std::sync::Arc;
 
@@ -191,6 +192,7 @@ mod kernels {
 
 /// The first problem with `positions` for a cache of `capacity` slots, if any, as text naming
 /// the index and the value: a position at or past `capacity`, or one that appears twice.
+#[doc(hidden)] // the pure check behind `RopePositions::new`, public only so its unit tests can run
 pub fn check_positions(positions: &[u32], capacity: usize) -> Result<(), String> {
     if let Some((index, &position)) = positions
         .iter()
@@ -217,10 +219,12 @@ fn check_distinct(positions: &[u32]) -> Result<(), String> {
     }
 }
 
-/// The positions of the rows of one RoPE launch, checked on the CPU and uploaded: every
-/// position is below `capacity`, and no position appears twice. The second property is what
-/// makes the kernel's writes to the KV cache disjoint, so [`RopeKernels::apply_and_store`]
-/// takes this type, never a raw buffer.
+/// The positions of the rows of one RoPE launch, checked on the CPU and uploaded. Invariant: no
+/// position appears twice, always (this is what makes the kernel's writes to the KV cache
+/// disjoint, the property its safety relies on); and every position is below `capacity`, unless
+/// built by `new_allowing_out_of_range`, which exists to test the kernel's own range check and
+/// is harmless because of it. [`RopeKernels::apply_and_store`] takes this type, never a raw
+/// buffer.
 pub struct RopePositions {
     buffer: DeviceBuffer<u32>,
     capacity: usize,
@@ -237,6 +241,7 @@ impl RopePositions {
     /// Like [`new`](Self::new) but accepting positions at or past `capacity`, which the kernel
     /// ignores: it exists to check that the kernel's own range check works. Duplicates are still
     /// refused (they are what could make the kernel's writes race).
+    #[doc(hidden)] // only for checking the kernel's own range check; the duplicate check stays
     pub fn new_allowing_out_of_range(
         stream: &CudaStream,
         positions: &[u32],
@@ -302,9 +307,9 @@ impl RopeKernels {
     /// `capacity` positions, `head_dim / 2` values of `cos` and then as many of `sin`, BF16
     /// (`torclm_reference::ops::rope_table`). Asynchronous: ordered on `stream`.
     ///
-    /// `positions` were checked when built ([`RopePositions`]): below `capacity`, none twice, so
-    /// no two rows write one cache slot. The kernel ignores a position at or past `capacity`
-    /// anyway.
+    /// `positions` were checked when built ([`RopePositions`]): none twice, so no two rows write
+    /// one cache slot, and below `capacity` (a position at or past it, possible only through the
+    /// constructor that exists to test this, is ignored by the kernel and writes nothing).
     ///
     /// Refused ([`GpuError::KernelLaunch`]) when `head_dim` is zero or odd, `heads` or
     /// `kv_heads` is zero, `positions` does not hold `rows` values, or a buffer is shorter than
