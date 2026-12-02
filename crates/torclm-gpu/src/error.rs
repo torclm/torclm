@@ -76,6 +76,25 @@ pub enum GpuError {
     #[error("the arena belongs to another GPU context than the one it was used with")]
     ArenaFromAnotherGpu,
 
+    /// A staging buffer made for one [`Gpu`](crate::Gpu) was used with another.
+    #[error("the staging buffer belongs to another GPU context than the one it was used with")]
+    StagerFromAnotherGpu,
+
+    /// A region is not a whole number of elements of the type it is viewed as, or does not start
+    /// on an element boundary.
+    #[error(
+        "region of {bytes} bytes at offset {offset} is not a whole, aligned number of \
+         {elem}-byte elements"
+    )]
+    RegionNotTyped {
+        /// The region's offset.
+        offset: u64,
+        /// The region's size.
+        bytes: u64,
+        /// The element size.
+        elem: u64,
+    },
+
     /// The device allocation behind the arena failed.
     #[error("cannot allocate {bytes} bytes of device memory for the arena: {driver_message}")]
     ArenaAllocation {

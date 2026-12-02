@@ -52,16 +52,17 @@ The last line compiles the kernels to cubins, which needs no GPU: it is how CI p
 - no `unsafe` outside `torclm-kernels` and `torclm-gpu`;
 - no environment-variable reads outside `crates/torclm-cli/src/config.rs` (tests excepted);
 - no `.rs` file over 600 lines (tests and generated files excepted);
-- every `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` is named `<module>_…`.
+- every `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` is named `<module>_…`;
+- every `.rs` file and folder can be read (an unreadable one is a violation, not a skip).
 
 Fix the code rather than the rule. If a rule is wrong, change it in its own pull request and say why.
 
 ## What every change must include
 
 - **A kernel** (new or changed):
-  - a parity test against a float64 reference, over the shapes the engine serves and the edge sizes, with a planted failing case that proves the test can fail;
+  - a parity test against a float64 reference (`crates/torclm-reference`, the kit in [docs/kernels.md](docs/kernels.md)), over the shapes the engine serves and the edge sizes, with a planted failing case that proves the test can fail;
   - a micro-benchmark in microseconds and GB/s or FLOP/s, set against the kernel's roofline;
-  - an entry in the resource gate (registers, spills, local memory);
+  - an entry in the registry (`crates/torclm-kernels/src/registry.rs`) and in the resource gate (registers, spills, local memory; `local_bytes` is 0);
   - a short note in plain words saying what it does and why.
 - **An engine change**: tests. Behaviour that matters (batching, caching, preemption, sampling) gets a test that would fail without it.
 - **A lossy option** (anything that trades output quality for speed or memory): the measured gain, the measured quality change, and the command that produced both. It stays off by default until it passes the published quality test.
@@ -76,7 +77,7 @@ Keep a pull request to one thing. Write the title and description for a reader w
 
 CPU checks run on GitHub for every pull request, with no secrets. GPU tests need a GB10 machine and run on the maintainers' hardware, started by a maintainer on a commit that has been reviewed. Code from outside is never built or run on that hardware before review: Rust build scripts and macros run at build time, so a build is a run. There is no self-hosted runner on this repository.
 
-On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target> [--lock <file>]...` from a laptop. It does this, in order:
+On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--only <prefix>]` from a laptop. It does this, in order:
 
 1. Lists every file git keeps (tracked, or untracked and not ignored) with its SHA-256: the manifest. It prints the manifest's digest, which is the receipt of exactly what was sent.
 2. Takes the locks, in this order: first a lock that belongs to the remote folder itself (`<remote-dir>.torclm-lock`, a sibling file outside the copied tree, always taken, whatever `--lock` says; the folder's parent is made just before, which is harmless), then the lock files given with `--lock`, in the order given (opened for append, never truncated). It waits for them if another run holds them. They are held, by one ssh session, until the last run ends: the copy, the verification, the build and the runs all happen under them, so no other run of this task on the same folder can change it in between. A `--remote-dir` inside a folder that carries the `.torclm-sync` marker is refused. What bounds the time they are held: the session has no terminal, so a dropped connection sends the machine no signal; a watchdog in the remote shell notices within about 5 seconds that the sshd session is gone, ends the shell, kills the containers of the run and frees the locks (the watchdog fires when the machine's sshd session ends, that is when the laptop's ssh exits or the connection resets; a connection that dies silently counts as the silent case below, bounded by the step time limits). Before the copy, the machine gives up if the laptop sends no go line within 15 minutes, and the laptop stops `rsync` when the session ends. After the go line, a run that is alive but silent is bounded by the time limits (fetch 20 minutes, build 60, each run 30), after which the step's container is killed before the next step starts; a machine-side sshd `ClientAliveInterval` (a host setting, not part of this repository) would shorten that case.

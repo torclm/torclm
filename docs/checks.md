@@ -12,7 +12,8 @@ Crate: `xtask`, file `src/rules.rs`. It scans the `.rs` files of the repository 
 | `Unsafe` | The `unsafe` keyword outside `torclm-kernels` and `torclm-gpu`. |
 | `EnvRead` | Reading an environment variable outside `crates/torclm-cli/src/config.rs`. One place reads the environment, so settings are findable. Tests are exempt. |
 | `FileTooLong` | A `.rs` file over 600 lines (tests and generated files exempt). A person must be able to read a file. |
-| `KernelPrefix` | A `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` not named `<module>_...`. |
+| `KernelPrefix` | A `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` not named `<module>_...`. Every spelling is seen: `#[kernel]`, `#[kernel(...)]`, `#[cuda_device::kernel]`, followed by `fn`, `pub fn` or `pub(crate) fn`, with doc lines and other attributes between. |
+| `Unreadable` | A `.rs` file or folder that cannot be read. The rules fail closed: what cannot be read cannot be vouched for. |
 
 The tests for each rule, including the edge cases, are in `xtask/tests/rules.rs`. Fix the code rather than the rule.
 
@@ -22,7 +23,10 @@ A program that prints `PASS name` or `FAIL name: detail` for each check, `INFO` 
 
 - Copy: a 600 MiB file copied from an unaligned offset into an arena region at offset 256 and read back byte for byte; a file shorter than the range is refused; an offset plus length that overflows is refused; an arena of 4 TiB is refused with the right error, and a small one still works afterwards.
 - Load: a checkpoint written on the spot, with tensors of odd sizes and one straddling the 256 MiB chunk boundary, loaded and compared with its files. With `--model-dir`, a real checkpoint is loaded, three tensors are compared, and file-read and device-copy times are printed separately.
-- Kernels: each probe kernel gives the CPU's result over the same data; a planted bit flip must change exactly the expected slot (so the comparison can fail); and the registers, local memory and shared memory `ptxas` gave each kernel equal the pins in `crates/torclm-kernels/resources.toml` (the resource gate). The read bandwidth of each probe is printed as information only.
+- Kit: data uploaded as BF16 and downloaded comes back bit for bit, a planted one-step fault is caught by the comparator at exactly its element, and the benchmark helper prints an `INFO bench` line for a probe kernel against the day's measured ceiling. See [kernels](kernels.md).
+- Views: a region viewed as words and as BF16 is read by a kernel and through the view and equals the bytes written; a region that is not a whole number of elements, or lies outside the arena, is refused; thousands of views made and dropped leave the arena the only holder of its allocation, and it frees once.
+- Contexts: a staging buffer or an arena made for one GPU handle is refused with another (when two handles on device 0 share a context, the check says so and has nothing to refuse).
+- Kernels: each probe kernel gives the CPU's result over the same data; a planted bit flip must change exactly the expected slot (so the comparison can fail); and the registers, local memory and shared memory `ptxas` gave each kernel of every registered module equal the pins in `crates/torclm-kernels/resources.toml` (the resource gate, which always runs). A CPU test checks that every `#[kernel]` function is registered and pinned. The read bandwidth of each probe is printed as information only.
 
 Every check that touches memory uses the same synchronized copies as the engine, so the GB10 copy rule is exercised by the real code.
 
@@ -35,7 +39,7 @@ The GPU machine is a shared, private machine, so the task is built to do as litt
 3. **A folder that may be wiped.** The copy uses `rsync --delete`, so the remote folder (`--remote-dir`, a plain relative path) must be missing, empty, or carry the marker `.torclm-sync`. Any other folder is refused. The marker is written on the first sync and protected from `--delete`.
 4. **Verified copy.** After the copy, the machine runs `sha256sum -c` over the manifest and aborts on any difference, before running any code from the tree.
 5. **Container, in two steps.** Everything runs in the pinned toolchain image through `toolchain/run.sh`, never with the machine's own toolchain. Dependencies are fetched in the `ci` image with network and no GPU (`cargo fetch --locked`). The build then runs in the same image with no network and no GPU (`CARGO_NET_OFFLINE=true`, `--locked`): build scripts and macros run at build time, so the build gets neither.
-6. **Run.** The checks run twice in the `full` image with no network: as they are, and with `CUDA_DISABLE_PTX_JIT=1`, which proves the precompiled cubins work without JIT. The container sees the repository and a cargo cache volume, plus the folders given with `--mount-ro`, mounted read-only at the same path. `toolchain/run.sh` resolves each such folder and refuses the root, the home folder and its parents, and any folder with a component starting with `.` except inside `~/.cache/huggingface`. No home folder is visible.
+6. **Run.** `--only <prefix>` runs just the checks whose name starts with it (the device line and the resource gate always run); a prefix that matches no check fails with `no check matches <prefix>`. The checks run twice in the `full` image with no network: as they are, and with `CUDA_DISABLE_PTX_JIT=1`, which proves the precompiled cubins work without JIT. The container sees the repository and a cargo cache volume, plus the folders given with `--mount-ro`, mounted read-only at the same path. `toolchain/run.sh` resolves each such folder and refuses the root, the home folder and its parents, and any folder with a component starting with `.` except inside `~/.cache/huggingface`. No home folder is visible.
 
 Code from outside is never run this way before a maintainer has read it.
 
@@ -45,7 +49,7 @@ Code from outside is never run this way before a maintainer has read it.
 
 ## Not done yet
 
-- No kernel beyond the two probe kernels exists, so there is no float64-reference parity test of a real operation yet; the planted-fault pattern is in place for it.
+- No kernel beyond the two probe kernels exists, so there is no float64-reference parity test of a real operation yet; the kit (`crates/torclm-reference`, `kit.rs`) is in place for it.
 - No compute-sanitizer run, no graph capture tests, no engine tests (batching, caches).
 - Extra files on the machine that git ignores are not removed by the sync (`target/` is kept on purpose, as the build cache).
 - The GPU machine is checked by a maintainer on request; nothing starts the GPU checks automatically.

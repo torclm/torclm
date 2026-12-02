@@ -1,0 +1,289 @@
+//! The reference's own tests: BF16 rounding, the comparator, and hand-worked examples.
+
+use torclm_reference::bf16;
+use torclm_reference::compare::{Mismatch, compare};
+use torclm_reference::ops;
+
+const P8: f64 = 1.0 / 256.0;
+
+#[test]
+fn bf16_round_ties_to_even() {
+    assert_eq!(bf16::round(1.0 + P8), 1.0);
+    assert_eq!(bf16::round(1.0 + 3.0 * P8), 1.0 + 1.0 / 64.0);
+    let z = bf16::round(-0.0);
+    assert!(z == 0.0 && z.is_sign_negative());
+}
+
+#[test]
+fn bf16_round_goes_straight_from_f64() {
+    // Just above a tie in f64, invisible in f32: rounding through f32 would land on the tie
+    // and go down to 1.0; the right answer is up.
+    let x = 1.0 + P8 + 2f64.powi(-40);
+    assert_eq!(bf16::round(x), 1.0 + 1.0 / 128.0);
+}
+
+#[test]
+fn bf16_round_handles_range_edges() {
+    assert_eq!(bf16::round(f64::MAX), f64::INFINITY);
+    assert_eq!(bf16::round(-3.4e38_f64.powi(2)), f64::NEG_INFINITY);
+    assert_eq!(bf16::round(2f64.powi(-134)), 0.0);
+    assert_eq!(bf16::round(1.5 * 2f64.powi(-133)), 2.0 * 2f64.powi(-133));
+    assert_eq!(bf16::round(f64::INFINITY), f64::INFINITY);
+    assert!(bf16::round(f64::NAN).is_nan());
+}
+
+#[test]
+fn bf16_ulp_values() {
+    assert_eq!(bf16::ulp(1.0), 1.0 / 128.0);
+    assert_eq!(bf16::ulp(3.0), 1.0 / 64.0);
+    assert_eq!(bf16::ulp(-3.0), 1.0 / 64.0);
+    assert_eq!(bf16::ulp(0.0), 2f64.powi(-133));
+    assert_eq!(bf16::ulp(2f64.powi(-130)), 2f64.powi(-133));
+}
+
+#[test]
+fn bf16_is_exact_knows_representable_values() {
+    assert!(bf16::is_exact(1.5));
+    assert!(!bf16::is_exact(1.0 + 1.0 / 256.0));
+    assert!(!bf16::is_exact(f64::NAN));
+}
+
+#[test]
+fn compare_reports_first_violation() {
+    let got = [1.0, 2.0, 3.5, 9.0];
+    let want = [1.0, 2.0, 3.0, 3.0];
+    let err = compare(&got, &want, &|_| 0.25).unwrap_err();
+    assert_eq!(
+        err,
+        Mismatch {
+            index: 2,
+            got: 3.5,
+            want: 3.0,
+            bound: 0.25
+        }
+    );
+}
+
+#[test]
+fn compare_flags_non_finite() {
+    let err = compare(&[f64::NAN], &[0.0], &|_| f64::MAX).unwrap_err();
+    assert_eq!(err.index, 0);
+    let err = compare(&[f64::INFINITY], &[1.0], &|_| f64::MAX).unwrap_err();
+    assert_eq!(err.index, 0);
+}
+
+#[test]
+fn compare_checks_lengths_and_returns_stats() {
+    let err = compare(&[1.0, 2.0], &[1.0], &|_| 1.0).unwrap_err();
+    assert_eq!(err.index, 1);
+    let stats = compare(&[1.0, 2.5], &[1.0, 2.0], &|_| 1.0).unwrap();
+    assert_eq!(stats.max_abs, 0.5);
+    assert_eq!(stats.max_ratio, 0.5);
+}
+
+#[test]
+fn bounds_follow_their_formulas() {
+    use torclm_reference::compare::bounds;
+    let u = 2f64.powi(-24);
+    let gamma = |h: f64| h * u / (1.0 - h * u);
+    assert_eq!(bounds::gamma(56), gamma(56.0));
+    assert_eq!(bounds::dot(56, 8.0), gamma(56.0) * 8.0);
+    // One step at the largest value the result can reach, plus the accumulation error.
+    let d = bounds::dot(56, 8.0);
+    assert_eq!(bounds::dot_output(1.0, 56, 8.0), bf16::ulp(1.0 + d) + d);
+    assert_eq!(bounds::exact(), 0.0);
+    assert_eq!(bounds::add(1.0), 1.0 / 128.0);
+    // 1.0 + 3 steps of 2^-7 stays in [1, 2): three steps of 2^-7.
+    assert_eq!(bounds::swiglu(1.0), 3.0 / 128.0);
+    assert_eq!(bounds::rms_norm(1.0), 3.0 / 128.0);
+    assert_eq!(bounds::rope(1.0, 2.0), bounds::dot_output(1.0, 2, 2.0));
+    let a = bounds::attention(1.0, 2.0, 3.0, 10);
+    let want = 1.0 / 128.0 + 4.0 * (bounds::dot(128, 3.0) + 12.0 * u);
+    assert_eq!(a, want);
+}
+
+#[test]
+fn dot_output_counts_the_binade_carry() {
+    use torclm_reference::compare::bounds;
+    // want is just under 2: the accumulation error can carry the result into [2, 4), where a
+    // step is twice as large as at `want`.
+    let want = 2.0 - 1.0 / 128.0;
+    let sum_abs = 64.0;
+    assert!(bounds::dot_output(want, 4096, sum_abs) >= bf16::ulp(2.0) + bounds::dot(4096, sum_abs));
+}
+
+#[test]
+fn dot_bound_with_the_kernels_depth_catches_a_dropped_term() {
+    use torclm_reference::compare::bounds;
+    // K = 12288 terms of equal size: dropping one changes the sum by sum_abs / K.
+    let k = 12_288usize;
+    let sum_abs = 1.0;
+    let dropped_term = sum_abs / k as f64;
+    // Treating the sum as one serial chain of K additions hides the loss...
+    assert!(bounds::dot(k, sum_abs) > dropped_term);
+    // ...while the depth of a real tree (48 terms a thread, 8 reduction levels, one multiply)
+    // does not.
+    let depth = 48 + 8 + 1;
+    assert!(bounds::dot(depth, sum_abs) < dropped_term / 10.0);
+}
+
+#[test]
+fn rms_norm_hand_example() {
+    let out = ops::rms_norm(&[3.0, 4.0], 2, &[1.0, 1.0], 0.0);
+    assert_eq!(out, [0.84765625, 1.1328125]);
+}
+
+#[test]
+fn swiglu_hand_example() {
+    let out = ops::swiglu(&[0.0, 1.0], &[5.0, 2.0]);
+    assert_eq!(out, [0.0, 1.4609375]);
+}
+
+#[test]
+fn add_rounds_the_sum() {
+    assert_eq!(ops::add(&[1.0], &[P8]), [1.0]);
+}
+
+#[test]
+fn embed_gathers_rows() {
+    let table = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    assert_eq!(ops::embed(&table, 2, &[2, 0]), [5.0, 6.0, 1.0, 2.0]);
+}
+
+#[test]
+fn matmul_t_returns_sums_of_magnitudes() {
+    // x 1x3, w 2x3: y = x . w^T
+    let (y, sum_abs) = ops::matmul_t(&[1.0, -2.0, 3.0], &[1.0, 1.0, 1.0, 0.5, 0.5, -0.5], 1, 3, 2);
+    assert_eq!(y, [2.0, -2.0]);
+    assert_eq!(sum_abs, [6.0, 3.0]);
+}
+
+#[test]
+fn rope_at_position_zero_is_the_identity() {
+    let x = [1.0, 2.0, 3.0, 4.0];
+    let table = ops::rope_table(4, 10_000.0, &[0]);
+    assert_eq!(table, [1.0, 1.0, 0.0, 0.0]);
+    assert_eq!(ops::rope(&x, 1, 4, &table), x);
+}
+
+#[test]
+fn rope_table_hand_values_at_position_one() {
+    // head_dim 4, theta 10000: frequencies 1 and 0.01. cos(1) = 0.5403023 -> 0.5390625,
+    // sin(1) = 0.8414710 -> 0.83984375, cos(0.01) = 0.99995 -> 1, sin(0.01) = 0.0099998 ->
+    // 0.010009765625 (BF16 steps of 2^-8, 2^-8, 2^-8 and 2^-14 there).
+    let table = ops::rope_table(4, 10_000.0, &[1]);
+    assert_eq!(table, [0.5390625, 1.0, 0.83984375, 0.010009765625]);
+}
+
+#[test]
+fn rope_pairs_element_i_with_i_plus_half() {
+    // head_dim 4, position 1. Element 0 pairs with 2, element 1 with 3.
+    let table = ops::rope_table(4, 10_000.0, &[1]);
+    let (c0, c1, s0, s1) = (table[0], table[1], table[2], table[3]);
+    assert_eq!(
+        ops::rope(&[1.0, 0.0, 0.0, 0.0], 1, 4, &table),
+        [c0, 0.0, s0, 0.0]
+    );
+    assert_eq!(
+        ops::rope(&[0.0, 1.0, 0.0, 0.0], 1, 4, &table),
+        [0.0, c1, 0.0, s1]
+    );
+    assert_eq!(
+        ops::rope(&[0.0, 0.0, 1.0, 0.0], 1, 4, &table),
+        [-s0, 0.0, c0, 0.0]
+    );
+    assert_eq!(
+        ops::rope(&[0.0, 0.0, 0.0, 1.0], 1, 4, &table),
+        [0.0, -s1, 0.0, c1]
+    );
+}
+
+#[test]
+fn rope_table_is_built_in_fp32_like_the_reference_implementation() {
+    // The same table built in float64 differs on some entries at large positions: the order
+    // of the roundings is part of the definition.
+    let positions: Vec<usize> = (0..4096).collect();
+    let table = ops::rope_table(128, 1_000_000.0, &positions);
+    let mut differing = 0;
+    for (n, &p) in positions.iter().enumerate() {
+        for i in 0..64 {
+            let angle = p as f64 * 1_000_000f64.powf(-(2.0 * i as f64) / 128.0);
+            differing += usize::from(bf16::round(angle.cos()) != table[n * 128 + i]);
+            differing += usize::from(bf16::round(angle.sin()) != table[n * 128 + 64 + i]);
+        }
+    }
+    assert!(differing > 0, "the FP32 and float64 tables are identical");
+    assert!(
+        differing < 4096 * 128 / 10,
+        "{differing} entries differ: far more than rounding noise"
+    );
+}
+
+#[test]
+fn attention_single_key_returns_v() {
+    // One head, head_dim 2, context 1: the softmax is 1, so the output is round(v).
+    let out = ops::attention(&[1.0, 1.0], &[0.5, 0.25], &[1.0 + P8, 2.0], 1, 1, 2, 0);
+    assert_eq!(out.out, [1.0, 2.0]);
+    assert_eq!(out.max_abs_v, [2.0]);
+    // |1 * 0.5| + |1 * 0.25|, times 1 / sqrt(2).
+    assert_eq!(out.max_abs_score_terms, [0.75 / 2f64.sqrt()]);
+}
+
+#[test]
+fn attention_is_causal() {
+    let q = [1.0, 0.0, 0.5, 0.5];
+    let mut k = [1.0, 0.0, 0.0, 1.0];
+    let mut v = [1.0, 2.0, 3.0, 4.0];
+    let before = ops::attention(&q, &k, &v, 1, 1, 2, 0);
+    k[2] = 2.0;
+    k[3] = -1.0;
+    v[2] = 100.0;
+    v[3] = -100.0;
+    let after = ops::attention(&q, &k, &v, 1, 1, 2, 0);
+    assert_eq!(
+        before.out[..2],
+        after.out[..2],
+        "position 0 must not see key 1"
+    );
+    assert_ne!(before.out[2..], after.out[2..]);
+}
+
+#[test]
+fn attention_maps_heads_to_key_value_heads_and_positions_from_first_position() {
+    // 4 query heads over 2 key/value heads (heads 0 and 1 use kv head 0, heads 2 and 3 use
+    // kv head 1), head_dim 2, one query token at position 2 (first_position 2): it attends to
+    // positions 0..=2. Values are one-hot per (position, kv head), so the output says which
+    // key/value row each head read; the keys are zero, so the softmax is uniform over 3.
+    let (heads, kv_heads, d, first) = (4, 2, 2, 2);
+    let q = vec![1.0; heads * d];
+    let k = vec![0.0; 3 * kv_heads * d];
+    let mut v = vec![0.0; 3 * kv_heads * d];
+    // v[position][kv head][d]: position 0 kv 0 -> [3, 0]; position 1 kv 1 -> [0, 6];
+    // position 2 kv 0 -> [3, 0], kv 1 -> [0, 6]
+    v[0] = 3.0;
+    v[(kv_heads + 1) * d + 1] = 6.0;
+    v[2 * kv_heads * d] = 3.0;
+    v[2 * kv_heads * d + d + 1] = 6.0;
+    let out = ops::attention(&q, &k, &v, heads, kv_heads, d, first);
+    // kv 0 averages [3,0], [0,0], [3,0] = [2, 0]; kv 1 averages [0,0], [0,6], [0,6] = [0, 4].
+    assert_eq!(out.out, [2.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 4.0]);
+    assert_eq!(out.max_abs_v, [3.0, 3.0, 6.0, 6.0]);
+}
+
+#[test]
+#[should_panic(expected = "do not divide")]
+fn attention_refuses_heads_that_do_not_divide() {
+    ops::attention(&[0.0; 6], &[0.0; 4], &[0.0; 4], 3, 2, 2, 0);
+}
+
+#[test]
+fn three_step_bounds_count_at_the_largest_reachable_value() {
+    use torclm_reference::compare::bounds;
+    // Just under 2, three steps up cross into [2, 4) where a step is 2^-6, not 2^-7.
+    let want = 2.0 - 1.0 / 128.0;
+    assert_eq!(bounds::swiglu(want), 3.0 / 64.0);
+    assert_eq!(bounds::rms_norm(want), 3.0 / 64.0);
+    assert!(bounds::swiglu(want) > 3.0 * bf16::ulp(want));
+    // Symmetric in sign.
+    assert_eq!(bounds::swiglu(-want), bounds::swiglu(want));
+}

@@ -8,9 +8,10 @@
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cuda_core::{PinnedHostBuffer, memory};
+use cuda_core::{CudaContext, PinnedHostBuffer, memory};
 
 use crate::copy::{CHUNK_BYTES, CopyStats, drop_cached_pages, read_error};
 use crate::{Arena, Gpu, GpuError, Region};
@@ -109,6 +110,8 @@ fn issue_then_synchronize<E>(
 
 /// One pinned staging buffer, reused for every file of a load.
 pub struct Stager {
+    /// The context the pinned buffer was allocated in: copies are refused for any other.
+    context: Arc<CudaContext>,
     staging: PinnedHostBuffer<u8>,
 }
 
@@ -118,7 +121,10 @@ impl Stager {
         let len = bytes.clamp(1, CHUNK_BYTES);
         let staging = PinnedHostBuffer::<u8>::zeroed(gpu.context(), len as usize)
             .map_err(GpuError::driver("allocating the pinned staging buffer"))?;
-        Ok(Stager { staging })
+        Ok(Stager {
+            context: gpu.context().clone(),
+            staging,
+        })
     }
 
     /// Reads the file range covered by `segments` (sorted by `file_offset`, not overlapping) in
@@ -132,6 +138,9 @@ impl Stager {
         file: &File,
         segments: &[Segment],
     ) -> Result<CopyStats, GpuError> {
+        if !Arc::ptr_eq(&self.context, gpu.context()) {
+            return Err(GpuError::StagerFromAnotherGpu);
+        }
         arena.check_gpu(gpu)?;
         let (segments, span_start, span_end) = validate(segments)?;
         for segment in &segments {

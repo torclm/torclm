@@ -1381,6 +1381,7 @@ dependencies = [
 name = "torclm-gpu"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "cuda-core",
  "rustix",
  "thiserror",
@@ -1397,12 +1398,15 @@ dependencies = [
  "torclm-gpu",
  "torclm-kernels",
  "torclm-model",
+ "torclm-reference",
+ "xtask",
 ]
 
 [[package]]
 name = "torclm-kernels"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "cuda-core",
  "cuda-device",
  "cuda-host",
@@ -1421,6 +1425,10 @@ dependencies = [
  "thiserror",
  "torclm-gpu",
 ]
+
+[[package]]
+name = "torclm-reference"
+version = "0.0.0"
 
 [[package]]
 name = "typenum"

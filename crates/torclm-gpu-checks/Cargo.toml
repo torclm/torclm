@@ -16,6 +16,10 @@ toml.workspace = true
 torclm-gpu = { path = "../torclm-gpu" }
 torclm-kernels = { path = "../torclm-kernels" }
 torclm-model = { path = "../torclm-model" }
+torclm-reference = { path = "../torclm-reference" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+xtask = { path = "../../xtask" }

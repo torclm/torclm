@@ -86,3 +86,21 @@ fn padded_size_rounds_each_size_up_to_the_alignment() {
         assert_eq!(region.offset % 256, 0);
     }
 }
+
+#[test]
+fn typed_len_refuses_partial_elements() {
+    use torclm_gpu::typed_len;
+    assert_eq!(
+        typed_len(6, 0, 4),
+        None,
+        "6 bytes are not whole 4-byte elements"
+    );
+    assert_eq!(typed_len(8, 2, 4), None, "offset 2 is not 4-byte aligned");
+    assert_eq!(typed_len(8, 256, 2), Some(4));
+    assert_eq!(typed_len(0, 0, 4), Some(0));
+    assert_eq!(
+        typed_len(8, 0, 0),
+        None,
+        "a zero-sized element has no length"
+    );
+}
