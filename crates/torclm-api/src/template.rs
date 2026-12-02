@@ -22,21 +22,32 @@
 //! now so that the ids match the reference; whether the server escapes such text is decided
 //! later.
 //!
-//! # `tojson` and numbers
+//! # `tojson`
 //!
-//! `tojson` writes `", "` and `": "` separators, keeps the key order, and leaves non-ASCII
-//! characters as they are (`ensure_ascii=False`), as the reference does. Integers and ordinary
-//! floats print the same as Python's; the exponent form of very large or small floats
-//! (`1e+21` in Python, `1e21` here) is the one known difference.
+//! `tojson` is written to produce what Python's `json.dumps(value, ensure_ascii=False)` produces:
+//! `", "` and `": "` separators, the key order of the input, non-ASCII characters left as they
+//! are, floats as Python's `repr` writes them (`1e-07`, `1e+16`, `5e-324`), and `NaN`,
+//! `Infinity` and `-Infinity` for the values JSON has no number for. Its `indent`, `sort_keys`
+//! and other arguments are not supported and fail with [`ApiError::TemplateFeature`].
+//!
+//! # What is proven
+//!
+//! Byte-exactness is proven only on the oracle set (`oracles/`, eight conversations rendered by
+//! the reference). For any other template the engine relies on `minijinja` behaving like Jinja2
+//! and on `minijinja-contrib` for Python's string, list and dict methods. Where they differ the
+//! failure is loud, never a changed prompt: an unknown method, filter, function, test or
+//! statement is [`ApiError::TemplateFeature`], an undefined variable is an error, and
+//! `tojson` refuses what it does not implement. A difference that produces text without an error
+//! is possible in principle (for example a method both implement with different edge cases)
+//! and is only ruled out for the oracle set.
 
 use std::error::Error as _;
 use std::path::Path;
 
 use minijinja::syntax::SyntaxConfig;
-use minijinja::value::{Serde, Value};
+use minijinja::value::{Kwargs, Rest, Serde, Value, ValueKind};
 use minijinja::{Environment, ErrorKind, UndefinedBehavior};
 use serde::{Deserialize, Serialize};
-use serde_json::ser::{Formatter, Serializer};
 
 use crate::error::ApiError;
 
@@ -179,50 +190,135 @@ fn raise_exception(message: String) -> Result<Value, minijinja::Error> {
 }
 
 /// Python's `json.dumps(value, ensure_ascii=False)` as the reference's `tojson` calls it.
-fn tojson(value: Value) -> Result<String, minijinja::Error> {
-    let mut out = Vec::new();
-    let mut serializer = Serializer::with_formatter(&mut out, PythonFormatter);
-    value
-        .serialize(&mut serializer)
-        .map_err(|e| minijinja::Error::new(ErrorKind::BadSerialization, e.to_string()))?;
-    String::from_utf8(out)
-        .map_err(|e| minijinja::Error::new(ErrorKind::BadSerialization, e.to_string()))
+fn tojson(value: Value, extra: Rest<Value>, options: Kwargs) -> Result<String, minijinja::Error> {
+    if !extra.is_empty() || options.args().next().is_some() {
+        return Err(unsupported("tojson arguments"));
+    }
+    let mut out = String::new();
+    write_json(&value, &mut out)?;
+    Ok(out)
 }
 
-/// Compact JSON with Python's default separators: `", "` between items, `": "` after keys.
-struct PythonFormatter;
-
-impl Formatter for PythonFormatter {
-    fn begin_array_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
+fn write_json(value: &Value, out: &mut String) -> Result<(), minijinja::Error> {
+    match value.kind() {
+        ValueKind::None => out.push_str("null"),
+        ValueKind::Bool => out.push_str(if value.is_true() { "true" } else { "false" }),
+        ValueKind::Number => out.push_str(&number_json(value)?),
+        ValueKind::String => out.push_str(&string_json(value.as_str().unwrap_or_default())),
+        ValueKind::Seq => {
+            out.push('[');
+            for (i, item) in value.try_iter()?.enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_json(&item, out)?;
+            }
+            out.push(']');
         }
-    }
-
-    fn begin_object_key<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
+        ValueKind::Map => {
+            out.push('{');
+            for (i, key) in value.try_iter()?.enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let name = match key.as_str() {
+                    Some(name) => name.to_owned(),
+                    None if key.is_integer() => number_json(&key)?,
+                    None => return Err(unsupported("tojson of a map with a non-text key")),
+                };
+                out.push_str(&string_json(&name));
+                out.push_str(": ");
+                write_json(&value.get_item(&key)?, out)?;
+            }
+            out.push('}');
         }
+        other => return Err(unsupported(&format!("tojson of a {other} value"))),
     }
+    Ok(())
+}
 
-    fn begin_object_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        writer.write_all(b": ")
+fn string_json(text: &str) -> String {
+    // serde_json escapes exactly what Python does with `ensure_ascii=False`.
+    serde_json::to_string(text).unwrap_or_default()
+}
+
+fn number_json(value: &Value) -> Result<String, minijinja::Error> {
+    // `as_i64` also accepts whole floats (1e16), so integers are told apart first.
+    if value.is_integer() {
+        if let Some(n) = value.as_i64() {
+            return Ok(n.to_string());
+        }
+        if let Ok(n) = u64::try_from(value.clone()) {
+            return Ok(n.to_string());
+        }
+        if let Ok(n) = i128::try_from(value.clone()) {
+            return Ok(n.to_string());
+        }
+        return Err(unsupported("tojson of an integer beyond 128 bits"));
     }
+    f64::try_from(value.clone())
+        .map(python_float)
+        .map_err(|_| unsupported("tojson of this number"))
+}
+
+/// A float as Python's `json.dumps` writes it: the shortest digits that round-trip, in fixed
+/// notation when the decimal exponent is in `-4..16`, otherwise `d.ddde+XX` with at least two
+/// exponent digits. `NaN` and the infinities use the words Python uses.
+fn python_float(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".to_owned();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
+    }
+    // Rust's `{:e}` gives the shortest round-trip digits, as `d.ddde<exp>`.
+    let scientific = format!("{:e}", x.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    let body = if (-4..16).contains(&exponent) {
+        if exponent >= 0 {
+            let int_len = exponent as usize + 1;
+            if digits.len() <= int_len {
+                format!("{digits}{}.0", "0".repeat(int_len - digits.len()))
+            } else {
+                format!("{}.{}", &digits[..int_len], &digits[int_len..])
+            }
+        } else {
+            format!("0.{}{digits}", "0".repeat((-exponent - 1) as usize))
+        }
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(".{rest}")
+        };
+        let exponent_sign = if exponent < 0 { '-' } else { '+' };
+        format!("{first}{point}e{exponent_sign}{:02}", exponent.abs())
+    };
+    format!("{sign}{body}")
+}
+
+/// What a template asked for that this engine does not implement, as a Jinja error.
+#[derive(Debug)]
+struct Unsupported(String);
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
+fn unsupported(feature: &str) -> minijinja::Error {
+    minijinja::Error::new(
+        ErrorKind::InvalidOperation,
+        format!("unsupported: {feature}"),
+    )
+    .with_source(Unsupported(feature.to_owned()))
 }
 
 /// Sorts a Jinja error into the engine's errors: unsupported features, the template's own
@@ -233,26 +329,84 @@ fn map_error(error: minijinja::Error) -> ApiError {
         if let Some(Raised(message)) = cause.downcast_ref::<Raised>() {
             return ApiError::TemplateRaised(message.clone());
         }
+        if let Some(Unsupported(feature)) = cause.downcast_ref::<Unsupported>() {
+            return ApiError::TemplateFeature {
+                feature: feature.clone(),
+            };
+        }
         source = cause.source();
     }
     let detail = error.detail().unwrap_or_default();
-    let named = |what: &str| ApiError::TemplateFeature {
-        feature: format!("{what} {}", unsupported_name(detail)),
+    let feature = match error.kind() {
+        // "string has no method named zfill"
+        ErrorKind::UnknownMethod => {
+            detail
+                .split_once(" has no method named ")
+                .map(|(kind, name)| {
+                    let kind = match kind {
+                        "string" => "str",
+                        "sequence" => "list",
+                        "map" => "dict",
+                        other => other,
+                    };
+                    format!("method {kind}.{name}")
+                })
+        }
+        // "filter frobnicate is unknown", "test frobnicate is unknown", "foo is unknown"
+        ErrorKind::UnknownFilter | ErrorKind::UnknownTest | ErrorKind::UnknownFunction => {
+            let what = match error.kind() {
+                ErrorKind::UnknownFilter => "filter",
+                ErrorKind::UnknownTest => "test",
+                _ => "function",
+            };
+            let name = detail.strip_suffix(" is unknown").unwrap_or(detail);
+            let name = name.strip_prefix(what).map_or(name, str::trim_start);
+            Some(format!("{what} {name}"))
+        }
+        // "unknown statement generation"
+        ErrorKind::SyntaxError => detail
+            .strip_prefix("unknown statement ")
+            .map(|name| format!("statement {name}")),
+        _ => None,
     };
-    match error.kind() {
-        ErrorKind::UnknownMethod => named("method"),
-        ErrorKind::UnknownFilter => named("filter"),
-        ErrorKind::UnknownFunction => named("function"),
-        ErrorKind::UnknownTest => named("test"),
-        _ => ApiError::Template(format!("{error:#}")),
+    match feature {
+        Some(feature) => ApiError::TemplateFeature { feature },
+        None => ApiError::Template(format!("{error:#}")),
     }
 }
 
-/// The name in an "unknown ..." error detail such as `string has no method named foo` or
-/// `filter foo is unknown`; the whole detail when it has no recognisable shape.
-fn unsupported_name(detail: &str) -> String {
-    if let Some((_, name)) = detail.rsplit_once(" named ") {
-        return name.trim().to_owned();
+#[cfg(test)]
+mod tests {
+    use super::python_float;
+
+    /// Expected strings are Python's `json.dumps(value)`.
+    #[test]
+    fn floats_print_as_python_json_dumps() {
+        let table: [(f64, &str); 21] = [
+            (1e-7, "1e-07"),
+            (1e-5, "1e-05"),
+            (1e-4, "0.0001"),
+            (1e15, "1000000000000000.0"),
+            (1e16, "1e+16"),
+            (1e21, "1e+21"),
+            (1e22, "1e+22"),
+            (1.5e300, "1.5e+300"),
+            (5e-324, "5e-324"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (0.1, "0.1"),
+            (1.0, "1.0"),
+            (2.5, "2.5"),
+            (12345.678, "12345.678"),
+            (123456789012345680.0, "1.2345678901234568e+17"),
+            (-0.0, "-0.0"),
+            (0.0, "0.0"),
+            (-2.5e-7, "-2.5e-07"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ];
+        for (value, expected) in table {
+            assert_eq!(python_float(value), expected, "{value:?}");
+        }
     }
-    detail.to_owned()
 }

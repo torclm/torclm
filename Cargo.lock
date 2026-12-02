@@ -1240,6 +1240,7 @@ dependencies = [
  "minijinja-contrib",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokenizers",
 ]

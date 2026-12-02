@@ -74,3 +74,87 @@ fn optional_message_fields_are_undefined_when_absent() {
     .unwrap();
     assert_eq!(text, "none");
 }
+
+fn feature_of(source: &str) -> String {
+    match render(source, &RenderOptions::default()) {
+        Err(ApiError::TemplateFeature { feature }) => feature,
+        other => panic!("expected TemplateFeature for {source}, got {other:?}"),
+    }
+}
+
+#[test]
+fn unsupported_features_are_named() {
+    let table = [
+        ("{{ 'a' | frobnicate }}", "filter frobnicate"),
+        ("{{ 1 is frobnicate }}", "test frobnicate"),
+        ("{{ foo() }}", "function foo"),
+        ("{{ 'a'.zfill(3) }}", "method str.zfill"),
+        ("{{ [1].frob() }}", "method list.frob"),
+        ("{{ {'a': 1}.frob() }}", "method dict.frob"),
+        (
+            "{% generation %}x{% endgeneration %}",
+            "statement generation",
+        ),
+        ("{{ 1 | tojson(indent=2) }}", "tojson arguments"),
+        ("{{ 1 | tojson(2) }}", "tojson arguments"),
+    ];
+    for (source, expected) in table {
+        assert_eq!(feature_of(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn tojson_escapes_and_orders_like_python() {
+    let options = RenderOptions {
+        tools: Some(json!({
+            "q": "\"\\\n\u{1f}\u{1f680}é",
+            "z": [1, {"b": 2, "a": []}],
+            "e": {},
+            "f": [1e-7, 1e16, 0.1, -0.0, 1.5e300, 5e-324]
+        })),
+        ..RenderOptions::default()
+    };
+    let text = render("{{ tools | tojson }}", &options).unwrap();
+    assert_eq!(
+        text,
+        "{\"q\": \"\\\"\\\\\\n\\u001f\u{1f680}é\", \"z\": [1, {\"b\": 2, \"a\": []}], \"e\": {}, \"f\": [1e-07, 1e+16, 0.1, -0.0, 1.5e+300, 5e-324]}"
+    );
+}
+
+#[test]
+fn tokenizer_and_template_files_that_are_missing_or_malformed_are_errors() {
+    use torclm_api::Tokenizer;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        Tokenizer::from_dir(dir.path()),
+        Err(ApiError::Tokenizer(_))
+    ));
+    assert!(matches!(
+        ChatTemplate::from_dir(dir.path()),
+        Err(ApiError::Io { .. })
+    ));
+
+    std::fs::write(dir.path().join("tokenizer.json"), "{ not json").unwrap();
+    assert!(matches!(
+        Tokenizer::from_dir(dir.path()),
+        Err(ApiError::Tokenizer(_))
+    ));
+
+    std::fs::write(dir.path().join("tokenizer_config.json"), "{ not json").unwrap();
+    assert!(matches!(
+        ChatTemplate::from_dir(dir.path()),
+        Err(ApiError::Json { .. })
+    ));
+    std::fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
+    assert!(matches!(
+        ChatTemplate::from_dir(dir.path()),
+        Err(ApiError::MissingChatTemplate(_))
+    ));
+
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{{ messages[0].content }}",
+    )
+    .unwrap();
+    assert!(ChatTemplate::from_dir(dir.path()).is_ok());
+}
