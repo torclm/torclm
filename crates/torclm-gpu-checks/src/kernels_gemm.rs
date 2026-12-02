@@ -78,9 +78,10 @@ enum Keep {
     Rows(Vec<usize>),
 }
 
-/// A `rows x cols` matrix of BF16-exact values (`on_chunk` sees each generated chunk of whole
-/// rows before it is dropped, which is how a matrix too big for float64 is still checked in full) in `[-scale, scale]`, on the device, with some of
-/// its rows (all of them, or the sampled ones) in float64 on the host.
+/// A `rows x cols` matrix of BF16-exact values in `[-scale, scale]`, on the device, with some of
+/// its rows (all of them, or the sampled ones) in float64 on the host. `on_chunk` sees each
+/// generated chunk of whole rows before it is dropped, which is how a matrix too big for float64
+/// is still checked in full.
 struct Mat {
     cols: usize,
     device: DeviceBuffer<Bf16>,
@@ -395,10 +396,8 @@ fn gemm_planted_weight(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     )?;
 
     w[column * k + j] = bf16::round(64.0);
-    let faulty: Vec<Bf16> = w.iter().map(|&v| Bf16::from_f32(v as f32)).collect();
-    w_device
-        .copy_from_host(gpu.stream(), &faulty)
-        .map_err(text)?;
+    // Re-uploaded through the kit, which waits for the copy (the GB10 copy rule).
+    w_device = upload(gpu, &w)?;
     kernels
         .matmul_t(gpu.stream(), &x_device, &w_device, m, n, k, &mut y)
         .map_err(text)?;
@@ -477,7 +476,7 @@ fn gemm_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     )?;
     refused(
         "n * k overflows",
-        kernels.matmul_t(s, &x, &w, m, n, usize::MAX & !7, &mut y),
+        kernels.matmul_t(s, &x, &w, 1, n, usize::MAX & !7, &mut y),
     )?;
     kernels.matmul_t(s, &x, &w, 0, n, k, &mut y).map_err(text)?;
     kernels.matmul_t(s, &x, &w, m, 0, k, &mut y).map_err(text)?;
