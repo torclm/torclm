@@ -4,6 +4,7 @@
 mod checks;
 mod gate;
 mod kernels_attention;
+mod kernels_gemm;
 mod kernels_rows;
 mod kit;
 mod load_check;

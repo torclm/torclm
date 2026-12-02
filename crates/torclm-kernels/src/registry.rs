@@ -13,6 +13,7 @@ use torclm_gpu::{GpuError, KernelResources};
 use crate::add::{self, AddKernels};
 use crate::attention::{self, AttentionKernels};
 use crate::embed::{self, EmbedKernels};
+use crate::gemm::{self, GemmKernels};
 use crate::probe::{self, ProbeKernels};
 use crate::rmsnorm::{self, RmsnormKernels};
 use crate::rope::{self, RopeKernels};
@@ -38,6 +39,7 @@ pub const MODULES: &[ModuleInfo] = &[
     rmsnorm::INFO,
     rope::INFO,
     attention::INFO,
+    gemm::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -58,6 +60,8 @@ pub struct Kernels {
     pub rope: RopeKernels,
     /// The reference attention.
     pub attention: AttentionKernels,
+    /// The reference GEMM.
+    pub gemm: GemmKernels,
 }
 
 impl Kernels {
@@ -72,6 +76,7 @@ impl Kernels {
             rmsnorm: RmsnormKernels::load(ctx)?,
             rope: RopeKernels::load(ctx)?,
             attention: AttentionKernels::load(ctx)?,
+            gemm: GemmKernels::load(ctx)?,
         })
     }
 
@@ -85,6 +90,7 @@ impl Kernels {
         all.extend(self.rmsnorm.resources()?);
         all.extend(self.rope.resources()?);
         all.extend(self.attention.resources()?);
+        all.extend(self.gemm.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }
