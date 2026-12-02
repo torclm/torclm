@@ -67,16 +67,15 @@ impl Workspace {
     }
 
     fn checked_bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> Option<u64> {
-        let sizes = Sizes::new(shape, rows)?;
-        let logits = (logit_rows as u64)
-            .checked_mul((shape.hidden as u64).checked_add(shape.vocab as u64)?)?;
+        let sizes = Sizes::new(shape, rows, logit_rows)?;
         let bf16_values = sizes
             .hidden
             .checked_mul(3)?
             .checked_add(sizes.heads.checked_mul(3)?)?
             .checked_add(sizes.kv.checked_mul(3)?)?
             .checked_add(sizes.inter.checked_mul(3)?)?
-            .checked_add(logits)?;
+            .checked_add(sizes.logit_in)?
+            .checked_add(sizes.logits)?;
         bf16_values
             .checked_mul(2)?
             .checked_add((rows as u64).checked_mul(8)?)
@@ -87,19 +86,24 @@ impl Workspace {
     pub fn new(gpu: &Gpu, shape: &ModelShape, rows: usize) -> Result<Workspace, ModelError> {
         let sizes = (rows > 0)
             .then_some(())
-            .and_then(|()| Sizes::new(shape, rows))
+            .and_then(|()| Sizes::new(shape, rows, MAX_LOGIT_ROWS))
             .ok_or_else(|| ModelError::Shape {
                 block: "workspace",
                 detail: format!("{rows} rows do not make a workspace"),
             })?;
-        let to_len =
-            |n: u64| usize::try_from(n).expect("a size that fits u64 and was allocated fits usize");
         let bf16 = |len: u64| {
-            DeviceBuffer::<Bf16>::zeroed(gpu.stream(), to_len(len))
+            // A count that does not fit the address space cannot be allocated: refused.
+            let len = usize::try_from(len).map_err(|_| ModelError::Shape {
+                block: "workspace",
+                detail: format!("{len} values do not fit the address space"),
+            })?;
+            DeviceBuffer::<Bf16>::zeroed(gpu.stream(), len)
                 .map_err(GpuError::driver("allocating the workspace"))
+                .map_err(ModelError::from)
         };
-        let words = |len: usize| {
-            DeviceBuffer::<u32>::zeroed(gpu.stream(), len)
+        // Empty until `upload_batch`: a step cannot pass the blocks' row checks without one.
+        let words = || {
+            DeviceBuffer::<u32>::zeroed(gpu.stream(), 0)
                 .map_err(GpuError::driver("allocating the workspace"))
         };
         Ok(Workspace {
@@ -115,10 +119,10 @@ impl Workspace {
             gate: bf16(sizes.inter)?,
             up: bf16(sizes.inter)?,
             act: bf16(sizes.inter)?,
-            ids: words(rows)?,
-            positions: words(rows)?,
-            logit_in: bf16((MAX_LOGIT_ROWS * shape.hidden) as u64)?,
-            logits: bf16((MAX_LOGIT_ROWS * shape.vocab) as u64)?,
+            ids: words()?,
+            positions: words()?,
+            logit_in: bf16(sizes.logit_in)?,
+            logits: bf16(sizes.logits)?,
             shape: *shape,
             rows,
             batch_rows: 0,
@@ -259,17 +263,23 @@ struct Sizes {
     kv: u64,
     /// `rows x intermediate`.
     inter: u64,
+    /// `logit_rows x hidden`.
+    logit_in: u64,
+    /// `logit_rows x vocab`.
+    logits: u64,
 }
 
 impl Sizes {
-    fn new(shape: &ModelShape, rows: usize) -> Option<Sizes> {
-        let rows = rows as u64;
+    fn new(shape: &ModelShape, rows: usize, logit_rows: usize) -> Option<Sizes> {
+        let (rows, logit_rows) = (rows as u64, logit_rows as u64);
         let per_row = |a: usize, b: usize| rows.checked_mul((a as u64).checked_mul(b as u64)?);
         Some(Sizes {
             hidden: per_row(shape.hidden, 1)?,
             heads: per_row(shape.heads, shape.head_dim)?,
             kv: per_row(shape.kv_heads, shape.head_dim)?,
             inter: per_row(shape.intermediate, 1)?,
+            logit_in: logit_rows.checked_mul(shape.hidden as u64)?,
+            logits: logit_rows.checked_mul(shape.vocab as u64)?,
         })
     }
 }

@@ -105,6 +105,14 @@ impl KvCache {
         self.capacity
     }
 
+    /// Bytes the cache allocated, all layers (for the memory plan's checks).
+    pub fn allocated_bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|(k, v)| ((k.len() + v.len()) * size_of::<Bf16>()) as u64)
+            .sum()
+    }
+
     /// Layers.
     pub fn layer_count(&self) -> usize {
         self.layers.len()
@@ -141,16 +149,10 @@ pub struct LayerKv<'a> {
     pub(crate) capacity: usize,
 }
 
-impl<'a> LayerKv<'a> {
+impl LayerKv<'_> {
     /// Positions held.
     pub fn capacity(&self) -> usize {
         self.capacity
-    }
-
-    /// The two buffers, `(k, v)`, as plain values. A device check of the cache reads them; a
-    /// family does not.
-    pub fn buffers(&self) -> (&'a DeviceBuffer<Bf16>, &'a DeviceBuffer<Bf16>) {
-        (self.k, self.v)
     }
 }
 

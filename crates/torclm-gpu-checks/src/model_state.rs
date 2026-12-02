@@ -64,12 +64,7 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 
     let kv = KvCache::new(gpu, &spec, CONTEXT).map_err(|e| text(&e))?;
     let mut ws = Workspace::new(gpu, &SHAPE, CONTEXT).map_err(|e| text(&e))?;
-    let kv_bytes: u64 = (0..kv.layer_count())
-        .map(|i| {
-            let (k, v) = kv.layer(i).buffers();
-            ((k.len() + v.len()) * 2) as u64
-        })
-        .sum();
+    let kv_bytes = kv.allocated_bytes();
     if kv_bytes != request.state {
         return Err(format!(
             "KV cache {kv_bytes} bytes, the plan said {}",
