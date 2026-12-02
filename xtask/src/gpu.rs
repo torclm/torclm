@@ -112,20 +112,33 @@ fn check_remote_dir(dir: &str) -> Result<(), String> {
     }
 }
 
+/// The one hidden folder a mount may be inside: the Hugging Face cache, which holds models.
+const HF_CACHE: &str = "~/.cache/huggingface";
+
 /// A mount or model folder is an absolute path (or `~/` below the remote home) that
 /// `docker --mount` and the shell read as one plain path: no `:` or `,`, no empty, `.` or `..`
-/// component, so it cannot name the root, the home folder or one of its parents.
+/// component, so it cannot name the root, the home folder or one of its parents. No component may
+/// start with `.` (`~/.ssh`, `~/.config`, ...), except inside the Hugging Face cache,
+/// `~/.cache/huggingface`.
 fn check_folder(flag: &str, dir: &str) -> Result<(), String> {
     let rest = dir.strip_prefix("~/").or_else(|| dir.strip_prefix('/'));
     let plain =
         rest.is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")));
-    if plain && !dir.contains([':', ',']) {
-        Ok(())
-    } else {
-        Err(format!(
+    if !plain || dir.contains([':', ',']) {
+        return Err(format!(
             "{flag} must be a plain absolute folder (or `~/` below the remote home) without `:`, `,`, `.` or `..`, not `{dir}`"
-        ))
+        ));
     }
+    let in_cache = dir == HF_CACHE
+        || dir
+            .strip_prefix(HF_CACHE)
+            .is_some_and(|r| r.starts_with('/'));
+    if !in_cache && rest.is_some_and(|rest| rest.split('/').any(|part| part.starts_with('.'))) {
+        return Err(format!(
+            "{flag} refuses hidden folders (a component starting with `.`) except inside `{HF_CACHE}`, not `{dir}`"
+        ));
+    }
+    Ok(())
 }
 
 /// The model folder must be a mounted folder or inside one (compared as written).
