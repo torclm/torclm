@@ -129,12 +129,15 @@ pub struct Attention {
 /// Causal grouped-query attention. `q` is `[token][heads][head_dim]`, `k` and `v` are
 /// `[position][kv_heads][head_dim]` for positions `0..first_position + tokens`; token `t` attends
 /// to positions `0..=first_position + t`, and head `h` uses key/value head `h / (heads /
-/// kv_heads)`. Scores and probabilities stay in float64 (the kernels keep them in FP32 and
+/// kv_heads)`. `scale` multiplies each score (`1 / sqrt(head_dim)` for the served model); the
+/// kernels take it as an `f32` and a check passes `f64::from` of that same value, so both sides
+/// use one number. Scores and probabilities stay in float64 (the kernels keep them in FP32 and
 /// compute `exp` with an FP32 `expf` within a few ulps; the bound covers the difference); the
 /// output is rounded to BF16 once.
 ///
 /// # Panics
 /// If `heads` is not a multiple of `kv_heads`, or the slices do not have the stated sizes.
+#[allow(clippy::too_many_arguments)]
 pub fn attention(
     q: &[f64],
     k: &[f64],
@@ -143,6 +146,7 @@ pub fn attention(
     kv_heads: usize,
     head_dim: usize,
     first_position: usize,
+    scale: f64,
 ) -> Attention {
     assert!(
         kv_heads > 0 && heads.is_multiple_of(kv_heads),
@@ -153,7 +157,6 @@ pub fn attention(
     assert!(k.len() >= (first_position + tokens) * kv_heads * head_dim);
     assert_eq!(k.len(), v.len());
     let group = heads / kv_heads;
-    let scale = 1.0 / (head_dim as f64).sqrt();
     let mut result = Attention {
         out: Vec::with_capacity(q.len()),
         max_abs_v: Vec::new(),
