@@ -54,13 +54,18 @@ const UNSAFE_CRATES: [&str; 2] = ["crates/torclm-kernels", "crates/torclm-gpu"];
 /// The one file allowed to read the process environment.
 const ENV_FILE: &str = "crates/torclm-cli/src/config.rs";
 
+/// This file spells the patterns it searches for, so its own literals are exempt from the
+/// ModelName, Unsafe and EnvRead rules (the one exception; everything else in `xtask/` is checked).
+const RULES_FILE: &str = "xtask/src/rules.rs";
+
 const MAX_LINES: usize = 600;
 
 /// Check every rule over the tree at `root`; violations come sorted by path and line.
 ///
 /// Only `.rs` files are scanned. Skipped everywhere: `target/`, `oracles/`, hidden folders.
 /// `tests/` folders (fixtures included) are exempt from the content and length rules.
-/// `xtask/` is the tool that spells these patterns out, so it is exempt from the content rules.
+/// `models/` is exempt only at the repository root. `xtask/src/rules.rs` is exempt from the content rules
+/// (see `RULES_FILE`).
 pub fn check(root: &Path) -> Vec<Violation> {
     let mut files = Vec::new();
     collect(root, root, &mut files);
@@ -104,7 +109,7 @@ fn check_file(rel: &Path, text: &str, out: &mut Vec<Violation>) {
     // Paths use `/` in the rules below, whatever the platform.
     let unix = rel.to_string_lossy().replace('\\', "/");
     let in_tests = has_component(rel, "tests");
-    let in_xtask = has_component(rel, "xtask");
+    let is_self = unix == RULES_FILE;
     let mut push = |line: usize, rule: Rule, detail: String| {
         out.push(Violation {
             path: rel.to_path_buf(),
@@ -114,7 +119,7 @@ fn check_file(rel: &Path, text: &str, out: &mut Vec<Violation>) {
         });
     };
 
-    if !in_tests && !in_xtask && !has_component(rel, "models") {
+    if !in_tests && !is_self && !unix.starts_with("models/") {
         for (i, line) in text.lines().enumerate() {
             let lower = line.to_lowercase();
             for name in MODEL_NAMES {
@@ -129,7 +134,7 @@ fn check_file(rel: &Path, text: &str, out: &mut Vec<Violation>) {
         }
     }
 
-    if !in_xtask
+    if !is_self
         && !UNSAFE_CRATES
             .iter()
             .any(|c| unix.starts_with(&format!("{c}/")))
@@ -145,7 +150,7 @@ fn check_file(rel: &Path, text: &str, out: &mut Vec<Violation>) {
         }
     }
 
-    if !in_tests && !in_xtask && unix != ENV_FILE {
+    if !in_tests && !is_self && unix != ENV_FILE {
         for (i, line) in code_lines(text) {
             if reads_env(line) {
                 push(

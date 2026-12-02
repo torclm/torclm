@@ -62,5 +62,6 @@ jobs:
       - name: Licences and advisories
         run: toolchain/run.sh cargo deny check
 
-      - name: Compile the kernels (no GPU on GitHub)
-        run: toolchain/run.sh cargo oxide build --arch sm_121a --materialize-cubin -p torclm-kernels
+      # A library crate only yields LLVM IR here; Task 4 points this at a host binary so ptxas runs too.
+      - name: Compile the kernels to LLVM IR (no GPU on GitHub)
+        run: toolchain/run.sh cargo oxide build --arch sm_121a --materialize-cubin -- -p torclm-kernels

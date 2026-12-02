@@ -21,7 +21,8 @@ impl Tree {
     fn file(&self, rel: &str, content: &str) -> &Self {
         let path = self.0.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
+        // The word is spelled with a placeholder so this file passes its own Unsafe rule.
+        fs::write(path, content.replace("UNSAFE", "uns\x61fe")).unwrap();
         self
     }
 
@@ -91,18 +92,18 @@ fn unsafe_outside_allowed_crates_is_flagged() {
     let t = Tree::new();
     t.file(
         "crates/torclm-model/src/lib.rs",
-        "fn f() { unsafe { g() } }\n",
+        "fn f() { UNSAFE { g() } }\n",
     );
     assert_eq!(t.rules(), [Rule::Unsafe]);
 
     let t = Tree::new();
     t.file(
         "crates/torclm-gpu/src/lib.rs",
-        "fn f() { unsafe { g() } }\n",
+        "fn f() { UNSAFE { g() } }\n",
     );
     t.file(
         "crates/torclm-kernels/src/lib.rs",
-        "fn f() { unsafe { g() } }\n",
+        "fn f() { UNSAFE { g() } }\n",
     );
     assert_eq!(t.rules(), []);
 }
@@ -112,7 +113,7 @@ fn unsafe_in_a_comment_or_a_longer_word_is_not_flagged() {
     let t = Tree::new();
     t.file(
         "crates/torclm-model/src/lib.rs",
-        "// no unsafe here\n#![forbid(unsafe_code)]\nfn unsafely() {}\n",
+        "// no UNSAFE here\n#![forbid(UNSAFE_code)]\nfn UNSAFEly() {}\n",
     );
     assert_eq!(t.rules(), []);
 }
@@ -208,4 +209,29 @@ fn violations_are_sorted_by_path_then_line() {
             (PathBuf::from("crates/torclm-b/src/lib.rs"), 1),
         ]
     );
+}
+
+#[test]
+fn nested_models_directory_is_not_exempt() {
+    let t = Tree::new();
+    t.file("crates/torclm-model/src/models/qwen.rs", "// qwen\n");
+    assert_eq!(t.rules(), [Rule::ModelName]);
+}
+
+#[test]
+fn nested_xtask_directory_is_not_exempt() {
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-api/xtask/src/lib.rs",
+        "// qwen\nfn f() { UNSAFE { g() } }\nfn h() { std::env::var(\"X\"); }\n",
+    );
+    assert_eq!(t.rules(), [Rule::ModelName, Rule::Unsafe, Rule::EnvRead]);
+}
+
+#[test]
+fn xtask_is_checked_except_its_rules_file() {
+    let t = Tree::new();
+    t.file("xtask/src/rules.rs", "// qwen\nfn f() { UNSAFE { g() } }\n");
+    t.file("xtask/src/main.rs", "fn f() { UNSAFE { g() } }\n");
+    assert_eq!(t.rules(), [Rule::Unsafe]);
 }
