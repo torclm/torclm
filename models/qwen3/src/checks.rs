@@ -7,13 +7,25 @@
 //! - [`layer_matches_cpu`]: the real weights, the 19 tokens of the oracle prompt `01-one-line`;
 //!   layers 0 and 35 on the GPU against [`layer_f64`] from the same inputs.
 //!
-//! Both bounds are fixed in advance, from the precision rules, not from a run: every value within
-//! `2^-5` of its row's RMS (the reference row's), plus one BF16 step of the value for logits.
-//! `2^-5` is four BF16 steps of a value as large as the RMS: room for the BF16 roundings the
-//! GPU and the reference place identically but resolve differently when FP32 and float64 sums
-//! straddle a rounding boundary, and far less than any wrong operation. Each check also runs
-//! its reference with every position moved by one (a planted fault), which must fail the same
-//! comparison: the check sees positions.
+//! The bounds come from the precision rules, not from a run. `2^-5` of the row's RMS (the
+//! reference row's) is four BF16 steps of a value as large as the RMS: room for the BF16
+//! roundings the GPU and the reference place identically but resolve differently when FP32 and
+//! float64 sums straddle a rounding boundary, and far less than any wrong operation. A value can
+//! also be much larger than its row's RMS (Qwen3's residual stream has outlier columns, 10 to
+//! 36 times the RMS), and its own last rounding can then flip by one BF16 step, which is more
+//! than `2^-5` of the RMS. So the bound of each value is:
+//!
+//! - hidden states (the layer check): `max(2^-5 · rms(row), one BF16 step of the value)`;
+//! - logits (the tiny model): `2^-5 · rms(row) + one BF16 step of the value`.
+//!
+//! The layer check was first run with `2^-5 · rms(row)` alone, the BF16 step of the value
+//! itself having been left out of that derivation: 5 values of layer 0 and 6 of layer 35 failed
+//! it, each by exactly one BF16 step of an outlier value (worst: 1.67 and 4.83 times that
+//! bound). The owner corrected the derivation (decision of 2 December 2026).
+//!
+//! Planted faults, run through the same comparison, must fail it: the reference with every
+//! position moved by one (the check sees positions), and, in the layer check, the reference
+//! with two query heads of different key/value groups swapped (the check sees each head).
 
 use std::path::Path;
 
@@ -134,27 +146,35 @@ struct RowReport {
     beyond_ulp: usize,
     /// Values outside their bound.
     outside: usize,
-    /// Values outside their bound widened by one BF16 step of the larger of the two values
-    /// (information only: what a single rounding flip at that value would need).
-    outside_plus_step: usize,
-    /// The largest difference in BF16 steps of the larger of the two values.
-    max_steps: f64,
 }
 
-/// Compares `got` with `want` (rows of `width`) through the comparator, every value within
-/// `2^-5 · rms(reference row)`, plus one BF16 step of the reference value when `plus_ulp`.
-fn compare_rows(got: &[f64], want: &[f64], width: usize, plus_ulp: bool) -> RowReport {
+/// The bound of each value (see the module documentation).
+#[derive(Clone, Copy)]
+enum Bound {
+    /// `max(2^-5 · rms(row), one BF16 step of the value)`: hidden states.
+    Hidden,
+    /// `2^-5 · rms(row) + one BF16 step of the value`: logits.
+    Logits,
+}
+
+/// Compares `got` with `want` (rows of `width`) through the comparator, each value within its
+/// `bound`, computed from the reference.
+fn compare_rows(got: &[f64], want: &[f64], width: usize, kind: Bound) -> RowReport {
     let rms: Vec<f64> = (0..want.len() / width)
         .map(|row| row_rms(want, row, width))
         .collect();
-    let bound =
-        |i: usize| ROW_RMS_SHARE * rms[i / width] + if plus_ulp { bf16::ulp(want[i]) } else { 0.0 };
+    let bound = |i: usize| {
+        let (share, step) = (ROW_RMS_SHARE * rms[i / width], bf16::ulp(want[i]));
+        match kind {
+            Bound::Hidden => share.max(step),
+            Bound::Logits => share + step,
+        }
+    };
     let verdict = compare(got, want, &bound)
         .map(|_| ())
         .map_err(|m| (m.index / width, m.index % width, m));
     let mut worst = (0.0, 0, 0);
-    let (mut differ, mut beyond_ulp, mut outside, mut outside_plus_step) = (0, 0, 0, 0);
-    let mut max_steps = 0.0f64;
+    let (mut differ, mut beyond_ulp, mut outside) = (0, 0, 0);
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
         let diff = (g - w).abs();
         if diff / bound(i) > worst.0 {
@@ -162,10 +182,7 @@ fn compare_rows(got: &[f64], want: &[f64], width: usize, plus_ulp: bool) -> RowR
         }
         differ += usize::from(diff > 0.0);
         beyond_ulp += usize::from(diff > bf16::ulp(*w));
-        let step = bf16::ulp(g.abs().max(w.abs()));
         outside += usize::from(diff > bound(i));
-        outside_plus_step += usize::from(diff > bound(i) + step);
-        max_steps = max_steps.max(diff / step);
     }
     RowReport {
         verdict,
@@ -173,8 +190,6 @@ fn compare_rows(got: &[f64], want: &[f64], width: usize, plus_ulp: bool) -> RowR
         differ,
         beyond_ulp,
         outside,
-        outside_plus_step,
-        max_steps,
     }
 }
 
@@ -309,7 +324,7 @@ pub fn tiny_forward_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), String>
     let (want, planted) = (reference(0), reference(1));
 
     for (step, (got, want)) in got.iter().zip(&want).enumerate() {
-        let report = compare_rows(got, want, c.vocab_size, true);
+        let report = compare_rows(got, want, c.vocab_size, Bound::Logits);
         if let Err(at) = &report.verdict {
             return Err(format!("logits of step {step}, {}", describe(at)));
         }
@@ -328,7 +343,7 @@ pub fn tiny_forward_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), String>
         .zip(&planted)
         .enumerate()
         .find_map(|(step, (got, bad))| {
-            compare_rows(got, bad, c.vocab_size, true)
+            compare_rows(got, bad, c.vocab_size, Bound::Logits)
                 .verdict
                 .err()
                 .map(|at| (step, at))
@@ -396,45 +411,52 @@ pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Resu
     let table = rope_table(c.head_dim, c.rope_theta, &(0..=rows).collect::<Vec<_>>());
     let positions: Vec<u32> = (0..rows as u32).collect();
     let shifted: Vec<u32> = positions.iter().map(|p| p + 1).collect();
+    // Query heads 0 and `group` (the first head of the second key/value group) trade places.
+    let group = c.num_attention_heads / c.num_key_value_heads;
+    let swapped_heads = format!("query heads 0 and {group} swapped");
     // Both layers are compared and reported before the verdict, so a failure shows both.
     let mut failures = Vec::new();
     for (layer, input, output) in [(0, &hidden[0], &hidden[1]), (last, &hidden[2], &hidden[3])] {
-        let weights = read_layer_f64(&ckpt, layer)?;
+        let mut weights = read_layer_f64(&ckpt, layer)?;
         let want = layer_f64(&c, &weights, input, &positions, &table);
-        let report = compare_rows(output, &want, c.hidden_size, false);
+        let report = compare_rows(output, &want, c.hidden_size, Bound::Hidden);
         let (ratio, row, column) = report.worst;
         let at = row * c.hidden_size + column;
         println!(
             "INFO layer {layer}: max |diff| / bound {ratio:.4} (row {row}, column {column}: \
              got {}, reference {}, row RMS {:.4e}); of {} values, {} differ, {} by more than \
-             one BF16 step; at most {} steps of the larger value; {} outside the bound, {} outside \
-             it widened by one such step",
+             one BF16 step, {} outside the bound",
             output[at],
             want[at],
             row_rms(&want, row, c.hidden_size),
             output.len(),
             report.differ,
             report.beyond_ulp,
-            report.max_steps,
             report.outside,
-            report.outside_plus_step,
         );
         if let Err(at) = &report.verdict {
             failures.push(format!("layer {layer}, {}", describe(at)));
         }
-        let planted = layer_f64(&c, &weights, input, &shifted, &table);
-        let caught = compare_rows(output, &planted, c.hidden_size, false);
-        match caught.verdict {
-            Err(at) => println!(
-                "INFO layer {layer}, planted fault (positions + 1) caught at {}; {} values \
-                 outside the bound, {} outside it widened by one step",
-                describe(&at),
-                caught.outside,
-                caught.outside_plus_step,
-            ),
-            Ok(()) => failures.push(format!(
-                "layer {layer}: the planted fault (positions + 1) passed the comparison"
-            )),
+
+        let moved = layer_f64(&c, &weights, input, &shifted, &table);
+        swap_query_heads(&mut weights, &c, 0, group);
+        let swapped = layer_f64(&c, &weights, input, &positions, &table);
+        for (fault, planted) in [
+            ("positions + 1", &moved),
+            (swapped_heads.as_str(), &swapped),
+        ] {
+            let caught = compare_rows(output, planted, c.hidden_size, Bound::Hidden);
+            match caught.verdict {
+                Err(at) => println!(
+                    "INFO layer {layer}, planted fault ({fault}) caught at {}; {} values \
+                     outside the bound",
+                    describe(&at),
+                    caught.outside,
+                ),
+                Ok(()) => failures.push(format!(
+                    "layer {layer}: the planted fault ({fault}) passed the comparison"
+                )),
+            }
         }
     }
     if failures.is_empty() {
@@ -442,6 +464,15 @@ pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Resu
     } else {
         Err(failures.join("; "))
     }
+}
+
+/// Swaps the `q_proj` rows of query heads `a` and `b`: their queries trade places, so each
+/// head's output goes to the other's columns of `o_proj`.
+fn swap_query_heads(w: &mut LayerWeightsF64, c: &Qwen3Config, a: usize, b: usize) {
+    let block = c.head_dim * c.hidden_size;
+    let (low, high) = (a.min(b), a.max(b));
+    let (first, rest) = w.q_proj.split_at_mut(high * block);
+    first[low * block..][..block].swap_with_slice(&mut rest[..block]);
 }
 
 /// The RMS of row `row` of `values` (rows of `width`).
