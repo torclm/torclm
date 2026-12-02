@@ -48,7 +48,7 @@ def parse_args(argv=None):
     ap.add_argument("--attention", choices=["eager", "sdpa"], default="eager",
                     help="attention implementation (eager: the plain maths, no fused kernel)")
     ap.add_argument("--teacher-forced-from", metavar="DIR",
-                    help="oracle folder whose greedy ids are fed in one forward pass per prompt")
+                    help="oracle folder whose greedy ids are fed back after the prefilled prompt, one at a time with the KV cache")
     ap.add_argument("--reruns", type=int, default=2,
                     help="how many times everything is run; the runs must be identical")
     ap.add_argument("--dump-hidden", metavar="PROMPT_ID", help="dump the hidden states of one prompt")

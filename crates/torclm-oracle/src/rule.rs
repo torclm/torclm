@@ -9,8 +9,9 @@
 //! can swap under a change in rounding, and nothing after the swap is comparable.
 //!
 //! **Free run** ([`free_run`]): the candidate decodes on its own. Its ids must equal the
-//! reference's exactly from position 0. At the first near-tie the candidate's id must be in the
-//! tied set, and the comparison stops there (a pass): the texts diverge legitimately after it.
+//! reference's exactly from position 0, except at a near-tie: there the candidate may pick the
+//! reference's own id (the comparison goes on) or another id of the tied set (the comparison stops
+//! there, a pass: the texts diverge legitimately after it); an id outside the tied set fails.
 //!
 //! **Teacher-forced** ([`teacher_forced`]): the candidate is fed the reference's greedy ids and
 //! scored at every position. At each position `i`:
@@ -26,11 +27,14 @@
 //! - (e) |NLL_ref − NLL_cand| ≤ ε̄_nll, NLL being the mean over positions of −log-probability of
 //!   the reference's greedy id.
 //!
+//! Over the whole corpus (all positions of all prompts together):
+//! - (f) |NLL_ref − NLL_cand| ≤ ε_nll_corpus ([`corpus_nll`]).
+//!
 //! A free run compares ids exactly, so a candidate that stops early or goes on is a difference
 //! even when the ids it has match: [`FreeRun::LengthMismatch`] says so (a `Fail` carries one
 //! candidate id and cannot).
 //!
-//! The tolerances δ, ε, ε̄_mean, ε̄_nll are twice the spread between two correct references (see
+//! The tolerances δ, ε, ε̄_mean, ε̄_nll, ε_nll_corpus are twice the spread between two correct references (see
 //! [`crate::tolerances`]). The top-k overlap idea is credited in `CREDITS.md`.
 
 use crate::files::{OracleFile, PositionScores};
@@ -66,9 +70,9 @@ pub fn tied_set(reference: &OracleFile, i: usize, delta: f64) -> Vec<u32> {
 pub enum FreeRun {
     /// Every compared position matched.
     Pass {
-        /// Positions compared exactly before the stop.
+        /// Positions compared (and equal) before the stop.
         compared: usize,
-        /// The near-tie where the comparison stopped, if it did.
+        /// The near-tie where the candidate took another tied id and the comparison stopped.
         near_tie_at: Option<usize>,
     },
     /// The candidate's id differs from the reference's at `position`.
@@ -90,32 +94,28 @@ pub enum FreeRun {
     },
 }
 
-/// Free-run comparison of the candidate's greedy ids with the reference's, under `delta`.
+/// Free-run comparison of the candidate's greedy ids with the reference's, under `delta`: equal
+/// ids go on, also at a near-tie; the first different id passes and stops the comparison if it is
+/// in the tied set of a near-tie, and fails otherwise.
 pub fn free_run(reference: &OracleFile, candidate: &[u32], delta: f64) -> FreeRun {
     for (i, &expected) in reference.greedy_ids.iter().enumerate() {
         let Some(&got) = candidate.get(i) else { break };
-        let tied = tied_set(reference, i, delta);
-        if !tied.is_empty() {
-            return if tied.contains(&got) {
-                FreeRun::Pass {
-                    compared: i,
-                    near_tie_at: Some(i),
-                }
-            } else {
-                FreeRun::Fail {
-                    position: i,
-                    expected,
-                    got,
-                }
-            };
+        if got == expected {
+            continue; // equal, also at a near-tie: the comparison goes on
         }
-        if got != expected {
-            return FreeRun::Fail {
+        let excused = tied_set(reference, i, delta).contains(&got);
+        return if excused {
+            FreeRun::Pass {
+                compared: i,
+                near_tie_at: Some(i),
+            }
+        } else {
+            FreeRun::Fail {
                 position: i,
                 expected,
                 got,
-            };
-        }
+            }
+        };
     }
     let expected = reference.greedy_ids.len();
     if candidate.len() == expected {
@@ -197,6 +197,14 @@ pub enum TeacherForcedFailure {
         /// Measured.
         value: f64,
         /// ε̄_nll.
+        limit: f64,
+    },
+    /// Clause (f).
+    #[error("corpus NLL differs by {value} > {limit} (clause f)")]
+    NllCorpus {
+        /// Measured.
+        value: f64,
+        /// ε_nll_corpus.
         limit: f64,
     },
 }
@@ -295,4 +303,52 @@ pub fn teacher_forced(
         nll_diff,
         near_ties,
     })
+}
+
+/// |NLL_ref − NLL_cand| over every position of every prompt together (clause (f)): NLL is the
+/// mean of −log-probability of the reference's greedy id. Each candidate must have scored every
+/// position of its reference file, with `of_reference_top` as long as the reference's top-k (the
+/// checks of [`teacher_forced`] and of `spread` guarantee it); positions are paired as given.
+pub fn corpus_nll_diff(reference: &[OracleFile], candidate: &[&[PositionScores]]) -> f64 {
+    let (mut nll_ref, mut nll_cand, mut n) = (0.0_f64, 0.0_f64, 0_usize);
+    for (r, scores) in reference.iter().zip(candidate) {
+        for (i, (top, c)) in r.top_logprobs.iter().zip(*scores).enumerate() {
+            let at = top
+                .iter()
+                .position(|&(id, _)| id == r.greedy_ids[i])
+                .unwrap_or(0);
+            nll_ref -= top[at].1;
+            nll_cand -= c.of_reference_top[at];
+            n += 1;
+        }
+    }
+    ((nll_ref - nll_cand) / n as f64).abs()
+}
+
+/// Clause (f): the corpus-level NLL difference must be within `tol.epsilon_nll_corpus`. Returns
+/// the measured difference.
+pub fn corpus_nll(
+    reference: &[OracleFile],
+    candidate: &[&[PositionScores]],
+    tol: &Tolerances,
+) -> Result<f64, TeacherForcedFailure> {
+    let shaped = reference.len() == candidate.len()
+        && reference
+            .iter()
+            .zip(candidate)
+            .all(|(r, c)| r.top_logprobs.len() == c.len());
+    if !shaped {
+        return Err(TeacherForcedFailure::Shape {
+            expected: reference.len(),
+            got: candidate.len(),
+        });
+    }
+    let value = corpus_nll_diff(reference, candidate);
+    if value > tol.epsilon_nll_corpus {
+        return Err(TeacherForcedFailure::NllCorpus {
+            value,
+            limit: tol.epsilon_nll_corpus,
+        });
+    }
+    Ok(value)
 }

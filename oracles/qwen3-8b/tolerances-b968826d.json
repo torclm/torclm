@@ -6,12 +6,14 @@
     "gap_shift": 0.5000000894069672,
     "top1": 0.13498270511627197,
     "mean_abs": 0.1190756648176639,
-    "nll": 0.007199614266312437
+    "nll": 0.007199614266312437,
+    "nll_corpus": 0.0021927114454483904
   },
   "delta": 1.0000001788139343,
   "epsilon": 0.26996541023254395,
   "epsilon_mean": 0.2381513296353278,
   "epsilon_nll": 0.014399228532624875,
+  "epsilon_nll_corpus": 0.004385422890896781,
   "uncertain_gap": 1.0,
   "plausible_logprob": -10.0,
   "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
@@ -25,14 +27,14 @@
     {
       "prompt": "02-long-text",
       "positions": 64,
-      "compared_exactly": 1,
-      "stopped_at_near_tie": 1
+      "compared_exactly": 45,
+      "stopped_at_near_tie": 45
     },
     {
       "prompt": "03-three-turns",
       "positions": 16,
-      "compared_exactly": 0,
-      "stopped_at_near_tie": 0
+      "compared_exactly": 16,
+      "stopped_at_near_tie": null
     },
     {
       "prompt": "04-tools",
@@ -43,20 +45,20 @@
     {
       "prompt": "05-thinking-on",
       "positions": 64,
-      "compared_exactly": 4,
-      "stopped_at_near_tie": 4
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
     },
     {
       "prompt": "06-thinking-off",
       "positions": 64,
-      "compared_exactly": 0,
-      "stopped_at_near_tie": 0
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
     },
     {
       "prompt": "07-french-chinese",
       "positions": 63,
-      "compared_exactly": 0,
-      "stopped_at_near_tie": 0
+      "compared_exactly": 63,
+      "stopped_at_near_tie": null
     },
     {
       "prompt": "08-code-emoji-literal",

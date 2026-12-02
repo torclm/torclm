@@ -1,8 +1,9 @@
 //! The tolerances: twice the spread between two correct references.
 //!
 //! The first reference is `transformers` with `eager` attention, decoded token by token (a
-//! prompt pass, then one-token steps). The second is the same weights with `sdpa` attention in
-//! one teacher-forced pass over the prompt and the first reference's greedy ids. Each metric
+//! prompt pass, then one-token steps). The second is the same weights with `sdpa` attention, in
+//! the same shape: the prompt prefilled, then the first reference's greedy ids fed one at a time
+//! with the KV cache (teacher-forced). Each metric
 //! below is the largest difference between them; a candidate that differs from the first
 //! reference by more than twice that is not within what two correct implementations of this
 //! model do to each other.
@@ -11,8 +12,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::files::{OracleError, OracleFile};
-use crate::rule::{PLAUSIBLE_LOGPROB, UNCERTAIN_GAP};
+use crate::files::{OracleError, OracleFile, PositionScores};
+use crate::rule::{PLAUSIBLE_LOGPROB, UNCERTAIN_GAP, corpus_nll_diff};
 
 /// The measured spread between two references (the unit is natural-log probability).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,6 +27,8 @@ pub struct Spread {
     pub mean_abs: f64,
     /// Largest clause (e) value over prompts.
     pub nll: f64,
+    /// The clause (f) value: the NLL difference over all positions of all prompts together.
+    pub nll_corpus: f64,
 }
 
 /// The tolerances of the rule (see [`crate::rule`]).
@@ -39,6 +42,8 @@ pub struct Tolerances {
     pub epsilon_mean: f64,
     /// ε̄_nll: the per-prompt NLL difference.
     pub epsilon_nll: f64,
+    /// ε_nll_corpus: the NLL difference over all positions of all prompts together.
+    pub epsilon_nll_corpus: f64,
 }
 
 /// Measures the second reference (its teacher-forced fields) against the first, prompt by prompt.
@@ -57,6 +62,7 @@ pub fn spread(reference: &[OracleFile], second: &[OracleFile]) -> Result<Spread,
         top1: 0.0,
         mean_abs: 0.0,
         nll: 0.0,
+        nll_corpus: 0.0,
     };
     for (r, s) in reference.iter().zip(second) {
         if r.id != s.id || r.input_ids != s.input_ids {
@@ -119,6 +125,11 @@ pub fn spread(reference: &[OracleFile], second: &[OracleFile]) -> Result<Spread,
         }
         out.nll = out.nll.max(((nll_r - nll_s) / n).abs());
     }
+    let scores: Vec<&[PositionScores]> = second
+        .iter()
+        .filter_map(|s| s.teacher_forced.as_ref().map(|t| t.scores.as_slice()))
+        .collect();
+    out.nll_corpus = corpus_nll_diff(reference, &scores);
     Ok(out)
 }
 
@@ -137,6 +148,7 @@ pub fn tolerances(spread: &Spread) -> Result<Tolerances, OracleError> {
         epsilon: twice(spread.top1, "top1")?,
         epsilon_mean: twice(spread.mean_abs, "mean_abs")?,
         epsilon_nll: twice(spread.nll, "nll")?,
+        epsilon_nll_corpus: twice(spread.nll_corpus, "nll_corpus")?,
     })
 }
 

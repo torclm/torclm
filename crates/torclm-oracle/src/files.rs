@@ -61,8 +61,8 @@ pub struct PositionScores {
     pub of_reference_top: Vec<f64>,
 }
 
-/// A teacher-forced run recorded in an oracle file: one forward pass over the prompt followed by
-/// the reference's greedy ids.
+/// A teacher-forced run recorded in an oracle file: the prompt prefilled, then the reference's
+/// greedy ids fed one at a time with the KV cache (the shape of a free run).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TeacherForced {
     /// The ids fed after the prompt (the reference's `greedy_ids`, not this run's own).

@@ -60,6 +60,8 @@ oracle-tolerances`, see `docs/checks.md`).
   hooks over the prompt's tokens) for finding the layer where an implementation departs. It is a
   scratch file: keep it outside the repository, never commit it. Needs a writable folder mounted
   for `--dump-dir`.
+- The sdpa manifest's `generate_py_sha256` names `generate.py` as committed at `8278983` (see
+  the git history); later edits to this file only reword text.
 - `python3 -m unittest discover -s oracle` checks the argument rules without a GPU.
 
 ## Regenerate (into a new folder)

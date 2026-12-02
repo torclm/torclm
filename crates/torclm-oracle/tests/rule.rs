@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use torclm_oracle::{
     FreeRun, OracleError, OracleFile, PositionScores, Spread, TeacherForced, TeacherForcedFailure,
-    Tolerances, free_run, read_dir, read_tolerances, spread, teacher_forced, tolerances,
+    Tolerances, corpus_nll, corpus_nll_diff, free_run, read_dir, read_tolerances, spread,
+    teacher_forced, tolerances,
 };
 
 /// A top-20 list: the given head, then ids far below it.
@@ -58,6 +59,22 @@ fn near_tie_exempts_and_stops_free_run() {
             got: 77
         }
     );
+    // At the near-tie the candidate picks the reference's own id: the comparison goes on.
+    assert_eq!(
+        free_run(&r, &[1, 2, 3], 0.1),
+        FreeRun::Pass {
+            compared: 3,
+            near_tie_at: None
+        }
+    );
+    assert_eq!(
+        free_run(&r, &[1, 2, 4], 0.1),
+        FreeRun::Fail {
+            position: 2,
+            expected: 3,
+            got: 4
+        }
+    );
     // No near-tie: the whole run is compared.
     assert_eq!(
         free_run(&r, &[1, 2, 3], 0.01),
@@ -106,6 +123,7 @@ fn tol(epsilon: f64) -> Tolerances {
         epsilon,
         epsilon_mean: 10.0,
         epsilon_nll: 10.0,
+        epsilon_nll_corpus: 10.0,
     }
 }
 
@@ -213,6 +231,7 @@ fn tolerances_are_twice_the_spread() {
         top1: 0.125,
         mean_abs: 0.01,
         nll: 0.003,
+        nll_corpus: 0.004,
     })
     .unwrap();
     assert_eq!(
@@ -221,7 +240,8 @@ fn tolerances_are_twice_the_spread() {
             delta: 0.125,
             epsilon: 0.25,
             epsilon_mean: 0.02,
-            epsilon_nll: 0.006
+            epsilon_nll: 0.006,
+            epsilon_nll_corpus: 0.008
         }
     );
 }
@@ -233,6 +253,7 @@ fn zero_spread_is_refused() {
         top1: 0.0,
         mean_abs: 0.01,
         nll: 0.003,
+        nll_corpus: 0.004,
     })
     .unwrap_err();
     assert!(matches!(err, OracleError::ZeroSpread { metric } if metric == "top1"));
@@ -349,4 +370,50 @@ fn the_committed_second_reference_and_tolerances_hold_together() {
         let scores = &s.teacher_forced.as_ref().unwrap().scores;
         teacher_forced(r, scores, &written).unwrap();
     }
+    let scores: Vec<&[PositionScores]> = second
+        .iter()
+        .map(|s| s.teacher_forced.as_ref().unwrap().scores.as_slice())
+        .collect();
+    corpus_nll(&first, &scores, &written).unwrap();
+}
+
+#[test]
+fn corpus_nll_pools_all_positions() {
+    // Two prompts of 1 and 3 positions; the candidate is 0.4 worse at the first, 0.0 elsewhere:
+    // pooled over 4 positions that is 0.1 (per-prompt means would give 0.4 and 0.0).
+    let a = reference(&[10], &[2.0], &[]);
+    let b = reference(&[10, 11, 12], &[2.0, 2.0, 2.0], &[]);
+    let same = |f: &OracleFile, first: f64| -> Vec<PositionScores> {
+        f.top_logprobs
+            .iter()
+            .enumerate()
+            .map(|(i, top)| {
+                let mut of_reference_top: Vec<f64> = top.iter().map(|t| t.1).collect();
+                if i == 0 {
+                    of_reference_top[0] += first;
+                }
+                PositionScores {
+                    top: top.clone(),
+                    of_reference_top,
+                }
+            })
+            .collect()
+    };
+    let (ca, cb) = (same(&a, -0.4), same(&b, 0.0));
+    let files = [a, b];
+    let scores: Vec<&[PositionScores]> = vec![&ca, &cb];
+    assert!((corpus_nll_diff(&files, &scores) - 0.1).abs() < 1e-12);
+    let tight = Tolerances {
+        epsilon_nll_corpus: 0.05,
+        ..tol(1.0)
+    };
+    assert!(matches!(
+        corpus_nll(&files, &scores, &tight),
+        Err(TeacherForcedFailure::NllCorpus { .. })
+    ));
+    let loose = Tolerances {
+        epsilon_nll_corpus: 0.1001,
+        ..tight
+    };
+    assert!(corpus_nll(&files, &scores, &loose).is_ok());
 }

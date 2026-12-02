@@ -5,8 +5,9 @@
 //! (see `torclm_oracle::tolerances`). Before writing it checks that the rule holds the two
 //! references together: the second reference's own free run must pass `free_run` against the
 //! first, and its teacher-forced scores must pass `teacher_forced`, under the tolerances just
-//! derived (a near-tie width above 0.125 is recorded with what it does to each free run). If either fails, or a spread is zero, nothing is written. An existing `--out` is
-//! never overwritten.
+//! derived, plus the corpus-level NLL clause (a near-tie width above 0.125 is recorded with what it
+//! does to each free run). If any fails, or a spread is zero, nothing is written. An existing
+//! `--out` is never overwritten.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,8 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use torclm_oracle::{
-    FreeRun, PLAUSIBLE_LOGPROB, UNCERTAIN_GAP, free_run, read_dir, spread, teacher_forced,
-    tolerances,
+    FreeRun, PLAUSIBLE_LOGPROB, PositionScores, UNCERTAIN_GAP, corpus_nll, free_run, read_dir,
+    spread, teacher_forced, tolerances,
 };
 
 const USAGE: &str =
@@ -108,12 +109,12 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     let tol = tolerances(&measured).map_err(|e| e.to_string())?;
     let mut lines = vec![
         format!(
-            "spread: gap_shift {} top1 {} mean_abs {} nll {}",
-            measured.gap_shift, measured.top1, measured.mean_abs, measured.nll
+            "spread: gap_shift {} top1 {} mean_abs {} nll {} nll_corpus {}",
+            measured.gap_shift, measured.top1, measured.mean_abs, measured.nll, measured.nll_corpus
         ),
         format!(
-            "tolerances: delta {} epsilon {} epsilon_mean {} epsilon_nll {}",
-            tol.delta, tol.epsilon, tol.epsilon_mean, tol.epsilon_nll
+            "tolerances: delta {} epsilon {} epsilon_mean {} epsilon_nll {} epsilon_nll_corpus {}",
+            tol.delta, tol.epsilon, tol.epsilon_mean, tol.epsilon_nll, tol.epsilon_nll_corpus
         ),
     ];
 
@@ -149,6 +150,14 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             Err(e) => broken.push(format!("{}: teacher-forced {e}", r.id)),
         }
     }
+    let scores: Vec<&[PositionScores]> = second
+        .iter()
+        .filter_map(|s| s.teacher_forced.as_ref().map(|t| t.scores.as_slice()))
+        .collect();
+    match corpus_nll(&first, &scores, &tol) {
+        Ok(diff) => lines.push(format!("corpus: nll_diff {diff}")),
+        Err(e) => broken.push(format!("corpus: {e}")),
+    }
     if !broken.is_empty() {
         return Err(format!(
             "the second reference does not pass the rule against the first, nothing written:\n  {}",
@@ -168,12 +177,13 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         "multiplier": 2,
         "spread": {
             "gap_shift": measured.gap_shift, "top1": measured.top1,
-            "mean_abs": measured.mean_abs, "nll": measured.nll,
+            "mean_abs": measured.mean_abs, "nll": measured.nll, "nll_corpus": measured.nll_corpus,
         },
         "delta": tol.delta,
         "epsilon": tol.epsilon,
         "epsilon_mean": tol.epsilon_mean,
         "epsilon_nll": tol.epsilon_nll,
+        "epsilon_nll_corpus": tol.epsilon_nll_corpus,
         "uncertain_gap": UNCERTAIN_GAP,
         "plausible_logprob": PLAUSIBLE_LOGPROB,
         "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
