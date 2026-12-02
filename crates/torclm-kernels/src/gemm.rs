@@ -53,9 +53,9 @@ pub const INFO: ModuleInfo = ModuleInfo {
 
 /// The longest chain of rounded FP32 operations from a product to an output, for the bound
 /// `bounds::dot_output`: the thread adds its `k` products one after the other in one
-/// accumulator (a chain of `k`; a product of two BF16 values is exact in FP32 (barring underflow), and the zeros of
-/// a partial tile add exactly), and nothing is reduced across threads. So the depth is `k`: a
-/// serial sum, the loosest of the orders `bounds::dot` allows, and the one this kernel does.
+/// accumulator (a chain of `k`; a product of two BF16 values is exact in FP32, barring
+/// underflow, and the zeros of a partial tile add exactly), and nothing is reduced across
+/// threads. So the depth is `k`: a serial sum, the loosest of the orders `bounds::dot` allows, and the one this kernel does.
 pub fn accumulation_depth(k: usize) -> usize {
     k
 }
