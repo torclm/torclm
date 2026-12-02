@@ -36,6 +36,10 @@ pub fn all() -> Vec<Check> {
             rope::rope_refuses_past_capacity,
         ),
         ("rope_refuses_bad_launches", rope::rope_refuses_bad_launches),
+        (
+            "rope_positions_refuse_duplicates_and_out_of_range",
+            rope::rope_positions_refuse_duplicates_and_out_of_range,
+        ),
         ("rope_bench", rope::rope_bench),
         ("attention_matches_cpu", attn::attention_matches_cpu),
         ("attention_exact_inputs", attn::attention_exact_inputs),

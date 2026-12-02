@@ -80,7 +80,7 @@ fn run(
 
 /// The float64 reference for `tokens` rows at positions `first..first + tokens`, over the prefix
 /// of the caches those rows can see.
-fn reference(caches: &Caches, q: &[f64], first: usize) -> Attention {
+fn reference(caches: &Caches, q: &[f64], first: usize, scale: f32) -> Attention {
     let tokens = q.len() / (HEADS * HEAD_DIM);
     let seen = (first + tokens) * SLOT;
     ops::attention(
@@ -91,6 +91,7 @@ fn reference(caches: &Caches, q: &[f64], first: usize) -> Attention {
         KV_HEADS,
         HEAD_DIM,
         first,
+        f64::from(scale),
     )
 }
 
@@ -115,7 +116,7 @@ pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), St
     for context in [1usize, 2, 31, 1207, 4096] {
         let q = random_bf16(100 + context as u64, HEADS * HEAD_DIM, 1.0);
         let first = context - 1;
-        let want = reference(&caches, &q, first);
+        let want = reference(&caches, &q, first, scale());
         let got = run(gpu, &kernels, &caches, &q, &[first as u32], scale())?;
         expect_pass(
             &format!("attention decode, context {context}"),
@@ -128,7 +129,7 @@ pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), St
     for rows in [31usize, 1207] {
         let q = random_bf16(200 + rows as u64, rows * HEADS * HEAD_DIM, 1.0);
         let positions: Vec<u32> = (0..rows as u32).collect();
-        let want = reference(&caches, &q, 0);
+        let want = reference(&caches, &q, 0, scale());
         let got = run(gpu, &kernels, &caches, &q, &positions, scale())?;
         expect_pass(
             &format!("attention prefill, {rows} rows"),
@@ -141,7 +142,7 @@ pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), St
     let (first, rows) = (1000usize, 40usize);
     let q = random_bf16(300, rows * HEADS * HEAD_DIM, 1.0);
     let positions: Vec<u32> = (first as u32..(first + rows) as u32).collect();
-    let want = reference(&caches, &q, first);
+    let want = reference(&caches, &q, first, scale());
     let got = run(gpu, &kernels, &caches, &q, &positions, scale())?;
     expect_pass(
         "attention prefill from position 1000",
@@ -155,7 +156,7 @@ pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), St
     let rows = 31;
     let q = random_bf16(400, rows * HEADS * HEAD_DIM, 1.0);
     let positions: Vec<u32> = (0..rows as u32).collect();
-    let want = reference(&caches, &q, 0);
+    let want = reference(&caches, &q, 0, scale());
     const PLANTED_ROW: usize = 17;
     let mut faulty = positions.clone();
     faulty[PLANTED_ROW] += 1;
@@ -169,7 +170,7 @@ pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), St
     )?;
     // The same in decode, where the future key is a real cached one.
     let q = random_bf16(401, HEADS * HEAD_DIM, 1.0);
-    let want = reference(&caches, &q, 1206);
+    let want = reference(&caches, &q, 1206, scale());
     let got = run(gpu, &kernels, &caches, &q, &[1207], scale())?;
     expect_planted(
         "attention planted position in a decode",
@@ -199,8 +200,8 @@ pub(super) fn attention_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), S
     for context in [1usize, 2, 64, 1024, 4096] {
         let q = small_integers(600 + context as u64, HEADS * HEAD_DIM, 8);
         let first = context - 1;
-        let want = reference(&caches, &q, first);
-        // A scale of one half is exact too.
+        let want = reference(&caches, &q, first, 0.5);
+        // A scale of one half is exact too, and both sides use it.
         let got = run(gpu, &kernels, &caches, &q, &[first as u32], 0.5)?;
         expect_pass(
             &format!("attention exact inputs, context {context}"),
@@ -224,7 +225,7 @@ pub(super) fn attention_survives_a_huge_score(gpu: &Gpu, _scratch: &Path) -> Res
     // 128 products of 8 * 100, times the scale: about 9,051.
     let q = vec![8.0; HEADS * HEAD_DIM];
     let first = context - 1;
-    let want = reference(&caches, &q, first);
+    let want = reference(&caches, &q, first, scale());
     let top = want.max_abs_score_terms.iter().copied().fold(0.0, f64::max);
     if !(8_000.0..12_000.0).contains(&top) {
         return Err(format!("the planted score is {top}, not about 10^4"));
