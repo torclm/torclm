@@ -1,0 +1,3 @@
+{
+  "chat_template": "{% for m in messages %}<|{{ m.role }}|> {{ m.content }}<|end|>\n{% endfor %}{% if add_generation_prompt %}<|assistant|> {% endif %}"
+}

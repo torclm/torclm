@@ -1,0 +1,103 @@
+//! What a command can fail with, and the exit code each failure gets.
+//!
+//! Exit codes: 0 done, 1 failed, 2 the model does not fit in memory, 3 unsupported hardware or
+//! driver, 64 wrong command line.
+
+use std::fmt::Display;
+
+use torclm_api::ApiError;
+use torclm_gpu::{GpuError, PlanError};
+use torclm_model::LoadError;
+
+/// A failed command: the message for the user and the exit code that goes with it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliError {
+    /// The machine is not supported (exit 3).
+    Unsupported(String),
+    /// The model does not fit in the memory the plan allows (exit 2).
+    DoesNotFit(String),
+    /// Anything else (exit 1).
+    Failed(String),
+}
+
+impl CliError {
+    /// The process exit code.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            CliError::Failed(_) => 1,
+            CliError::DoesNotFit(_) => 2,
+            CliError::Unsupported(_) => 3,
+        }
+    }
+
+    /// The message, without the `error:` prefix.
+    pub fn message(&self) -> &str {
+        match self {
+            CliError::Unsupported(m) | CliError::DoesNotFit(m) | CliError::Failed(m) => m,
+        }
+    }
+
+    /// A failure that is none of the special kinds.
+    pub fn failed(message: impl Display) -> Self {
+        CliError::Failed(message.to_string())
+    }
+}
+
+impl From<GpuError> for CliError {
+    fn from(e: GpuError) -> Self {
+        match e {
+            GpuError::UnsupportedDevice { .. } | GpuError::DriverTooOld { .. } => {
+                CliError::Unsupported(e.to_string())
+            }
+            other => CliError::Failed(other.to_string()),
+        }
+    }
+}
+
+impl From<PlanError> for CliError {
+    fn from(e: PlanError) -> Self {
+        CliError::DoesNotFit(e.to_string())
+    }
+}
+
+impl From<LoadError> for CliError {
+    fn from(e: LoadError) -> Self {
+        match e {
+            LoadError::Gpu(gpu) => gpu.into(),
+            other => CliError::Failed(other.to_string()),
+        }
+    }
+}
+
+impl From<ApiError> for CliError {
+    fn from(e: ApiError) -> Self {
+        CliError::Failed(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_codes_follow_the_kind_of_failure() {
+        let unsupported = CliError::from(GpuError::UnsupportedDevice { found: (9, 0) });
+        assert_eq!(unsupported.exit_code(), 3);
+        assert!(unsupported.message().contains("12.1"));
+        let too_old = CliError::from(LoadError::Gpu(GpuError::DriverTooOld {
+            found: 12080,
+            required: 13000,
+        }));
+        assert_eq!(too_old.exit_code(), 3);
+        assert_eq!(
+            CliError::from(PlanError::DoesNotFit {
+                needed: 2,
+                usable: 1,
+                reserve: 0
+            })
+            .exit_code(),
+            2
+        );
+        assert_eq!(CliError::failed("x").exit_code(), 1);
+    }
+}

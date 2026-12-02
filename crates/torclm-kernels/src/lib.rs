@@ -6,4 +6,5 @@
 //! (registers, local and shared memory) are pinned in `resources.toml` and checked by
 //! `cargo xtask gpu-checks`.
 
+pub mod bandwidth;
 pub mod probe;

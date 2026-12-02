@@ -3,14 +3,12 @@
 //!
 //! The checkpoint comes from `--model-dir <folder>`; without it the check is skipped.
 
-use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use torclm_gpu::{
-    Arena, DEFAULT_HOST_RESERVE_BYTES, Gpu, MemoryRequest, copy_to_host, mem_available_bytes, plan,
+    Arena, DEFAULT_HOST_RESERVE_BYTES, Gpu, MemoryRequest, mem_available_bytes, plan,
 };
-use torclm_model::{Checkpoint, load};
+use torclm_model::{Checkpoint, load, verify_tensor};
 
 const GIB: u64 = 1 << 30;
 
@@ -52,26 +50,9 @@ pub fn load_checkpoint_round_trip(gpu: &Gpu, dir: &Path) -> Result<(), String> {
         gb_per_s(stats.bytes, stats.copy_seconds),
     );
 
-    // First, middle and last tensor by name.
-    let names: Vec<&String> = weights.entries.keys().collect();
-    let picks = [names[0], names[names.len() / 2], names[names.len() - 1]];
-    for name in picks {
-        let (region, info) = &weights.entries[name];
-        let on_device = copy_to_host(gpu, &arena, region).map_err(|e| format!("{name}: {e}"))?;
-        let file = File::open(&info.file).map_err(|e| format!("{}: {e}", info.file.display()))?;
-        let mut in_file = vec![0u8; on_device.len()];
-        file.read_exact_at(&mut in_file, info.offset)
-            .map_err(|e| format!("{}: {e}", info.file.display()))?;
-        if let Some(at) = on_device.iter().zip(&in_file).position(|(a, b)| a != b) {
-            return Err(format!(
-                "tensor `{name}` differs from the file at byte {at} of {}",
-                on_device.len()
-            ));
-        }
-        println!(
-            "INFO compared `{name}`: {} bytes identical",
-            on_device.len()
-        );
+    for name in weights.sample_names() {
+        let bytes = verify_tensor(gpu, &arena, &weights, name).map_err(|e| e.to_string())?;
+        println!("INFO compared `{name}`: {bytes} bytes identical");
     }
     Ok(())
 }

@@ -10,7 +10,9 @@
 mod checkpoint;
 mod error;
 mod load;
+mod verify;
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};
 pub use error::LoadError;
 pub use load::{LoadStats, WeightMap, load};
+pub use verify::verify_tensor;

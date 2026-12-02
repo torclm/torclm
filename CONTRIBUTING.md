@@ -76,6 +76,17 @@ The maintainers merge changes to kernels, architecture, public interfaces, depen
 
 The checks include the kernels: each is compared with a CPU result (and a planted fault must fail the comparison), and the registers, local memory and shared memory `ptxas` gives it are pinned in `crates/torclm-kernels/resources.toml`. A change that moves a pinned value fails with the old and new values; update the pin in the same change and say why. The run also prints, as information only, the read bandwidth each probe kernel reaches.
 
+### The `torclm` command
+
+`torclm check` (device, driver, memory, streaming ceiling), `torclm inspect <model-dir>`, `torclm load <model-dir>` and `torclm tokenize <model-dir> --messages <file>` print plain text, one fact a line, and exit 0 when done, 1 on failure, 2 when the model does not fit in memory, 3 on unsupported hardware or driver, 64 on a wrong command line. `TORCLM_HOST_RESERVE_GIB` (whole GiB, default 8) changes the memory kept for the system.
+
+The streaming probe of `check` links the GPU kernels, which only `cargo oxide` can link, so it is behind the `kernels` feature, off for plain `cargo build` and `cargo test`. On the GPU machine:
+
+```
+toolchain/run.sh --gpu cargo oxide build --arch sm_121a --materialize-cubin -- --release -p torclm-cli --features kernels
+toolchain/run.sh --gpu --no-network --mount-ro <folder holding the model> target/release/torclm check
+```
+
 ### Profiling
 
 Nsight Systems needs one more capability in the container, so it has its own flag: `mkdir -p target/nsys && toolchain/run.sh --gpu --profile --no-network nsys profile --trace=cuda-sw -o target/nsys/run <binary>`. Keep `--trace=cuda-sw`: on a GB10 the default hardware tracing has been seen to drop kernels launched after the program had been idle on the GPU for several seconds (`Number of incomplete CUPTI events dropped` in the report's diagnostics), and software tracing did not. Profile files stay under `target/`.

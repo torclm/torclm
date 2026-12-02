@@ -96,6 +96,27 @@ impl Gpu {
     pub fn context(&self) -> &Arc<CudaContext> {
         &self.context
     }
+
+    /// `(free, total)` device memory in bytes, as `cudaMemGetInfo` reports it.
+    ///
+    /// Information only: on a unified-memory GPU such as the GB10 the figures do not describe
+    /// what a run can use. Plan from [`mem_available_bytes`](crate::mem_available_bytes).
+    pub fn memory_info(&self) -> Result<(u64, u64), GpuError> {
+        self.context
+            .bind_to_thread()
+            .map_err(GpuError::driver("binding the context"))?;
+        let (mut free, mut total) = (0usize, 0usize);
+        // SAFETY: `free` and `total` are valid, writable `size_t` for the duration of the call,
+        // and the device context is bound to this thread just above.
+        let result = unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) };
+        if result != cuda_core::sys::cudaError_enum_CUDA_SUCCESS {
+            return Err(GpuError::Driver {
+                context: "reading the device memory figures",
+                source: DriverError(result),
+            });
+        }
+        Ok((free as u64, total as u64))
+    }
 }
 
 /// The newest CUDA version the installed driver supports.

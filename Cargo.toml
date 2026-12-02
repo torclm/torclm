@@ -25,6 +25,7 @@ cuda-device = { version = "0.5.0", git = "https://github.com/NVIDIA/cuda-rust.gi
 cuda-host = { version = "0.5.0", git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
 
 # Maintained crates from crates.io.
+clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }

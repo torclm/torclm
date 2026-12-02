@@ -109,6 +109,24 @@ pub enum LoadError {
         source: std::io::Error,
     },
 
+    /// A tensor on the device differs from the bytes in its file.
+    #[error("tensor `{tensor}` on the device differs from its file at byte {at} of {len}")]
+    TensorMismatch {
+        /// The tensor.
+        tensor: String,
+        /// The first byte that differs.
+        at: u64,
+        /// The tensor's length in bytes.
+        len: u64,
+    },
+
+    /// A tensor asked for is not in the weight map.
+    #[error("no tensor named `{tensor}` in the loaded weights")]
+    UnknownTensor {
+        /// The name asked for.
+        tensor: String,
+    },
+
     /// The arena has no room for the weights (the memory plan should have refused first).
     #[error(transparent)]
     Arena(#[from] ArenaError),
