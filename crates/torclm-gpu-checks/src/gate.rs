@@ -73,64 +73,108 @@ pub fn resources_match_pins(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    use torclm_kernels::registry::MODULES;
+    use torclm_kernels::registry::{MODULES, ModuleInfo};
     use xtask::rules::kernel_functions;
 
     use super::*;
 
-    /// The kernel crate's source files: file stem and text.
+    /// The kernel crate's source files, found recursively: path below `src/` (with `/`) and text.
+    /// An entry that cannot be read fails the test.
     fn sources() -> Vec<(String, String)> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../torclm-kernels/src");
-        let mut files = Vec::new();
-        for entry in std::fs::read_dir(&dir).expect("the kernel sources are readable") {
-            let path = entry.expect("a directory entry").path();
-            if path.extension().is_some_and(|e| e == "rs") {
-                let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-                let text = std::fs::read_to_string(&path).expect("a kernel source is UTF-8");
-                files.push((stem, text));
+        fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).expect("a kernel source folder is readable") {
+                let path = entry.expect("a directory entry is readable").path();
+                if path.is_dir() {
+                    walk(root, &path, files);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).expect("a kernel source is UTF-8");
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy();
+                    files.push((rel.replace('\\', "/"), text));
+                }
             }
         }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../torclm-kernels/src");
+        let mut files = Vec::new();
+        walk(&root, &root, &mut files);
         files
+    }
+
+    /// What is wrong between the kernels found in `files` (path below `src/`, text) and the
+    /// registry: every file belongs to the module named by its first path component
+    /// (`gemv.rs` and `gemv/inner.rs` are both `gemv`), and a module's registered kernels are
+    /// exactly the `#[kernel]` functions of its files. A file with kernels or a `#[cuda_module]`
+    /// in no registered module is a problem, and so is a registered module with no file.
+    fn registration_problems(files: &[(String, String)], modules: &[ModuleInfo]) -> Vec<String> {
+        let mut found: BTreeMap<String, (BTreeSet<String>, bool)> = BTreeMap::new();
+        for (path, text) in files {
+            let first = path.split('/').next().unwrap();
+            let module = first.strip_suffix(".rs").unwrap_or(first).to_string();
+            let entry = found.entry(module).or_default();
+            entry
+                .0
+                .extend(kernel_functions(text).into_iter().map(|(_, name)| name));
+            entry.1 |= text.contains("#[cuda_module]");
+        }
+        let mut problems = Vec::new();
+        for (module, (kernels, has_module)) in &found {
+            match modules.iter().find(|m| m.name == module) {
+                Some(info) => {
+                    let registered: BTreeSet<String> =
+                        info.kernels.iter().map(|k| (*k).to_string()).collect();
+                    if &registered != kernels {
+                        problems.push(format!(
+                            "module `{module}`: registered {registered:?}, found {kernels:?}"
+                        ));
+                    }
+                }
+                None if !kernels.is_empty() || *has_module => problems.push(format!(
+                    "`{module}` holds kernels {kernels:?} or a `#[cuda_module]` but is not in MODULES"
+                )),
+                None => {}
+            }
+        }
+        for info in modules {
+            if !found.contains_key(info.name) {
+                problems.push(format!("module `{}` has no source file", info.name));
+            }
+        }
+        problems
     }
 
     #[test]
     fn every_kernel_function_is_registered() {
-        let mut found = BTreeSet::new();
-        for (stem, text) in sources() {
-            let functions: Vec<String> = kernel_functions(&text)
-                .into_iter()
-                .map(|(_, n)| n)
-                .collect();
-            // A module's registered list is exactly the kernels of its file.
-            if let Some(module) = MODULES.iter().find(|m| m.name == stem) {
-                let mut registered: Vec<&str> = module.kernels.to_vec();
-                let mut actual: Vec<&str> = functions.iter().map(String::as_str).collect();
-                registered.sort_unstable();
-                actual.sort_unstable();
-                assert_eq!(registered, actual, "kernels of module `{stem}`");
-            } else {
-                assert!(
-                    functions.is_empty() && !text.contains("#[cuda_module]"),
-                    "`{stem}.rs` holds kernels or a `#[cuda_module]` but is not in MODULES"
-                );
-            }
-            found.extend(functions);
-        }
-        let registered: BTreeSet<String> = MODULES
-            .iter()
-            .flat_map(|m| m.kernels.iter().map(|k| (*k).to_string()))
-            .collect();
-        assert_eq!(found, registered);
-        // Every module is a file of the crate.
-        for module in MODULES {
-            assert!(
-                sources().iter().any(|(stem, _)| stem == module.name),
-                "module `{}` has no source file",
-                module.name
-            );
-        }
+        assert_eq!(
+            registration_problems(&sources(), MODULES),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_kernel_in_a_subfolder_is_found_and_must_be_registered() {
+        let nested = (
+            "gemv/inner.rs".to_string(),
+            "#[cuda_module]\nmod k {\n    #[kernel]\n    pub fn gemv_bf16() {}\n}\n".to_string(),
+        );
+        let mut files = sources();
+        files.push(nested.clone());
+        let problems = registration_problems(&files, MODULES);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("gemv") && problems[0].contains("not in MODULES"));
+        // Registered with the kernel, the same file is accepted; registered without it, not.
+        let with = [ModuleInfo {
+            name: "gemv",
+            kernels: &["gemv_bf16"],
+        }];
+        assert!(registration_problems(std::slice::from_ref(&nested), &with).is_empty());
+        let without = [ModuleInfo {
+            name: "gemv",
+            kernels: &[],
+        }];
+        assert_eq!(registration_problems(&[nested], &without).len(), 1);
+        // A registered module with no file at all.
+        assert_eq!(registration_problems(&[], &with).len(), 1);
     }
 
     #[test]

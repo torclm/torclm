@@ -54,6 +54,13 @@ fn upload_download_round_trip(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
     expect_planted("kit planted fault", &got, &values, &|_| 0.0, &|i| {
         i == PLANTED
     })?;
+    // The exact-input case survives the trip too, and a dot product of it is exact in FP32.
+    if !exact_in_fp32(256, 16) {
+        return Err("a 256-term dot of integers up to 16 should be exact in FP32".into());
+    }
+    let ints = small_integers(2, 4096, 16);
+    let back = download(gpu, &upload(gpu, &ints)?)?;
+    expect_pass("kit exact inputs", &back, &ints, &|_| 0.0)?;
     match upload(gpu, &[1.0 + 1.0 / 256.0]) {
         Err(_) => Ok(()),
         Ok(_) => Err("a value that is not a BF16 value was uploaded".into()),
@@ -96,22 +103,52 @@ fn bench_reports_a_kernel(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     )
 }
 
+/// The next splitmix64 output.
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// `n` values in `[-scale, scale]` made from `seed` (splitmix64), each rounded to BF16: the same
 /// seed gives the same values on every machine.
 pub fn random_bf16(seed: u64, n: usize, scale: f64) -> Vec<f64> {
     let mut state = seed;
     (0..n)
         .map(|_| {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
             // 53 random bits to [0, 1), then to [-1, 1).
-            let unit = (z >> 11) as f64 / (1u64 << 53) as f64;
+            let unit = (splitmix(&mut state) >> 11) as f64 / (1u64 << 53) as f64;
             bf16::round((2.0 * unit - 1.0) * scale)
         })
         .collect()
+}
+
+/// `n` integers in `[-max_abs, max_abs]` made from `seed`: the exact-input case. Integers up to
+/// 256 are BF16 values, and while [`exact_in_fp32`] holds for the dot length, every product and
+/// every partial sum of any summation order is an integer below `2^24`, so FP32 computes it
+/// without a single rounding. A correct kernel must then equal `round(exact result)` with a
+/// bound of zero ([`expect_pass`] with `|_| 0.0`): any difference is a bug (a dropped,
+/// doubled or misplaced term), not rounding. Every kernel with a dot product or sum runs this
+/// case beside the random one, whose bounds are loose enough to hide a single dropped term.
+///
+/// # Panics
+/// If `max_abs` is above 256 (not every integer is then a BF16 value).
+pub fn small_integers(seed: u64, n: usize, max_abs: u32) -> Vec<f64> {
+    assert!(max_abs <= 256, "integers above 256 are not all BF16 values");
+    let mut state = seed;
+    let span = u64::from(max_abs) * 2 + 1;
+    (0..n)
+        .map(|_| (splitmix(&mut state) % span) as f64 - f64::from(max_abs))
+        .collect()
+}
+
+/// True when a dot product of `k` terms of `small_integers(.., max_abs)` is exact in FP32 in
+/// every summation order: every partial sum is at most `k * max_abs^2`, which must stay below
+/// `2^24` (the largest range of consecutive integers FP32 holds).
+pub fn exact_in_fp32(k: usize, max_abs: u32) -> bool {
+    (k as u64).saturating_mul(u64::from(max_abs) * u64::from(max_abs)) < 1 << 24
 }
 
 /// The BF16 bits of a BF16-exact value.
@@ -246,6 +283,58 @@ mod tests {
         assert_ne!(a, random_bf16(8, 1000, 2.0));
         assert!(a.iter().all(|&v| bf16::is_exact(v) && v.abs() <= 2.0));
         assert!(a.iter().any(|&v| v > 1.0) && a.iter().any(|&v| v < -1.0));
+    }
+
+    #[test]
+    fn small_integers_are_integers_in_range_and_repeatable() {
+        let a = small_integers(3, 2000, 7);
+        assert_eq!(a, small_integers(3, 2000, 7));
+        assert!(
+            a.iter()
+                .all(|&v| v == v.round() && v.abs() <= 7.0 && bf16::is_exact(v))
+        );
+        // Every value of the range shows up.
+        for want in -7..=7 {
+            assert!(a.contains(&f64::from(want)), "{want} never drawn");
+        }
+        assert!(bf16::is_exact(256.0) && bf16::is_exact(-255.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "256")]
+    fn small_integers_refuse_values_that_are_not_bf16() {
+        small_integers(0, 1, 257);
+    }
+
+    #[test]
+    fn exact_inputs_make_any_summation_order_exact() {
+        use torclm_reference::compare::bounds;
+        use torclm_reference::ops::matmul_t;
+        let (k, max_abs) = (4096, 63);
+        assert!(exact_in_fp32(k, max_abs));
+        assert!(!exact_in_fp32(k, 256), "4096 * 256^2 is past 2^24");
+        let x = small_integers(11, k, max_abs);
+        let w = small_integers(12, k, max_abs);
+        // The reference rounds the exact integer sum to BF16.
+        let (want, _) = matmul_t(&x, &w, 1, k, 1);
+        let exact: i64 = x.iter().zip(&w).map(|(a, b)| (a * b) as i64).sum();
+        assert_eq!(want[0], bf16::round(exact as f64));
+        // FP32 sums in a serial order, a reversed one and a tree all land on the same integer.
+        let products: Vec<f32> = x.iter().zip(&w).map(|(a, b)| (a * b) as f32).collect();
+        let serial: f32 = products.iter().sum();
+        let reversed: f32 = products.iter().rev().sum();
+        let tree: f32 = products.chunks(64).map(|c| c.iter().sum::<f32>()).sum();
+        for sum in [serial, reversed, tree] {
+            assert_eq!(f64::from(sum), exact as f64);
+            let got = [bf16::round(f64::from(sum))];
+            assert!(expect_pass("exact", &got, &want, &|_| bounds::exact()).is_ok());
+        }
+        // A dropped last term is caught by the zero bound whenever it matters at all.
+        let last = (x[k - 1] * w[k - 1]) as i64;
+        let dropped = bf16::round((exact - last) as f64);
+        if dropped != want[0] {
+            assert!(expect_pass("dropped", &[dropped], &want, &|_| 0.0).is_err());
+        }
     }
 
     #[test]

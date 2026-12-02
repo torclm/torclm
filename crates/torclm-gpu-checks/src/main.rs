@@ -35,6 +35,12 @@ fn main() -> ExitCode {
     println!("INFO libcuda in use: {}", loaded_libcuda());
 
     let only = arg_value("--only");
+    if let Some(prefix) = &only
+        && !any_check_matches(prefix)
+    {
+        println!("FAIL only: no check matches {prefix}");
+        return ExitCode::FAILURE;
+    }
     let selected = |name: &str| {
         only.as_deref()
             .is_none_or(|prefix| name.starts_with(prefix))
@@ -54,7 +60,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    match arg_value("--model-dir").filter(|_| selected("load_checkpoint_round_trip")) {
+    match arg_value("--model-dir").filter(|_| selected(LOAD_CHECK)) {
         Some(dir) => match load_check::load_checkpoint_round_trip(&gpu, Path::new(&dir)) {
             Ok(()) => println!("PASS load_checkpoint_round_trip"),
             Err(detail) => {
@@ -62,7 +68,7 @@ fn main() -> ExitCode {
                 println!("FAIL load_checkpoint_round_trip: {detail}");
             }
         },
-        None if selected("load_checkpoint_round_trip") => {
+        None if selected(LOAD_CHECK) => {
             println!("INFO load_checkpoint_round_trip skipped: no --model-dir given");
         }
         None => {}
@@ -72,6 +78,24 @@ fn main() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// The check that loads a real checkpoint, which runs only with `--model-dir`.
+const LOAD_CHECK: &str = "load_checkpoint_round_trip";
+
+/// True when some check's name starts with `prefix` (so `--only` selects something).
+fn any_check_matches(prefix: &str) -> bool {
+    let names: Vec<&str> = checks::all().iter().map(|(name, _)| *name).collect();
+    names_match(prefix, &names)
+}
+
+/// True when one of `names`, or the load check, starts with `prefix`.
+fn names_match(prefix: &str, names: &[&str]) -> bool {
+    names
+        .iter()
+        .copied()
+        .chain([LOAD_CHECK])
+        .any(|name| name.starts_with(prefix))
 }
 
 /// Where checks put temporary files: `--scratch-dir <dir>`, else the system temporary directory.
@@ -101,4 +125,19 @@ fn loaded_libcuda() -> String {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_must_match_some_check() {
+        let names = ["arena_view_round_trip", "resources_match_pins"];
+        assert!(names_match("arena_", &names));
+        assert!(names_match("load_", &names), "the load check counts");
+        assert!(names_match("resources_match_pins", &names));
+        assert!(!names_match("no_such_check", &names));
+        assert!(!names_match("arena_viewx", &names));
+    }
 }

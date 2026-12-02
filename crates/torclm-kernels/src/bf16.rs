@@ -30,6 +30,13 @@ impl Bf16 {
 // pointers, and every bit pattern a valid value.
 unsafe impl DeviceCopy for Bf16 {}
 
+// SAFETY: `repr(transparent)` over `u16`: all-zero bits are a valid value (positive zero).
+unsafe impl bytemuck::Zeroable for Bf16 {}
+
+// SAFETY: `repr(transparent)` over `u16`, which is `Pod`: `Copy`, `'static`, no padding, and every
+// bit pattern a valid value.
+unsafe impl bytemuck::Pod for Bf16 {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

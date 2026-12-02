@@ -46,6 +46,7 @@ pub fn all() -> Vec<Check> {
             "arena_view_refuses_untyped_regions",
             arena_view_refuses_untyped_regions,
         ),
+        ("arena_views_are_released", arena_views_are_released),
     ];
     checks.push(("resources_match_pins", crate::gate::resources_match_pins));
     checks.extend(crate::kit::all());
@@ -428,4 +429,52 @@ fn arena_view_refuses_untyped_regions(gpu: &Gpu, _scratch: &Path) -> Result<(), 
         Err(other) => Err(format!("wrong error: {other}")),
         Ok(_) => Err("a region outside the arena was viewed".to_string()),
     }
+}
+
+/// Views are cheap handles on the arena's one allocation: making and dropping thousands of them
+/// leaves the allocation shared by nobody but the arena, and the arena frees it once. A leaked
+/// handle would keep `has_outstanding_views` true; a double free would be a driver error on the
+/// next call (cuda-core records errors of its deferred frees on the context).
+fn arena_views_are_released(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    for round in 0..4 {
+        let mut arena = Arena::new(gpu, 64 * MIB).map_err(|e| e.to_string())?;
+        let region = arena.alloc("test", MIB).map_err(|e| e.to_string())?;
+        for _ in 0..10_000 {
+            let words = arena
+                .view_as::<u32>(gpu, &region)
+                .map_err(|e| e.to_string())?;
+            let halves = arena
+                .view_as::<Bf16>(gpu, &region)
+                .map_err(|e| e.to_string())?;
+            if words.len() != MIB as usize / 4 || halves.len() != MIB as usize / 2 {
+                return Err("a view has the wrong length".to_string());
+            }
+        }
+        if arena.has_outstanding_views() {
+            return Err(format!(
+                "round {round}: views are still counted after being dropped"
+            ));
+        }
+        let held = arena
+            .view_as::<u32>(gpu, &region)
+            .map_err(|e| e.to_string())?;
+        if !arena.has_outstanding_views() {
+            return Err("a live view is not counted".to_string());
+        }
+        drop(held);
+        if arena.has_outstanding_views() {
+            return Err("a dropped view is still counted".to_string());
+        }
+        drop(arena);
+        gpu.stream()
+            .synchronize()
+            .map_err(|e| format!("after freeing the arena: {e}"))?;
+    }
+    // The memory is usable and the context healthy after all those frees.
+    let arena = Arena::new(gpu, 64 * MIB).map_err(|e| e.to_string())?;
+    gpu.context()
+        .bind_to_thread()
+        .map_err(|e| format!("context after the frees: {e}"))?;
+    drop(arena);
+    Ok(())
 }

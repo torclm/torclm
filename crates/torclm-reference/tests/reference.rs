@@ -84,15 +84,46 @@ fn compare_checks_lengths_and_returns_stats() {
 #[test]
 fn bounds_follow_their_formulas() {
     use torclm_reference::compare::bounds;
-    assert_eq!(bounds::ulps(2, 1.0), 2.0 / 128.0);
-    assert_eq!(bounds::dot(1024, 8.0), 1024.0 * 2f64.powi(-24) * 8.0);
-    assert_eq!(
-        bounds::dot_output(1.0, 1024, 8.0),
-        1.0 / 128.0 + bounds::dot(1024, 8.0)
-    );
+    let u = 2f64.powi(-24);
+    let gamma = |h: f64| h * u / (1.0 - h * u);
+    assert_eq!(bounds::gamma(56), gamma(56.0));
+    assert_eq!(bounds::dot(56, 8.0), gamma(56.0) * 8.0);
+    // One step at the largest value the result can reach, plus the accumulation error.
+    let d = bounds::dot(56, 8.0);
+    assert_eq!(bounds::dot_output(1.0, 56, 8.0), bf16::ulp(1.0 + d) + d);
+    assert_eq!(bounds::exact(), 0.0);
+    assert_eq!(bounds::add(1.0), 1.0 / 128.0);
+    assert_eq!(bounds::swiglu(1.0), 3.0 / 128.0);
+    assert_eq!(bounds::rms_norm(1.0), 3.0 / 128.0);
+    assert_eq!(bounds::rope(1.0, 2.0), bounds::dot_output(1.0, 2, 2.0));
     let a = bounds::attention(1.0, 2.0, 3.0, 10);
-    let want = 1.0 / 128.0 + 4.0 * (bounds::dot(128, 3.0) + 12.0 * 2f64.powi(-24));
+    let want = 1.0 / 128.0 + 4.0 * (bounds::dot(128, 3.0) + 12.0 * u);
     assert_eq!(a, want);
+}
+
+#[test]
+fn dot_output_counts_the_binade_carry() {
+    use torclm_reference::compare::bounds;
+    // want is just under 2: the accumulation error can carry the result into [2, 4), where a
+    // step is twice as large as at `want`.
+    let want = 2.0 - 1.0 / 128.0;
+    let sum_abs = 64.0;
+    assert!(bounds::dot_output(want, 4096, sum_abs) >= bf16::ulp(2.0) + bounds::dot(4096, sum_abs));
+}
+
+#[test]
+fn dot_bound_with_the_kernels_depth_catches_a_dropped_term() {
+    use torclm_reference::compare::bounds;
+    // K = 12288 terms of equal size: dropping one changes the sum by sum_abs / K.
+    let k = 12_288usize;
+    let sum_abs = 1.0;
+    let dropped_term = sum_abs / k as f64;
+    // Treating the sum as one serial chain of K additions hides the loss...
+    assert!(bounds::dot(k, sum_abs) > dropped_term);
+    // ...while the depth of a real tree (48 terms a thread, 8 reduction levels, one multiply)
+    // does not.
+    let depth = 48 + 8 + 1;
+    assert!(bounds::dot(depth, sum_abs) < dropped_term / 10.0);
 }
 
 #[test]
@@ -129,14 +160,72 @@ fn matmul_t_returns_sums_of_magnitudes() {
 #[test]
 fn rope_at_position_zero_is_the_identity() {
     let x = [1.0, 2.0, 3.0, 4.0];
-    assert_eq!(ops::rope(&x, 1, 4, &[0], 10_000.0), x);
+    let table = ops::rope_table(4, 10_000.0, &[0]);
+    assert_eq!(table, [1.0, 1.0, 0.0, 0.0]);
+    assert_eq!(ops::rope(&x, 1, 4, &table), x);
+}
+
+#[test]
+fn rope_table_hand_values_at_position_one() {
+    // head_dim 4, theta 10000: frequencies 1 and 0.01. cos(1) = 0.5403023 -> 0.5390625,
+    // sin(1) = 0.8414710 -> 0.83984375, cos(0.01) = 0.99995 -> 1, sin(0.01) = 0.0099998 ->
+    // 0.010009765625 (BF16 steps of 2^-8, 2^-8, 2^-8 and 2^-14 there).
+    let table = ops::rope_table(4, 10_000.0, &[1]);
+    assert_eq!(table, [0.5390625, 1.0, 0.83984375, 0.010009765625]);
+}
+
+#[test]
+fn rope_pairs_element_i_with_i_plus_half() {
+    // head_dim 4, position 1. Element 0 pairs with 2, element 1 with 3.
+    let table = ops::rope_table(4, 10_000.0, &[1]);
+    let (c0, c1, s0, s1) = (table[0], table[1], table[2], table[3]);
+    assert_eq!(
+        ops::rope(&[1.0, 0.0, 0.0, 0.0], 1, 4, &table),
+        [c0, 0.0, s0, 0.0]
+    );
+    assert_eq!(
+        ops::rope(&[0.0, 1.0, 0.0, 0.0], 1, 4, &table),
+        [0.0, c1, 0.0, s1]
+    );
+    assert_eq!(
+        ops::rope(&[0.0, 0.0, 1.0, 0.0], 1, 4, &table),
+        [-s0, 0.0, c0, 0.0]
+    );
+    assert_eq!(
+        ops::rope(&[0.0, 0.0, 0.0, 1.0], 1, 4, &table),
+        [0.0, -s1, 0.0, c1]
+    );
+}
+
+#[test]
+fn rope_table_is_built_in_fp32_like_the_reference_implementation() {
+    // The same table built in float64 differs on some entries at large positions: the order
+    // of the roundings is part of the definition.
+    let positions: Vec<usize> = (0..4096).collect();
+    let table = ops::rope_table(128, 1_000_000.0, &positions);
+    let mut differing = 0;
+    for (n, &p) in positions.iter().enumerate() {
+        for i in 0..64 {
+            let angle = p as f64 * 1_000_000f64.powf(-(2.0 * i as f64) / 128.0);
+            differing += usize::from(bf16::round(angle.cos()) != table[n * 128 + i]);
+            differing += usize::from(bf16::round(angle.sin()) != table[n * 128 + 64 + i]);
+        }
+    }
+    assert!(differing > 0, "the FP32 and float64 tables are identical");
+    assert!(
+        differing < 4096 * 128 / 10,
+        "{differing} entries differ: far more than rounding noise"
+    );
 }
 
 #[test]
 fn attention_single_key_returns_v() {
     // One head, head_dim 2, context 1: the softmax is 1, so the output is round(v).
     let out = ops::attention(&[1.0, 1.0], &[0.5, 0.25], &[1.0 + P8, 2.0], 1, 1, 2, 0);
-    assert_eq!(out, [1.0, 2.0]);
+    assert_eq!(out.out, [1.0, 2.0]);
+    assert_eq!(out.max_abs_v, [2.0]);
+    // |1 * 0.5| + |1 * 0.25|, times 1 / sqrt(2).
+    assert_eq!(out.max_abs_score_terms, [0.75 / 2f64.sqrt()]);
 }
 
 #[test]
@@ -150,6 +239,38 @@ fn attention_is_causal() {
     v[2] = 100.0;
     v[3] = -100.0;
     let after = ops::attention(&q, &k, &v, 1, 1, 2, 0);
-    assert_eq!(before[..2], after[..2], "position 0 must not see key 1");
-    assert_ne!(before[2..], after[2..]);
+    assert_eq!(
+        before.out[..2],
+        after.out[..2],
+        "position 0 must not see key 1"
+    );
+    assert_ne!(before.out[2..], after.out[2..]);
+}
+
+#[test]
+fn attention_maps_heads_to_key_value_heads_and_positions_from_first_position() {
+    // 4 query heads over 2 key/value heads (heads 0 and 1 use kv head 0, heads 2 and 3 use
+    // kv head 1), head_dim 2, one query token at position 2 (first_position 2): it attends to
+    // positions 0..=2. Values are one-hot per (position, kv head), so the output says which
+    // key/value row each head read; the keys are zero, so the softmax is uniform over 3.
+    let (heads, kv_heads, d, first) = (4, 2, 2, 2);
+    let q = vec![1.0; heads * d];
+    let k = vec![0.0; 3 * kv_heads * d];
+    let mut v = vec![0.0; 3 * kv_heads * d];
+    // v[position][kv head][d]: position 0 kv 0 -> [3, 0]; position 1 kv 1 -> [0, 6];
+    // position 2 kv 0 -> [3, 0], kv 1 -> [0, 6]
+    v[0] = 3.0;
+    v[(kv_heads + 1) * d + 1] = 6.0;
+    v[2 * kv_heads * d] = 3.0;
+    v[2 * kv_heads * d + d + 1] = 6.0;
+    let out = ops::attention(&q, &k, &v, heads, kv_heads, d, first);
+    // kv 0 averages [3,0], [0,0], [3,0] = [2, 0]; kv 1 averages [0,0], [0,6], [0,6] = [0, 4].
+    assert_eq!(out.out, [2.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 4.0]);
+    assert_eq!(out.max_abs_v, [3.0, 3.0, 6.0, 6.0]);
+}
+
+#[test]
+#[should_panic(expected = "do not divide")]
+fn attention_refuses_heads_that_do_not_divide() {
+    ops::attention(&[0.0; 6], &[0.0; 4], &[0.0; 4], 3, 2, 2, 0);
 }

@@ -3,9 +3,9 @@
 //! [`ArenaLayout`] is the bookkeeping (offsets, alignment, refusal when full) and needs no GPU.
 //! [`Arena`] owns the single device allocation behind a layout.
 
+use bytemuck::AnyBitPattern;
 use cuda_core::{CudaContext, DeviceBuffer, DeviceCopy, memory};
 use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use crate::{Gpu, GpuError};
@@ -109,13 +109,13 @@ impl ArenaLayout {
 /// A region of an [`Arena`] seen as a buffer of `T`, for kernel launches.
 ///
 /// The pinned cuda-oxide's synchronous launchers take only `&DeviceBuffer<T>`, never a borrowed
-/// view, so this type lends one: a `DeviceBuffer<T>` that points into the arena and is never
-/// freed. It borrows the arena (it cannot outlive it) and gives out only `&DeviceBuffer<T>`:
-/// the buffer can neither be moved out, nor dropped, nor written through. Made by
-/// [`Arena::view_as`].
+/// view, so this type holds a `DeviceBuffer<T>` that shares the arena's allocation (cuda-core's
+/// `from_storage` over a byte slice of the arena's storage, the same allocation identity and
+/// access tracker, no second owner). It borrows the arena (it cannot outlive it) and gives out
+/// only `&DeviceBuffer<T>`: the buffer cannot be moved out or written through. Dropping it
+/// releases a reference to the allocation and frees nothing. Made by [`Arena::view_as`].
 pub struct RegionView<'a, T: DeviceCopy> {
-    /// Never dropped: the arena's one allocation owns the memory.
-    buffer: ManuallyDrop<DeviceBuffer<T>>,
+    buffer: DeviceBuffer<T>,
     _arena: PhantomData<&'a Arena>,
 }
 
@@ -195,11 +195,12 @@ impl Arena {
     /// `region` as a read-only buffer of `T`, for launching kernels over weights or activations
     /// that live in the arena. Refused if the region is not a whole number of `T` starting on a
     /// `T` boundary ([`GpuError::RegionNotTyped`]), lies outside the arena, or the arena belongs
-    /// to another GPU handle than `gpu`.
+    /// to another GPU handle than `gpu`. `T` must accept any bit pattern (`AnyBitPattern`): the
+    /// arena holds bytes, and a region not yet written holds unspecified but valid values.
     ///
-    /// The view reads memory the arena owns; the caller keeps writes to that memory (copies into
-    /// the region) ordered before the launches that read it, as for any device buffer.
-    pub fn view_as<T: DeviceCopy>(
+    /// The view reads memory the arena owns; the caller keeps copies into the region (which
+    /// synchronize before returning) ordered before the launches that read it.
+    pub fn view_as<T: DeviceCopy + AnyBitPattern>(
         &self,
         gpu: &Gpu,
         region: &Region,
@@ -216,21 +217,47 @@ impl Arena {
         if !ptr.is_multiple_of(align_of::<T>() as u64) {
             return Err(not_typed());
         }
-        // SAFETY: `device_ptr` showed that `region` lies inside this arena's one `cuMemAlloc`
-        // allocation, so `ptr` is a valid device address in `self.context` and `len * size_of::<T>()`
-        // bytes (the region's size, `typed_len` checked it divides exactly) are allocated from it.
-        // `ptr` is aligned for `T`. `DeviceBuffer::from_raw_parts` would take ownership and free
-        // `ptr` on drop, which must never happen to a sub-range, so the buffer is wrapped in
-        // `ManuallyDrop` at once and never dropped: nothing is freed, and the arena's own buffer
-        // stays the only owner. `RegionView<'_, T>` borrows `self`, so it cannot outlive the
-        // allocation, and it hands out only `&DeviceBuffer<T>`: the buffer cannot be moved out,
-        // dropped, mutated, or used for a write through its `&mut` methods. The contents are
-        // bytes the caller wrote as `T`s (`T: DeviceCopy`; a launch reads them only).
-        let buffer = unsafe { DeviceBuffer::<T>::from_raw_parts(ptr, len, self.context.clone()) };
+        let driver = GpuError::driver("viewing an arena region");
+        // `device_ptr` showed the region lies inside the arena, so both fit `usize` (the arena's
+        // capacity did, in `Arena::new`).
+        let storage = self
+            .buffer
+            .storage()
+            .slice_bytes(region.offset as usize, region.bytes as usize)
+            .map_err(driver)?;
+        // SAFETY: the contract of `from_storage`, point by point.
+        // - Elements are valid `T`: `T: AnyBitPattern`, so every byte pattern is a valid `T`,
+        //   including bytes not written yet (cuMemAlloc memory is unspecified, not invalid).
+        // - Validity across aliases: the only other handles are the arena's own `u8` buffer and
+        //   byte copies into regions, which write bytes, valid as any `T` for the same reason.
+        // - `storage` is a byte slice of this arena's allocation of exactly `region.bytes` bytes
+        //   (`slice_bytes` is bounds-checked), `len * size_of::<T>() == region.bytes` by
+        //   `typed_len`, and its address is aligned for `T` (checked above; `from_storage` checks
+        //   both again).
+        // - Raw accesses obey the access-exclusion contract: the only raw (untracked) accesses
+        //   are this crate's host-to-device copies and `copy_to_host`, each of which synchronizes
+        //   the one stream before it returns, so none is in flight when a launch through the
+        //   view takes the allocation's access tracker.
+        // Ownership: the buffer holds a reference-counted handle to the arena's allocation, not
+        // the allocation itself, so dropping a view (or leaking one) frees nothing and cannot
+        // free an interior pointer; the allocation is freed once, when the last handle is gone.
+        // `storage().clone()` on the view gives another such handle, which can outlive the arena
+        // and then keeps the memory allocated until it is dropped: that delays the free, it
+        // cannot make it early or twice, and it still covers only this region's bytes.
+        // `RegionView<'_, T>` borrows `self`, so no view outlives the arena in safe code, and it
+        // gives out only `&DeviceBuffer<T>`.
+        let buffer = unsafe { DeviceBuffer::<T>::from_storage(storage, len) }
+            .map_err(GpuError::driver("viewing an arena region"))?;
         Ok(RegionView {
-            buffer: ManuallyDrop::new(buffer),
+            buffer,
             _arena: PhantomData,
         })
+    }
+
+    /// True while a view made by [`view_as`](Self::view_as) (or a copy of its storage handle)
+    /// is alive: the allocation is then shared. False once every view is dropped.
+    pub fn has_outstanding_views(&self) -> bool {
+        !self.buffer.storage().is_unique()
     }
 
     /// Checks that this arena was made for `gpu`: device pointers are only valid in the context
