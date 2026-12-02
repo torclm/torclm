@@ -1,9 +1,22 @@
 //! `cargo xtask gpu-checks`: its arguments and the script it sends to the GPU machine.
 
-use xtask::gpu::{Options, parse_args, remote_script};
+use std::path::Path;
+use std::process::Command;
+
+use xtask::gpu::{
+    MARKER, Manifest, Options, build_manifest, parse_args, prepare_script, remote_script,
+};
 
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
+}
+
+fn manifest() -> Manifest {
+    Manifest {
+        text: "aa  one\nbb  two\n".into(),
+        files: 2,
+        digest: "d1ge57".into(),
+    }
 }
 
 #[test]
@@ -52,16 +65,19 @@ fn script_takes_the_locks_before_building_and_runs_twice() {
         mounts: vec![],
         model_dir: None,
     };
-    let script = remote_script(&o);
+    let script = remote_script(&o, &manifest());
     let at = |needle: &str| {
         script
             .find(needle)
             .unwrap_or_else(|| panic!("missing {needle}:\n{script}"))
     };
     assert!(at("flock 8") < at("flock 9"));
-    assert!(at("flock 9") < at("oxide build"));
+    assert!(at("flock 9") < at("cargo fetch"));
+    assert!(at("cargo fetch") < at("oxide build"));
+    // The verification comes before the locks, so a bad copy never waits for the GPU.
+    assert!(at("sha256sum --strict --quiet -c") < at("flock 8"));
     assert!(
-        script.contains("exec 8>'/tmp/a.lock' 9>\"$HOME\"/'b.lock'"),
+        script.contains("exec 8>>'/tmp/a.lock' 9>>\"$HOME\"/'b.lock'"),
         "{script}"
     );
     assert!(at("oxide build") < at("CUDA_DISABLE_PTX_JIT=1"));
@@ -79,12 +95,12 @@ fn script_takes_the_locks_before_building_and_runs_twice() {
 fn quoting_survives_a_single_quote() {
     let o = Options {
         host: "h".into(),
-        locks: vec![],
-        remote_dir: "it's".into(),
+        locks: vec!["/tmp/it's.lock".into()],
+        remote_dir: "torclm".into(),
         mounts: vec![],
         model_dir: None,
     };
-    assert!(remote_script(&o).contains(r"cd 'it'\''s'"));
+    assert!(remote_script(&o, &manifest()).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
 
 #[test]
@@ -95,7 +111,16 @@ fn remote_dir_must_be_a_plain_relative_path() {
         let err = parse_args(&args(&["--host", "h", "--remote-dir", bad])).unwrap_err();
         assert!(err.contains("--remote-dir"), "`{bad}`: {err}");
     }
-    for good in ["torclm", "work/torclm", "a b", "it's"] {
+    // Anything outside [A-Za-z0-9._/-] could be read differently by rsync and the shell.
+    for bad in [
+        "a b", "it's", "a;b", "a$b", "a`b", "a*b", "é", "a\nb", "a\\b", "'torclm'",
+    ] {
+        assert!(
+            parse_args(&args(&["--host", "h", "--remote-dir", bad])).is_err(),
+            "`{bad}` was accepted"
+        );
+    }
+    for good in ["torclm", "work/torclm", "a.b/c_d-e", ".hidden"] {
         assert!(
             parse_args(&args(&["--host", "h", "--remote-dir", good])).is_ok(),
             "{good}"
@@ -148,7 +173,7 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         mounts: vec!["~/cache/hub".into()],
         model_dir: Some("~/cache/hub/snap".into()),
     };
-    let script = remote_script(&o);
+    let script = remote_script(&o, &manifest());
     assert_eq!(
         script.matches("--mount-ro \"$HOME\"/'cache/hub' ").count(),
         2,
@@ -162,8 +187,10 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         "{script}"
     );
     // The build step gets neither: it needs no model and keeps its mounts minimal.
-    let build = script.lines().find(|l| l.contains("oxide build")).unwrap();
-    assert!(!build.contains("--mount-ro"), "{build}");
+    for step in ["cargo fetch", "oxide build"] {
+        let line = script.lines().find(|l| l.contains(step)).unwrap();
+        assert!(!line.contains("--mount-ro"), "{line}");
+    }
 }
 
 #[test]
@@ -194,4 +221,202 @@ fn model_dir_must_be_plain_and_inside_a_mount() {
     }
     // A model folder without any mount cannot be seen by the container.
     assert!(parse_args(&args(&["--host", "h", "--model-dir", "~/hub"])).is_err());
+}
+
+#[test]
+fn fetch_has_the_network_and_no_gpu_build_has_neither() {
+    let script = remote_script(&options(), &manifest());
+    let fetch = script.lines().find(|l| l.contains("cargo fetch")).unwrap();
+    assert_eq!(fetch, "toolchain/run.sh cargo fetch --locked");
+    let build = script.lines().find(|l| l.contains("oxide build")).unwrap();
+    assert!(build.starts_with("toolchain/run.sh --no-network env CARGO_NET_OFFLINE=true "));
+    assert!(!build.contains("--gpu"), "{build}");
+    assert!(build.contains("--release --locked -p torclm-gpu-checks"));
+}
+
+#[test]
+fn locks_are_opened_for_append_never_truncated() {
+    let o = Options {
+        locks: vec!["/tmp/a.lock".into()],
+        ..options()
+    };
+    let script = remote_script(&o, &manifest());
+    assert!(script.contains("exec 8>>'/tmp/a.lock'"));
+    assert!(!script.contains("8>'"), "{script}");
+}
+
+#[test]
+fn script_verifies_the_manifest_and_prints_the_receipt() {
+    let script = remote_script(&options(), &manifest());
+    assert!(
+        script.contains("aa  one\nbb  two\nTORCLM_MANIFEST\n"),
+        "{script}"
+    );
+    assert!(script.contains("!= 'd1ge57'"), "{script}");
+    assert!(script.contains("sync verified: 2 files, manifest sha256 d1ge57"));
+    assert!(script.contains("receipt: tree manifest sha256 d1ge57 (2 files)"));
+    // A failed check aborts the script (set -e) before the locks.
+    assert!(script.starts_with("set -euo pipefail\n"));
+}
+
+#[test]
+fn prepare_refuses_a_folder_that_is_not_ours() {
+    let script = prepare_script(&options());
+    assert!(script.contains("d='torclm'"), "{script}");
+    assert!(script.contains(&format!("\"$d/{MARKER}\"")), "{script}");
+    assert!(script.contains("ls -A"), "{script}");
+    assert!(script.contains("exit 3"));
+    // The marker is written after the checks, never before.
+    assert!(script.find("exit 3").unwrap() < script.find("touch").unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_script_behaves_in_a_shell() {
+    let run = |dir: &Path, script: String| {
+        Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    let home = tempfile::tempdir().unwrap();
+    let o = options();
+    // Missing: made and marked.
+    assert_eq!(run(home.path(), prepare_script(&o)), Some(0));
+    assert!(home.path().join("torclm").join(MARKER).is_file());
+    // Marked and non-empty: accepted again.
+    std::fs::write(home.path().join("torclm/file"), "x").unwrap();
+    assert_eq!(run(home.path(), prepare_script(&o)), Some(0));
+    // Unmarked and non-empty: refused, nothing written.
+    let other = tempfile::tempdir().unwrap();
+    std::fs::create_dir(other.path().join("torclm")).unwrap();
+    std::fs::write(other.path().join("torclm/precious"), "x").unwrap();
+    assert_eq!(run(other.path(), prepare_script(&o)), Some(3));
+    assert!(!other.path().join("torclm").join(MARKER).exists());
+    // Unmarked and empty: accepted and marked.
+    let empty = tempfile::tempdir().unwrap();
+    std::fs::create_dir(empty.path().join("torclm")).unwrap();
+    assert_eq!(run(empty.path(), prepare_script(&o)), Some(0));
+    assert!(empty.path().join("torclm").join(MARKER).is_file());
+    // A plain file in the way: refused.
+    let file = tempfile::tempdir().unwrap();
+    std::fs::write(file.path().join("torclm"), "x").unwrap();
+    assert_eq!(run(file.path(), prepare_script(&o)), Some(3));
+}
+
+fn options() -> Options {
+    Options {
+        host: "h".into(),
+        locks: vec![],
+        remote_dir: "torclm".into(),
+        mounts: vec![],
+        model_dir: None,
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+#[test]
+fn manifest_lists_what_git_keeps_with_its_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    std::fs::write(root.join(".gitignore"), "ignored.txt\ntarget/\n").unwrap();
+    std::fs::write(root.join("b.txt"), "hello\n").unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/a.txt"), "").unwrap();
+    std::fs::write(root.join("ignored.txt"), "no").unwrap();
+    std::fs::create_dir(root.join("target")).unwrap();
+    std::fs::write(root.join("target/x"), "no").unwrap();
+    // Tracked, then deleted: not sent.
+    std::fs::write(root.join("gone.txt"), "x").unwrap();
+    git(root, &["add", "gone.txt"]);
+    std::fs::remove_file(root.join("gone.txt")).unwrap();
+
+    let m = build_manifest(root).unwrap();
+    assert_eq!(m.files, 3);
+    // sha256("hello\n") and sha256("") are well known.
+    let lines: Vec<&str> = m.text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[1].ends_with("  b.txt"));
+    assert!(
+        lines[1].starts_with("5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03")
+    );
+    assert!(
+        lines[2].starts_with("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    );
+    assert!(lines[2].ends_with("  sub/a.txt"));
+    assert!(!m.text.contains("ignored") && !m.text.contains("target") && !m.text.contains("gone"));
+    // The digest is the SHA-256 of the manifest text, so it changes with any file.
+    std::fs::write(root.join("b.txt"), "hello!\n").unwrap();
+    let changed = build_manifest(root).unwrap();
+    assert_ne!(changed.digest, m.digest);
+    assert_eq!(changed.digest.len(), 64);
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_refuses_links_and_names_it_cannot_carry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    std::fs::write(root.join("real"), "x").unwrap();
+    std::os::unix::fs::symlink("real", root.join("link")).unwrap();
+    let err = build_manifest(root).unwrap_err();
+    assert!(err.contains("link"), "{err}");
+    std::fs::remove_file(root.join("link")).unwrap();
+    std::fs::write(root.join("two\nlines"), "x").unwrap();
+    let err = build_manifest(root).unwrap_err();
+    assert!(err.contains("newline"), "{err}");
+}
+
+/// Runs the verification part of the remote script (everything before the first build step) in a
+/// shell, over a real tree: the sent tree passes, any changed, missing or truncated file fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn verification_catches_a_changed_file() {
+    let home = tempfile::tempdir().unwrap();
+    let tree = home.path().join("torclm");
+    std::fs::create_dir(&tree).unwrap();
+    git(&tree, &["init", "-q"]);
+    std::fs::write(tree.join("a.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(tree.join("b.rs"), "// b\n").unwrap();
+    let m = build_manifest(&tree).unwrap();
+    let full = remote_script(&options(), &m);
+    let verify = &full[..full.find("toolchain/run.sh").unwrap()];
+    let run = || {
+        Command::new("bash")
+            .arg("-c")
+            .arg(verify)
+            .current_dir(home.path())
+            .output()
+            .unwrap()
+    };
+    let ok = run();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok.stdout).contains(&m.digest));
+
+    std::fs::write(tree.join("a.rs"), "fn main() { stale() }\n").unwrap();
+    assert!(!run().status.success(), "a changed file passed");
+    std::fs::write(tree.join("a.rs"), "fn main() {}\n").unwrap();
+    assert!(run().status.success());
+    std::fs::remove_file(tree.join("b.rs")).unwrap();
+    assert!(!run().status.success(), "a missing file passed");
 }
