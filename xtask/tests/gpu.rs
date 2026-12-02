@@ -4,7 +4,8 @@ use std::path::Path;
 use std::process::Command;
 
 use xtask::gpu::{
-    MARKER, Manifest, Options, build_manifest, parse_args, prepare_script, remote_script,
+    LOCKS_HELD, MARKER, Manifest, Options, build_manifest, lock_script, parse_args, prepare_script,
+    remote_script,
 };
 
 fn args(list: &[&str]) -> Vec<String> {
@@ -57,13 +58,37 @@ fn unknown_and_dangling_arguments_are_refused() {
 }
 
 #[test]
-fn script_takes_the_locks_before_building_and_runs_twice() {
+fn locks_come_first_then_the_folder_is_prepared() {
     let o = Options {
-        host: "h".into(),
         locks: vec!["/tmp/a.lock".into(), "~/b.lock".into()],
         remote_dir: "src/torclm".into(),
-        mounts: vec![],
-        model_dir: None,
+        ..options()
+    };
+    let script = lock_script(&o);
+    let at = |needle: &str| {
+        script
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}:\n{script}"))
+    };
+    assert!(at("flock 8") < at("flock 9"));
+    assert!(
+        script.contains("exec 8>>'/tmp/a.lock' 9>>\"$HOME\"/'b.lock'"),
+        "{script}"
+    );
+    // Nothing touches the folder before every lock is held, and the laptop is told only after.
+    assert!(at("flock 9") < at("d='src/torclm'"));
+    assert!(at("flock 9") < at("mkdir -p"));
+    assert!(at("touch") < at(LOCKS_HELD));
+    assert!(script.trim_end().ends_with(&format!("echo '{LOCKS_HELD}'")));
+    // The locks are not in the second part: they belong to the session.
+    assert!(!remote_script(&o, &manifest()).contains("flock"));
+}
+
+#[test]
+fn script_verifies_then_builds_then_runs_twice() {
+    let o = Options {
+        remote_dir: "src/torclm".into(),
+        ..options()
     };
     let script = remote_script(&o, &manifest());
     let at = |needle: &str| {
@@ -71,15 +96,12 @@ fn script_takes_the_locks_before_building_and_runs_twice() {
             .find(needle)
             .unwrap_or_else(|| panic!("missing {needle}:\n{script}"))
     };
-    assert!(at("flock 8") < at("flock 9"));
-    assert!(at("flock 9") < at("cargo fetch"));
+    assert!(at("cd 'src/torclm'") < at("sha256sum --strict --quiet -c"));
+    assert!(at("sha256sum --strict --quiet -c") < at("sync verified"));
+    // The verified tree is the one that is fetched, built and run.
+    assert!(at("sync verified") < at("cargo fetch"));
     assert!(at("cargo fetch") < at("oxide build"));
-    // The verification comes before the locks, so a bad copy never waits for the GPU.
-    assert!(at("sha256sum --strict --quiet -c") < at("flock 8"));
-    assert!(
-        script.contains("exec 8>>'/tmp/a.lock' 9>>\"$HOME\"/'b.lock'"),
-        "{script}"
-    );
+    assert!(at("oxide build") < at("target/release/torclm-gpu-checks"));
     assert!(at("oxide build") < at("CUDA_DISABLE_PTX_JIT=1"));
     assert!(
         script.contains("toolchain/run.sh --gpu --no-network target/release/torclm-gpu-checks")
@@ -89,6 +111,59 @@ fn script_takes_the_locks_before_building_and_runs_twice() {
     assert_eq!(script.matches("|| status=1").count(), 2, "{script}");
     assert!(script.trim_end().ends_with("exit $status"));
     assert!(script.contains("--arch sm_121a --materialize-cubin"));
+}
+
+/// Runs the lock script in a shell where `flock` only logs, to see what happens in what order.
+#[cfg(unix)]
+#[test]
+fn lock_script_waits_for_the_locks_before_touching_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let fake = bin.join("flock");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho \"flock $1\"\nif [ -e ../held-by-someone ]; then echo blocked; exit 9; fi\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let o = Options {
+        locks: vec!["a.lock".into(), "b.lock".into()],
+        ..options()
+    };
+    let run = || {
+        Command::new("bash")
+            .arg("-c")
+            .arg(lock_script(&o))
+            .current_dir(&work)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap()
+    };
+    let ok = run();
+    let out = String::from_utf8_lossy(&ok.stdout);
+    assert!(ok.status.success(), "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "gpu-checks: waiting for the locks",
+            "flock 8",
+            "flock 9",
+            LOCKS_HELD
+        ]
+    );
+    assert!(work.join("torclm").join(MARKER).is_file());
+    // A lock that cannot be taken stops the script: the folder is not touched, nothing is said.
+    std::fs::remove_dir_all(work.join("torclm")).unwrap();
+    std::fs::write(dir.path().join("held-by-someone"), "").unwrap();
+    let blocked = run();
+    assert!(!blocked.status.success());
+    assert!(!String::from_utf8_lossy(&blocked.stdout).contains(LOCKS_HELD));
+    assert!(!work.join("torclm").exists());
 }
 
 #[test]
@@ -240,7 +315,7 @@ fn locks_are_opened_for_append_never_truncated() {
         locks: vec!["/tmp/a.lock".into()],
         ..options()
     };
-    let script = remote_script(&o, &manifest());
+    let script = lock_script(&o);
     assert!(script.contains("exec 8>>'/tmp/a.lock'"));
     assert!(!script.contains("8>'"), "{script}");
 }
@@ -255,7 +330,7 @@ fn script_verifies_the_manifest_and_prints_the_receipt() {
     assert!(script.contains("!= 'd1ge57'"), "{script}");
     assert!(script.contains("sync verified: 2 files, manifest sha256 d1ge57"));
     assert!(script.contains("receipt: tree manifest sha256 d1ge57 (2 files)"));
-    // A failed check aborts the script (set -e) before the locks.
+    // A failed check aborts the script (set -e) before anything is built.
     assert!(script.starts_with("set -euo pipefail\n"));
 }
 
