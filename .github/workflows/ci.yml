@@ -1,7 +1,10 @@
 name: ci
 
+# Pull requests run on the pull_request event only; a push runs only on main, so a branch with an
+# open pull request is not checked twice.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -9,7 +12,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push to a pull request replaces the older run; runs on main always finish.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   check:

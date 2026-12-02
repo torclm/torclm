@@ -46,7 +46,7 @@ On a machine with an NVIDIA GPU, Docker with the NVIDIA runtime, and the model d
 
 ```
 docker build -t torclm-oracle oracle
-docker run --rm --gpus all --network none --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp/home \
+docker run --rm --gpus all --network none --user "$(id -u):$(id -g)" -e HOME=/tmp/home \
   -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \
   -v <HF_HUB_CACHE>:/hf:ro -v "$PWD/oracles:/out" torclm-oracle \
   python generate.py \
@@ -55,7 +55,9 @@ docker run --rm --gpus all --network none --ipc=host --user "$(id -u):$(id -g)" 
 ```
 
 `<HF_HUB_CACHE>` is the Hugging Face hub cache folder (`hub/` inside the Hugging Face cache
-directory, where `huggingface-cli download` puts it). The script refuses to write into an
-existing folder. When the revision, `transformers` or the base image changes, the folder name or
+directory, where `hf download` puts it). The script refuses to write into an
+existing folder. The generator starts no worker processes and uses no multi-GPU communication,
+so the container needs no `--ipc=host`; if PyTorch warns about shared memory on your machine, add
+`--shm-size=1g`. When the revision, `transformers` or the base image changes, the folder name or
 the manifest tells them apart: write a new folder, never edit an old one. Maintainers use the
 GPU-machine and lock procedure in `CONTRIBUTING.md` for the run.

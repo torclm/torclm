@@ -1,0 +1,51 @@
+# Checks
+
+Two kinds: the rules a script can enforce on the source (`xtask rules`), and the checks that need a real GPU (`torclm-gpu-checks`, started by `xtask gpu-checks`). CPU tests run in CI for every pull request; GPU checks run on a maintainer's hardware, on a commit that has been reviewed.
+
+## The rules (`cargo xtask rules`)
+
+Crate: `xtask`, file `src/rules.rs`. It scans the `.rs` files of the repository (not `target/`, `oracles/` or hidden folders) line by line and prints `path:line: rule: detail` for each break.
+
+| Rule | What it forbids |
+| --- | --- |
+| `ModelName` | A model family name (`qwen`, `inkling`, `gemma`, `bonsai`, `llama`, `deepseek`, `mistral`, `nemotron`, any case) outside `models/`. The core must not know models. Test files and fixtures are exempt. |
+| `Unsafe` | The `unsafe` keyword outside `torclm-kernels` and `torclm-gpu`. |
+| `EnvRead` | Reading an environment variable outside `crates/torclm-cli/src/config.rs`. One place reads the environment, so settings are findable. Tests are exempt. |
+| `FileTooLong` | A `.rs` file over 600 lines (tests and generated files exempt). A person must be able to read a file. |
+| `KernelPrefix` | A `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` not named `<module>_...`. |
+
+The tests for each rule, including the edge cases, are in `xtask/tests/rules.rs`. Fix the code rather than the rule.
+
+## The GPU checks (`crates/torclm-gpu-checks`)
+
+A program that prints `PASS name` or `FAIL name: detail` for each check, `INFO` lines for measurements and for what ran (device, driver library in use), and exits 1 if any check fails.
+
+- Copy: a 600 MiB file copied from an unaligned offset into an arena region at offset 256 and read back byte for byte; a file shorter than the range is refused; an offset plus length that overflows is refused; an arena of 4 TiB is refused with the right error, and a small one still works afterwards.
+- Load: a checkpoint written on the spot, with tensors of odd sizes and one straddling the 256 MiB chunk boundary, loaded and compared with its files. With `--model-dir`, a real checkpoint is loaded, three tensors are compared, and file-read and device-copy times are printed separately.
+- Kernels: each probe kernel gives the CPU's result over the same data; a planted bit flip must change exactly the expected slot (so the comparison can fail); and the registers, local memory and shared memory `ptxas` gave each kernel equal the pins in `crates/torclm-kernels/resources.toml` (the resource gate). The read bandwidth of each probe is printed as information only.
+
+Every check that touches memory uses the same synchronized copies as the engine, so the GB10 copy rule is exercised by the real code.
+
+## How `cargo xtask gpu-checks` runs them safely
+
+The GPU machine is a shared, private machine, so the task is built to do as little as possible there. Its address comes from `--host` (never written in the repository), and nothing reads the environment.
+
+1. **Manifest.** The laptop lists every file git keeps (tracked, or untracked and not ignored) as `sha256  path`, sorted. The digest of that list is the receipt of what runs; it is printed before and after the run.
+2. **A folder that may be wiped.** The copy uses `rsync --delete`, so the remote folder (`--remote-dir`, a plain relative path) must be missing, empty, or carry the marker `.torclm-sync`. Any other folder is refused. The marker is written on the first sync and protected from `--delete`.
+3. **Verified copy.** After the copy, the machine runs `sha256sum -c` over the manifest and aborts on any difference, before taking any lock or running any code from the tree.
+4. **Locks.** The `--lock` files are opened for append (never truncated) and locked in the order given, and held for the whole run.
+5. **Container, in two steps.** Everything runs in the pinned toolchain image through `toolchain/run.sh`, never with the machine's own toolchain. Dependencies are fetched in the `ci` image with network and no GPU (`cargo fetch --locked`). The build then runs in the same image with no network and no GPU (`CARGO_NET_OFFLINE=true`, `--locked`): build scripts and macros run at build time, so the build gets neither.
+6. **Run.** The checks run twice in the `full` image with no network: as they are, and with `CUDA_DISABLE_PTX_JIT=1`, which proves the precompiled cubins work without JIT. The container sees the repository and a cargo cache volume, plus the folders given with `--mount-ro`, mounted read-only at the same path. `toolchain/run.sh` resolves each such folder and refuses the root, the home folder and its parents. No home folder is visible.
+
+Code from outside is never run this way before a maintainer has read it.
+
+## Where the code is
+
+`xtask/src/rules.rs`, `xtask/src/gpu.rs`, `toolchain/run.sh`, `toolchain/Dockerfile`; the GPU checks in `crates/torclm-gpu-checks/src/` (`checks.rs`, `probe.rs`, `load_check.rs`). Tests of the task's arguments, scripts, manifest and verification are in `xtask/tests/gpu.rs`.
+
+## Not done yet
+
+- No kernel beyond the two probe kernels exists, so there is no float64-reference parity test of a real operation yet; the planted-fault pattern is in place for it.
+- No compute-sanitizer run, no graph capture tests, no engine tests (batching, caches).
+- Extra files on the machine that git ignores are not removed by the sync (`target/` is kept on purpose, as the build cache).
+- The GPU machine is checked by a maintainer on request; nothing starts the GPU checks automatically.

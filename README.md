@@ -23,7 +23,7 @@ The plan is in [docs/design.md](docs/design.md).
 
 ## How it is built
 
-AI agents write the code. A human maintainer directs the work and reviews it. "Designed for humans" is a requirement, not a slogan: each subsystem has a short note in plain words, each milestone ends with a walkthrough a person can follow, and a slower, readable reference path stays beside every fast kernel.
+AI agents write the code. A human maintainer directs the work and reviews it. "Designed for humans" is a requirement, not a slogan: each subsystem has a short note in plain words ([GPU runtime](docs/gpu-runtime.md), [checkpoints](docs/checkpoints.md), [tokenizer and template](docs/tokenizer-and-template.md), [checks](docs/checks.md)), each milestone ends with a walkthrough a person can follow, and a slower, readable reference path stays beside every fast kernel.
 
 Agents working in this repository follow [AGENTS.md](AGENTS.md). Contributors, human or not, follow [CONTRIBUTING.md](CONTRIBUTING.md).
 

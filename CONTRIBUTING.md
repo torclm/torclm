@@ -31,12 +31,18 @@ Everything builds inside the pinned toolchain image, so your result matches CI. 
 docker build --target ci -t torclm-toolchain:ci toolchain/
 toolchain/run.sh cargo fmt --all --check
 toolchain/run.sh cargo clippy --workspace --all-targets -- -D warnings
+toolchain/run.sh cargo clippy -p torclm-cli --all-targets --features kernels -- -D warnings
 toolchain/run.sh cargo xtask rules
 toolchain/run.sh cargo test --workspace --exclude torclm-kernels
 toolchain/run.sh cargo deny check
+toolchain/run.sh cargo oxide build --arch sm_121a --materialize-cubin -- --release -p torclm-gpu-checks -p torclm-cli --features kernels
 ```
 
+The last line compiles the kernels to cubins, which needs no GPU: it is how CI proves they compile for `sm_121a`.
+
 `toolchain/run.sh` runs its command in the image with the repository mounted. On a GB10 machine, build the `full` image once (`docker build --target full -t torclm-toolchain:full toolchain/`); `toolchain/run.sh --gpu …` uses it and the GPU. The Rust compiler runs with `RUSTC_BOOTSTRAP=1` (see the README).
+
+**The toolchain image is `linux/arm64` only**: it holds aarch64 builds of LLVM, rustup and cargo-deny, because the machines TorcLM targets are arm64 and so is CI. On an Apple Silicon Mac or another arm64 machine it runs natively. On x86_64, Docker runs it under emulation: set `DOCKER_DEFAULT_PLATFORM=linux/arm64` (or pass `--platform linux/arm64` to `docker build`) and expect the build and every command to be slow.
 
 ## The rules checks
 
@@ -70,7 +76,16 @@ Keep a pull request to one thing. Write the title and description for a reader w
 
 CPU checks run on GitHub for every pull request, with no secrets. GPU tests need a GB10 machine and run on the maintainers' hardware, started by a maintainer on a commit that has been reviewed. Code from outside is never built or run on that hardware before review: Rust build scripts and macros run at build time, so a build is a run. There is no self-hosted runner on this repository.
 
-On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target> [--lock <file>]...` from a laptop: it copies over what git does not ignore, builds `torclm-gpu-checks` in the `full` image and runs it twice in the image, with no network (once as it is, once with `CUDA_DISABLE_PTX_JIT=1`; the image holds no compatibility libraries, so the machine's own driver is used), holding the lock files given with `--lock` throughout. To load a real checkpoint too, pass `--mount-ro <folder>` (the folder holding the model, mounted read-only at the same path in the container; repeatable) and `--model-dir <folder>` (the checkpoint, inside a mounted folder; both are plain absolute paths, checked): the `load_checkpoint_round_trip` check then loads it, compares three tensors with the file bytes and prints the file-read and device-copy times separately. Without `--model-dir` that check is skipped. The machine's address is passed on the command line, never written in the repository.
+On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target> [--lock <file>]...` from a laptop. It does this, in order:
+
+1. Lists every file git keeps (tracked, or untracked and not ignored) with its SHA-256: the manifest. It prints the manifest's digest, which is the receipt of exactly what was sent.
+2. Prepares the remote folder (`--remote-dir`, default `torclm`, a relative path of letters, digits, `.`, `_`, `-` and `/`). Because the copy uses `rsync --delete`, the folder must not exist, or be empty, or hold the marker file `.torclm-sync` that an earlier sync wrote there; any other folder is refused, so a mistyped `--remote-dir` cannot wipe a folder that matters. The marker is written on the first sync.
+3. Copies the files, then checks every one against the manifest with `sha256sum -c` on the machine and stops at the first difference, before any lock is taken.
+4. Takes the lock files given with `--lock`, in order, and holds them throughout (they are opened for append, never truncated).
+5. Fetches the dependencies in the `ci` image (`cargo fetch --locked`, with network, no GPU), then builds `torclm-gpu-checks` in the same image with no network and no GPU (`CARGO_NET_OFFLINE=true`, `--locked`).
+6. Runs the checks twice in the `full` image with no network (once as they are, once with `CUDA_DISABLE_PTX_JIT=1`; the image holds no compatibility libraries, so the machine's own driver is used).
+
+So the `ci` and `full` images must both exist on the machine. To load a real checkpoint too, pass `--mount-ro <folder>` (the folder holding the model, mounted read-only at the same path in the container; repeatable) and `--model-dir <folder>` (the checkpoint, inside a mounted folder; both are plain absolute paths, checked): the `load_checkpoint_round_trip` check then loads it, compares three tensors with the file bytes and prints the file-read and device-copy times separately. Without `--model-dir` that check is skipped. The machine's address is passed on the command line, never written in the repository. [docs/checks.md](docs/checks.md) explains the design.
 
 The maintainers merge changes to kernels, architecture, public interfaces, dependencies and CI.
 
@@ -80,11 +95,14 @@ The checks include the kernels: each is compared with a CPU result (and a plante
 
 `torclm check` (device, driver, memory, streaming ceiling), `torclm inspect <model-dir>`, `torclm load <model-dir>` and `torclm tokenize <model-dir> --messages <file>` print plain text, one fact a line, and exit 0 when done, 1 on failure, 2 when the model does not fit in memory, 3 on unsupported hardware or driver, 64 on a wrong command line. `TORCLM_HOST_RESERVE_GIB` (whole GiB, default 8; 0 is accepted with a warning) changes the memory kept for the system. With no NVIDIA driver or no supported GPU, `check`, `load` exit 3 with a message saying so.
 
+The commands that read a model (`inspect`, `load`, `tokenize`) need the model folder visible to the container: add `--mount-ro <folder holding the model>` to the `toolchain/run.sh` line. `check` reads no model and needs no mount.
+
 The streaming probe of `check` links the GPU kernels, which only `cargo oxide` can link, so it is behind the `kernels` feature, off for plain `cargo build` and `cargo test`. On the GPU machine:
 
 ```
-toolchain/run.sh --gpu cargo oxide build --arch sm_121a --materialize-cubin -- --release -p torclm-cli --features kernels
-toolchain/run.sh --gpu --no-network --mount-ro <folder holding the model> target/release/torclm check
+toolchain/run.sh cargo fetch --locked
+toolchain/run.sh --no-network env CARGO_NET_OFFLINE=true cargo oxide build --arch sm_121a --materialize-cubin -- --release --locked -p torclm-cli --features kernels
+toolchain/run.sh --gpu --no-network target/release/torclm check
 ```
 
 ### Profiling

@@ -3,8 +3,10 @@
 #   docker build --target ci   -t torclm-toolchain:ci   toolchain/   # fmt, clippy, tests, deny, kernel compile
 #   docker build --target full -t torclm-toolchain:full toolchain/   # ci + Nsight Systems (GPU machine)
 #
-# Every download is pinned and checked by SHA-256; nothing unchecked is piped to a shell.
+# Downloads outside apt are pinned and checked by SHA-256; apt packages come from signed repositories,
+# the CUDA ones at pinned versions. Nothing unchecked is piped to a shell.
 # Every RUN stops at the first failure (pipefail, errexit).
+# The image is linux/arm64 only (the LLVM, rustup and cargo-deny downloads are aarch64 builds).
 # Base: ubuntu:24.04 (multi-arch index, pinned by digest) plus the few CUDA 13.5 packages the
 # compile needs, from NVIDIA's apt repository (its signing keyring is pinned and checked below).
 ARG BASE=ubuntu@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
@@ -27,7 +29,7 @@ RUN curl -fsSL --retry 3 -o /tmp/cuda-keyring.deb \
     && dpkg -i /tmp/cuda-keyring.deb && rm /tmp/cuda-keyring.deb \
     && apt-get update \
     && apt-get install -y --no-install-recommends cuda-nvcc-13-5=13.5.37-1 cuda-cudart-dev-13-5=13.5.37-1 \
-         cuda-driver-dev-13-5=13.5.37-1 libnvjitlink-13-5 libcurand-dev-13-5 \
+         cuda-driver-dev-13-5=13.5.37-1 libnvjitlink-13-5=13.5.37-1 libcurand-dev-13-5=10.4.5.25-1 \
     && rm -rf /var/lib/apt/lists/*
 
 # LLVM 21.1.8 release: `llc` (the NVPTX backend cuda-oxide uses), libclang (bindgen) and its headers.
@@ -86,6 +88,6 @@ WORKDIR /work
 # The GPU machine adds the timeline profiler and rust-analyzer; CI does not need them.
 FROM ci AS full
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cuda-nsight-systems-13-5 \
+    && apt-get install -y --no-install-recommends cuda-nsight-systems-13-5=13.5.0-1 \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add rust-analyzer --toolchain 1.99.1

@@ -1,6 +1,6 @@
 # TorcLM: design overview
 
-This is the public overview of the design. It says what TorcLM is for, how it is organised and why. Each subsystem gets its own short note in `docs/` as it is built. Where this page and a note disagree, the note is newer.
+This is the public overview of the design. It says what TorcLM is for, how it is organised and why. Each subsystem gets its own short note in `docs/` as it is built: [GPU runtime](gpu-runtime.md), [checkpoints](checkpoints.md), [tokenizer and template](tokenizer-and-template.md) and [checks](checks.md) exist today. Where this page and a note disagree, the note is newer.
 
 ## 1. Intent
 
@@ -50,19 +50,20 @@ The first loop is plain and readable. Overlapping CPU planning of the next step 
 
 ### 5.2 Workspace
 
-Names are indicative. Today the workspace holds `torclm-kernels`, `torclm-gpu`, `torclm-model`, `torclm-api`, `torclm-cli` and `xtask`; the rest arrives with its milestone.
+Names are indicative. Today the workspace holds `torclm-kernels`, `torclm-gpu`, `torclm-gpu-checks`, `torclm-model`, `torclm-api`, `torclm-cli` and `xtask`; the rest arrives with its milestone. The last column says what milestone M1 implements.
 
-| Crate | Holds | Knows models? |
-| --- | --- | --- |
-| `torclm-kernels` | Device code, one module per operation (GEMV, GEMM, attention, norms, RoPE, sampling and so on), each with a readable reference kernel and a fast one sharing `#[inline(always)]` cores. One small module wraps the NVFP4 `mma.sync` instructions in inline PTX, the only inline assembly. | No |
-| `torclm-gpu` | Runtime over `cuda-core`: device and context, memory budget, arenas, streams, events, CUDA graphs, launch helpers with checked launch contracts | No |
-| `torclm-cache` | One byte pool; per-layer-type state managers (full attention, sliding window, recurrent state); paged blocks; prefix cache; draft slots and rollback | No |
-| `torclm-model` | The `Family` interface, the step batch, shared forward blocks, safetensors loading | No |
-| `models/<family>` | One folder per family: config, weight map, forward pass, its own fused kernels, its parsers | Yes, only its own |
-| `torclm-engine` | Requests, scheduler, step loop, sampler, speculative decoding, grammar driving | No |
-| `torclm-api` | OpenAI Chat Completions and Responses, Anthropic Messages, streaming, tool-call and reasoning parsers | No |
-| `torclm-cli` | The `torclm` command: `serve`, `chat`, `bench`, `check` | No |
-| `xtask` | Rule checks, oracle generation, benchmark runs and receipts, the resource gate | n/a |
+| Crate | Holds | Knows models? | In M1 |
+| --- | --- | --- | --- |
+| `torclm-kernels` | Device code, one module per operation (GEMV, GEMM, attention, norms, RoPE, sampling and so on), each with a readable reference kernel and a fast one sharing `#[inline(always)]` cores. One small module wraps the NVFP4 `mma.sync` instructions in inline PTX, the only inline assembly. | No | Two streaming probe kernels and the streaming-ceiling measurement |
+| `torclm-gpu` | Runtime over `cuda-core`: device and context, memory budget, arenas, streams, events, CUDA graphs, launch helpers with checked launch contracts | No | Device check, memory plan, arena, synchronized and segmented copies, kernel resource read-back; one stream; no graphs yet ([note](gpu-runtime.md)) |
+| `torclm-gpu-checks` | The checks that need a GPU, run by `cargo xtask gpu-checks` | No | Copies, loading, probe kernels, resource gate ([note](checks.md)) |
+| `torclm-cache` | One byte pool; per-layer-type state managers (full attention, sliding window, recurrent state); paged blocks; prefix cache; draft slots and rollback | No | Not started |
+| `torclm-model` | The `Family` interface, the step batch, shared forward blocks, safetensors loading | No | Safetensors checkpoints: validation and loading ([note](checkpoints.md)); no `Family` interface yet |
+| `models/<family>` | One folder per family: config, weight map, forward pass, its own fused kernels, its parsers | Yes, only its own | Not started |
+| `torclm-engine` | Requests, scheduler, step loop, sampler, speculative decoding, grammar driving | No | Not started |
+| `torclm-api` | OpenAI Chat Completions and Responses, Anthropic Messages, streaming, tool-call and reasoning parsers | No | Tokenizer and chat template only ([note](tokenizer-and-template.md)) |
+| `torclm-cli` | The `torclm` command: `serve`, `chat`, `bench`, `check` | No | `check`, `inspect`, `load` and `tokenize`; the others come later |
+| `xtask` | Rule checks, oracle generation, benchmark runs and receipts, the resource gate | n/a | `rules` and `gpu-checks`; the resource pins are checked by the GPU checks |
 
 Scripts enforce the layering in CI: no model name outside `models/`; no `unsafe` outside `torclm-kernels` and `torclm-gpu`; no environment-variable reads outside one config module; at most 600 lines per `.rs` file (tests and generated files excepted); kernel names prefixed by their module.
 
@@ -74,9 +75,9 @@ A looped model needs one more kind of state: scratch carried across passes withi
 
 ### 5.4 Memory on unified memory
 
-- **Budget at start-up.** The engine reads `MemAvailable` and the pool CUDA can actually allocate (measured by a probe allocation, not `cudaMemGetInfo`), plans from the smaller, subtracts a host reserve (8 GiB by default), and plans in one budget: weights, per-request state, prefix-cache snapshots, draft slots, graph and workspace memory. If the model does not fit, it refuses before loading and says what is missing. The plan prints at start-up. Memory sizes of 32 and 64 GB can be simulated with a cap.
-- **Weights** live in device memory. They are copied at load in chunks from the memory-mapped safetensors, synchronizing after each chunk and dropping the file's pages behind the copy so RAM never holds them twice.
-- **Arenas** are allocated at load, never inside a captured step. All host-to-device copies go through one function that enforces the GB10 copy rule.
+- **Budget at start-up.** Implemented in M1 (`torclm-gpu`, [note](gpu-runtime.md)): the plan reads `MemAvailable`, subtracts a host reserve (8 GiB by default, `TORCLM_HOST_RESERVE_GIB` to change it) and compares the request with what is left; if the model does not fit, it refuses before loading and says what is missing. `cudaMemGetInfo` is printed, labelled unreliable, and never planned from. Still to come: planning from the smaller of `MemAvailable` and the pool CUDA can actually allocate (measured by a probe allocation), the single budget for weights, per-request state, prefix-cache snapshots, draft slots and graph workspace, printing the plan at start-up, and a cap that simulates memory sizes of 32 and 64 GB. M1's request is the weights alone.
+- **Weights** live in device memory. In M1 they are copied at load, in chunks of at most 256 MiB, from the safetensors files into one pinned staging buffer (plain reads, not memory maps), synchronizing after each chunk and telling the kernel it may drop the file's pages behind the copy so RAM never holds them twice.
+- **Arenas** are allocated at load, never inside a captured step. M1 has one arena, one allocation, with 256-byte-aligned named regions. All host-to-device copies go through the synchronized copy functions that enforce the GB10 copy rule.
 - **Pools** (KV blocks, recurrent-state slots, draft slots) get a fixed capacity at start-up. Kernels reach them through device-side block and slot tables, so captured CUDA graphs stay valid. Resizing happens only between steps and re-captures the graphs.
 
 ### 5.5 State and caches
