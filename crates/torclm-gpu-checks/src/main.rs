@@ -2,6 +2,8 @@
 //! exits 1 if any fails. Run through `cargo xtask gpu-checks`.
 
 mod checks;
+mod gate;
+mod kit;
 mod load_check;
 mod probe;
 
@@ -32,8 +34,18 @@ fn main() -> ExitCode {
 
     println!("INFO libcuda in use: {}", loaded_libcuda());
 
+    let only = arg_value("--only");
+    let selected = |name: &str| {
+        only.as_deref()
+            .is_none_or(|prefix| name.starts_with(prefix))
+    };
     let mut failed = false;
-    for (name, check) in checks::all() {
+    // The gate runs whatever the selection: a kernel that is not registered or pinned must never
+    // be hidden by `--only`.
+    for (name, check) in checks::all()
+        .into_iter()
+        .filter(|(name, _)| selected(name) || *name == "resources_match_pins")
+    {
         match check(&gpu, &scratch) {
             Ok(()) => println!("PASS {name}"),
             Err(detail) => {
@@ -42,7 +54,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    match arg_value("--model-dir") {
+    match arg_value("--model-dir").filter(|_| selected("load_checkpoint_round_trip")) {
         Some(dir) => match load_check::load_checkpoint_round_trip(&gpu, Path::new(&dir)) {
             Ok(()) => println!("PASS load_checkpoint_round_trip"),
             Err(detail) => {
@@ -50,7 +62,10 @@ fn main() -> ExitCode {
                 println!("FAIL load_checkpoint_round_trip: {detail}");
             }
         },
-        None => println!("INFO load_checkpoint_round_trip skipped: no --model-dir given"),
+        None if selected("load_checkpoint_round_trip") => {
+            println!("INFO load_checkpoint_round_trip skipped: no --model-dir given");
+        }
+        None => {}
     }
     if failed {
         ExitCode::FAILURE

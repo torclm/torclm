@@ -235,3 +235,43 @@ fn xtask_is_checked_except_its_rules_file() {
     t.file("xtask/src/main.rs", "fn f() { UNSAFE { g() } }\n");
     assert_eq!(t.rules(), [Rule::Unsafe]);
 }
+
+#[test]
+fn kernel_prefix_sees_every_form() {
+    let attributes = [
+        "#[kernel]",
+        "#[kernel(grid = 1)]",
+        "#[cuda_device::kernel]",
+        "  #[kernel]",
+    ];
+    let signatures = ["fn", "pub fn", "pub(crate) fn", "pub(super) fn"];
+    for attribute in attributes {
+        for signature in signatures {
+            // Doc lines and other attributes (one over two lines) sit between, and a doc line
+            // that says "fn" must not be taken for the function.
+            let body = |name: &str| {
+                format!(
+                    "{attribute}\n/// Calls fn helper first.\n#[launch_contract(\n    domain = 1,\n)]\n{signature} {name}(x: u32) {{}}\n"
+                )
+            };
+            let t = Tree::new();
+            t.file("crates/torclm-kernels/src/gemv.rs", &body("bf16"));
+            assert_eq!(t.rules(), [Rule::KernelPrefix], "{attribute} / {signature}");
+            let t = Tree::new();
+            t.file("crates/torclm-kernels/src/gemv.rs", &body("gemv_bf16"));
+            assert_eq!(t.rules(), [], "{attribute} / {signature}");
+        }
+    }
+}
+
+#[test]
+fn unreadable_file_is_a_violation() {
+    // Not UTF-8: the file cannot be read as text, and the rules fail closed rather than skip it.
+    let t = Tree::new();
+    fs::create_dir_all(t.root().join("crates/x/src")).unwrap();
+    fs::write(t.root().join("crates/x/src/lib.rs"), [0xff, 0xfe, 0x00]).unwrap();
+    let found = check(t.root());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rule, Rule::Unreadable);
+    assert_eq!(found[0].path, Path::new("crates/x/src/lib.rs"));
+}

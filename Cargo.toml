@@ -4,6 +4,7 @@ members = [
     "crates/torclm-kernels",
     "crates/torclm-gpu",
     "crates/torclm-gpu-checks",
+    "crates/torclm-reference",
     "crates/torclm-model",
     "crates/torclm-api",
     "crates/torclm-cli",

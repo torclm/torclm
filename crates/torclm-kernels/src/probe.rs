@@ -13,21 +13,27 @@ use cuda_device::vector::U32x4;
 use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
+use crate::registry::ModuleInfo;
+
 /// Threads in a block. The kernels' `block = (256, 1, 1)` below is this value: the attribute
 /// takes literals, so the two must be kept equal by hand. The exact block in the launch contract
 /// already bounds the threads per block, so no separate `launch_bounds` is given.
 pub const BLOCK_THREADS: u32 = 256;
 
-/// The names of the probe kernels, in the order [`ProbeKernels::resources`] reports them.
-pub const KERNEL_NAMES: [&str; 2] = [STREAMING_KERNELS[0].0, STREAMING_KERNELS[1].0];
+/// This module in the [registry](crate::registry): its name and the names of its kernels, in the
+/// order [`ProbeKernels::resources`] reports them. `cargo xtask gpu-checks` compares the list
+/// with the `#[kernel]` functions of this file and with [`STREAMING_KERNELS`].
+pub const INFO: ModuleInfo = ModuleInfo {
+    name: "probe",
+    kernels: &["probe_read_all", "probe_read_unrolled"],
+};
 
 /// Prepares a probe kernel for a thread count; see [`ProbeKernels::prepare_read_all`].
 pub type Prepare = fn(&ProbeKernels, usize) -> Result<ProbeLaunch, GpuError>;
 
 /// The one table of streaming kernels: name and preparer. Everything that runs every probe
-/// kernel (the bandwidth measurement, the checks) goes through it; [`KERNEL_NAMES`] is derived
-/// from it, and `cargo xtask gpu-checks` compares that list with the `#[kernel]` functions of
-/// this file.
+/// kernel (the bandwidth measurement, the checks) goes through it; `cargo xtask gpu-checks`
+/// compares its names with [`INFO`].
 pub const STREAMING_KERNELS: [(&str, Prepare); 2] = [
     ("probe_read_all", ProbeKernels::prepare_read_all),
     ("probe_read_unrolled", ProbeKernels::prepare_read_unrolled),
@@ -195,10 +201,11 @@ impl ProbeKernels {
         })))
     }
 
-    /// The registers, local memory and shared memory of each probe kernel, as [`KERNEL_NAMES`].
+    /// The registers, local memory and shared memory of each probe kernel, as [`INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
-        KERNEL_NAMES
-            .into_iter()
+        INFO.kernels
+            .iter()
+            .copied()
             .map(|name| Ok((name, kernel_resources(self.module.as_cuda_module(), name)?)))
             .collect()
     }

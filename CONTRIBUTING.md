@@ -52,16 +52,17 @@ The last line compiles the kernels to cubins, which needs no GPU: it is how CI p
 - no `unsafe` outside `torclm-kernels` and `torclm-gpu`;
 - no environment-variable reads outside `crates/torclm-cli/src/config.rs` (tests excepted);
 - no `.rs` file over 600 lines (tests and generated files excepted);
-- every `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` is named `<module>_…`.
+- every `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` is named `<module>_…`;
+- every `.rs` file and folder can be read (an unreadable one is a violation, not a skip).
 
 Fix the code rather than the rule. If a rule is wrong, change it in its own pull request and say why.
 
 ## What every change must include
 
 - **A kernel** (new or changed):
-  - a parity test against a float64 reference, over the shapes the engine serves and the edge sizes, with a planted failing case that proves the test can fail;
+  - a parity test against a float64 reference (`crates/torclm-reference`, the kit in [docs/kernels.md](docs/kernels.md)), over the shapes the engine serves and the edge sizes, with a planted failing case that proves the test can fail;
   - a micro-benchmark in microseconds and GB/s or FLOP/s, set against the kernel's roofline;
-  - an entry in the resource gate (registers, spills, local memory);
+  - an entry in the registry (`crates/torclm-kernels/src/registry.rs`) and in the resource gate (registers, spills, local memory; `local_bytes` is 0);
   - a short note in plain words saying what it does and why.
 - **An engine change**: tests. Behaviour that matters (batching, caching, preemption, sampling) gets a test that would fail without it.
 - **A lossy option** (anything that trades output quality for speed or memory): the measured gain, the measured quality change, and the command that produced both. It stays off by default until it passes the published quality test.
@@ -76,7 +77,7 @@ Keep a pull request to one thing. Write the title and description for a reader w
 
 CPU checks run on GitHub for every pull request, with no secrets. GPU tests need a GB10 machine and run on the maintainers' hardware, started by a maintainer on a commit that has been reviewed. Code from outside is never built or run on that hardware before review: Rust build scripts and macros run at build time, so a build is a run. There is no self-hosted runner on this repository.
 
-On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target> [--lock <file>]...` from a laptop. It does this, in order:
+On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--only <prefix>]` from a laptop. It does this, in order:
 
 1. Lists every file git keeps (tracked, or untracked and not ignored) with its SHA-256: the manifest. It prints the manifest's digest, which is the receipt of exactly what was sent.
 2. Prepares the remote folder (`--remote-dir`, default `torclm`, a relative path of letters, digits, `.`, `_`, `-` and `/`). Because the copy uses `rsync --delete`, the folder must not exist, or be empty, or hold the marker file `.torclm-sync` that an earlier sync wrote there; any other folder is refused, so a mistyped `--remote-dir` cannot wipe a folder that matters. The marker is written on the first sync.

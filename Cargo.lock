@@ -1391,6 +1391,8 @@ dependencies = [
  "torclm-gpu",
  "torclm-kernels",
  "torclm-model",
+ "torclm-reference",
+ "xtask",
 ]
 
 [[package]]
@@ -1415,6 +1417,10 @@ dependencies = [
  "thiserror",
  "torclm-gpu",
 ]
+
+[[package]]
+name = "torclm-reference"
+version = "0.0.0"
 
 [[package]]
 name = "typenum"

@@ -1,17 +1,13 @@
 //! Checks of the probe kernels: the result against the CPU, a planted fault, the resource pins,
 //! and (information only) the bandwidth each kernel reaches.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use cuda_core::DeviceBuffer;
 use cuda_device::vector::U32x4;
-use serde::Deserialize;
-use torclm_gpu::{Gpu, KernelResources};
+use torclm_gpu::Gpu;
 use torclm_kernels::bandwidth::{StreamingConfig, measure_streaming};
-use torclm_kernels::probe::{
-    BLOCK_THREADS, KERNEL_NAMES, Prepare, ProbeKernels, STREAMING_KERNELS,
-};
+use torclm_kernels::probe::{BLOCK_THREADS, Prepare, ProbeKernels, STREAMING_KERNELS};
 
 use crate::checks::Check;
 
@@ -20,7 +16,6 @@ pub fn all() -> Vec<Check> {
     vec![
         ("probe_matches_cpu", probe_matches_cpu),
         ("probe_planted_fault_fails", probe_planted_fault_fails),
-        ("resources_match_pins", resources_match_pins),
         ("probe_bandwidth", probe_bandwidth),
     ]
 }
@@ -142,60 +137,6 @@ fn probe_planted_fault_fails(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The pinned resources, from `resources.toml`: one table per kernel.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pin {
-    registers: u32,
-    local_bytes: u32,
-    shared_bytes: u32,
-}
-
-const PINS: &str = include_str!("../../torclm-kernels/resources.toml");
-
-/// What differs between the pinned and the measured resources of one kernel, one phrase each.
-fn differences(pin: &Pin, now: &KernelResources) -> Vec<String> {
-    [
-        ("registers", pin.registers, now.registers),
-        ("local_bytes", pin.local_bytes, now.local_bytes),
-        ("shared_bytes", pin.shared_bytes, now.shared_bytes),
-    ]
-    .into_iter()
-    .filter(|(_, pinned, measured)| pinned != measured)
-    .map(|(what, pinned, measured)| format!("{what} pinned {pinned}, now {measured}"))
-    .collect()
-}
-
-fn resources_match_pins(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let pins: BTreeMap<String, Pin> =
-        toml::from_str(PINS).map_err(|e| format!("resources.toml: {e}"))?;
-    let kernels = ProbeKernels::load(gpu.context()).map_err(|e| e.to_string())?;
-    let mut problems = Vec::new();
-    for (name, now) in kernels.resources().map_err(|e| e.to_string())? {
-        println!(
-            "INFO resources {name}: registers {}, local_bytes {}, shared_bytes {}",
-            now.registers, now.local_bytes, now.shared_bytes
-        );
-        match pins.get(name) {
-            Some(pin) => {
-                let changed = differences(pin, &now);
-                if !changed.is_empty() {
-                    problems.push(format!("{name}: {}", changed.join(", ")));
-                }
-            }
-            None => problems.push(format!("{name}: not pinned in resources.toml")),
-        }
-    }
-    for name in pins.keys().filter(|n| !KERNEL_NAMES.contains(&n.as_str())) {
-        problems.push(format!("{name}: pinned in resources.toml but not a kernel"));
-    }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("; "))
-    }
-}
-
 /// Information, not a verdict: the read bandwidth of each kernel over 1 GiB, for a few grid
 /// sizes (the same measurement `torclm check` makes, with more runs and a median). It fails only
 /// if a kernel gives a wrong result or does not launch.
@@ -221,74 +162,6 @@ fn probe_bandwidth(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn every_kernel_is_pinned_and_every_pin_is_a_kernel() {
-        let pins: BTreeMap<String, Pin> = toml::from_str(PINS).expect("resources.toml parses");
-        let mut pinned: Vec<&str> = pins.keys().map(String::as_str).collect();
-        let mut kernels = KERNEL_NAMES.to_vec();
-        pinned.sort_unstable();
-        kernels.sort_unstable();
-        assert_eq!(pinned, kernels);
-    }
-
-    /// The `#[kernel]` functions of the probe module, from its source.
-    fn kernel_functions(source: &str) -> Vec<String> {
-        let mut names = Vec::new();
-        let mut lines = source.lines();
-        while let Some(line) = lines.next() {
-            if line.trim() == "#[kernel]" {
-                // Skip the other attributes; the next line starting with `pub fn` names it.
-                let signature = lines
-                    .by_ref()
-                    .find(|l| l.trim_start().starts_with("pub fn "));
-                if let Some(name) = signature.and_then(|l| {
-                    l.trim_start()["pub fn ".len()..]
-                        .split('(')
-                        .next()
-                        .map(str::to_string)
-                }) {
-                    names.push(name);
-                }
-            }
-        }
-        names
-    }
-
-    #[test]
-    fn kernel_names_lists_every_kernel_function() {
-        let source = include_str!("../../torclm-kernels/src/probe.rs");
-        assert_eq!(kernel_functions(source), KERNEL_NAMES);
-    }
-
-    #[test]
-    fn a_changed_resource_is_reported_with_its_old_and_new_value() {
-        let pin = Pin {
-            registers: 18,
-            local_bytes: 0,
-            shared_bytes: 0,
-        };
-        let now = KernelResources {
-            registers: 20,
-            local_bytes: 8,
-            shared_bytes: 0,
-        };
-        assert_eq!(
-            differences(&pin, &now),
-            ["registers pinned 18, now 20", "local_bytes pinned 0, now 8"]
-        );
-        assert!(
-            differences(
-                &pin,
-                &KernelResources {
-                    registers: 18,
-                    local_bytes: 0,
-                    shared_bytes: 0
-                }
-            )
-            .is_empty()
-        );
-    }
 
     #[test]
     fn cpu_slots_fold_each_threads_vectors() {

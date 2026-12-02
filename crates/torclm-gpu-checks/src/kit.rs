@@ -1,0 +1,304 @@
+//! The kernel test kit: the pieces every kernel check is made of, so each kernel's check is a few
+//! lines and all of them judge results the same way.
+//!
+//! A check generates BF16-exact inputs ([`random_bf16`]), uploads them ([`upload`]), runs the
+//! kernel, downloads the result ([`download`]) and hands it with the float64 reference
+//! (`torclm_reference::ops`) and a bound (`torclm_reference::compare::bounds`) to
+//! [`expect_pass`]. The planted fault of every kernel goes through the same comparator with
+//! [`expect_planted`]: the comparison must fail, at the planted place. [`bench`] prints the
+//! information line of a kernel's speed.
+
+use std::path::Path;
+use std::time::Instant;
+
+use cuda_core::DeviceBuffer;
+use cuda_device::vector::U32x4;
+use torclm_gpu::{Gpu, GpuError};
+use torclm_kernels::Bf16;
+use torclm_kernels::bandwidth::{StreamingConfig, ceiling, measure_streaming};
+use torclm_kernels::probe::{BLOCK_THREADS, ProbeKernels};
+use torclm_reference::bf16;
+use torclm_reference::compare::{Mismatch, Stats, compare};
+
+use crate::checks::Check;
+
+/// The kit's own checks: that data survives the trip to the device and back, and that the
+/// benchmark helper runs a real kernel against the day's measured ceiling.
+pub fn all() -> Vec<Check> {
+    vec![
+        ("kit_upload_download_round_trip", upload_download_round_trip),
+        ("kit_bench_reports_a_kernel", bench_reports_a_kernel),
+    ]
+}
+
+fn upload_download_round_trip(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    // An odd length, values of several magnitudes, and the extremes of the BF16 grid.
+    let mut values = random_bf16(1, 10_001, 1000.0);
+    values.extend([0.0, -0.0, 1.0, -1.0, 3.0e38, 1.0e-38, 2f64.powi(-133)].map(bf16::round));
+    // The trip changes nothing: a bound of zero.
+    let back = download(gpu, &upload(gpu, &values)?)?;
+    expect_pass("kit round trip", &back, &values, &|_| 0.0)?;
+    let same_bits = back
+        .iter()
+        .zip(&values)
+        .all(|(a, b)| a.to_bits() == b.to_bits());
+    if !same_bits {
+        return Err("a value came back with other bits (a sign of zero?)".into());
+    }
+    // The planted fault: one element is one BF16 step off before the upload; the same comparator
+    // must stop at exactly that element.
+    const PLANTED: usize = 4_321;
+    let mut faulty = values.clone();
+    faulty[PLANTED] += bf16::ulp(faulty[PLANTED]);
+    let got = download(gpu, &upload(gpu, &faulty)?)?;
+    expect_planted("kit planted fault", &got, &values, &|_| 0.0, &|i| {
+        i == PLANTED
+    })?;
+    match upload(gpu, &[1.0 + 1.0 / 256.0]) {
+        Err(_) => Ok(()),
+        Ok(_) => Err("a value that is not a BF16 value was uploaded".into()),
+    }
+}
+
+fn bench_reports_a_kernel(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    const BYTES: usize = 256 << 20;
+    let config = StreamingConfig {
+        bytes: BYTES,
+        warmup: 2,
+        runs: 5,
+    };
+    let runs = measure_streaming(gpu, config).map_err(|e| e.to_string())?;
+    let ceiling_gb_s = ceiling(&runs)
+        .and_then(|run| run.best_gb_per_s())
+        .ok_or("no streaming run")?;
+    let stream = gpu.stream();
+    let kernels = ProbeKernels::load(gpu.context()).map_err(|e| e.to_string())?;
+    let src = DeviceBuffer::<u32>::zeroed(stream, BYTES / 4)
+        .map_err(|e| e.to_string())?
+        .cast_chunks::<U32x4>()
+        .map_err(|_| "the buffer does not divide into 16-byte vectors".to_string())?;
+    let threads = (gpu.info().sm_count * 16 * BLOCK_THREADS) as usize;
+    let mut out = DeviceBuffer::<u32>::zeroed(stream, threads).map_err(|e| e.to_string())?;
+    let launch = kernels
+        .prepare_read_unrolled(threads)
+        .map_err(|e| e.to_string())?;
+    bench(
+        "probe_read_unrolled",
+        BYTES as u64,
+        0,
+        ceiling_gb_s,
+        &mut || {
+            launch.launch(stream, &src, &mut out)?;
+            stream
+                .synchronize()
+                .map_err(GpuError::driver("waiting for a benchmark run"))
+        },
+    )
+}
+
+/// `n` values in `[-scale, scale]` made from `seed` (splitmix64), each rounded to BF16: the same
+/// seed gives the same values on every machine.
+pub fn random_bf16(seed: u64, n: usize, scale: f64) -> Vec<f64> {
+    let mut state = seed;
+    (0..n)
+        .map(|_| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            // 53 random bits to [0, 1), then to [-1, 1).
+            let unit = (z >> 11) as f64 / (1u64 << 53) as f64;
+            bf16::round((2.0 * unit - 1.0) * scale)
+        })
+        .collect()
+}
+
+/// The BF16 bits of a BF16-exact value.
+fn to_bf16(value: f64) -> Result<Bf16, String> {
+    if !bf16::is_exact(value) {
+        return Err(format!("{value} is not a BF16 value"));
+    }
+    Ok(Bf16::from_bits(((value as f32).to_bits() >> 16) as u16))
+}
+
+/// Uploads BF16-exact values and waits (GB10 copy rule: synchronize before the data is used).
+pub fn upload(gpu: &Gpu, values: &[f64]) -> Result<DeviceBuffer<Bf16>, String> {
+    let host = values
+        .iter()
+        .map(|&v| to_bf16(v))
+        .collect::<Result<Vec<_>, _>>()?;
+    let buffer = DeviceBuffer::from_host(gpu.stream(), &host).map_err(|e| e.to_string())?;
+    gpu.stream().synchronize().map_err(|e| e.to_string())?;
+    Ok(buffer)
+}
+
+/// Downloads a BF16 buffer as float64 values, after the kernels queued on the stream finished.
+pub fn download(gpu: &Gpu, buffer: &DeviceBuffer<Bf16>) -> Result<Vec<f64>, String> {
+    let host = buffer
+        .to_host_vec(gpu.stream())
+        .map_err(|e| e.to_string())?;
+    gpu.stream().synchronize().map_err(|e| e.to_string())?;
+    Ok(host.iter().map(|v| f64::from(v.to_f32())).collect())
+}
+
+fn describe(what: &str, m: &Mismatch) -> String {
+    format!(
+        "{what}: element {} is {}, the reference says {} (|difference| {:e} > bound {:e})",
+        m.index,
+        m.got,
+        m.want,
+        (m.got - m.want).abs(),
+        m.bound
+    )
+}
+
+/// The comparison must pass; the error names the first element outside its bound. Prints how
+/// close the result came as an `INFO` line.
+pub fn expect_pass(
+    what: &str,
+    got: &[f64],
+    want: &[f64],
+    bound: &dyn Fn(usize) -> f64,
+) -> Result<Stats, String> {
+    let stats = compare(got, want, bound).map_err(|m| describe(what, &m))?;
+    println!(
+        "INFO {what}: {} values within bound, largest difference {:e}, {:.1}% of the bound",
+        got.len(),
+        stats.max_abs,
+        stats.max_ratio * 100.0
+    );
+    Ok(stats)
+}
+
+/// A planted fault: the comparison must fail, and its first mismatch must be at a place for
+/// which `planted` is true. Otherwise the error says which of the two went wrong.
+pub fn expect_planted(
+    what: &str,
+    got: &[f64],
+    want: &[f64],
+    bound: &dyn Fn(usize) -> f64,
+    planted: &dyn Fn(usize) -> bool,
+) -> Result<(), String> {
+    match compare(got, want, bound) {
+        Ok(_) => Err(format!("{what}: the comparison missed the planted fault")),
+        Err(m) if planted(m.index) => Ok(()),
+        Err(m) => Err(format!(
+            "{what}: the comparison failed at element {}, which is not where the fault was planted ({})",
+            m.index,
+            describe(what, &m)
+        )),
+    }
+}
+
+/// The median of the values (the upper middle for an even count).
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
+/// The information line of a benchmark: microseconds, GB/s and TFLOP/s, and the share of the
+/// day's streaming ceiling.
+pub fn bench_line(what: &str, micros: f64, bytes: u64, flops: u64, ceiling_gb_s: f64) -> String {
+    let seconds = micros * 1e-6;
+    let gb_s = bytes as f64 / seconds / 1e9;
+    let tflop_s = flops as f64 / seconds / 1e12;
+    let pct = gb_s / ceiling_gb_s * 100.0;
+    format!(
+        "INFO bench {what}: {micros:.1} µs, {gb_s:.1} GB/s, {tflop_s:.3} TFLOP/s, {pct:.1}% of the day's ceiling"
+    )
+}
+
+/// Times `launch` (2 warm-ups, then the median of 20) and prints the `INFO bench` line. `launch`
+/// must queue the kernel and wait for it (synchronize the stream), so each call is one run.
+/// `bytes` and `flops` are what one run moves and computes.
+pub fn bench(
+    what: &str,
+    bytes: u64,
+    flops: u64,
+    ceiling_gb_s: f64,
+    launch: &mut dyn FnMut() -> Result<(), GpuError>,
+) -> Result<(), String> {
+    for _ in 0..2 {
+        launch().map_err(|e| format!("{what}: {e}"))?;
+    }
+    let mut times = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let started = Instant::now();
+        launch().map_err(|e| format!("{what}: {e}"))?;
+        times.push(started.elapsed().as_secs_f64() * 1e6);
+    }
+    println!(
+        "{}",
+        bench_line(what, median(times), bytes, flops, ceiling_gb_s)
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_values_are_bf16_exact_bounded_and_repeatable() {
+        let a = random_bf16(7, 1000, 2.0);
+        assert_eq!(a, random_bf16(7, 1000, 2.0));
+        assert_ne!(a, random_bf16(8, 1000, 2.0));
+        assert!(a.iter().all(|&v| bf16::is_exact(v) && v.abs() <= 2.0));
+        assert!(a.iter().any(|&v| v > 1.0) && a.iter().any(|&v| v < -1.0));
+    }
+
+    #[test]
+    fn bf16_bits_of_exact_values_only() {
+        assert_eq!(to_bf16(1.0).unwrap().to_bits(), 0x3f80);
+        assert_eq!(to_bf16(-3.0).unwrap().to_bits(), 0xc040);
+        assert!(to_bf16(1.0 + 1.0 / 256.0).is_err());
+    }
+
+    #[test]
+    fn expect_pass_names_the_first_element_outside_its_bound() {
+        let err = expect_pass("k", &[1.0, 2.0, 4.0], &[1.0, 2.0, 3.0], &|_| 0.5).unwrap_err();
+        assert!(err.contains("element 2"), "{err}");
+        assert!(expect_pass("k", &[1.0, 2.0], &[1.0, 2.25], &|_| 0.5).is_ok());
+    }
+
+    #[test]
+    fn a_planted_fault_must_fail_at_the_planted_place() {
+        let want = [1.0, 2.0, 3.0, 4.0];
+        let mut got = want;
+        got[2] += 1.0;
+        let bound = |_: usize| 0.25;
+        assert!(expect_planted("k", &got, &want, &bound, &|i| i == 2).is_ok());
+        // Failing somewhere else is an error, and so is not failing at all.
+        let err = expect_planted("k", &got, &want, &bound, &|i| i == 3).unwrap_err();
+        assert!(err.contains("not where the fault was planted"), "{err}");
+        let err = expect_planted("k", &want, &want, &bound, &|_| true).unwrap_err();
+        assert!(err.contains("missed"), "{err}");
+    }
+
+    #[test]
+    fn bench_line_reports_units_and_share_of_the_ceiling() {
+        // 1 MB in 10 µs is 100 GB/s; 1 GFLOP in 10 µs is 100 TFLOP/s.
+        let line = bench_line("k", 10.0, 1_000_000, 1_000_000_000, 200.0);
+        assert_eq!(
+            line,
+            "INFO bench k: 10.0 µs, 100.0 GB/s, 100.000 TFLOP/s, 50.0% of the day's ceiling"
+        );
+    }
+
+    #[test]
+    fn median_takes_the_middle() {
+        assert_eq!(median(vec![5.0, 1.0, 3.0]), 3.0);
+    }
+
+    #[test]
+    fn bench_runs_two_warm_ups_and_twenty_timed_runs() {
+        let mut calls = 0;
+        bench("k", 1, 1, 1.0, &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 22);
+    }
+}

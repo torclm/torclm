@@ -46,6 +46,7 @@ fn options_are_read() {
             remote_dir: "src/torclm".into(),
             mounts: vec![],
             model_dir: None,
+            only: None,
         }
     );
 }
@@ -64,6 +65,7 @@ fn script_takes_the_locks_before_building_and_runs_twice() {
         remote_dir: "src/torclm".into(),
         mounts: vec![],
         model_dir: None,
+        only: None,
     };
     let script = remote_script(&o, &manifest());
     let at = |needle: &str| {
@@ -99,6 +101,7 @@ fn quoting_survives_a_single_quote() {
         remote_dir: "torclm".into(),
         mounts: vec![],
         model_dir: None,
+        only: None,
     };
     assert!(remote_script(&o, &manifest()).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
@@ -172,6 +175,7 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         remote_dir: "torclm".into(),
         mounts: vec!["~/cache/hub".into()],
         model_dir: Some("~/cache/hub/snap".into()),
+        only: None,
     };
     let script = remote_script(&o, &manifest());
     assert_eq!(
@@ -315,6 +319,7 @@ fn options() -> Options {
         remote_dir: "torclm".into(),
         mounts: vec![],
         model_dir: None,
+        only: None,
     }
 }
 
@@ -419,4 +424,24 @@ fn verification_catches_a_changed_file() {
     assert!(run().status.success());
     std::fs::remove_file(tree.join("b.rs")).unwrap();
     assert!(!run().status.success(), "a missing file passed");
+}
+
+#[test]
+fn only_is_passed_to_both_passes_and_must_be_a_plain_prefix() {
+    let o = parse_args(&args(&["--host", "h", "--only", "probe_"])).unwrap();
+    assert_eq!(o.only.as_deref(), Some("probe_"));
+    let script = remote_script(&o, &manifest());
+    assert_eq!(script.matches("--only 'probe_'").count(), 2, "{script}");
+    for step in ["cargo fetch", "oxide build"] {
+        let line = script.lines().find(|l| l.contains(step)).unwrap();
+        assert!(!line.contains("--only"), "{line}");
+    }
+    for bad in ["", "a b", "x;y", "$(id)", "Probe", "-x"] {
+        assert!(
+            parse_args(&args(&["--host", "h", "--only", bad])).is_err(),
+            "`{bad}` was accepted"
+        );
+    }
+    let none = remote_script(&parse_args(&args(&["--host", "h"])).unwrap(), &manifest());
+    assert!(!none.contains("--only"));
 }

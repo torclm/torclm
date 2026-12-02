@@ -16,6 +16,8 @@ pub enum Rule {
     FileTooLong,
     /// A `#[kernel]` function not named `<module>_…`.
     KernelPrefix,
+    /// A file or folder that could not be read: the rules fail closed, never skip.
+    Unreadable,
 }
 
 impl fmt::Display for Rule {
@@ -26,6 +28,7 @@ impl fmt::Display for Rule {
             Rule::EnvRead => "EnvRead",
             Rule::FileTooLong => "FileTooLong",
             Rule::KernelPrefix => "KernelPrefix",
+            Rule::Unreadable => "Unreadable",
         })
     }
 }
@@ -63,28 +66,51 @@ const MAX_LINES: usize = 600;
 /// Check every rule over the tree at `root`; violations come sorted by path and line.
 ///
 /// Only `.rs` files are scanned. Skipped everywhere: `target/`, `oracles/`, hidden folders.
+/// A file or folder that cannot be read is a violation (`Unreadable`), not a skip.
 /// `tests/` folders (fixtures included) are exempt from the content and length rules.
 /// `models/` is exempt only at the repository root. `xtask/src/rules.rs` is exempt from the content rules
 /// (see `RULES_FILE`).
 pub fn check(root: &Path) -> Vec<Violation> {
     let mut files = Vec::new();
-    collect(root, root, &mut files);
-    files.sort();
     let mut out = Vec::new();
+    collect(root, root, &mut files, &mut out);
+    files.sort();
     for rel in files {
-        let Ok(text) = std::fs::read_to_string(root.join(&rel)) else {
-            continue;
-        };
-        check_file(&rel, &text, &mut out);
+        match std::fs::read_to_string(root.join(&rel)) {
+            Ok(text) => check_file(&rel, &text, &mut out),
+            Err(e) => out.push(unreadable(rel, &e)),
+        }
     }
+    out.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
     out
 }
 
-fn collect(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+fn unreadable(path: PathBuf, error: &std::io::Error) -> Violation {
+    Violation {
+        path,
+        line: 0,
+        rule: Rule::Unreadable,
+        detail: format!("cannot be read ({error}); the rules cannot vouch for it"),
+    }
+}
+
+fn collect(root: &Path, dir: &Path, files: &mut Vec<PathBuf>, out: &mut Vec<Violation>) {
+    let relative = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_path_buf();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            out.push(unreadable(relative(dir), &e));
+            return;
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                out.push(unreadable(relative(dir), &e));
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -92,7 +118,7 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) {
             if name == "target" || name == "oracles" || name.starts_with('.') {
                 continue;
             }
-            collect(root, &path, files);
+            collect(root, &path, files, out);
         } else if path.extension().is_some_and(|e| e == "rs")
             && let Ok(rel) = path.strip_prefix(root)
         {
@@ -223,18 +249,8 @@ fn kernel_module(unix: &str) -> Option<&str> {
 }
 
 fn check_kernel_prefix(text: &str, module: &str, push: &mut impl FnMut(usize, Rule, String)) {
-    let lines: Vec<&str> = text.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        if line.trim() != "#[kernel]" {
-            continue;
-        }
-        let found = lines[i + 1..]
-            .iter()
-            .enumerate()
-            .find_map(|(j, l)| fn_name(l).map(|n| (i + 2 + j, n)));
-        if let Some((at, name)) = found
-            && !name.starts_with(&format!("{module}_"))
-        {
+    for (at, name) in kernel_functions(text) {
+        if !name.starts_with(&format!("{module}_")) {
             push(
                 at,
                 Rule::KernelPrefix,
@@ -244,9 +260,62 @@ fn check_kernel_prefix(text: &str, module: &str, push: &mut impl FnMut(usize, Ru
     }
 }
 
-/// The name in a line like `pub fn name(`, if it declares a function.
+/// True for the attribute lines that mark a kernel: `#[kernel]`, `#[kernel(…)]` and the same
+/// behind the `cuda_device::` path.
+fn is_kernel_attribute(trimmed: &str) -> bool {
+    ["#[kernel", "#[cuda_device::kernel"].iter().any(|p| {
+        trimmed
+            .strip_prefix(p)
+            .is_some_and(|rest| rest.starts_with(']') || rest.starts_with('('))
+    })
+}
+
+/// The `#[kernel]` functions of a source text, as `(1-based line of the function, name)`,
+/// whatever their visibility, other attributes (also over several lines) and doc lines.
+pub fn kernel_functions(text: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !is_kernel_attribute(line.trim()) {
+            continue;
+        }
+        for (j, next) in lines.iter().enumerate().skip(i + 1) {
+            let next = next.trim();
+            if next.starts_with("//") {
+                continue;
+            }
+            if is_kernel_attribute(next) {
+                break;
+            }
+            if let Some(name) = fn_name(next) {
+                found.push((j + 1, name.to_string()));
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The name in a function signature line (`fn f(`, `pub fn f(`, `pub(crate) unsafe fn f(` …).
 fn fn_name(line: &str) -> Option<&str> {
-    let rest = line.trim_start().split("fn ").nth(1)?;
-    let end = rest.find(|c: char| !is_ident(c))?;
-    Some(&rest[..end])
+    let mut rest = line;
+    // Skip visibility and qualifiers.
+    loop {
+        let before = rest;
+        rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix("pub(") {
+            rest = r.split_once(')')?.1;
+        }
+        for q in ["pub ", "unsafe ", "const ", "async ", "extern "] {
+            if let Some(r) = rest.strip_prefix(q) {
+                rest = r;
+            }
+        }
+        if rest == before {
+            break;
+        }
+    }
+    let rest = rest.strip_prefix("fn ")?.trim_start();
+    let end = rest.find(|c: char| !is_ident(c)).unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
 }

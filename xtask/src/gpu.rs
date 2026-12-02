@@ -43,10 +43,13 @@ pub struct Options {
     /// Checkpoint folder on the machine for the load check (`--model-dir`); it must be inside a
     /// mounted folder. Without it the load check is skipped.
     pub model_dir: Option<String>,
+    /// Run only the checks whose name starts with this (`--only`); the device line and the gate
+    /// always run.
+    pub only: Option<String>,
 }
 
 const USAGE: &str = "usage: cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--remote-dir <dir>] \
-     [--mount-ro <dir>]... [--model-dir <dir>]";
+     [--mount-ro <dir>]... [--model-dir <dir>] [--only <prefix>]";
 
 /// Parses the arguments after `gpu-checks`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -55,6 +58,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut remote_dir = "torclm".to_string();
     let mut mounts = Vec::new();
     let mut model_dir = None;
+    let mut only = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || {
@@ -68,6 +72,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--remote-dir" => remote_dir = value()?,
             "--mount-ro" => mounts.push(value()?),
             "--model-dir" => model_dir = Some(value()?),
+            "--only" => only = Some(value()?),
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -84,12 +89,23 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     if let Some(dir) = &model_dir {
         check_model_dir(dir, &mounts)?;
     }
+    if let Some(prefix) = &only
+        && (prefix.is_empty()
+            || !prefix
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+    {
+        return Err(format!(
+            "--only must be a check-name prefix (lower-case letters, digits, `_`), not `{prefix}`\n{USAGE}"
+        ));
+    }
     Ok(Options {
         host,
         locks,
         remote_dir,
         mounts,
         model_dir,
+        only,
     })
 }
 
@@ -297,6 +313,10 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
         .model_dir
         .as_ref()
         .map_or(String::new(), |d| format!(" --model-dir {}", quote(d)));
+    let model = match &options.only {
+        Some(prefix) => format!("{model} --only {}", quote(prefix)),
+        None => model,
+    };
     script += "echo '== in the toolchain image, no network =='\n";
     script += &format!(
         "toolchain/run.sh --gpu --no-network {mounts}target/release/torclm-gpu-checks \

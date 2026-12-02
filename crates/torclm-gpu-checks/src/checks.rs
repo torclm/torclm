@@ -5,9 +5,15 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use torclm_gpu::{Arena, Gpu, GpuError, copy_file_to_device, copy_to_host};
+use cuda_core::DeviceBuffer;
+use torclm_gpu::{
+    Arena, Gpu, GpuError, Region, Segment, Stager, copy_file_to_device, copy_to_host,
+};
+use torclm_kernels::Bf16;
+use torclm_kernels::view::ViewKernels;
 use torclm_model::{Checkpoint, load};
 
 /// A check: its name and the function that runs it.
@@ -27,7 +33,22 @@ pub fn all() -> Vec<Check> {
         ),
         ("arena_too_big_is_refused", arena_too_big_is_refused),
         ("load_odd_sizes_round_trip", load_odd_sizes_round_trip),
+        (
+            "stager_from_another_gpu_is_refused",
+            stager_from_another_gpu_is_refused,
+        ),
+        (
+            "arena_from_another_gpu_is_refused",
+            arena_from_another_gpu_is_refused,
+        ),
+        ("arena_view_round_trip", arena_view_round_trip),
+        (
+            "arena_view_refuses_untyped_regions",
+            arena_view_refuses_untyped_regions,
+        ),
     ];
+    checks.push(("resources_match_pins", crate::gate::resources_match_pins));
+    checks.extend(crate::kit::all());
     checks.extend(crate::probe::all());
     checks
 }
@@ -236,4 +257,175 @@ fn load_odd_sizes_round_trip(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
         at += bytes as usize;
     }
     Ok(())
+}
+
+/// A second handle on device 0, or `None` (with a message printed) when it shares the first
+/// handle's context: a context-bound object then cannot be told apart from a foreign one.
+fn second_gpu(gpu: &Gpu, check: &str) -> Result<Option<Gpu>, String> {
+    let second = Gpu::open(0).map_err(|e| e.to_string())?;
+    if Arc::ptr_eq(gpu.context(), second.context()) {
+        println!(
+            "INFO {check}: two handles on device 0 share one context, so there is no foreign \
+             context to refuse; nothing to check"
+        );
+        return Ok(None);
+    }
+    Ok(Some(second))
+}
+
+fn stager_from_another_gpu_is_refused(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
+    let Some(second) = second_gpu(gpu, "stager_from_another_gpu_is_refused")? else {
+        return Ok(());
+    };
+    let dir = PrivateDir::new(scratch)?;
+    write_pattern(dir.create("any.bin")?, MIB)?;
+    let file = dir.open("any.bin")?;
+    let mut arena = Arena::new(gpu, MIB).map_err(|e| e.to_string())?;
+    let region = arena.alloc("test", 4096).map_err(|e| e.to_string())?;
+    let segments = [Segment {
+        file_offset: 0,
+        region,
+    }];
+    // A stager made for the second handle, used with the first handle and its arena.
+    let mut stager = Stager::new(&second, MIB).map_err(|e| e.to_string())?;
+    match stager.copy_segments(gpu, &arena, &file, &segments) {
+        Err(GpuError::StagerFromAnotherGpu) => {}
+        Err(other) => return Err(format!("wrong error: {other}")),
+        Ok(_) => return Err("a stager from another context was used".to_string()),
+    }
+    // The same stager with its own handle (and an arena of that handle) works.
+    let mut own_arena = Arena::new(&second, MIB).map_err(|e| e.to_string())?;
+    let own = own_arena.alloc("test", 4096).map_err(|e| e.to_string())?;
+    stager
+        .copy_segments(
+            &second,
+            &own_arena,
+            &file,
+            &[Segment {
+                file_offset: 0,
+                region: own,
+            }],
+        )
+        .map(drop)
+        .map_err(|e| format!("a stager with its own handle: {e}"))
+}
+
+fn arena_from_another_gpu_is_refused(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let Some(second) = second_gpu(gpu, "arena_from_another_gpu_is_refused")? else {
+        return Ok(());
+    };
+    let mut arena = Arena::new(&second, MIB).map_err(|e| e.to_string())?;
+    let region: Region = arena.alloc("test", 4096).map_err(|e| e.to_string())?;
+    match copy_to_host(gpu, &arena, &region) {
+        Err(GpuError::ArenaFromAnotherGpu) => {}
+        Err(other) => return Err(format!("wrong error: {other}")),
+        Ok(_) => return Err("an arena from another context was read".to_string()),
+    }
+    copy_to_host(&second, &arena, &region)
+        .map(drop)
+        .map_err(|e| format!("an arena with its own handle: {e}"))
+}
+
+/// Bytes written into an arena region, viewed as words and as BF16, read by a kernel through the
+/// view, and read back through the view itself, are the bytes written.
+fn arena_view_round_trip(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
+    const WORDS: usize = 1024;
+    let mut arena = Arena::new(gpu, 4 * MIB).map_err(|e| e.to_string())?;
+    // A leading region moves the tested one off offset zero.
+    arena.alloc("lead", 1).map_err(|e| e.to_string())?;
+    let region = arena
+        .alloc("test", 4 * WORDS as u64)
+        .map_err(|e| e.to_string())?;
+    let bytes: Vec<u8> = (0..4 * WORDS as u64).map(pattern).collect();
+    let dir = PrivateDir::new(scratch)?;
+    dir.create("view.bin")?
+        .write_all(&bytes)
+        .map_err(|e| format!("write the file: {e}"))?;
+    let file = dir.open("view.bin")?;
+    copy_file_to_device(gpu, &arena, &region, &file, 0).map_err(|e| e.to_string())?;
+
+    let words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let stream = gpu.stream();
+    let view = arena
+        .view_as::<u32>(gpu, &region)
+        .map_err(|e| e.to_string())?;
+    if view.len() != WORDS {
+        return Err(format!(
+            "the view has {} words, expected {WORDS}",
+            view.len()
+        ));
+    }
+    // Read by a kernel: the launcher takes the view's buffer.
+    let kernels = ViewKernels::load(gpu.context()).map_err(|e| e.to_string())?;
+    let mut out = DeviceBuffer::<u32>::zeroed(stream, WORDS).map_err(|e| e.to_string())?;
+    kernels
+        .copy_words(stream, view.buffer(), &mut out)
+        .map_err(|e| e.to_string())?;
+    let copied = out.to_host_vec(stream).map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    if copied != words {
+        let at = copied.iter().zip(&words).position(|(a, b)| a != b);
+        return Err(format!(
+            "the kernel read other words than were written (first at {at:?})"
+        ));
+    }
+    // Read through the view itself.
+    let direct = view.to_host_vec(stream).map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    if direct != words {
+        return Err("the view's own read differs from the bytes written".to_string());
+    }
+    // The same region as BF16: twice as many elements, the same bits.
+    let bf = arena
+        .view_as::<Bf16>(gpu, &region)
+        .map_err(|e| e.to_string())?;
+    if bf.len() != 2 * WORDS {
+        return Err(format!("the BF16 view has {} elements", bf.len()));
+    }
+    let halves = bf.to_host_vec(stream).map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    let want: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    if halves.iter().map(|h| h.to_bits()).ne(want.iter().copied()) {
+        return Err("the BF16 view differs from the bytes written".to_string());
+    }
+    Ok(())
+}
+
+fn arena_view_refuses_untyped_regions(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let mut arena = Arena::new(gpu, MIB).map_err(|e| e.to_string())?;
+    let odd = arena.alloc("odd", 6).map_err(|e| e.to_string())?;
+    match arena.view_as::<u32>(gpu, &odd) {
+        Err(GpuError::RegionNotTyped {
+            bytes: 6, elem: 4, ..
+        }) => {}
+        Err(other) => return Err(format!("wrong error: {other}")),
+        Ok(_) => return Err("6 bytes were viewed as whole words".to_string()),
+    }
+    // Six bytes are three BF16 values, though.
+    let view = arena
+        .view_as::<Bf16>(gpu, &odd)
+        .map_err(|e| e.to_string())?;
+    if view.len() != 3 {
+        return Err(format!("{} BF16 values in 6 bytes", view.len()));
+    }
+    // A region that is not inside the arena (made up) is refused, not viewed.
+    let outside = Region {
+        offset: MIB,
+        bytes: 4,
+    };
+    match arena.view_as::<u32>(gpu, &outside) {
+        Err(GpuError::RegionOutsideArena { .. }) => Ok(()),
+        Err(other) => Err(format!("wrong error: {other}")),
+        Ok(_) => Err("a region outside the arena was viewed".to_string()),
+    }
 }
