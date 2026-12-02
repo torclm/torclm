@@ -1,0 +1,19 @@
+# Roadmap
+
+Each milestone ends with its tests and receipts, and a walkthrough a person can follow. M0 was a private spike that settled the toolchain; the public history starts at M1. There are no dates: the project moves at the pace of its review.
+
+Current: **M1**, pre-alpha.
+
+| # | Milestone | Done when |
+| --- | --- | --- |
+| M0 | Toolchain spike (private, throwaway) | In the pinned container on a GB10 machine: the streaming read ceiling measured with a plain read kernel; a BF16 decode GEMV, an NVFP4 GEMM, and a decode attention kernel, each in Rust and as a CUDA C++ baseline; cubins built with CUDA 13.5's `ptxas` run on the stock R580 driver; Nsight Systems, Nsight Compute and compute-sanitizer work; weight-loading options measured. The outcome was a go for Rust kernels. Done |
+| M1 | Public repository and foundations | Workspace, rule scripts and CI; the `torclm-gpu` memory budget and arenas; safetensors loading; tokenizer and chat template; oracle generation for Qwen3-8B |
+| M2 | Qwen3-8B, correct | One request, BF16, greedy output matches the oracle; `torclm chat` works |
+| M3 | Serving | Engine thread, scheduler, paged KV, chunked prefill, continuous batching, streaming OpenAI Chat API, cancellation; the engine equality tests pass. First release, 0.1 |
+| M4 | Qwen3-8B, fast | NVFP4 path, CUDA graphs and PDL, prefix cache, full sampling, `torclm bench`; at vLLM's level on this machine |
+| M5 | Qwen3.8-27B | Gated DeltaNet (sequential reference and chunked prefill), recurrent state pool and snapshots, the model's attention specifics, FP8 GEMMs for its FP8 layers; plain decoding at 85 % or more of the measured streaming ceiling |
+| M6 | Drafters and the agent APIs | DFlash2 with state rollback and adaptive length; llguidance grammars, tool calls, reasoning, stateless Responses and Anthropic Messages; faster than SGLang on every line of the published benchmark table |
+| M7 | Inkling 2 Mini | MoE NVFP4 grouped GEMM, the loop with per-pass caches, sliding windows, the drafter head; optionally an exact-preserving lazy output head |
+| M8 | 1.0 | Quality test published, default profile fixed, 32 and 64 GB memory profiles checked by simulation, one-command install, metrics, complete docs; a comparison against a frozen version of the closest Spark-specific engine |
+
+After 1.0: vision (1.1), an SSD prefix cache behind a flag (off by default), further models, and two nodes.

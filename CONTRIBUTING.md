@@ -1,0 +1,73 @@
+# Contributing
+
+Thank you for looking. TorcLM is pre-alpha and moves in milestones (see the [roadmap](docs/roadmap.md)). Before a large change, open an issue and say what you have in mind.
+
+## Sign-off
+
+Contributions are under Apache-2.0 and follow the [Developer Certificate of Origin](https://developercertificate.org/). Sign every commit:
+
+```
+git commit -s
+```
+
+That adds a `Signed-off-by:` line with your name and address. A CI check (`dco`) fails a pull request if any of its commits lacks it.
+
+## Set up
+
+1. Install [gitleaks](https://github.com/gitleaks/gitleaks) (macOS: `brew install gitleaks`; Linux: a release binary).
+2. Turn on the repository hooks:
+
+   ```
+   git config core.hooksPath .githooks
+   ```
+
+The hooks run gitleaks on what you commit and on what you push. They refuse to run without it. **Never bypass them with `--no-verify`.** If you do, CI scans the whole history anyway and GitHub push protection blocks known secret formats. If a real secret ever lands in a commit, rotate it first, then tell us.
+
+## Build and test
+
+Everything builds inside the pinned toolchain image, so your result matches CI. There is no CUDA on most laptops and none is needed for the CPU checks.
+
+```
+docker build --target ci -t torclm-toolchain:ci toolchain/
+toolchain/run.sh cargo fmt --all --check
+toolchain/run.sh cargo clippy --workspace --all-targets -- -D warnings
+toolchain/run.sh cargo xtask rules
+toolchain/run.sh cargo test --workspace --exclude torclm-kernels
+toolchain/run.sh cargo deny check
+```
+
+`toolchain/run.sh` runs its command in the image with the repository mounted. On a GB10 machine, `toolchain/run.sh --gpu …` uses the `full` image and the GPU. The Rust compiler runs with `RUSTC_BOOTSTRAP=1` (see the README).
+
+## The rules checks
+
+`cargo xtask rules` enforces what a script can enforce:
+
+- no model-family name outside `models/` (tests and `oracles/` excepted);
+- no `unsafe` outside `torclm-kernels` and `torclm-gpu`;
+- no environment-variable reads outside `crates/torclm-cli/src/config.rs` (tests excepted);
+- no `.rs` file over 600 lines (tests and generated files excepted);
+- every `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` is named `<module>_…`.
+
+Fix the code rather than the rule. If a rule is wrong, change it in its own pull request and say why.
+
+## What every change must include
+
+- **A kernel** (new or changed):
+  - a parity test against a float64 reference, over the shapes the engine serves and the edge sizes, with a planted failing case that proves the test can fail;
+  - a micro-benchmark in microseconds and GB/s or FLOP/s, set against the kernel's roofline;
+  - an entry in the resource gate (registers, spills, local memory);
+  - a short note in plain words saying what it does and why.
+- **An engine change**: tests. Behaviour that matters (batching, caching, preemption, sampling) gets a test that would fail without it.
+- **A lossy option** (anything that trades output quality for speed or memory): the measured gain, the measured quality change, and the command that produced both. It stays off by default until it passes the published quality test.
+
+Never loosen a tolerance to make a test pass. If a number looks odd, report it with your suspected cause.
+
+## One concern per pull request
+
+Keep a pull request to one thing. Write the title and description for a reader who was not there. If AI helped, say so; a human is still answerable for every line. Do not copy code from other engines: read it, then write your own, and credit the idea in [CREDITS.md](CREDITS.md) as `repo@sha:path`.
+
+## Where GPU tests run
+
+CPU checks run on GitHub for every pull request, with no secrets. GPU tests need a GB10 machine and run on the maintainers' hardware, started by a maintainer on a commit that has been reviewed. Code from outside is never built or run on that hardware before review: Rust build scripts and macros run at build time, so a build is a run. There is no self-hosted runner on this repository.
+
+The maintainers merge changes to kernels, architecture, public interfaces, dependencies and CI.

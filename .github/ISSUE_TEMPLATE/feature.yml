@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest something TorcLM should do.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [roadmap](../blob/main/docs/roadmap.md) and the non-goals in [docs/design.md](../blob/main/docs/design.md) first.
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need, and why?
+      description: Describe the problem before the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to see?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered

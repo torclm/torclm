@@ -1,0 +1,50 @@
+# TorcLM
+
+**Tokens On Rust and CUDA, for language models.** A Rust and CUDA inference engine for local AI on DGX Spark. Built by AIs, designed for humans.
+
+## Status
+
+Pre-alpha. This is milestone M1, the foundations: the workspace, the build and the checks. **Nothing serves yet**, and there is nothing to install. The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+
+## What it will be
+
+An engine that runs a language model on one machine, kernels included, all in Rust. It is meant for one person and a few coding agents: one to about eight requests at a time, with extra requests waiting rather than refused.
+
+- The whole model lives in unified memory. No offloading to RAM or SSD.
+- Models come one at a time, in this order: Qwen3-8B, Qwen3.8-27B, Inkling 2 Mini. More after 1.0.
+- The APIs agents already speak: OpenAI Chat Completions and Responses, Anthropic Messages, with streaming, tool calls and structured output.
+- Every model has an exact path at checkpoint precision. Each lossy shortcut is a named switch with a measured quality cost, and `--exact` turns them all off.
+
+The plan is in [docs/design.md](docs/design.md).
+
+## How it is built
+
+AI agents write the code. A human maintainer directs the work and reviews it. "Designed for humans" is a requirement, not a slogan: each subsystem has a short note in plain words, each milestone ends with a walkthrough a person can follow, and a slower, readable reference path stays beside every fast kernel.
+
+Agents working in this repository follow [AGENTS.md](AGENTS.md). Contributors, human or not, follow [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## How it is checked
+
+Every kernel is tested against a float64 reference, and each test has a planted fault that must make it fail. Every model is compared with outputs from an independent reference implementation, and tolerances are never loosened to pass. Rules that can be checked by a script are checked by a script (`cargo xtask rules`). A published number comes with its receipt: the commit, the toolchain image, the checkpoint revision, the exact command and the state of the machine.
+
+## Hardware
+
+Any machine with compute capability 12.1, on Linux, with driver R580 (CUDA 13.0) or newer.
+
+- **DGX Spark and other GB10 systems**: supported and tested.
+- **RTX Spark desktops**: best effort, untested.
+- **Memory size** does not matter to the code. Before loading a model, the engine works out what the machine can hold and says so if the model does not fit.
+
+Nothing else is a target: no other GPUs, no Windows, no WSL2.
+
+Kernels are compiled ahead of time for `sm_121a`. Nothing is compiled from PTX on your machine.
+
+## Toolchain honesty
+
+The kernels are written in Rust with NVIDIA's [cuda-oxide](https://github.com/NVIDIA/cuda-rust), which depends on unstable compiler internals. That is why the build sets `RUSTC_BOOTSTRAP=1`: it lets a stable Rust compiler use features that are normally nightly-only. It is not a fully supported way to build Rust, and a compiler update can break it.
+
+So the compiler is pinned (`rust-toolchain.toml`), the cuda-oxide revision is pinned, and the whole toolchain (CUDA, LLVM, Rust) is pinned in a container image, `toolchain/Dockerfile`, so a build is reproducible. Moving to a newer compiler or cuda-oxide is deliberate, planned work.
+
+## Licence
+
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Contributions are under the [DCO](CONTRIBUTING.md#sign-off). Ideas taken from other engines are credited in [CREDITS.md](CREDITS.md); no code is copied from them.

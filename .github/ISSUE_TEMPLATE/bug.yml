@@ -1,0 +1,32 @@
+name: Bug report
+description: Something does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        TorcLM is pre-alpha. For a security problem, do not open an issue: use the Security tab, "Report a vulnerability".
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: The exact commands, the commit, and whether you used the toolchain image.
+    validations:
+      required: true
+  - type: textarea
+    id: machine
+    attributes:
+      label: Machine
+      description: GPU, compute capability, driver version, memory size, operating system.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output
+      description: Paste the relevant output. Remove any secret or private address first.
+      render: shell

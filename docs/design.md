@@ -1,0 +1,127 @@
+# TorcLM: design overview
+
+This is the public overview of the design. It says what TorcLM is for, how it is organised and why. Each subsystem gets its own short note in `docs/` as it is built. Where this page and a note disagree, the note is newer.
+
+## 1. Intent
+
+TorcLM is an open-source LLM inference engine written in Rust, GPU kernels included, for one kind of machine: the NVIDIA DGX Spark and other GB10 systems. It serves local models of the 8 to 35 billion parameter class to one person and a few agents, through the APIs coding agents already speak.
+
+It is built step by step, in public, by AI agents under a human maintainer's direction. "Designed for humans" is a requirement: a person must be able to read how any part works.
+
+## 2. Goals and non-goals
+
+**Goals**
+
+1. Correct output first, at checkpoint precision, checked against independent references.
+2. Speed on GB10: plain decoding at 85 % or more of the measured streaming ceiling of the machine, and drafters on by default.
+3. One person plus a few agents: one to about eight concurrent requests, continuous batching, shared prefixes, chunked prefill, fair queueing. Extra requests wait; they are never refused.
+4. Adding a model family is a contained piece of work in one folder.
+5. Every subsystem can be explained in a few pages, and a readable reference path sits beside each fast one.
+6. A premium open-source project from its first public commit.
+
+**Non-goals for 1.0**: other GPUs or architectures than `sm_121`; Windows or WSL2; offloading experts or layers to RAM or SSD; more than one node; vision (planned for 1.1), audio, LoRA, embeddings; serving many users; training.
+
+**Failure, even if it works**: fast but flaky; a black box nobody can explain; lossy shortcuts on by default without a published quality test; numbers without receipts; growth by flags or by mega-files; private information in public.
+
+## 3. Constraints
+
+- **Hardware.** GB10 has compute capability 12.1. Its tensor-core path is warp-level `mma.sync`, with block-scaled forms for FP4 and FP8; there is no `wgmma` and no `tcgen05`. Kernels are built for `sm_121a`. Memory is unified LPDDR5x at about 273 GB/s, so decoding is bound by the bytes it reads.
+- **GB10 traps, turned into day-one tests.** A host-to-device copy from pageable memory can report done before the bytes land, so every copy synchronizes before its data is used. `cudaMemGetInfo` misreports free memory, so memory is planned from `/proc/meminfo`.
+- **Driver.** The supported driver is R580 (CUDA 13.0) and newer. Some drivers before CUDA 13.1 are reported to corrupt addresses in kernels they compile from PTX on GB10. TorcLM therefore ships kernels compiled ahead of time to cubins and never relies on PTX JIT.
+- **Toolchain.** Rust 1.99.1 with `RUSTC_BOOTSTRAP=1` through `cargo-oxide`, a pinned NVIDIA cuda-rust revision, LLVM 21, CUDA 13.5, all in a container image pinned by digest. Expect a cuda-oxide migration with each minor release.
+- **Libraries.** axum, Hugging Face `tokenizers`, minijinja, safetensors, `cuda-core`, llguidance. No cuBLAS or CUTLASS at run time; they are benchmark baselines only.
+- **No copied code** from other engines. Ideas are credited in [CREDITS.md](../CREDITS.md).
+
+## 4. How a model is expressed
+
+Three approaches were considered:
+
+- **A. A shared core plus one hand-written module per model family (chosen).** Each family writes its forward pass explicitly from shared blocks; a script forbids model names in the core. It is the most readable per model, and a new family is real code.
+- **B. Generic blocks assembled from configuration.** Cheap for similar models, but special cases pile up in generic code and files grow very large.
+- **C. Models as data, compiled into a plan.** The most general, and a compiler project with a much later first token.
+
+## 5. Architecture
+
+### 5.1 Process model
+
+One OS process. An async HTTP layer (tokio and axum) receives requests, applies the chat template, tokenizes, and sends them over a bounded channel to **one engine thread** that owns the GPU. That thread runs a synchronous **step loop**: schedule, build the step batch, run the forward pass, sample, verify drafts, advance grammars, send tokens back. Detokenizing and streaming happen on the async side.
+
+The first loop is plain and readable. Overlapping CPU planning of the next step with GPU work on the current one comes later, behind one switch, tested against the first.
+
+### 5.2 Workspace
+
+Names are indicative. Today the workspace holds `torclm-kernels`, `torclm-gpu`, `torclm-model`, `torclm-api`, `torclm-cli` and `xtask`; the rest arrives with its milestone.
+
+| Crate | Holds | Knows models? |
+| --- | --- | --- |
+| `torclm-kernels` | Device code, one module per operation (GEMV, GEMM, attention, norms, RoPE, sampling and so on), each with a readable reference kernel and a fast one sharing `#[inline(always)]` cores. One small module wraps the NVFP4 `mma.sync` instructions in inline PTX, the only inline assembly. | No |
+| `torclm-gpu` | Runtime over `cuda-core`: device and context, memory budget, arenas, streams, events, CUDA graphs, launch helpers with checked launch contracts | No |
+| `torclm-cache` | One byte pool; per-layer-type state managers (full attention, sliding window, recurrent state); paged blocks; prefix cache; draft slots and rollback | No |
+| `torclm-model` | The `Family` interface, the step batch, shared forward blocks, safetensors loading | No |
+| `models/<family>` | One folder per family: config, weight map, forward pass, its own fused kernels, its parsers | Yes, only its own |
+| `torclm-engine` | Requests, scheduler, step loop, sampler, speculative decoding, grammar driving | No |
+| `torclm-api` | OpenAI Chat Completions and Responses, Anthropic Messages, streaming, tool-call and reasoning parsers | No |
+| `torclm-cli` | The `torclm` command: `serve`, `chat`, `bench`, `check` | No |
+| `xtask` | Rule checks, oracle generation, benchmark runs and receipts, the resource gate | n/a |
+
+Scripts enforce the layering in CI: no model name outside `models/`; no `unsafe` outside `torclm-kernels` and `torclm-gpu`; no environment-variable reads outside one config module; at most about 600 lines per `.rs` file; kernel names prefixed by their module.
+
+### 5.3 The model family interface
+
+A family declares, at load time: its configuration, its weight layout, **its per-layer state** (full-attention KV, sliding-window KV with its window, recurrent state with its shapes, or none), its draft heads if any, and its parsers. The engine never branches on the family. It allocates what the declaration asks for and calls the family's forward pass with a **step batch**: a list of rows, each tagged with its request, its position and its kind (prompt chunk, decode token, draft row). Batching several conversations and verifying a draft window are the same operation. A test checks that a row's output never depends on the other rows.
+
+A looped model needs one more kind of state: scratch carried across passes within a single step. A family declares it. This is confirmed against the model's reference code when that model is built.
+
+### 5.4 Memory on unified memory
+
+- **Budget at start-up.** The engine reads `MemAvailable` and the pool CUDA can actually allocate (measured by a probe allocation, not `cudaMemGetInfo`), plans from the smaller, subtracts a host reserve (8 GiB by default), and plans in one budget: weights, per-request state, prefix-cache snapshots, draft slots, graph and workspace memory. If the model does not fit, it refuses before loading and says what is missing. The plan prints at start-up. Memory sizes of 32 and 64 GB can be simulated with a cap.
+- **Weights** live in device memory. They are copied at load in chunks from the memory-mapped safetensors, synchronizing after each chunk and dropping the file's pages behind the copy so RAM never holds them twice.
+- **Arenas** are allocated at load, never inside a captured step. All host-to-device copies go through one function that enforces the GB10 copy rule.
+- **Pools** (KV blocks, recurrent-state slots, draft slots) get a fixed capacity at start-up. Kernels reach them through device-side block and slot tables, so captured CUDA graphs stay valid. Resizing happens only between steps and re-captures the graphs.
+
+### 5.5 State and caches
+
+- **Full-attention KV** uses paged blocks.
+- **Prefix cache**: a hash chain over full blocks (parent hash, tokens, extra keys such as a cache salt), with an LRU free queue. It is simpler than a radix tree and gives the same results.
+- **Recurrent state** (Gated DeltaNet): one running state per request in a slot pool, addressed by a slot table so kernels work in place. For prefix reuse, snapshots are published at fixed block-aligned positions and found by a right-to-left scan; prefill chunks are cut on that grid.
+- **After rejected drafts**, hybrid models verify chains only. The first implementation keeps `k+1` state slots for the verify window and continues from the accepted one. A measured alternative records the per-step inputs and folds the accepted prefix in closed form, which uses less memory. Both sit behind one named switch, and the memory cost is budgeted explicitly.
+- **Reuse safety**: a test that a reused slot and a restored prefix start recurrent state correctly.
+
+### 5.6 Scheduler
+
+One token budget per step, with no separate prefill and decode phases. Each request has a count of computed tokens. Running requests are served first, then waiting ones. A long prompt advances in capped chunks, unless it is alone. Waiting requests are ordered by longest cached prefix, with aging so none starves, and two waiting requests that share an uncached prefix are staggered so the second hits the cache. When memory runs short, the last admitted request is preempted by recompute and goes back to the front of the queue. Requests beyond capacity wait. The whole scheduler is meant to fit in a few hundred lines.
+
+### 5.7 Sampling, grammars, drafters
+
+- **Sampling** runs on the GPU: temperature, top-p, top-k, min-p, penalties, seed, logprobs, stop strings. Random draws are keyed by (seed, position, token id), so that three equalities can be tested: **drafted equals plain, concurrent equals solo, resumed equals fresh**. They hold bit for bit in a named `--reproducible` mode, and on the default exact path they are held to the oracle's tolerances and a looser check (same top-1 except on recorded near-ties). The cost of the reproducible mode is published.
+- **Grammars** use llguidance, called from Rust on the engine thread: sample, validate, compute the mask only on a miss, apply it as a GPU bitmask. Constraints start after the reasoning-end token.
+- **Drafters**: a DFlash2 block drafter and, for one family, its built-in drafter head. Chains are verified first; a candidate tree is a later, named step for models with full attention only.
+
+### 5.8 Kernels
+
+- Kernels are written in Rust with cuda-oxide and compiled ahead of time to cubins. Inline PTX appears only in the small FP4 module. CUDA C++ is allowed only by documented exception: a missing hardware feature, a blocking compiler bug, or a measured gap of about 5 % on a kernel that matters end to end. It then sits behind the same Rust interface.
+- Every kernel ships with: a readable reference kernel or CPU path; a test against a float64 reference, with planted faults that must fail; a micro-benchmark against its roofline; an entry in the resource gate; and a short note.
+- Programmatic dependent launch is on by default; CUDA graphs cover decode steps by batch-size bucket, then verify windows.
+- Lossy options (FP8 KV cache, FP8 or FP4 prefill math, a lazy output head, block verification and so on) are fields of one typed configuration per model, each with a recorded default and its measured gain and quality change. The active set prints at start-up, benchmarks mark lossy runs, and `--exact` turns them all off.
+
+## 6. Correctness
+
+- **Model oracle** per checkpoint: a fixed prompt set, with greedy continuations and top logprobs from Hugging Face transformers at BF16 (or the reference implementation the model's authors publish), generated offline in a pinned container and stored per checkpoint revision, never overwritten. For a quantized checkpoint, the reference is the same checkpoint dequantized to BF16. Checks are first-token match, top-k logprob overlap and negative log-likelihood, and they are never loosened to pass.
+- **Kernel tests** as in 5.8, plus graph capture and replay with changed inputs, and compute-sanitizer before each release.
+- **Engine tests**: the three equalities, batch isolation, prefix-cache restore equals recompute, preemption equals uninterrupted, recurrent state reset.
+- **Lossy switches** each have a recorded quality bound (top-1 agreement, KL divergence). Only switches that pass the published quality test enter the default profile.
+- **Where tests run**: CPU tests on GitHub for every pull request; GPU tests on maintainers' hardware, on a reviewed commit, with results attached to the pull request. There is no self-hosted runner.
+
+## 7. Measurement
+
+Benchmarks support the text; they do not replace it. Every published number has a receipt: commit, container digest, checkpoint revision, exact command, machine state, warm-up, medians with ranges, token hashes. Few-percent claims use A-B-B-A alternation, and every decode number sits beside its bandwidth floor. The "ceiling" for the 85 % target is the best streaming figure the engine's own benchmark measures on the day. Comparisons with other engines give them a fair setup and say what differs.
+
+## 8. Open-source setup
+
+Apache-2.0 with DCO sign-off. A README, `CONTRIBUTING.md` with "what every change must include", `SECURITY.md`, a code of conduct, a short `AGENTS.md`, `CREDITS.md`, this overview and one note per subsystem, a roadmap, and CI (format, lints, CPU tests, the rule scripts, cargo-deny for licences and advisories, a secret scan over the whole history). Releases will be tags with notes and an aarch64 binary carrying its cubins.
+
+## 9. Models and checkpoints
+
+Each model pins one repository and revision at its milestone. The exact path for a quantized checkpoint uses the weights as stored with activations in BF16; FP4 or FP8 activations on the tensor cores are lossy switches with their quality test. Model order is Qwen3-8B, Qwen3.8-27B, Inkling 2 Mini. Drafter weights are not shipped: users download them as they do the model, and each weight's licence is recorded on the model's page.
+
+Two nodes later means pipeline parallelism first: a family's forward pass takes a layer range and a hidden state in and out from the start, so the least invasive form stays open.
