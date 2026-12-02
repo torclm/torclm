@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use xtask::gpu::{
-    GO, LOCKS_HELD, MARKER, Manifest, Options, build_manifest, lock_script, parse_args,
+    GO, LOCKS_HELD, MARKER, Manifest, Options, build_manifest, lock_script, parse_args, prelude,
     prepare_script, remote_script, session,
 };
 
@@ -118,7 +118,7 @@ fn script_verifies_then_builds_then_runs_twice() {
     assert!(at("oxide build") < at("CUDA_DISABLE_PTX_JIT=1"));
     assert!(
         script.contains(
-            "toolchain/run.sh --gpu --name \"$run_id-run\" --no-network target/release/torclm-gpu-checks"
+            "step run 1800 toolchain/run.sh --gpu --name \"$run_id-run\" --no-network target/release/torclm-gpu-checks"
         )
     );
     assert!(script.contains("--no-network env CUDA_DISABLE_PTX_JIT=1"));
@@ -127,6 +127,12 @@ fn script_verifies_then_builds_then_runs_twice() {
     assert!(script.contains("trap 'exit 129' HUP PIPE INT TERM"));
     assert!(script.contains("docker kill"));
     assert!(at("trap cleanup EXIT") < at("cargo fetch"));
+    // Each container step goes through `step`, which runs it under `timeout`.
+    assert_eq!(
+        script.matches("toolchain/run.sh").count(),
+        script.matches("\nstep ").count()
+    );
+    assert!(script.contains("timeout -k 30 \"$limit\" \"$@\" &"));
     assert_eq!(
         script.matches("toolchain/run.sh").count(),
         script.matches("--name \"$run_id-").count()
@@ -231,7 +237,7 @@ mod protocol {
                 "#!/bin/bash\necho \"ssh $*\" >> '{log}'\n\
                  while IFS= read -r line; do\n\
                  \x20 case \"$line\" in\n\
-                 \x20   \"echo '{held}'\") [ -e '{no}' ] && exit 1; echo ready >> '{log}'; echo '{held}'; break ;;\n\
+                 \x20   \"echo '{held}'\") [ -e '{no}' ] && exit 1; echo ready >> '{log}'; echo '{held}'; [ -e '{die}' ] && exit 0; break ;;\n\
                  \x20 esac\n\
                  done\n\
                  while IFS= read -r line; do case \"$line\" in 'IFS= read -r -t'*) break ;; esac; done\n\
@@ -240,14 +246,16 @@ mod protocol {
                 log = log.display(),
                 held = LOCKS_HELD,
                 no = dir.join("no-ready").display(),
+                die = dir.join("ssh-dies").display(),
             ),
         );
         let rsync = write(
             "rsync",
             format!(
-                "#!/bin/bash\necho \"rsync $*\" >> '{log}'\n[ -e '{fail}' ] && exit 23\nexit 0\n",
+                "#!/bin/bash\necho \"rsync $*\" >> '{log}'\n[ -e '{hang}' ] && exec sleep 30\n[ -e '{fail}' ] && exit 23\nexit 0\n",
                 log = log.display(),
                 fail = dir.join("rsync-fails").display(),
+                hang = dir.join("rsync-hangs").display(),
             ),
         );
         (ssh, rsync)
@@ -317,6 +325,27 @@ mod protocol {
             "{log:?}"
         );
         assert!(!log.iter().any(|l| l.starts_with("first line")), "{log:?}");
+    }
+
+    #[test]
+    fn rsync_is_stopped_when_the_session_ends_during_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, rsync) = fakes(dir.path());
+        std::fs::write(dir.path().join("ssh-dies"), "").unwrap();
+        std::fs::write(dir.path().join("rsync-hangs"), "").unwrap();
+        let started = std::time::Instant::now();
+        let code = session(&options(), &manifest(), dir.path(), &ssh, &rsync);
+        // The fake rsync would sleep 30 s; the session ending stops it at once.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_ne!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        assert!(
+            !logged(dir.path())
+                .iter()
+                .any(|l| l.starts_with("first line"))
+        );
     }
 
     #[test]
@@ -471,11 +500,11 @@ fn fetch_has_the_network_and_no_gpu_build_has_neither() {
     let fetch = script.lines().find(|l| l.contains("cargo fetch")).unwrap();
     assert_eq!(
         fetch,
-        "toolchain/run.sh --name \"$run_id-fetch\" cargo fetch --locked"
+        "step fetch 1200 toolchain/run.sh --name \"$run_id-fetch\" cargo fetch --locked"
     );
     let build = script.lines().find(|l| l.contains("oxide build")).unwrap();
     assert!(build.starts_with(
-        "toolchain/run.sh --name \"$run_id-build\" --no-network env CARGO_NET_OFFLINE=true "
+        "step build 3600 toolchain/run.sh --name \"$run_id-build\" --no-network env CARGO_NET_OFFLINE=true "
     ));
     assert!(!build.contains("--gpu"), "{build}");
     assert!(build.contains("--release --locked -p torclm-gpu-checks"));
@@ -643,7 +672,7 @@ fn verification_catches_a_changed_file() {
     std::fs::write(tree.join("b.rs"), "// b\n").unwrap();
     let m = build_manifest(&tree).unwrap();
     let full = remote_script(&options(), &m);
-    let verify = &full[..full.find("toolchain/run.sh --name").unwrap()];
+    let verify = &full[..full.find("\nstep fetch").unwrap()];
     let run = || {
         Command::new("bash")
             .arg("-c")
@@ -666,4 +695,117 @@ fn verification_catches_a_changed_file() {
     assert!(run().status.success());
     std::fs::remove_file(tree.join("b.rs")).unwrap();
     assert!(!run().status.success(), "a missing file passed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_remote_dir_inside_a_synced_folder_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let o = Options {
+        remote_dir: "outer/inner".into(),
+        ..options()
+    };
+    let run = |script: String| {
+        Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .current_dir(home.path())
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    // Without a marker on the way, the lock script gets past the check (it then fails at `flock`
+    // only where there is none, so look at what it says, not at the code).
+    std::fs::create_dir_all(home.path().join("outer")).unwrap();
+    let ok = run(lock_script(&o));
+    assert!(!String::from_utf8_lossy(&ok.stderr).contains("marker"));
+    // With one in the parent, it is refused with exit code 3, before any lock file exists.
+    std::fs::remove_file(home.path().join("outer.torclm-lock")).ok();
+    std::fs::remove_file(home.path().join("outer/inner.torclm-lock")).ok();
+    std::fs::write(home.path().join("outer").join(MARKER), "").unwrap();
+    let refused = run(lock_script(&o));
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("outer"));
+    assert!(!home.path().join("outer/inner.torclm-lock").exists());
+    // An ancestor further up counts too.
+    let deep = Options {
+        remote_dir: "outer/a/b".into(),
+        ..options()
+    };
+    assert_eq!(run(lock_script(&deep)).status.code(), Some(3));
+}
+
+/// The prelude with a fake `timeout` and `docker`: a signal while a step runs ends the shell at
+/// once and kills the run's containers; a timeout is reported.
+#[cfg(unix)]
+#[test]
+fn a_signal_interrupts_a_running_step_and_cleans_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = dir.path().join("log");
+    let tool = |name: &str, body: String| {
+        let path = bin.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // `timeout -k 30 <limit> cmd...`: run cmd; "hang" exceeds its limit.
+    tool(
+        "timeout",
+        "#!/bin/bash\nshift 3\nif [ \"$1\" = timedout ]; then exit 124; fi\nexec \"$@\"\n".into(),
+    );
+    tool(
+        "docker",
+        format!(
+            "#!/bin/bash\necho \"docker $*\" >> '{}'\nif [ \"$1\" = ps ]; then echo c1; fi\n",
+            log.display()
+        ),
+    );
+    tool(
+        "xargs",
+        format!(
+            "#!/bin/bash\ncat > /dev/null\necho \"xargs $*\" >> '{}'\n",
+            log.display()
+        ),
+    );
+    let script = |body: &str| format!("set -euo pipefail\n{}{body}", prelude());
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+
+    // A timeout is reported, and its status goes to the caller.
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script(
+            "status=0\nstep thing 5 timedout || status=$?\necho status=$status\n",
+        ))
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("status=124"), "{text}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("thing timed out after 5 s"));
+
+    // A TERM while a step runs: the shell ends within a moment, not after the step.
+    let mut child = Command::new("bash")
+        .arg("-c")
+        .arg(script("step long 600 sleep 30\n"))
+        .env("PATH", &path)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let status = child.wait().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(status.code(), Some(129));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("docker ps -q --filter name=^torclm-gpu-checks-"),
+        "{calls}"
+    );
+    assert!(calls.contains("xargs -r docker kill"), "{calls}");
 }

@@ -32,11 +32,22 @@
 //! verification under the locks; holding the session is simpler and closes the window completely.
 //! The folder has its own lock, `<remote-dir>.torclm-lock` (a sibling file outside the rsync
 //! target), taken first whatever `--lock` says, so the window is closed even with no shared
-//! machine lock. The machine locks must be passed in the same order by everyone, or two runs can
-//! wait for each other. The session cannot hold the locks forever: the remote shell waits at most
-//! 15 minutes for the laptop's go line, ssh and rsync detect a dead connection (about a minute),
-//! and the containers of a run are named after it and killed when its shell ends. Each concurrent
-//! user should still pass their own `--remote-dir`; an older checkout copies outside the locks.
+//! machine lock. (The parent folder is made before that lock; harmless.) A `--remote-dir` below a
+//! folder that carries the marker is refused, since the inner lock would sit inside an outer copy
+//! target. The machine locks must be passed in the same order by everyone, or two runs can wait
+//! for each other.
+//!
+//! What bounds the time the locks are held, exactly: before the copy, the remote shell waits at
+//! most 15 minutes for the laptop's go line, and the laptop kills `rsync` if the session ends;
+//! ssh and rsync notice a dead connection in about a minute. After the go line the locks are
+//! freed when the run ends or hits its time limit: every container step runs under `timeout`
+//! (fetch 20 min, build 60 min, each run 30 min), in the background with the shell waiting, so a
+//! signal (the session ending delivers HUP or PIPE) interrupts the wait at once and the shell's
+//! cleanup kills the containers of the run, which are named after it. A silent laptop with a
+//! connection that never resets is not noticed by the machine (no pseudo-terminal, and a
+//! machine-side sshd `ClientAliveInterval`, a host setting not in this repository, would shorten
+//! that case); the time limits are the bound. Each concurrent user should still pass their own
+//! `--remote-dir`; an older checkout copies outside the locks.
 //!
 //! The copy is verified. Before anything runs, the laptop lists every file it sends as
 //! `sha256  path` (the manifest), the machine checks each file against that list with
@@ -67,6 +78,15 @@ pub const GO: &str = "gpu-checks: go";
 
 /// How long the machine waits for [`GO`] while holding the locks: far more than a copy takes.
 pub const GO_TIMEOUT_SECONDS: u32 = 900;
+
+/// Time limits, in seconds, of the steps that run in containers on the machine, with the locks
+/// held. Generous against real durations (a cold fetch or build takes minutes, a run seconds), but
+/// finite, so a hung step cannot hold the GPU and the locks forever.
+pub const FETCH_LIMIT: u32 = 1200;
+/// See [`FETCH_LIMIT`]: a cold build of the checks.
+pub const BUILD_LIMIT: u32 = 3600;
+/// See [`FETCH_LIMIT`]: one pass of the checks (model load included).
+pub const RUN_LIMIT: u32 = 1800;
 
 /// ssh options for the session and for rsync's ssh: no prompts, and a dead connection is noticed
 /// (and the remote shell ended, releasing the locks) after about a minute.
@@ -315,6 +335,14 @@ pub fn lock_script(options: &Options) -> String {
     let mut script = String::from("set -euo pipefail\n");
     script += &format!("d={}\n", quote(&options.remote_dir));
     script += "echo 'gpu-checks: waiting for the locks'\n";
+    // Before anything is made: a folder below another one that carries the marker would put its
+    // lock inside that folder's copy target, where `rsync --delete` can remove it.
+    script += &format!(
+        "p=\"$d\"\n\
+         while p=\"$(dirname -- \"$p\")\"; [ \"$p\" != . ] && [ \"$p\" != / ]; do\n\
+         \x20 if [ -e \"$p/{MARKER}\" ]; then echo \"gpu-checks: $p holds a {MARKER} marker, so it is itself a synced folder; the remote folder must not be inside it\" >&2; exit 3; fi\n\
+         done\n"
+    );
     script += "mkdir -p \"$(dirname -- \"$d\")\"\n";
     script += "exec 7>>\"$d.torclm-lock\"\nflock 7\n";
     if !options.locks.is_empty() {
@@ -338,19 +366,38 @@ pub fn lock_script(options: &Options) -> String {
     script
 }
 
+/// Shell definitions for the second part: the run's name, its cleanup and the `step` function.
+///
+/// Every container is named after the run and killed when the shell ends for any reason, so a dead
+/// laptop cannot leave a GPU container running after the locks are released. `step <name> <limit>
+/// <command>...` runs the command under `timeout` in the background and waits for it: bash runs
+/// traps only between foreground commands, but a trapped signal interrupts `wait` at once. A
+/// timeout is reported as such and its status returned.
+pub fn prelude() -> String {
+    r#"run_id="torclm-gpu-checks-$$-$(date +%s)"
+manifest="$(mktemp)"
+cleanup() { rm -f "$manifest"; kill $(jobs -p) 2>/dev/null || true; docker ps -q 2>/dev/null --filter "name=^$run_id-" | xargs -r docker kill >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+trap 'exit 129' HUP PIPE INT TERM
+step() {
+  local name="$1" limit="$2" rc=0
+  shift 2
+  timeout -k 30 "$limit" "$@" &
+  wait $! || rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then echo "gpu-checks: $name timed out after $limit s" >&2; fi
+  return "$rc"
+}
+"#
+    .to_string()
+}
+
 /// The second part of the session, sent after the copy while the locks are still held: verify the
 /// copy, fetch, build, run twice in the image.
 pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
     let mut script = String::from("set -euo pipefail\n");
     script += &format!("cd {}\n", quote(&options.remote_dir));
     // The copy must be exactly what the laptop listed, before anything is built or run.
-    // Every container is named after this run and killed when the shell ends for any reason, so a
-    // dead laptop cannot leave a GPU container running after the locks are released.
-    script += "run_id=\"torclm-gpu-checks-$$-$(date +%s)\"\n\
-               manifest=\"$(mktemp)\"\n\
-               cleanup() { rm -f \"$manifest\"; docker ps -q 2>/dev/null --filter \"name=^$run_id-\" | xargs -r docker kill >/dev/null 2>&1 || true; }\n\
-               trap cleanup EXIT\n\
-               trap 'exit 129' HUP PIPE INT TERM\n";
+    script += &prelude();
     script += &format!(
         "cat > \"$manifest\" <<'TORCLM_MANIFEST'\n{}TORCLM_MANIFEST\n",
         manifest.text
@@ -366,9 +413,12 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
         manifest.files, manifest.digest
     );
     // Fetch with the network and no GPU; build with neither.
-    script += "toolchain/run.sh --name \"$run_id-fetch\" cargo fetch --locked\n";
-    script += "toolchain/run.sh --name \"$run_id-build\" --no-network env CARGO_NET_OFFLINE=true cargo oxide build \
-               --arch sm_121a --materialize-cubin -- --release --locked -p torclm-gpu-checks\n";
+    script += &format!(
+        "step fetch {FETCH_LIMIT} toolchain/run.sh --name \"$run_id-fetch\" cargo fetch --locked\n\
+         step build {BUILD_LIMIT} toolchain/run.sh --name \"$run_id-build\" --no-network \
+         env CARGO_NET_OFFLINE=true cargo oxide build --arch sm_121a --materialize-cubin -- \
+         --release --locked -p torclm-gpu-checks\n"
+    );
     // Both passes run whatever happens to the first, and the script fails if either does.
     script += "status=0\n";
     let mounts: String = options
@@ -382,12 +432,13 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
         .map_or(String::new(), |d| format!(" --model-dir {}", quote(d)));
     script += "echo '== in the toolchain image, no network =='\n";
     script += &format!(
-        "toolchain/run.sh --gpu --name \"$run_id-run\" --no-network {mounts}target/release/torclm-gpu-checks \
-         --scratch-dir target{model} || status=1\n"
+        "step run {RUN_LIMIT} toolchain/run.sh --gpu --name \"$run_id-run\" --no-network {mounts}\
+         target/release/torclm-gpu-checks --scratch-dir target{model} || status=1\n"
     );
     script += "echo '== in the toolchain image, no network, PTX JIT disabled =='\n";
     script += &format!(
-        "toolchain/run.sh --gpu --name \"$run_id-nojit\" --no-network {mounts}env CUDA_DISABLE_PTX_JIT=1 \
+        "step run-without-jit {RUN_LIMIT} toolchain/run.sh --gpu --name \"$run_id-nojit\" \
+         --no-network {mounts}env CUDA_DISABLE_PTX_JIT=1 \
          target/release/torclm-gpu-checks --scratch-dir target{model} || status=1\n"
     );
     script += &format!(
@@ -485,7 +536,7 @@ pub fn session(
     // name is limited to characters that need no quoting anyway.
     let source = format!("{}/", root.display());
     let destination = format!("{}:{}/", options.host, options.remote_dir);
-    let synced = Command::new(rsync)
+    let copy = Command::new(rsync)
         // A stalled copy ends instead of holding the locks.
         .args([
             "-a",
@@ -500,8 +551,31 @@ pub fn session(
         .args(["--exclude", "/target", "--exclude", "/.git"])
         .arg("--filter=:- .gitignore")
         .args([&source, &destination])
-        .status();
-    if !matches!(synced, Ok(s) if s.success()) {
+        .spawn();
+    let Ok(mut copy) = copy else {
+        return abort(stdin, child, reader, "cannot start rsync");
+    };
+    // If the session ends during the copy (the machine gave up waiting, or the connection died),
+    // the locks are gone: stop writing at once.
+    let synced = loop {
+        match copy.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {}
+            Err(_) => break false,
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = copy.kill();
+            let _ = copy.wait();
+            return abort(
+                stdin,
+                child,
+                reader,
+                "the session ended during the copy, so rsync was stopped",
+            );
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+    };
+    if !synced {
         return abort(stdin, child, reader, "rsync to the GPU machine failed");
     }
     let sent = stdin
