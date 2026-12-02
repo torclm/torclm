@@ -4,25 +4,16 @@
 //! token and does almost no arithmetic on it, so this is the kernel that sets decode speed: it
 //! is held against the memory's streaming ceiling, not against a FLOP rate.
 //!
-//! Two kernels, with the same arithmetic:
+//! One kernel, [`gemv_reference`](GemvKernels::reference), written to be read: one warp per
+//! output row, eight rows per 256-thread block (block `b` computes rows `8 b ..`, warp `w` of
+//! the block the row `8 b + w`; a row past `n` stops its whole warp, which cannot split a warp).
+//! Lane `l` of the warp walks the row in 16-byte words (eight BF16 values) `l`, `l + 32`,
+//! `l + 64`, ..., takes one word at a time and adds its eight products to its accumulator one
+//! after the other; the 32 accumulators are then added by a butterfly (xor 16, 8, 4, 2, 1) and
+//! lane 0 rounds the sum to BF16 and writes it.
 //!
-//! - [`gemv_reference`](GemvKernels::reference), written to be read: one warp per output row.
-//!   Lane `l` of the warp walks the row in 16-byte words (eight BF16 values) `l`, `l + 32`,
-//!   `l + 64`, ..., takes one word at a time and adds its eight products to its accumulator
-//!   one after the other; the 32 accumulators are then added by a butterfly (xor 16, 8, 4, 2, 1)
-//!   and lane 0 rounds the sum to BF16 and writes it.
-//! - [`gemv_fast`](GemvKernels::fast): **the same additions in the same order and the same
-//!   butterfly**, so its output is bit for bit the reference's. It only changes when memory is
-//!   asked for: each lane issues four independent 16-byte loads of the weight (and of `x`)
-//!   before it uses any, so a warp has 2 KiB of weight requests in flight by construction
-//!   instead of leaving the overlap to the compiler. Neither the order nor the rounding of a
-//!   sum depends on when a value arrived. On the day it was measured this bought nothing
-//!   (`docs/kernels.md`: both kernels stream at about 96% of the day's ceiling), the reference
-//!   already having enough warps in flight to hide the latency.
-//!
-//! Eight rows per 256-thread block in both: block `b` computes rows `8 b ..`, warp `w` of the
-//! block the row `8 b + w`. A row past `n` is not computed (its whole warp stops, which cannot
-//! split a warp).
+//! M2 has no faster GEMV: this one already streams at about 95% of the day's ceiling, and a
+//! variant with four loads in flight per lane measured the same (`docs/kernels.md`).
 //!
 //! Accumulation depth, for the error bound of an output (`bounds::dot_output`): see
 //! [`accumulation_depth`].
@@ -53,14 +44,13 @@ pub const ALIGNMENT: u64 = 16;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "gemv",
-    kernels: &["gemv_reference", "gemv_fast"],
+    kernels: &["gemv_reference"],
 };
 
 /// The longest chain of rounded FP32 operations from a product to an output, for the bound
 /// `bounds::dot_output`. A lane adds the products of its words one after the other: at most
 /// `ceil(k / 8 / 32)` words of 8 products; then the butterfly adds five more times. A product
-/// of two BF16 values is exact in FP32 (barring underflow), so only the additions round. The
-/// same for both kernels, since they add in the same order.
+/// of two BF16 values is exact in FP32 (barring underflow), so only the additions round.
 pub fn accumulation_depth(k: usize) -> usize {
     (k / WORD_VALUES).div_ceil(32) * WORD_VALUES + 5
 }
@@ -71,8 +61,9 @@ mod kernels {
 
     /// Adds the eight products of a weight word and the `x` word beside it to `acc`, in value
     /// order. The low half of a 32-bit lane is the earlier BF16 value (little endian), and a
-    /// BF16 widens to FP32 by moving its bits to the top half. Both kernels add through this
-    /// one function, which is what makes their order of additions the same.
+    /// BF16 widens to FP32 by moving its bits to the top half. The order of additions is
+    /// the one this function and the loop in the kernel give, and `lane_order_sum` in the checks
+    /// models it on the CPU.
     #[inline(always)]
     fn add_word(mut acc: f32, w: U32x4, x: U32x4) -> f32 {
         let (w, x) = (w.to_array(), x.to_array());
@@ -138,71 +129,6 @@ mod kernels {
             unsafe { *y.get_unchecked_mut(row) = Bf16::from_f32(sum) };
         }
     }
-
-    /// The same sums as [`gemv_reference`], with four 16-byte loads of the weight (and of `x`)
-    /// in flight per lane: the lane's words `c`, `c + 32`, `c + 64`, `c + 96` are all loaded
-    /// before the first is added, then added in that order, so the order of the additions is
-    /// the reference's. The words left over (fewer than four) are taken one at a time.
-    #[kernel]
-    #[launch_contract(
-        domain = 1,
-        block = (256, 1, 1),
-        requires = (x.len() >= k, w.len() >= n * k, y.len() >= n)
-    )]
-    pub fn gemv_fast(x: &[Bf16], w: &[Bf16], n: u64, k: u64, mut y: DisjointSlice<Bf16>) {
-        let row =
-            thread::blockIdx_x() as usize * ROWS_PER_BLOCK + thread::threadIdx_x() as usize / 32;
-        let lane = warp::lane_id() as usize;
-        let (n, k) = (n as usize, k as usize);
-        if row >= n {
-            return;
-        }
-        let words = k / WORD_VALUES;
-        // SAFETY: for both pointers, as in `gemv_reference`.
-        let (x_words, w_words) = unsafe {
-            (
-                x.as_ptr().cast::<U32x4>(),
-                w.as_ptr().add(row * k).cast::<U32x4>(),
-            )
-        };
-        let mut acc = 0.0f32;
-        let mut c = lane;
-        // Four words a round: none of the eight loads depends on another.
-        while c + 96 < words {
-            // SAFETY: c + 96 < words, so the four words c, c + 32, c + 64, c + 96 are inside the
-            // row (see `gemv_reference`).
-            let (w0, w1, w2, w3, x0, x1, x2, x3) = unsafe {
-                (
-                    *w_words.add(c),
-                    *w_words.add(c + 32),
-                    *w_words.add(c + 64),
-                    *w_words.add(c + 96),
-                    *x_words.add(c),
-                    *x_words.add(c + 32),
-                    *x_words.add(c + 64),
-                    *x_words.add(c + 96),
-                )
-            };
-            acc = add_word(acc, w0, x0);
-            acc = add_word(acc, w1, x1);
-            acc = add_word(acc, w2, x2);
-            acc = add_word(acc, w3, x3);
-            c += 128;
-        }
-        // At most three words are left.
-        while c < words {
-            // SAFETY: c < words.
-            let (wv, xv) = unsafe { (*w_words.add(c), *x_words.add(c)) };
-            acc = add_word(acc, wv, xv);
-            c += 32;
-        }
-        let sum = sum_over_warp(acc);
-        if lane == 0 {
-            // SAFETY: row < n <= y.len() (launch contract); lane 0 of this row's warp is the
-            // only thread that writes this row.
-            unsafe { *y.get_unchecked_mut(row) = Bf16::from_f32(sum) };
-        }
-    }
 }
 
 /// The GEMV kernels, loaded on a device.
@@ -221,7 +147,7 @@ impl GemvKernels {
         Ok(Self { module })
     }
 
-    /// `y = w . x` with the readable kernel, one load at a time per lane: `w` is `n x k`
+    /// `y = w . x`, one load at a time per lane: `w` is `n x k`
     /// (one row per output), `x` has `k` values and `y` `n`. Asynchronous: ordered on `stream`.
     ///
     /// Refused ([`GpuError::KernelLaunch`]) when `k` is zero or not a multiple of 8, `x` or `w`
@@ -253,33 +179,6 @@ impl GemvKernels {
             .map_err(|e| launch_error(e.to_string()))
     }
 
-    /// The same product and the same bits as [`reference`](Self::reference), with four loads in
-    /// flight per lane, under the same contract.
-    pub fn fast(
-        &self,
-        stream: &CudaStream,
-        x: &DeviceBuffer<Bf16>,
-        w: &DeviceBuffer<Bf16>,
-        n: usize,
-        k: usize,
-        y: &mut DeviceBuffer<Bf16>,
-    ) -> Result<(), GpuError> {
-        let Some(config) = launch_config("gemv_fast", x, w, n, k, y)? else {
-            return Ok(());
-        };
-        let launch_error = |detail: String| GpuError::KernelLaunch {
-            kernel: "gemv_fast",
-            detail,
-        };
-        let prepared = self
-            .module
-            .prepare_gemv_fast(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        self.module
-            .gemv_fast(stream, &prepared, x, w, n as u64, k as u64, y)
-            .map_err(|e| launch_error(e.to_string()))
-    }
-
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
         INFO.kernels
@@ -290,7 +189,7 @@ impl GemvKernels {
     }
 }
 
-/// Checks the contract shared by both kernels and returns the launch configuration, `None`
+/// Checks the launch contract and returns the launch configuration, `None`
 /// when `n` is zero (nothing to compute).
 fn launch_config(
     kernel: &'static str,

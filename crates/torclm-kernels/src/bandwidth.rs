@@ -5,7 +5,7 @@
 //! once per run, at each grid size in [`BLOCKS_PER_SM`], and the time of every timed run is
 //! kept so the caller picks the statistic (the ceiling uses the best, the checks a median). The
 //! result of every kernel is compared with the CPU fold of the data, so a wrong kernel cannot
-//! report a speed. The fast GEMV ([`GEMV_KERNEL`]) joins the probes: it is a kernel that does
+//! report a speed. The decode GEMV ([`GEMV_KERNEL`]) joins the probes: it is a kernel that does
 //! real work on what it reads, and if it reads faster than a probe, that is the ceiling. Its
 //! weight is a matrix of small integers, so every sum is exact in FP32 and the CPU computes
 //! each output with no tolerance.
@@ -33,7 +33,7 @@ pub struct StreamingConfig {
 pub const BLOCKS_PER_SM: [u32; 3] = [8, 16, 32];
 
 /// The name the GEMV's run goes by in the results.
-pub const GEMV_KERNEL: &str = "gemv_fast";
+pub const GEMV_KERNEL: &str = "gemv_reference";
 
 /// The row length (`k`) of the GEMV's weight in the measurement.
 const GEMV_K: usize = 4096;
@@ -170,7 +170,7 @@ fn small(i: u64) -> i32 {
     (word(i) & 15) as i32 - 8
 }
 
-/// The fast GEMV over a weight of `config.bytes` bytes (rows of [`GEMV_K`] values), timed as the
+/// The decode GEMV over a weight of `config.bytes` bytes (rows of [`GEMV_K`] values), timed as the
 /// probes are. `bytes` is the weight, `x` and `y`. Every output is compared with the exact sum:
 /// a sum of at most 4,096 products of integers up to 8 is below 2^24, which FP32 adds in any
 /// order without a rounding, so the result is the BF16 rounding of the integer.
@@ -215,7 +215,7 @@ fn measure_gemv(gpu: &Gpu, config: StreamingConfig) -> Result<StreamingRun, GpuE
         start
             .record(stream)
             .map_err(GpuError::driver("timing a run"))?;
-        kernels.fast(stream, &x, &w, n, GEMV_K, &mut y)?;
+        kernels.reference(stream, &x, &w, n, GEMV_K, &mut y)?;
         stop.record(stream)
             .map_err(GpuError::driver("timing a run"))?;
         if run >= config.warmup {

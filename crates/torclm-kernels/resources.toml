@@ -60,8 +60,3 @@ shared_bytes = 2176
 registers = 36
 local_bytes = 0
 shared_bytes = 0
-
-[gemv_fast]
-registers = 42
-local_bytes = 0
-shared_bytes = 0

@@ -1,13 +1,13 @@
-//! Checks of the decode GEMV: `y = w . x`, BF16 in, FP32 accumulation, BF16 out, in its two
-//! kernels (`gemv_reference`, read; `gemv_fast`, run).
+//! Checks of the decode GEMV, `gemv_reference`: `y = w . x`, BF16 in, FP32 accumulation, BF16
+//! out. M2 has no fast variant (`docs/kernels.md` says why).
 //!
-//! The two add in the same order, so they are held to each other with bound zero
-//! (`gemv_fast_equals_reference_bit_for_bit`), and each is held to the float64 reference over
-//! the five served shapes (`gemv_matches_cpu`) through the kit's comparator and
-//! `bounds::dot_output` with `gemv::accumulation_depth`. Every output of every shape is compared:
-//! the weight of the biggest shape, `lm_head` (151,936 x 4,096, 1.2 GB in BF16), is generated in
-//! chunks of rows and each chunk is multiplied by `x` in float64 before it is dropped, so no
-//! float64 copy of it exists.
+//! The kernel is held to the float64 reference over the five served shapes
+//! (`gemv_matches_cpu`) through the kit's comparator and `bounds::dot_output` with
+//! `gemv::accumulation_depth`, and to a CPU model of its own order of additions with bound zero
+//! (`gemv_equals_the_cpu_order`). Every output of every shape is compared: the weight of the
+//! biggest shape, `lm_head` (151,936 x 4,096, 1.2 GB in BF16), is generated in chunks of rows
+//! and each chunk is multiplied by `x` in float64 before it is dropped, so no float64 copy of it
+//! exists.
 
 use std::path::Path;
 
@@ -48,17 +48,14 @@ pub fn all() -> Vec<Check> {
     vec![
         ("gemv_matches_cpu", gemv_matches_cpu),
         ("gemv_exact_inputs", gemv_exact_inputs),
-        (
-            "gemv_fast_equals_reference_bit_for_bit",
-            gemv_fast_equals_reference_bit_for_bit,
-        ),
+        ("gemv_equals_the_cpu_order", gemv_equals_the_cpu_order),
         ("gemv_planted_weight", gemv_planted_weight),
         ("gemv_refuses_bad_shapes", gemv_refuses_bad_shapes),
-        ("gemv_fast_is_faster", gemv_fast_is_faster),
+        ("gemv_bench", gemv_bench),
     ]
 }
 
-/// The two kernels, as the same call, for the checks that run both.
+/// The kernel as a function value, so a second one (M3/M4) joins the checks by one line.
 type Launch = fn(
     &GemvKernels,
     &cuda_core::CudaStream,
@@ -69,10 +66,7 @@ type Launch = fn(
     &mut DeviceBuffer<Bf16>,
 ) -> Result<(), GpuError>;
 
-const KERNELS: [(&str, Launch); 2] = [
-    ("gemv_reference", GemvKernels::reference),
-    ("gemv_fast", GemvKernels::fast),
-];
+const KERNELS: [(&str, Launch); 1] = [("gemv_reference", GemvKernels::reference)];
 
 /// Runs one kernel and returns its `n` outputs.
 fn run(
@@ -193,7 +187,7 @@ fn scattered_bf16(seed: u64, n: usize) -> Vec<Bf16> {
         .collect()
 }
 
-/// What both kernels compute for one output, on the CPU in FP32, in the order the kernels add:
+/// What the kernel computes for one output, on the CPU in FP32, in the order the kernels add:
 /// lane `l` adds the products of words `l`, `l + 32`, ... (eight values a word, in order), then
 /// the lanes are added by the butterfly (xor 16, 8, 4, 2, 1).
 fn lane_order_sum(x: &[Bf16], w_row: &[Bf16]) -> f32 {
@@ -212,10 +206,9 @@ fn lane_order_sum(x: &[Bf16], w_row: &[Bf16]) -> f32 {
     lanes[0]
 }
 
-/// The two kernels add in the same order, so their outputs are the same bits, and both are the
-/// bits of the CPU model of that order (`lane_order_sum`): bound zero on every output of every
-/// served shape and every edge.
-fn gemv_fast_equals_reference_bit_for_bit(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+/// The kernel's outputs are the bits of the CPU model of its order (`lane_order_sum`): bound zero
+/// on every output of every served shape and every edge.
+fn gemv_equals_the_cpu_order(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = GemvKernels::load(gpu.context()).map_err(text)?;
     for (case, shape) in SHAPES.into_iter().chain(EDGES).enumerate() {
         let (n, k) = shape;
@@ -228,17 +221,10 @@ fn gemv_fast_equals_reference_bit_for_bit(gpu: &Gpu, _scratch: &Path) -> Result<
         let x = DeviceBuffer::from_host(gpu.stream(), &x).map_err(text)?;
         let w = DeviceBuffer::from_host(gpu.stream(), &w).map_err(text)?;
         gpu.stream().synchronize().map_err(text)?;
-        let reference = run(gpu, GemvKernels::reference, &kernels, &x, &w, shape)?;
-        let fast = run(gpu, GemvKernels::fast, &kernels, &x, &w, shape)?;
-        expect_pass(
-            &format!("gemv_fast against gemv_reference n {n} k {k}"),
-            &fast,
-            &reference,
-            &|_| bounds::exact(),
-        )?;
+        let got = run(gpu, GemvKernels::reference, &kernels, &x, &w, shape)?;
         expect_pass(
             &format!("gemv_reference against the CPU order n {n} k {k}"),
-            &reference,
+            &got,
             &want,
             &|_| bounds::exact(),
         )?;
@@ -343,16 +329,10 @@ const MAX_COPIES: usize = 32;
 const WARMUP_BATCHES: usize = 2;
 const TIMED_BATCHES: usize = 20;
 
-/// The median over timed batches of the time of one launch, in microseconds, for each kernel in
-/// `KERNELS` order. The kernels take turns batch by batch, so a slow stretch of the machine
-/// (another model is served, CI jobs may run) lands on both. A batch is `BATCH` launches queued
-/// back to back between two events, so the figure is the kernels' time on the device and not the
-/// host's cost of a launch.
-fn time_shape(
-    gpu: &Gpu,
-    kernels: &GemvKernels,
-    (n, k): (usize, usize),
-) -> Result<[f64; 2], String> {
+/// The median over timed batches of the time of one launch, in microseconds. A batch is `BATCH`
+/// launches queued back to back between two events, so the figure is the kernel's time on the
+/// device and not the host's cost of a launch.
+fn time_shape(gpu: &Gpu, kernels: &GemvKernels, (n, k): (usize, usize)) -> Result<f64, String> {
     let weight_bytes = 2 * n * k;
     let copies = ROTATION_BYTES.div_ceil(weight_bytes).clamp(1, MAX_COPIES);
     // Content does not change a streaming kernel's speed: one block of random values, repeated.
@@ -371,76 +351,49 @@ fn time_shape(
     let start = gpu.context().new_event().map_err(text)?;
     let stop = gpu.context().new_event().map_err(text)?;
 
-    let mut times = [Vec::new(), Vec::new()];
+    let mut times = Vec::new();
     let mut launches = 0usize;
     for batch in 0..WARMUP_BATCHES + TIMED_BATCHES {
-        for (slot, (_, launch)) in KERNELS.iter().enumerate() {
-            start.record(gpu.stream()).map_err(text)?;
-            for _ in 0..BATCH {
-                let w = &weights[launches % copies];
-                launches += 1;
-                launch(kernels, gpu.stream(), &x, w, n, k, &mut y).map_err(text)?;
-            }
-            stop.record(gpu.stream()).map_err(text)?;
-            let ms = start.elapsed_ms(&stop).map_err(text)?;
-            if batch >= WARMUP_BATCHES {
-                times[slot].push(f64::from(ms) * 1e3 / BATCH as f64);
-            }
+        start.record(gpu.stream()).map_err(text)?;
+        for _ in 0..BATCH {
+            let w = &weights[launches % copies];
+            launches += 1;
+            kernels
+                .reference(gpu.stream(), &x, w, n, k, &mut y)
+                .map_err(text)?;
+        }
+        stop.record(gpu.stream()).map_err(text)?;
+        let ms = start.elapsed_ms(&stop).map_err(text)?;
+        if batch >= WARMUP_BATCHES {
+            times.push(f64::from(ms) * 1e3 / BATCH as f64);
         }
     }
-    let median = |mut t: Vec<f64>| {
-        t.sort_by(f64::total_cmp);
-        t[t.len() / 2]
-    };
-    let [reference, fast] = times;
-    Ok([median(reference), median(fast)])
+    times.sort_by(f64::total_cmp);
+    Ok(times[times.len() / 2])
 }
 
-/// How much slower than the reference the fast kernel may measure and still be kept: 1%. The
-/// two kernels read the weight at nearly the same speed (see `docs/kernels.md`), and the
-/// median of 20 batches moves by about 0.5% from one run to the next, so a verdict of "strictly
-/// faster" would be decided by noise; this one fails only when the fast kernel is slower by more
-/// than the noise.
-const NOISE: f64 = 1.01;
-
-/// Information with a verdict: the time of one launch of each kernel at each served shape
-/// (median of 20 batches after 2 warm-ups, weights read from memory), as an `INFO bench` line
-/// with GB/s and the share of the day's streaming ceiling; the check fails if the fast kernel is
-/// slower than the reference by more than [`NOISE`] on any shape, in which case it is not kept.
-/// Bytes are the weight, `x` and `y`.
-fn gemv_fast_is_faster(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+/// Information, not a verdict: the time of one launch at each served shape (median of 20 batches
+/// after 2 warm-ups, weights read from memory) with GB/s and the share of the day's streaming
+/// ceiling. Bytes are the weight, `x` and `y`.
+fn gemv_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = GemvKernels::load(gpu.context()).map_err(text)?;
     let ceiling = ceiling_gb_s(gpu)?;
     println!("INFO bench gemv: the day's streaming ceiling is {ceiling:.1} GB/s");
-    let mut slower = Vec::new();
     for (n, k) in SHAPES {
         let bytes = 2 * (n * k + k + n) as u64;
-        let times = time_shape(gpu, &kernels, (n, k))?;
-        for ((name, _), micros) in KERNELS.iter().zip(times) {
-            println!(
-                "{}",
-                bench_line(&format!("{name} n {n} k {k}"), micros, bytes, 0, ceiling)
-            );
-        }
-        let [reference, fast] = times;
+        let micros = time_shape(gpu, &kernels, (n, k))?;
         println!(
-            "INFO bench gemv n {n} k {k}: fast {:.1} µs, reference {reference:.1} µs, fast is {:.2}x",
-            fast,
-            reference / fast
+            "{}",
+            bench_line(
+                &format!("gemv_reference n {n} k {k}"),
+                micros,
+                bytes,
+                0,
+                ceiling
+            )
         );
-        if fast > reference * NOISE {
-            slower.push(format!("{n} x {k}"));
-        }
     }
-    if slower.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "gemv_fast is slower than gemv_reference by more than {:.0}% on {}: it is not kept",
-            (NOISE - 1.0) * 100.0,
-            slower.join(", ")
-        ))
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -459,7 +412,7 @@ mod tests {
     }
 
     /// The CPU model of the kernels' order is a different order from the serial one: on random
-    /// data, many outputs differ in their last bit, so the bit-for-bit check is not vacuous
+    /// data, many outputs differ in their last bit, so the check against the model is not vacuous
     /// (a kernel that added serially, or in another lane order, would fail it).
     #[test]
     fn the_lane_order_is_not_the_serial_order() {

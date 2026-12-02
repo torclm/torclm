@@ -64,7 +64,7 @@ pub struct Kernels {
     pub attention: AttentionKernels,
     /// The reference GEMM.
     pub gemm: GemmKernels,
-    /// The decode GEMV, reference and fast.
+    /// The decode GEMV.
     pub gemv: GemvKernels,
 }
 
