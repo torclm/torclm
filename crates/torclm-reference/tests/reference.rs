@@ -93,6 +93,7 @@ fn bounds_follow_their_formulas() {
     assert_eq!(bounds::dot_output(1.0, 56, 8.0), bf16::ulp(1.0 + d) + d);
     assert_eq!(bounds::exact(), 0.0);
     assert_eq!(bounds::add(1.0), 1.0 / 128.0);
+    // 1.0 + 3 steps of 2^-7 stays in [1, 2): three steps of 2^-7.
     assert_eq!(bounds::swiglu(1.0), 3.0 / 128.0);
     assert_eq!(bounds::rms_norm(1.0), 3.0 / 128.0);
     assert_eq!(bounds::rope(1.0, 2.0), bounds::dot_output(1.0, 2, 2.0));
@@ -273,4 +274,16 @@ fn attention_maps_heads_to_key_value_heads_and_positions_from_first_position() {
 #[should_panic(expected = "do not divide")]
 fn attention_refuses_heads_that_do_not_divide() {
     ops::attention(&[0.0; 6], &[0.0; 4], &[0.0; 4], 3, 2, 2, 0);
+}
+
+#[test]
+fn three_step_bounds_count_at_the_largest_reachable_value() {
+    use torclm_reference::compare::bounds;
+    // Just under 2, three steps up cross into [2, 4) where a step is 2^-6, not 2^-7.
+    let want = 2.0 - 1.0 / 128.0;
+    assert_eq!(bounds::swiglu(want), 3.0 / 64.0);
+    assert_eq!(bounds::rms_norm(want), 3.0 / 64.0);
+    assert!(bounds::swiglu(want) > 3.0 * bf16::ulp(want));
+    // Symmetric in sign.
+    assert_eq!(bounds::swiglu(-want), bounds::swiglu(want));
 }

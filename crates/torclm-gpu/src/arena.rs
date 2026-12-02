@@ -225,15 +225,20 @@ impl Arena {
             .storage()
             .slice_bytes(region.offset as usize, region.bytes as usize)
             .map_err(driver)?;
-        // SAFETY: the contract of `from_storage`, point by point.
-        // - Elements are valid `T`: `T: AnyBitPattern`, so every byte pattern is a valid `T`,
-        //   including bytes not written yet (cuMemAlloc memory is unspecified, not invalid).
+        // SAFETY: the contract of `from_storage_copy` (that of `from_storage`, plus `T: DeviceCopy`
+        // for no interior mutability), point by point.
+        // - Initialization and validity: the arena is not zeroed when made, so a region not
+        //   written yet holds unspecified bytes, and reading it through a view is accepted on
+        //   purpose: the memory is device memory (any bytes can be read), and `T: AnyBitPattern`
+        //   makes every byte pattern a valid `T`, so such a read yields an arbitrary but valid
+        //   value, never undefined behaviour. Nothing relies on those values.
         // - Validity across aliases: the only other handles are the arena's own `u8` buffer and
         //   byte copies into regions, which write bytes, valid as any `T` for the same reason.
         // - `storage` is a byte slice of this arena's allocation of exactly `region.bytes` bytes
         //   (`slice_bytes` is bounds-checked), `len * size_of::<T>() == region.bytes` by
-        //   `typed_len`, and its address is aligned for `T` (checked above; `from_storage` checks
-        //   both again).
+        //   `typed_len`, and its address is aligned for `T` (checked above; the constructor checks
+        //   both again). `from_storage_copy` marks the buffer as one a shared reference cannot
+        //   write through (`T: DeviceCopy`), which is what a read-only view is.
         // - Raw accesses obey the access-exclusion contract: the only raw (untracked) accesses
         //   are this crate's host-to-device copies and `copy_to_host`, each of which synchronizes
         //   the one stream before it returns, so none is in flight when a launch through the
@@ -246,7 +251,7 @@ impl Arena {
         // cannot make it early or twice, and it still covers only this region's bytes.
         // `RegionView<'_, T>` borrows `self`, so no view outlives the arena in safe code, and it
         // gives out only `&DeviceBuffer<T>`.
-        let buffer = unsafe { DeviceBuffer::<T>::from_storage(storage, len) }
+        let buffer = unsafe { DeviceBuffer::<T>::from_storage_copy(storage, len) }
             .map_err(GpuError::driver("viewing an arena region"))?;
         Ok(RegionView {
             buffer,

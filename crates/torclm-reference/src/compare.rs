@@ -122,20 +122,29 @@ pub mod bounds {
     /// SwiGLU, `round(round(silu(g)) * u)`: an FP32 SiLU (`expf`, a divide) can sit on the other
     /// side of a BF16 rounding boundary than the float64 one, so the intermediate is off by one
     /// BF16 step (a relative `2^-7`, at most two steps of the product), and the final rounding
-    /// can flip once more: 3 steps. Assumes an `expf` within a few FP32 ulps.
+    /// can flip once more: 3 steps, counted at the largest value the result can reach,
+    /// `ulp(|want| + 3 ulp(want))`, so a result just under a power of two is not held to the
+    /// smaller steps of its own binade. Assumes an `expf` within a few FP32 ulps.
     pub fn swiglu(want: f64) -> f64 {
-        3.0 * ulp(want)
+        three_steps(want)
     }
 
     /// RMSNorm, `round(round(x * inv) * w)`: the FP32 sum of squares and `rsqrt` move `inv` by a
     /// few FP32 ulps, enough to flip the intermediate BF16 rounding (up to two steps of the
-    /// product) and then the final one: 3 steps, as SwiGLU.
+    /// product) and then the final one: 3 steps, counted as for [`swiglu`].
     pub fn rms_norm(want: f64) -> f64 {
-        3.0 * ulp(want)
+        three_steps(want)
+    }
+
+    /// Three BF16 steps at `ulp(|want| + 3 ulp(want))`.
+    fn three_steps(want: f64) -> f64 {
+        3.0 * ulp(want.abs() + 3.0 * ulp(want))
     }
 
     /// RoPE, `round(a c - b s)` with the BF16 table values `c`, `s` shared by kernel and
-    /// reference: two products and a subtraction in FP32 (depth 2), `sum_abs = |a c| + |b s|`.
+    /// reference: a product of two BF16 values is exact in FP32 (8 + 8 significant bits), so the
+    /// only FP32 rounding is the subtraction; depth 2 is kept as a safe over-estimate (it also
+    /// covers a kernel that fuses or reorders the two terms), `sum_abs = |a c| + |b s|`.
     pub fn rope(want: f64, sum_abs: f64) -> f64 {
         dot_output(want, 2, sum_abs)
     }

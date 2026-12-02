@@ -51,17 +51,20 @@ pub fn rms_norm(x: &[f64], width: usize, weight: &[f64], eps: f64) -> Vec<f64> {
 /// `cos` for the `head_dim / 2` frequencies and then `sin` for the same. The one definition of
 /// the table, for the references and the engine.
 ///
-/// Computed as the Hugging Face rotary embedding does it, step by step in FP32:
+/// Computed as the Hugging Face model code does it, step by step in FP32:
 /// `inv_freq[i] = 1 / theta^(2i / head_dim)` (the exponent and the power in FP32),
-/// `angle = position * inv_freq[i]` (one FP32 product), `cos` and `sin` of the FP32 angle in FP32,
-/// and only then a rounding to BF16. A float64 table differs from this by one BF16 step on a few
-/// percent of the entries at large positions (see the test), so the order matters.
+/// `angle = position * inv_freq[i]` (one elementwise FP32 product, `position_ids.float() *
+/// inv_freq.float()`: no matrix product and no autocast block in this version), `cos` and `sin`
+/// of the FP32 angle in FP32, multiplied by `attention_scaling`, which is 1.0 for the default
+/// rope type (the served checkpoint has no rope scaling), and only then a rounding to BF16. A float64
+/// table differs from this by one BF16 step on a few percent of the entries at large positions
+/// (see the test), so the order matters.
 ///
-/// Derivation source: the rotary embedding module of the Hugging Face `transformers` model code (`inv_freq` from
-/// `1.0 / (base ** (arange(0, dim, 2).float() / dim))`, then `(inv_freq @ position_ids.float())`,
-/// `cos()` and `sin()` in FP32 with autocast off, then `.to(x.dtype)`). It was not run against
-/// `torch` here (not installed); the oracle comparison of milestone M2 checks it end to end. The
-/// FP32 `powf`, `cos` and `sin` here are the platform's, which may differ from torch's by an FP32
+/// Source: the Hugging Face `transformers` model code for the served model, at a pinned commit,
+/// with the lines of `inv_freq` and of the angle, `cos`, `sin` and `.to(x.dtype)`: see "The RoPE
+/// table" in `docs/kernels.md` (the rules keep model names out of `.rs` files). It was not run
+/// against `torch` here (not installed); the oracle comparison of milestone M2 checks it end to end. The FP32
+/// `powf`, `cos` and `sin` here are the platform's, which may differ from torch's by an FP32
 /// ulp, rarely enough to change a BF16 value.
 pub fn rope_table(head_dim: usize, theta: f64, positions: &[usize]) -> Vec<f64> {
     assert!(head_dim >= 2 && head_dim.is_multiple_of(2));
