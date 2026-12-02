@@ -38,8 +38,8 @@ const SHAPES: [(usize, usize); 5] = [
 ];
 
 /// Edge sizes: one row, a row count that is not a multiple of the 8 rows of a block, a `k` whose
-/// 513 words leave lane 0 with one more than the others, the smallest `k` (one word, so 31 lanes add nothing), and a `k` of three
-/// words.
+/// 513 words leave lane 0 with one more than the others, the smallest `k` (one word, so 31 lanes
+/// add nothing), and a `k` of three words.
 const EDGES: [(usize, usize); 5] = [(1, 4096), (33, 4096), (33, 4104), (5, 8), (7, 24)];
 
 /// Every check of the GEMV, in the order they run.
@@ -275,8 +275,9 @@ fn gemv_planted_weight(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 }
 
 /// A `k` that is zero or not a multiple of 8, a short buffer, an overflowing size and an `x` or
-/// `w` that is not on a 16-byte boundary are refused with `KernelLaunch` and nothing runs (the output keeps its values); an empty product launches
-/// nothing; and a valid launch still runs after all those refusals.
+/// `w` that is not on a 16-byte boundary are refused with `KernelLaunch` and nothing runs (the
+/// output keeps its values); an empty product launches nothing; and a valid launch still runs
+/// after all those refusals.
 fn gemv_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = GemvKernels::load(gpu.context()).map_err(text)?;
     let (n, k) = (6usize, 16usize);
