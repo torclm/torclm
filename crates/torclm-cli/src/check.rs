@@ -47,8 +47,10 @@ pub fn run() -> Result<(), CliError> {
 }
 
 /// Measures every streaming kernel and prints each one's best figure and the ceiling, the best
-/// of them. The method, exactly: at each of the grid sizes, 2 warm-up runs then 10 timed runs
-/// over 1 GiB; a kernel's figure is its fastest timed run over all grid sizes.
+/// of them. The method, exactly: each probe kernel at each of 3 grid sizes, and the decode GEMV
+/// at its own grid over the same bytes; 2 warm-up runs then 10 timed runs each, over 1 GiB; a
+/// kernel's figure is its fastest timed run over its grid sizes. The ceiling can come from the
+/// GEMV itself.
 #[cfg(feature = "kernels")]
 fn streaming_ceiling(gpu: &Gpu) -> Result<(), CliError> {
     let config = StreamingConfig {
@@ -58,16 +60,20 @@ fn streaming_ceiling(gpu: &Gpu) -> Result<(), CliError> {
     };
     let runs = measure_streaming(gpu, config)?;
     println!(
-        "streaming method: {} timed runs after {WARMUP} warm-ups at each of {} grid sizes, over {}",
+        "streaming method: {} timed runs after {WARMUP} warm-ups; probes at {} grid sizes, and the decode GEMV at its own grid, over {}",
         RUNS,
         BLOCKS_PER_SM.len(),
         gib(BYTES as u64)
     );
     for r in best_per_kernel(&runs) {
         let best = r.best_gb_per_s().unwrap_or(0.0);
+        let grid = r.blocks_per_sm.map_or_else(
+            || "its own grid".to_string(),
+            |b| format!("{b} blocks a multiprocessor"),
+        );
         println!(
-            "streaming {}: {best:.1} GB/s (fastest run, {} blocks a multiprocessor)",
-            r.kernel, r.blocks_per_sm
+            "streaming {}: {best:.1} GB/s (fastest run, {grid})",
+            r.kernel
         );
     }
     let top = ceiling(&runs).ok_or_else(|| CliError::failed("no streaming kernel ran"))?;
