@@ -10,7 +10,7 @@ Contributions are under Apache-2.0 and follow the [Developer Certificate of Orig
 git commit -s
 ```
 
-That adds a `Signed-off-by:` line with your name and address. A CI check (`dco`) fails a pull request if any of its commits lacks it.
+That adds a `Signed-off-by:` line with your name and email address. A CI check (`dco`) fails a pull request if any of its commits lacks it.
 
 ## Set up
 
@@ -36,7 +36,7 @@ toolchain/run.sh cargo test --workspace --exclude torclm-kernels
 toolchain/run.sh cargo deny check
 ```
 
-`toolchain/run.sh` runs its command in the image with the repository mounted. On a GB10 machine, `toolchain/run.sh --gpu …` uses the `full` image and the GPU. The Rust compiler runs with `RUSTC_BOOTSTRAP=1` (see the README).
+`toolchain/run.sh` runs its command in the image with the repository mounted. On a GB10 machine, build the `full` image once (`docker build --target full -t torclm-toolchain:full toolchain/`); `toolchain/run.sh --gpu …` uses it and the GPU. The Rust compiler runs with `RUSTC_BOOTSTRAP=1` (see the README).
 
 ## The rules checks
 

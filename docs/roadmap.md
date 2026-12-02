@@ -10,9 +10,9 @@ Current: **M1**, pre-alpha.
 | M1 | Public repository and foundations | Workspace, rule scripts and CI; the `torclm-gpu` memory budget and arenas; safetensors loading; tokenizer and chat template; oracle generation for Qwen3-8B |
 | M2 | Qwen3-8B, correct | One request, BF16, greedy output matches the oracle; `torclm chat` works |
 | M3 | Serving | Engine thread, scheduler, paged KV, chunked prefill, continuous batching, streaming OpenAI Chat API, cancellation; the engine equality tests pass. First release, 0.1 |
-| M4 | Qwen3-8B, fast | NVFP4 path, CUDA graphs and PDL, prefix cache, full sampling, `torclm bench`; at vLLM's level on this machine |
+| M4 | Qwen3-8B, fast | NVFP4 path, CUDA graphs and PDL, prefix cache, full sampling, `torclm bench`; at vLLM's level on a GB10 machine |
 | M5 | Qwen3.8-27B | Gated DeltaNet (sequential reference and chunked prefill), recurrent state pool and snapshots, the model's attention specifics, FP8 GEMMs for its FP8 layers; plain decoding at 85 % or more of the measured streaming ceiling |
-| M6 | Drafters and the agent APIs | DFlash2 with state rollback and adaptive length; llguidance grammars, tool calls, reasoning, stateless Responses and Anthropic Messages; faster than SGLang on every line of the published benchmark table |
+| M6 | Drafters and the agent APIs | DFlash2 with state rollback and adaptive length; llguidance grammars, tool calls, reasoning, stateless Responses and Anthropic Messages; faster than SGLang on every line of the benchmark table published with M6 |
 | M7 | Inkling 2 Mini | MoE NVFP4 grouped GEMM, the loop with per-pass caches, sliding windows, the drafter head; optionally an exact-preserving lazy output head |
 | M8 | 1.0 | Quality test published, default profile fixed, 32 and 64 GB memory profiles checked by simulation, one-command install, metrics, complete docs; a comparison against a frozen version of the closest Spark-specific engine |
 

@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check the [roadmap](../blob/main/docs/roadmap.md) and the non-goals in [docs/design.md](../blob/main/docs/design.md) first.
+        Check the [roadmap](https://github.com/torclm/torclm/blob/main/docs/roadmap.md) and the non-goals in [docs/design.md](https://github.com/torclm/torclm/blob/main/docs/design.md) first.
   - type: textarea
     id: need
     attributes:

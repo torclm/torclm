@@ -8,9 +8,9 @@ Pre-alpha. This is milestone M1, the foundations: the workspace, the build and t
 
 ## What it will be
 
-An engine that runs a language model on one machine, kernels included, all in Rust. It is meant for one person and a few coding agents: one to about eight requests at a time, with extra requests waiting rather than refused.
+An engine that runs a language model on one machine, kernels included, written in Rust first (CUDA C++ only by documented exception). It is meant for one person and a few coding agents: one to about eight requests at a time, with extra requests waiting rather than refused.
 
-- The whole model lives in unified memory. No offloading to RAM or SSD.
+- The whole model lives in unified memory. No offloading of layers or experts to the CPU or to SSD.
 - Models come one at a time, in this order: Qwen3-8B, Qwen3.8-27B, Inkling 2 Mini. More after 1.0.
 - The APIs agents already speak: OpenAI Chat Completions and Responses, Anthropic Messages, with streaming, tool calls and structured output.
 - Every model has an exact path at checkpoint precision. Each lossy shortcut is a named switch with a measured quality cost, and `--exact` turns them all off.
@@ -25,7 +25,7 @@ Agents working in this repository follow [AGENTS.md](AGENTS.md). Contributors, h
 
 ## How it is checked
 
-Every kernel is tested against a float64 reference, and each test has a planted fault that must make it fail. Every model is compared with outputs from an independent reference implementation, and tolerances are never loosened to pass. Rules that can be checked by a script are checked by a script (`cargo xtask rules`). A published number comes with its receipt: the commit, the toolchain image, the checkpoint revision, the exact command and the state of the machine.
+These are the rules, and they apply from the first kernel on. Every kernel must be tested against a float64 reference, with a planted fault that makes the test fail. A model counts as done only when its output matches an independent reference implementation, and tolerances are never loosened to pass. Rules that a script can check are checked by a script (`cargo xtask rules`, already in CI). A published number must come with its receipt: the commit, the toolchain image, the checkpoint revision, the exact command and the state of the machine.
 
 ## Hardware
 

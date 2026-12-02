@@ -64,7 +64,7 @@ Names are indicative. Today the workspace holds `torclm-kernels`, `torclm-gpu`, 
 | `torclm-cli` | The `torclm` command: `serve`, `chat`, `bench`, `check` | No |
 | `xtask` | Rule checks, oracle generation, benchmark runs and receipts, the resource gate | n/a |
 
-Scripts enforce the layering in CI: no model name outside `models/`; no `unsafe` outside `torclm-kernels` and `torclm-gpu`; no environment-variable reads outside one config module; at most about 600 lines per `.rs` file; kernel names prefixed by their module.
+Scripts enforce the layering in CI: no model name outside `models/`; no `unsafe` outside `torclm-kernels` and `torclm-gpu`; no environment-variable reads outside one config module; at most 600 lines per `.rs` file (tests and generated files excepted); kernel names prefixed by their module.
 
 ### 5.3 The model family interface
 
