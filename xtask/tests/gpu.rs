@@ -396,7 +396,7 @@ fn verification_catches_a_changed_file() {
     std::fs::write(tree.join("b.rs"), "// b\n").unwrap();
     let m = build_manifest(&tree).unwrap();
     let full = remote_script(&options(), &m);
-    let verify = &full[..full.find("toolchain/run.sh").unwrap()];
+    let verify = &full[..full.find("toolchain/run.sh cargo fetch").unwrap()];
     let run = || {
         Command::new("bash")
             .arg("-c")
