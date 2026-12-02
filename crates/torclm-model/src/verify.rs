@@ -1,11 +1,11 @@
 //! Reading a loaded tensor back and comparing it with its file: the check that a load put the
 //! right bytes in the right place.
 
-use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use torclm_gpu::{Arena, Gpu, copy_to_host};
 
+use crate::checkpoint::open_regular;
 use crate::{LoadError, WeightMap};
 
 impl WeightMap {
@@ -51,7 +51,7 @@ pub fn verify_tensor(
         path: info.file.clone(),
         source,
     };
-    let file = File::open(&info.file).map_err(io)?;
+    let file = open_regular(&info.file)?;
     let mut in_file = vec![0u8; on_device.len()];
     file.read_exact_at(&mut in_file, info.offset).map_err(io)?;
     if let Some(at) = on_device.iter().zip(&in_file).position(|(a, b)| a != b) {

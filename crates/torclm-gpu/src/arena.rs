@@ -95,6 +95,7 @@ impl ArenaLayout {
 
 /// One device allocation and the layout over it. Freed when dropped.
 pub struct Arena {
+    context: Arc<CudaContext>,
     layout: ArenaLayout,
     buffer: DeviceBuffer<u8>,
 }
@@ -120,6 +121,7 @@ impl Arena {
         // buffer takes ownership and frees it with `cuMemFree` on drop.
         let buffer = unsafe { DeviceBuffer::<u8>::from_raw_parts(ptr, len, context.clone()) };
         Ok(Arena {
+            context: context.clone(),
             layout: ArenaLayout::new(capacity),
             buffer,
         })
@@ -147,6 +149,16 @@ impl Arena {
     pub fn device_ptr(&self, region: &Region) -> Result<u64, GpuError> {
         self.check_region(region)?;
         Ok(self.buffer.cu_deviceptr() + region.offset)
+    }
+
+    /// Checks that this arena was made for `gpu`: device pointers are only valid in the context
+    /// that allocated them, so a copy through another `Gpu` is refused (copies call this).
+    pub(crate) fn check_gpu(&self, gpu: &Gpu) -> Result<(), GpuError> {
+        if Arc::ptr_eq(&self.context, gpu.context()) {
+            Ok(())
+        } else {
+            Err(GpuError::ArenaFromAnotherGpu)
+        }
     }
 
     /// Checks that `region` lies inside this arena (copies and `device_ptr` call this).

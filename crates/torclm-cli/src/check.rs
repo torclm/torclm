@@ -1,13 +1,13 @@
 //! `torclm check`: does this machine run TorcLM, and how fast can it stream memory.
 
-use torclm_gpu::{Gpu, mem_available_bytes};
+use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
 #[cfg(feature = "kernels")]
 use torclm_kernels::bandwidth::{
     BLOCKS_PER_SM, StreamingConfig, best_per_kernel, ceiling, measure_streaming,
 };
 
 use crate::error::CliError;
-use crate::fmt::{cuda_version, gib};
+use crate::fmt::gib;
 
 /// Bytes each streaming run reads.
 #[cfg(feature = "kernels")]

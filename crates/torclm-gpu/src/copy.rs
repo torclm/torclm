@@ -4,12 +4,10 @@
 //! followed by a stream synchronize (which also makes the staging buffer safe to refill).
 
 use std::fs::File;
-use std::os::unix::fs::FileExt;
-use std::time::{Duration, Instant};
 
-use cuda_core::{PinnedHostBuffer, memory};
+use cuda_core::memory;
 
-use crate::{Arena, Gpu, GpuError, Region};
+use crate::{Arena, Gpu, GpuError, Region, Segment, Stager};
 
 /// Bytes read and copied at a time, and the size of the pinned staging buffer: 256 MiB.
 pub(crate) const CHUNK_BYTES: u64 = 256 << 20;
@@ -28,10 +26,21 @@ pub struct CopyStats {
     pub copy_seconds: f64,
 }
 
+/// Billions of bytes per second for `bytes` moved in `seconds`; zero if no time passed.
+pub fn gb_per_s(bytes: u64, seconds: f64) -> f64 {
+    if seconds > 0.0 {
+        bytes as f64 / 1e9 / seconds
+    } else {
+        0.0
+    }
+}
+
 /// Reads `region.bytes` bytes of `file` starting at `offset` into `region`, in 256 MiB chunks
 /// through one pinned staging buffer (allocated once per call). After each chunk the stream is
 /// synchronized and the chunk's file pages are dropped from the page cache, so the weights are
 /// not held in memory twice. A file shorter than the range is an error.
+///
+/// This is [`Stager::copy_segments`] with one segment: there is one copy loop.
 pub fn copy_file_to_device(
     gpu: &Gpu,
     arena: &Arena,
@@ -40,69 +49,16 @@ pub fn copy_file_to_device(
     offset: u64,
 ) -> Result<CopyStats, GpuError> {
     arena.check_region(region)?;
-    // Checked once: every `offset + done` below is at most `end`, so none can overflow.
-    let end = offset
-        .checked_add(region.bytes)
-        .ok_or(GpuError::FileRangeOverflow {
-            offset,
-            bytes: region.bytes,
-        })?;
-    if region.bytes == 0 {
-        return Ok(CopyStats {
-            bytes: 0,
-            seconds: 0.0,
-            read_seconds: 0.0,
-            copy_seconds: 0.0,
-        });
-    }
-    let context = gpu.context();
-    let stream = gpu.stream();
-    let device_start = arena.device_ptr(region)?;
-    let chunk = region.bytes.min(CHUNK_BYTES);
-    let mut staging = PinnedHostBuffer::<u8>::zeroed(context, chunk as usize)
-        .map_err(GpuError::driver("allocating the pinned staging buffer"))?;
-    context
-        .bind_to_thread()
-        .map_err(GpuError::driver("binding the context"))?;
-
-    // The timer starts after the staging buffer is allocated and zero-filled: it measures the copy.
-    let started = Instant::now();
-    let (mut read_time, mut copy_time) = (Duration::ZERO, Duration::ZERO);
-    let mut done = 0u64;
-    while done < region.bytes {
-        let n = (region.bytes - done).min(chunk);
-        let at = offset + done;
-        let read_started = Instant::now();
-        file.read_exact_at(&mut staging.as_mut_slice()[..n as usize], at)
-            .map_err(|e| read_error(file, e, at, offset, end))?;
-        read_time += read_started.elapsed();
-        let copy_started = Instant::now();
-        // SAFETY: `check_region` showed `region` lies inside the arena, so `done + n <=
-        // region.bytes` bytes at `device_start + done` are allocated; `staging` holds `n`
-        // readable bytes and is neither dropped nor written until the synchronize below
-        // returns; `stream` belongs to the context bound above.
-        unsafe {
-            memory::memcpy_htod_async(
-                device_start + done,
-                staging.as_ptr(),
-                n as usize,
-                stream.cu_stream(),
-            )
-        }
-        .map_err(GpuError::driver("copying a chunk to the device"))?;
-        stream
-            .synchronize()
-            .map_err(GpuError::driver("synchronizing after a chunk"))?;
-        copy_time += copy_started.elapsed();
-        drop_cached_pages(file, at, n);
-        done += n;
-    }
-    Ok(CopyStats {
-        bytes: region.bytes,
-        seconds: started.elapsed().as_secs_f64(),
-        read_seconds: read_time.as_secs_f64(),
-        copy_seconds: copy_time.as_secs_f64(),
-    })
+    let mut stager = Stager::new(gpu, region.bytes)?;
+    stager.copy_segments(
+        gpu,
+        arena,
+        file,
+        &[Segment {
+            file_offset: offset,
+            region: *region,
+        }],
+    )
 }
 
 /// A failed read: a short file gets an error that says how long the file is.
@@ -130,6 +86,7 @@ pub(crate) fn read_error(
 
 /// Copies `region` back to host memory and returns once the bytes are there. For checks.
 pub fn copy_to_host(gpu: &Gpu, arena: &Arena, region: &Region) -> Result<Vec<u8>, GpuError> {
+    arena.check_gpu(gpu)?;
     let device_start = arena.device_ptr(region)?;
     // `device_ptr` showed the region lies inside the arena, whose size fits `usize`.
     let len = usize::try_from(region.bytes).map_err(|_| GpuError::RegionOutsideArena {

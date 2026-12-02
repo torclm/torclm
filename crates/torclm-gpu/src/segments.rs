@@ -3,7 +3,7 @@
 //! A checkpoint file holds many tensors back to back, but each must start at its own aligned
 //! device region. [`Stager::copy_segments`] reads the file once, in chunks, through one pinned
 //! staging buffer, and copies each chunk's bytes to the regions they belong to. Same GB10 rule as
-//! [`crate::copy_file_to_device`]: the stream is synchronized after every chunk, before the
+//! [`crate::copy_file_to_device`] (which is this with one segment): the stream is synchronized after every chunk, before the
 //! staging buffer is refilled.
 
 use std::fs::File;
@@ -132,6 +132,7 @@ impl Stager {
         file: &File,
         segments: &[Segment],
     ) -> Result<CopyStats, GpuError> {
+        arena.check_gpu(gpu)?;
         let (segments, span_start, span_end) = validate(segments)?;
         for segment in &segments {
             arena.check_region(&segment.region)?;

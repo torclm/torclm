@@ -3,13 +3,12 @@
 
 use std::path::Path;
 
-use torclm_gpu::{Arena, Gpu, mem_available_bytes, plan};
+use torclm_gpu::{Arena, Gpu, gb_per_s, mem_available_bytes, plan};
 use torclm_model::{Checkpoint, load, verify_tensor};
 
 use crate::config::Config;
 use crate::error::CliError;
-use crate::fmt::{gb_per_s, size};
-use crate::inspect::memory_request;
+use crate::fmt::size;
 
 /// Runs the command.
 pub fn run(dir: &Path, config: &Config) -> Result<(), CliError> {
@@ -20,7 +19,7 @@ pub fn run(dir: &Path, config: &Config) -> Result<(), CliError> {
         size(ckpt.total_bytes())
     );
     let available = mem_available_bytes()?;
-    let memory_plan = plan(available, config.host_reserve_bytes, memory_request(&ckpt))?;
+    let memory_plan = plan(available, config.host_reserve_bytes, ckpt.memory_request())?;
     println!("MemAvailable: {}", size(memory_plan.available));
     println!("kept for the system: {}", size(memory_plan.reserve));
     println!(

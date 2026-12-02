@@ -7,7 +7,7 @@
 //! result of every kernel is compared with the CPU fold of the data, so a wrong kernel cannot
 //! report a speed.
 
-use cuda_core::{DeviceBuffer, DriverError};
+use cuda_core::DeviceBuffer;
 use cuda_device::vector::U32x4;
 use torclm_gpu::{Gpu, GpuError};
 
@@ -68,10 +68,6 @@ impl StreamingRun {
     }
 }
 
-fn driver(context: &'static str) -> impl FnOnce(DriverError) -> GpuError {
-    move |source| GpuError::Driver { context, source }
-}
-
 /// Word `i` of the data: well mixed, cheap to make.
 fn word(i: u64) -> u32 {
     let x = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -89,7 +85,7 @@ pub fn measure_streaming(
     let host: Vec<u32> = (0..(config.bytes / 4) as u64).map(word).collect();
     let want = host.iter().fold(0, |a, w| a ^ w);
     let src = DeviceBuffer::from_host(stream, &host)
-        .map_err(driver("uploading the probe data"))?
+        .map_err(GpuError::driver("uploading the probe data"))?
         .cast_chunks::<U32x4>()
         .map_err(|_| GpuError::KernelLaunch {
             kernel: "probe",
@@ -98,41 +94,48 @@ pub fn measure_streaming(
     // GB10 copy rule: synchronize before the data is used.
     stream
         .synchronize()
-        .map_err(driver("waiting for the upload"))?;
+        .map_err(GpuError::driver("waiting for the upload"))?;
     drop(host);
     let start = gpu
         .context()
         .new_event()
-        .map_err(driver("creating an event"))?;
+        .map_err(GpuError::driver("creating an event"))?;
     let stop = gpu
         .context()
         .new_event()
-        .map_err(driver("creating an event"))?;
+        .map_err(GpuError::driver("creating an event"))?;
 
     let mut runs = Vec::new();
     for (kernel, prepare) in STREAMING_KERNELS {
         for blocks_per_sm in BLOCKS_PER_SM {
             let threads = (gpu.info().sm_count * blocks_per_sm * BLOCK_THREADS) as usize;
             let mut out = DeviceBuffer::<u32>::zeroed(stream, threads)
-                .map_err(driver("allocating the probe output"))?;
+                .map_err(GpuError::driver("allocating the probe output"))?;
             // Prepared once, so the timed window holds the kernel and little else.
             let launch = prepare(&kernels, threads)?;
             let mut times_ms = Vec::with_capacity(config.runs);
             for run in 0..config.warmup + config.runs {
-                start.record(stream).map_err(driver("timing a run"))?;
+                start
+                    .record(stream)
+                    .map_err(GpuError::driver("timing a run"))?;
                 launch.launch(stream, &src, &mut out)?;
-                stop.record(stream).map_err(driver("timing a run"))?;
+                stop.record(stream)
+                    .map_err(GpuError::driver("timing a run"))?;
                 if run >= config.warmup {
-                    times_ms.push(start.elapsed_ms(&stop).map_err(driver("timing a run"))?);
+                    times_ms.push(
+                        start
+                            .elapsed_ms(&stop)
+                            .map_err(GpuError::driver("timing a run"))?,
+                    );
                 }
             }
             let got = out
                 .to_host_vec(stream)
-                .map_err(driver("reading the probe output"))?
+                .map_err(GpuError::driver("reading the probe output"))?
                 .iter()
                 .fold(0, |a, w| a ^ w);
             if got != want {
-                return Err(GpuError::KernelLaunch {
+                return Err(GpuError::ResultMismatch {
                     kernel,
                     detail: format!("the fold of the data is {got:#010x}, expected {want:#010x}"),
                 });

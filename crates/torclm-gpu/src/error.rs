@@ -63,6 +63,19 @@ pub enum GpuError {
         detail: String,
     },
 
+    /// A kernel ran but its result is wrong (a check of the result failed, not the launch).
+    #[error("kernel `{kernel}` gave a wrong result: {detail}")]
+    ResultMismatch {
+        /// The kernel.
+        kernel: &'static str,
+        /// What was found and what was expected.
+        detail: String,
+    },
+
+    /// An arena made for one [`Gpu`](crate::Gpu) was used with another.
+    #[error("the arena belongs to another GPU context than the one it was used with")]
+    ArenaFromAnotherGpu,
+
     /// The device allocation behind the arena failed.
     #[error("cannot allocate {bytes} bytes of device memory for the arena: {driver_message}")]
     ArenaAllocation {
@@ -129,12 +142,13 @@ pub enum GpuError {
 }
 
 impl GpuError {
-    pub(crate) fn driver(context: &'static str) -> impl FnOnce(DriverError) -> Self {
+    /// Wraps a driver error with what the runtime was doing: `.map_err(GpuError::driver("..."))`.
+    pub fn driver(context: &'static str) -> impl FnOnce(DriverError) -> Self {
         move |source| Self::Driver { context, source }
     }
 }
 
-/// `13000` as `13.0`.
-fn cuda_version(v: u32) -> String {
+/// A CUDA version in the driver's encoding (`major * 1000 + minor * 10`) as text: `13000` as `13.0`.
+pub fn cuda_version(v: u32) -> String {
     format!("{}.{}", v / 1000, (v % 1000) / 10)
 }

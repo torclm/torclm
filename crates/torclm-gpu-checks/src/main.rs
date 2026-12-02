@@ -8,7 +8,7 @@ mod probe;
 use std::path::Path;
 use std::process::ExitCode;
 
-use torclm_gpu::Gpu;
+use torclm_gpu::{Gpu, cuda_version};
 
 fn main() -> ExitCode {
     let scratch = scratch_dir();
@@ -21,12 +21,11 @@ fn main() -> ExitCode {
     };
     let info = gpu.info();
     println!(
-        "INFO device {} (compute capability {}.{}, driver CUDA {}.{}, {} SMs, {} MiB L2)",
+        "INFO device {} (compute capability {}.{}, driver CUDA {}, {} SMs, {} MiB L2)",
         info.name,
         info.compute_capability.0,
         info.compute_capability.1,
-        info.driver_cuda_version / 1000,
-        (info.driver_cuda_version % 1000) / 10,
+        cuda_version(info.driver_cuda_version),
         info.sm_count,
         info.l2_bytes >> 20,
     );

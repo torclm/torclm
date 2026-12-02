@@ -4,22 +4,12 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use torclm_gpu::{ALIGNMENT, MemoryRequest, mem_available_bytes, plan};
+use torclm_gpu::{ALIGNMENT, mem_available_bytes, plan};
 use torclm_model::Checkpoint;
 
 use crate::config::Config;
 use crate::error::CliError;
 use crate::fmt::size;
-
-/// What loading the weights asks of memory. The runtime of this milestone keeps no cache and
-/// no activations, so the weights (each tensor padded to the arena's alignment) are the request.
-pub fn memory_request(ckpt: &Checkpoint) -> MemoryRequest {
-    MemoryRequest {
-        weights: ckpt.device_bytes(),
-        state: 0,
-        workspace: 0,
-    }
-}
 
 /// The report for `ckpt` given the memory `available` and the `reserve` kept for the system,
 /// and whether the weights fit. One fact a line.
@@ -30,7 +20,7 @@ pub fn report(ckpt: &Checkpoint, available: u64, reserve: u64) -> (String, bool)
         entry.0 += 1;
         entry.1 += tensor.bytes;
     }
-    let request = memory_request(ckpt);
+    let request = ckpt.memory_request();
     let mut text = String::new();
     let mut line = |s: String| {
         text.push_str(&s);

@@ -18,9 +18,9 @@ pub mod resources;
 mod segments;
 
 pub use arena::{ALIGNMENT, Arena, ArenaError, ArenaLayout, Region, padded_size};
-pub use copy::{CopyStats, copy_file_to_device, copy_to_host};
+pub use copy::{CopyStats, copy_file_to_device, copy_to_host, gb_per_s};
 pub use device::{DeviceInfo, Gpu, check_device};
-pub use error::GpuError;
+pub use error::{GpuError, cuda_version};
 pub use memory::{
     DEFAULT_HOST_RESERVE_BYTES, MemoryPlan, MemoryRequest, PlanError, mem_available_bytes,
     parse_mem_available, plan,

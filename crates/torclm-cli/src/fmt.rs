@@ -17,17 +17,3 @@ pub fn size(bytes: u64) -> String {
 pub fn gb(bytes: u64) -> String {
     format!("{:.2} GB", bytes as f64 / 1e9)
 }
-
-/// Billions of bytes per second; zero if no time passed.
-pub fn gb_per_s(bytes: u64, seconds: f64) -> f64 {
-    if seconds > 0.0 {
-        bytes as f64 / 1e9 / seconds
-    } else {
-        0.0
-    }
-}
-
-/// `13000` as `13.0`.
-pub fn cuda_version(v: u32) -> String {
-    format!("{}.{}", v / 1000, (v % 1000) / 10)
-}

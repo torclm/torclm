@@ -16,7 +16,7 @@ use std::path::{Component, Path, PathBuf};
 
 use safetensors::tensor::Metadata;
 use serde::Deserialize;
-use torclm_gpu::padded_size;
+use torclm_gpu::{MemoryRequest, padded_size};
 
 use crate::LoadError;
 
@@ -134,6 +134,17 @@ impl Checkpoint {
     /// 256-byte alignment, summed (`u64::MAX` if that overflows, which no arena can satisfy).
     pub fn device_bytes(&self) -> u64 {
         padded_size(self.tensors.values().map(|t| t.bytes)).unwrap_or(u64::MAX)
+    }
+
+    /// What loading the weights asks of memory: the padded weights ([`Checkpoint::device_bytes`]),
+    /// and nothing else, because this milestone's runtime keeps no cache and no activations. The
+    /// one place that says so: `torclm load`, `torclm inspect` and the GPU checks all use it.
+    pub fn memory_request(&self) -> MemoryRequest {
+        MemoryRequest {
+            weights: self.device_bytes(),
+            state: 0,
+            workspace: 0,
+        }
     }
 
     /// The sum of every tensor's bytes. Each is at most its file's length, so the sum does not

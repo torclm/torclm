@@ -1,6 +1,6 @@
 [package]
 name = "torclm-api"
-description = "TorcLM: serving API (stub)."
+description = "TorcLM: tokenizer and chat template (the serving API comes later)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -5,9 +5,7 @@
 
 use std::path::Path;
 
-use torclm_gpu::{
-    Arena, DEFAULT_HOST_RESERVE_BYTES, Gpu, MemoryRequest, mem_available_bytes, plan,
-};
+use torclm_gpu::{Arena, DEFAULT_HOST_RESERVE_BYTES, Gpu, gb_per_s, mem_available_bytes, plan};
 use torclm_model::{Checkpoint, load, verify_tensor};
 
 const GIB: u64 = 1 << 30;
@@ -19,13 +17,8 @@ pub fn load_checkpoint_round_trip(gpu: &Gpu, dir: &Path) -> Result<(), String> {
     }
     let total = ckpt.total_bytes();
     let available = mem_available_bytes().map_err(|e| e.to_string())?;
-    let request = MemoryRequest {
-        weights: ckpt.device_bytes(),
-        state: 0,
-        workspace: GIB,
-    };
-    let memory_plan =
-        plan(available, DEFAULT_HOST_RESERVE_BYTES, request).map_err(|e| e.to_string())?;
+    let memory_plan = plan(available, DEFAULT_HOST_RESERVE_BYTES, ckpt.memory_request())
+        .map_err(|e| e.to_string())?;
     println!(
         "INFO checkpoint: {} tensors, {:.2} GB; MemAvailable {:.1} GiB, plan needs {:.1} GiB",
         ckpt.tensors.len(),
@@ -34,8 +27,7 @@ pub fn load_checkpoint_round_trip(gpu: &Gpu, dir: &Path) -> Result<(), String> {
         memory_plan.request.total() as f64 / GIB as f64,
     );
 
-    // `device_bytes` already counts each tensor's 256-byte alignment padding, so the arena holds
-    // every weight and the full workspace share stays free.
+    // The request counts each tensor's 256-byte alignment padding, so the arena holds every weight.
     let mut arena = Arena::new(gpu, memory_plan.request.total()).map_err(|e| e.to_string())?;
     let (weights, stats) = load(&ckpt, gpu, &mut arena).map_err(|e| e.to_string())?;
     println!(
@@ -55,12 +47,4 @@ pub fn load_checkpoint_round_trip(gpu: &Gpu, dir: &Path) -> Result<(), String> {
         println!("INFO compared `{name}`: {bytes} bytes identical");
     }
     Ok(())
-}
-
-fn gb_per_s(bytes: u64, seconds: f64) -> f64 {
-    if seconds > 0.0 {
-        bytes as f64 / 1e9 / seconds
-    } else {
-        0.0
-    }
 }
