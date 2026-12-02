@@ -35,7 +35,7 @@ All offsets are 64-bit with checked arithmetic; files larger than 4 GiB are norm
 ## Rules it enforces
 
 - Headers are validated completely before any weight is read or any memory is allocated.
-- Nothing outside the model folder is opened.
+- No shard name may point outside the model folder. Links inside the folder are followed, as in the Hugging Face cache, whose snapshot files link into its blob store.
 - Every region is 256-byte aligned and exactly the tensor's size.
 
 ## Where the code is

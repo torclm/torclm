@@ -80,7 +80,7 @@ On the GPU machine, a maintainer runs `cargo xtask gpu-checks --host <ssh target
 
 1. Lists every file git keeps (tracked, or untracked and not ignored) with its SHA-256: the manifest. It prints the manifest's digest, which is the receipt of exactly what was sent.
 2. Prepares the remote folder (`--remote-dir`, default `torclm`, a relative path of letters, digits, `.`, `_`, `-` and `/`). Because the copy uses `rsync --delete`, the folder must not exist, or be empty, or hold the marker file `.torclm-sync` that an earlier sync wrote there; any other folder is refused, so a mistyped `--remote-dir` cannot wipe a folder that matters. The marker is written on the first sync.
-3. Copies the files, then checks every one against the manifest with `sha256sum -c` on the machine and stops at the first difference, before any lock is taken.
+3. Copies the files, then checks every one against the manifest with `sha256sum -c` on the machine (it checks every file) and aborts on any difference, before any lock is taken.
 4. Takes the lock files given with `--lock`, in order, and holds them throughout (they are opened for append, never truncated).
 5. Fetches the dependencies in the `ci` image (`cargo fetch --locked`, with network, no GPU), then builds `torclm-gpu-checks` in the same image with no network and no GPU (`CARGO_NET_OFFLINE=true`, `--locked`).
 6. Runs the checks twice in the `full` image with no network (once as they are, once with `CUDA_DISABLE_PTX_JIT=1`; the image holds no compatibility libraries, so the machine's own driver is used).
@@ -95,7 +95,7 @@ The checks include the kernels: each is compared with a CPU result (and a plante
 
 `torclm check` (device, driver, memory, streaming ceiling), `torclm inspect <model-dir>`, `torclm load <model-dir>` and `torclm tokenize <model-dir> --messages <file>` print plain text, one fact a line, and exit 0 when done, 1 on failure, 2 when the model does not fit in memory, 3 on unsupported hardware or driver, 64 on a wrong command line. `TORCLM_HOST_RESERVE_GIB` (whole GiB, default 8; 0 is accepted with a warning) changes the memory kept for the system. With no NVIDIA driver or no supported GPU, `check`, `load` exit 3 with a message saying so.
 
-The commands that read a model (`inspect`, `load`, `tokenize`) need the model folder visible to the container: add `--mount-ro <folder holding the model>` to the `toolchain/run.sh` line. `check` reads no model and needs no mount.
+The commands that read a model (`inspect`, `load`, `tokenize`) need the model folder visible to the container: add `--mount-ro <folder holding the model>` to the `toolchain/run.sh` line. `check` reads no model and needs no mount. If the model's files are links (the Hugging Face cache links snapshots into `blobs/`), mount the folder that also holds the link targets, for example the cache's `hub` folder, and pass the snapshot path as the model folder.
 
 The streaming probe of `check` links the GPU kernels, which only `cargo oxide` can link, so it is behind the `kernels` feature, off for plain `cargo build` and `cargo test`. On the GPU machine:
 

@@ -16,7 +16,7 @@
 # program too. It must exist, hold no `:` or `,`, and must not be the root, the home folder or a parent of it.
 #
 # Only the repository (and a cargo download cache volume) is mounted, plus what `--mount-ro` adds.
-# Build with network, run without: `--no-network` is for running code, not for `cargo` fetches.
+# Fetch with network, then build and run without: `--no-network` is for building and running code, not for `cargo` fetches.
 #
 # TORCLM_TOOLCHAIN_IMAGE selects the image (default: torclm-toolchain:ci, or :full with --gpu).
 set -euo pipefail
