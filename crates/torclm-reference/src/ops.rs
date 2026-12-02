@@ -86,8 +86,13 @@ pub fn rope_table(head_dim: usize, theta: f64, positions: &[usize]) -> Vec<f64> 
 }
 
 /// Rotary embedding (rotate-half pairing: element `i` with `i + head_dim / 2`) of `x`, laid out
-/// `[token][head][head_dim]`, with the table of [`rope_table`] for the same tokens. Each output
-/// is `round(a c - b s)` (and `round(b c + a s)`): one rounding of the float64 result.
+/// `[token][head][head_dim]`, with the table of [`rope_table`] for the same tokens.
+///
+/// It rounds the way the Hugging Face model does, which applies `(x * cos) + (rotate_half(x) *
+/// sin)` on BF16 tensors: each of the two products is rounded to BF16, then their sum is rounded
+/// to BF16 (three roundings). Per pair `(a, b) = (x[i], x[i + half])` that is
+/// `round(round(a c) - round(b s))` and `round(round(b c) + round(a s))`; the minus sign is
+/// `rotate_half`'s negation of the second half, exact in any rounding mode.
 pub fn rope(x: &[f64], heads: usize, head_dim: usize, table: &[f64]) -> Vec<f64> {
     let half = head_dim / 2;
     let tokens = table.len() / head_dim;
@@ -100,8 +105,8 @@ pub fn rope(x: &[f64], heads: usize, head_dim: usize, table: &[f64]) -> Vec<f64>
             let base = (t * heads + h) * head_dim;
             for i in 0..half {
                 let (a, b) = (x[base + i], x[base + half + i]);
-                out[base + i] = round(a * cos[i] - b * sin[i]);
-                out[base + half + i] = round(b * cos[i] + a * sin[i]);
+                out[base + i] = round(round(a * cos[i]) + round(-b * sin[i]));
+                out[base + half + i] = round(round(b * cos[i]) + round(a * sin[i]));
             }
         }
     }

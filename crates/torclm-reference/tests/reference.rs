@@ -96,9 +96,9 @@ fn bounds_follow_their_formulas() {
     // 1.0 + 3 steps of 2^-7 stays in [1, 2): three steps of 2^-7.
     assert_eq!(bounds::swiglu(1.0), 3.0 / 128.0);
     assert_eq!(bounds::rms_norm(1.0), 3.0 / 128.0);
-    assert_eq!(bounds::rope(1.0, 2.0), bounds::dot_output(1.0, 2, 2.0));
-    let a = bounds::attention(1.0, 2.0, 3.0, 10);
-    let want = 1.0 / 128.0 + 4.0 * (bounds::dot(128, 3.0) + 12.0 * u);
+    assert_eq!(bounds::rope(), 0.0);
+    let a = bounds::attention(1.0, 2.0, 3.0, 10, 10);
+    let want = 1.0 / 128.0 + 4.0 * (bounds::dot(10, 3.0) + 12.0 * u);
     assert_eq!(a, want);
 }
 
@@ -286,4 +286,45 @@ fn three_step_bounds_count_at_the_largest_reachable_value() {
     assert!(bounds::swiglu(want) > 3.0 * bf16::ulp(want));
     // Symmetric in sign.
     assert_eq!(bounds::swiglu(-want), bounds::swiglu(want));
+}
+
+#[test]
+fn rope_rounds_each_product_then_the_sum_like_the_model() {
+    // head_dim 2, one pair, table entry (c, s). Over a grid of BF16 inputs, the three-rounding
+    // result equals `round(round(a c) - round(b s))` everywhere, and differs from a single
+    // rounding of `a c - b s` on some inputs: the rule is not a no-op.
+    let table = ops::rope_table(4, 10_000.0, &[1]);
+    let (c, s) = (table[0], table[2]);
+    let mut differing = 0;
+    for ia in 1..200 {
+        for ib in 1..200 {
+            let (a, b) = (
+                bf16::round(f64::from(ia) * 0.0371),
+                bf16::round(f64::from(ib) * 0.0529),
+            );
+            let got = ops::rope(&[a, 0.0, b, 0.0], 1, 4, &table);
+            let want = bf16::round(bf16::round(a * c) - bf16::round(b * s));
+            assert_eq!(got[0], want, "a = {a}, b = {b}");
+            let one_rounding = bf16::round(a * c - b * s);
+            differing += usize::from(want != one_rounding);
+        }
+    }
+    assert!(differing > 0, "three roundings never differ from one");
+}
+
+#[test]
+fn rope_at_a_nonzero_position_tells_rotate_half_from_interleaved() {
+    // With a non-trivial table, pairing (i, i + half) and pairing (2i, 2i + 1) give different
+    // vectors, so a kernel that pairs the wrong elements cannot pass a test at position >= 1.
+    let table = ops::rope_table(4, 10_000.0, &[1]);
+    let x = [1.0, 2.0, 3.0, 4.0];
+    let half = ops::rope(&x, 1, 4, &table);
+    let (c, s) = (&table[..2], &table[2..]);
+    let interleaved = [
+        bf16::round(bf16::round(x[0] * c[0]) - bf16::round(x[1] * s[0])),
+        bf16::round(bf16::round(x[1] * c[0]) + bf16::round(x[0] * s[0])),
+        bf16::round(bf16::round(x[2] * c[1]) - bf16::round(x[3] * s[1])),
+        bf16::round(bf16::round(x[3] * c[1]) + bf16::round(x[2] * s[1])),
+    ];
+    assert_ne!(half, interleaved);
 }

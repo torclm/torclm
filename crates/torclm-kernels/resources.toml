@@ -40,3 +40,13 @@ shared_bytes = 0
 registers = 26
 local_bytes = 0
 shared_bytes = 32
+
+[rope_apply_and_store]
+registers = 30
+local_bytes = 0
+shared_bytes = 0
+
+[attention_reference]
+registers = 40
+local_bytes = 0
+shared_bytes = 32
