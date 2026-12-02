@@ -33,7 +33,7 @@ use crate::kit::{download, upload};
 const FULL_REFERENCE_LIMIT: usize = 1 << 31;
 /// Above this many weight values the reference is sampled too, whatever `m` is: the whole weight
 /// in float64 would be 1 GiB (`lm_head`, with 622 million values, would be 5 GiB), and the
-/// machine that runs the checks is shared.
+/// machine that runs the checks is shared; `lm_head` at one row is streamed instead (below).
 const FULL_WEIGHT_LIMIT: usize = 1 << 27;
 /// Rows and columns sampled besides the first and the last.
 const SAMPLED_ROWS_BETWEEN: usize = 30;
@@ -78,7 +78,8 @@ enum Keep {
     Rows(Vec<usize>),
 }
 
-/// A `rows x cols` matrix of BF16-exact values in `[-scale, scale]`, on the device, with some of
+/// A `rows x cols` matrix of BF16-exact values (`on_chunk` sees each generated chunk of whole
+/// rows before it is dropped, which is how a matrix too big for float64 is still checked in full) in `[-scale, scale]`, on the device, with some of
 /// its rows (all of them, or the sampled ones) in float64 on the host.
 struct Mat {
     cols: usize,
@@ -96,6 +97,7 @@ impl Mat {
         cols: usize,
         scale: f64,
         keep: Keep,
+        mut on_chunk: impl FnMut(&[f64]),
     ) -> Result<Self, String> {
         let kept = match keep {
             Keep::All => (0..rows).collect(),
@@ -113,6 +115,7 @@ impl Mat {
             );
             // A BF16-exact value converts to FP32 and to BF16 without a change.
             host.extend(fresh.iter().map(|&v| Bf16::from_f32(v as f32)));
+            on_chunk(&fresh);
             for row in first..last {
                 if kept.binary_search(&row).is_ok() {
                     values.extend_from_slice(&fresh[(row - first) * cols..][..cols]);
@@ -242,7 +245,7 @@ fn check_shape(
 ) -> Result<(), String> {
     let (n, k) = (w.device.len() / w.cols, w.cols);
     let plan = Plan::new(m, n, k);
-    let x = Mat::random(gpu, seed, m, k, 1.0, plan.keep_x())?;
+    let x = Mat::random(gpu, seed, m, k, 1.0, plan.keep_x(), |_| {})?;
     let y = run(gpu, kernels, &x, w, m)?;
     let Outputs { got, want, sum_abs } = gather(gpu, &plan, (&x, w), &y, n)?;
     let how = if plan.full { "all" } else { "sampled" };
@@ -264,7 +267,7 @@ fn weight(gpu: &Gpu, seed: u64, n: usize, k: usize, ms: &[usize]) -> Result<Mat,
     } else {
         Keep::Rows(sample(n, SAMPLED_COLUMNS_BETWEEN))
     };
-    Mat::random(gpu, seed, n, k, 1.0, keep)
+    Mat::random(gpu, seed, n, k, 1.0, keep, |_| {})
 }
 
 fn gemm_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
@@ -281,10 +284,34 @@ fn gemm_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
             check_shape(gpu, &kernels, &w, m, seeds())?;
         }
     }
-    let head = [1usize, 17, 64];
+    // lm_head at m = 1 is checked in full, every column, with the weight streamed: each chunk of
+    // rows of `w` is multiplied by the one row of `x` in float64 as it is generated, then dropped.
     let (n, k) = LM_HEAD;
-    let w = weight(gpu, seeds(), n, k, &head)?;
-    for m in head {
+    let x = Mat::random(gpu, seeds(), 1, k, 1.0, Keep::All, |_| {})?;
+    let (mut want, mut sum_abs) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    let w = Mat::random(
+        gpu,
+        seeds(),
+        n,
+        k,
+        1.0,
+        Keep::Rows(sample(n, SAMPLED_COLUMNS_BETWEEN)),
+        |chunk| {
+            let (y, abs) = matmul_t(&x.values, chunk, 1, k, chunk.len() / k);
+            want.extend(y);
+            sum_abs.extend(abs);
+        },
+    )?;
+    let y = run(gpu, &kernels, &x, &w, 1)?;
+    let got = download(gpu, &y)?;
+    expect_pass(
+        &format!("gemm m 1 n {n} k {k} (all {n} outputs, weight streamed)"),
+        &got,
+        &want,
+        &|i| bounds::dot_output(want[i], accumulation_depth(k), sum_abs[i]),
+    )?;
+    // The same weight at 17 and 64 rows, sampled.
+    for m in [17usize, 64] {
         check_shape(gpu, &kernels, &w, m, seeds())?;
     }
     drop(w);
@@ -445,12 +472,12 @@ fn gemm_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         kernels.matmul_t(s, &x, &w, m, n, k, &mut short_y),
     )?;
     refused(
-        "too many rows",
+        "more than MAX_ROWS rows",
         kernels.matmul_t(s, &x, &w, gemm::MAX_ROWS + 1, n, k, &mut y),
     )?;
     refused(
-        "a size that overflows",
-        kernels.matmul_t(s, &x, &w, usize::MAX / 8, n, k, &mut y),
+        "n * k overflows",
+        kernels.matmul_t(s, &x, &w, m, n, usize::MAX & !7, &mut y),
     )?;
     kernels.matmul_t(s, &x, &w, 0, n, k, &mut y).map_err(text)?;
     kernels.matmul_t(s, &x, &w, m, 0, k, &mut y).map_err(text)?;
@@ -470,8 +497,8 @@ fn gemm_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         .map(|&(n, k)| (1143, n, k))
         .chain([(64, LM_HEAD.0, LM_HEAD.1)]);
     for (m, n, k) in cases {
-        let x = Mat::random(gpu, 71, m, k, 1.0, Keep::Rows(vec![]))?;
-        let w = Mat::random(gpu, 72, n, k, 1.0, Keep::Rows(vec![]))?;
+        let x = Mat::random(gpu, 71, m, k, 1.0, Keep::Rows(vec![]), |_| {})?;
+        let w = Mat::random(gpu, 72, n, k, 1.0, Keep::Rows(vec![]), |_| {})?;
         let mut y = zeroed(gpu, m * n)?;
         let bytes = 2 * (m * k + n * k + m * n) as u64;
         bench(
@@ -513,8 +540,8 @@ mod tests {
         assert!(Plan::new(17, 12_288, 4096).full);
         assert!(!Plan::new(1143, 4096, 4096).full);
         assert!(!Plan::new(64, LM_HEAD.0, LM_HEAD.1).full);
-        // One row of lm_head is 6.2e8 multiply-adds, under 2^31, but its weight is too big to
-        // keep whole in float64.
+        // One row of lm_head is under 2^31 multiply-adds but its weight is too big to keep
+        // whole in float64: `gemm_matches_cpu` streams that case.
         assert!(!Plan::new(1, LM_HEAD.0, LM_HEAD.1).full);
     }
 
@@ -527,5 +554,42 @@ mod tests {
     #[test]
     fn the_depth_is_the_serial_chain() {
         assert_eq!(accumulation_depth(12_288), 12_288);
+    }
+
+    /// The exact-input case of `gemm_exact_inputs` at k 12,288 changes a lot when one K tile of
+    /// 16 is dropped or counted twice, so it is the check for a wrong tile loop.
+    #[test]
+    fn the_exact_case_sees_a_dropped_or_doubled_k_tile() {
+        let (m, n, k) = (40usize, 200usize, 12_288usize);
+        let x = small_integers(31, m * k, 32);
+        let w = small_integers(32, n * k, 32);
+        let tile_sum = |r: usize, c: usize, t: usize| -> i64 {
+            (t * 16..t * 16 + 16)
+                .map(|j| (x[r * k + j] * w[c * k + j]) as i64)
+                .sum()
+        };
+        let tiles = [0usize, 383, 767];
+        let mut differ = [[0usize; 2]; 3];
+        for r in 0..m {
+            for c in 0..n {
+                let exact: i64 = (0..k).map(|j| (x[r * k + j] * w[c * k + j]) as i64).sum();
+                let want = bf16::round(exact as f64);
+                for (i, &t) in tiles.iter().enumerate() {
+                    let tile = tile_sum(r, c, t);
+                    differ[i][0] += (bf16::round((exact - tile) as f64) != want) as usize;
+                    differ[i][1] += (bf16::round((exact + tile) as f64) != want) as usize;
+                }
+            }
+        }
+        for (i, counts) in differ.iter().enumerate() {
+            for (what, count) in ["dropped", "doubled"].iter().zip(counts) {
+                assert!(
+                    *count * 10 > m * n * 9,
+                    "tile {} {what}: only {count} of {} outputs differ",
+                    tiles[i],
+                    m * n
+                );
+            }
+        }
     }
 }
