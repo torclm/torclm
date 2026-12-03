@@ -29,6 +29,35 @@ pub struct StreamingConfig {
     pub runs: usize,
 }
 
+/// The one method behind "the day's streaming ceiling", used by `torclm check` and by every
+/// `INFO bench` line of the GPU checks, so the figure a kernel is held against is the figure the
+/// machine check prints: 256 MiB read per run, 2 warm-up runs, then 10 timed runs of each kernel
+/// at each grid size; the ceiling is the fastest of them ([`ceiling`]). This follows the rule
+/// that the ceiling is the best streaming figure measured on the day, by the probes and the
+/// decode GEMV.
+///
+/// Why 256 MiB: on a GB10 the same kernels stream a few percent faster over 256 MiB than over
+/// 1 GiB (in one recorded run of the GPU checks, 247.6 GB/s for the probe benchmark over 256 MiB
+/// against a ceiling of 238.4 GB/s measured over 1 GiB). Why is not known: not the L2 cache (24
+/// MiB); TLB reach or page placement in unified memory are untested guesses. The kernels'
+/// benchmarks read working sets of at most 256 MiB, so this is the regime they are compared in.
+/// A decode step streams about 15 GB, closer to the large-buffer regime, so a floor computed
+/// from this ceiling is the floor at the best measured rate; [`LARGE_BUFFER_METHOD`] is printed
+/// beside it as information.
+pub const CEILING_METHOD: StreamingConfig = StreamingConfig {
+    bytes: 256 << 20,
+    warmup: 2,
+    runs: 10,
+};
+
+/// The same measurement over 1 GiB a run: information printed next to the ceiling, never used
+/// as a reference for a kernel (see [`CEILING_METHOD`]).
+pub const LARGE_BUFFER_METHOD: StreamingConfig = StreamingConfig {
+    bytes: 1 << 30,
+    warmup: 2,
+    runs: 10,
+};
+
 /// The grid sizes tried for each kernel: blocks of [`BLOCK_THREADS`] threads per multiprocessor.
 pub const BLOCKS_PER_SM: [u32; 3] = [8, 16, 32];
 

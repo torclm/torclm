@@ -1,6 +1,6 @@
 # Kernels
 
-Every GPU kernel in TorcLM is written in Rust (cuda-oxide), lives in `crates/torclm-kernels/src/<module>.rs`, and is checked the same way. This page explains the kit those checks are made of, the bounds a result is held to, and how to read a kernel. Each kernel gets its own short section below, added by the change that adds the kernel.
+Every GPU kernel in TorcLM is written in Rust (cuda-oxide), lives in `crates/torclm-kernels/src/<module>.rs`, and is checked the same way. This page explains the kit those checks are made of, the bounds a result is held to, and how to read a kernel; then a table gives every kernel at a glance, and each has its own section below.
 
 ## Precision
 
@@ -13,7 +13,7 @@ Weights are BF16 as stored, activations are BF16 between kernels, and everything
 3. **One comparator** (`torclm_reference::compare::compare`) with a bound per element. It reports the first element outside its bound; a non-finite result beside a finite reference always fails.
 4. **A planted fault** that must make the same comparator fail at the planted place (`expect_planted` in `crates/torclm-gpu-checks/src/kit.rs`). A check that cannot fail proves nothing.
 5. **Pinned resources** in `crates/torclm-kernels/resources.toml`: registers, local and shared memory. `local_bytes` is always 0: local memory means a spill or a stack frame.
-6. **An `INFO` micro-benchmark** (`bench` in the kit): microseconds, GB/s and TFLOP/s, and the share of the day's measured streaming ceiling. Information, never a verdict.
+6. **An `INFO` micro-benchmark** (`bench` in the kit): microseconds, GB/s and TFLOP/s, and the share of the day's measured streaming ceiling. Information, never a verdict. The day's ceiling has one definition, `bandwidth::CEILING_METHOD`, shared with `torclm check`, following the rule that the ceiling is the best streaming figure measured on the day: the streaming probes at three grid sizes and the decode GEMV, each reading 256 MiB per run, 2 warm-up runs then 10 timed runs, and the ceiling is the fastest run of any of them. The checks measure it once per run and print it (`INFO the day's streaming ceiling`), so a percentage in an `INFO bench` line is against the figure `torclm check` prints on the same machine. Why 256 MiB and not 1 GiB: on a GB10 the same kernels stream a few percent faster over 256 MiB (in one recorded run of the checks, the probe benchmark read 247.6 GB/s over 256 MiB while a ceiling measured over 1 GiB came out at 238.4 GB/s; the manifest digest of that run is in the M2 notes pull request), and the kernels' benchmarks read working sets of at most 256 MiB. Why the smaller buffer reads faster is not known: it is not the L2 cache (24 MiB); TLB reach or page placement in unified memory are untested guesses. During M2 the checks used 256 MiB and `torclm check` 1 GiB, two figures under one name; now both use the one method. A decode step streams about 15 GB, closer to the large-buffer regime, so a decode floor computed from this ceiling is the floor at the best measured rate. Both `torclm check` and the checks therefore print the same measurement over 1 GiB (`bandwidth::LARGE_BUFFER_METHOD`) next to the ceiling, as information; the probe check's `INFO probe_read_*` lines give medians over 1 GiB too.
 7. **A section in this page.**
 
 The kit's pieces for a check: `random_bf16` and `small_integers` (reproducible BF16-exact inputs, the second for the exact-input case), `upload` and `download` (BF16 buffers, synchronized), `expect_pass`, `expect_planted` and `bench`.
@@ -55,6 +55,25 @@ Every kernel module lists itself in `crates/torclm-kernels/src/registry.rs` (`Mo
 ## Kernels
 
 The two probe kernels (`probe.rs`) read a large buffer once and measure the streaming bandwidth that every decode kernel is held against; the decode GEMV (`gemv_reference`) joins them in that measurement, over the same bytes, so the day's ceiling is the best run of the three and may come from the GEMV itself (the checks print which kernel set it). The first four kernels below are the row kernels of the forward pass: each works on rows of BF16 values, reads and writes BF16, and computes in FP32. Their checks are in `crates/torclm-gpu-checks/src/kernels_rows/`; resources are pinned in `resources.toml`. Each kernel is its own readable reference (a gather, an add and a pointwise function have no faster variant yet whose result would need comparing with a simpler one), and the float64 reference is `torclm_reference::ops`. Device buffers are passed as `&DeviceBuffer<Bf16>`, which is also what `Arena::view_as` gives, so weights in an arena region need no copy. The `Bf16` wrapper (`#[repr(transparent)]` over `u16`) is accepted by cuda-oxide as a kernel parameter element, `&[Bf16]` and `DisjointSlice<Bf16>`; `Bf16::from_f32` (round to nearest, ties to even) is the one rounding the kernels use.
+
+### At a glance
+
+Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of the M2 receipts run (first pass), against that run's ceiling of 251.5 GB/s; information, not claims. The receipt is the run's manifest digest, `12cd2a694c7360109e3c0be2f94946744207854ed6c43ccc90024113caa5211b`, with the command in the M2 notes pull request.
+
+| Kernel | What | Registers | Shared | Bound | Speed at the largest served shape |
+| --- | --- | --- | --- | --- | --- |
+| `probe_read_all`, `probe_read_unrolled` | Streaming read, for the ceiling | 18, 34 | 0 | CPU fold, exact | 245.3 GB/s (unrolled, 256 MiB), 97.5% |
+| `embed_gather_rows` | Embedding lookup, logit-row gather | 14 | 0 | `exact()` | 4,096 x 4,096: 333 us, 201.5 GB/s, 80.1% |
+| `add_apply` | Residual add | 12 | 0 | `add`, one step | 4,096 x 4,096: 425 us, 237.0 GB/s, 94.3% |
+| `swiglu_apply` | SwiGLU | 20 | 0 | `swiglu`, three steps | 4,096 x 12,288: 1,274 us, 237.1 GB/s, 94.3% |
+| `rmsnorm_rows` | RMSNorm (also per head) | 26 | 32 B | `rms_norm`, three steps | 4,096 x 4,096: 316 us, 212.3 GB/s, 84.4% |
+| `rope_apply_and_store` | RoPE, KV-cache write | 30 | 0 | `rope()`, zero | 1,207 rows: 130 us, 228.3 GB/s, 90.8% |
+| `attention_reference` | Causal GQA attention | 40 | 32 B | `attention` | decode at 4,096: 1.29 ms; 1,207-row prefill: 37.6 ms |
+| `gemm_reference` | Prefill projections, `lm_head` | 35 | 2,176 B | `dot_output`, depth `k` | m = 1,143: 1.47 to 1.59 TFLOP/s |
+| `gemv_reference` | Decode projections, `lm_head` | 36 | 0 | `dot_output`; bit-exact to the CPU order | 89.0 to 96.5% of the ceiling (table below) |
+| `view_copy_words` | Test kernel for arena views | 8 | 0 | exact | — |
+
+No kernel uses local memory (`local_bytes = 0` for all).
 
 ### `embed_gather_rows`: embedding lookup
 
@@ -174,36 +193,21 @@ output. `gemv_refuses_bad_shapes`: `k` zero or 12, short `x`, `w`, `y`, `n * k` 
 misaligned `x` or `w` give `KernelLaunch` and the output keeps its values. Resources: 36 registers,
 no local and no shared memory.
 
-Speed (`gemv_bench`, `INFO bench` lines): the time of one launch, median of 20 batches of 8 launches
-after 2 warm-up batches, the weight rotated through copies totalling at least 256 MiB so each launch
-reads it from memory as decode does; bytes are the weight, `x` and `y`. On the day it was written,
-one run of the check, with the day's ceiling at 244.9 GB/s (set by `probe_read_all` at 32 blocks a
-multiprocessor over 256 MiB, not by the GEMV, so the percentages are against a different kernel;
-`torclm check`, over 1 GiB, measured 234.9 GB/s for the GEMV against 234.7 for the best probe, so
-there the GEMV itself set the ceiling by 0.2 GB/s):
+Speed (`gemv_bench`, `INFO bench` lines): the time of one launch, median of 20 batches of 8 launches after 2 warm-up batches, the weight rotated through copies totalling at least 256 MiB so each launch reads it from memory as decode does; bytes are the weight, `x` and `y`. From the M2 receipts run (first pass), against the day's ceiling of 251.5 GB/s (set by `probe_read_all` at 32 blocks a multiprocessor, by the one method `torclm check` also uses; on the same machine that day `torclm check` printed 247.8 GB/s):
 
 | `n` x `k` | time | GB/s | of the ceiling |
 | --- | --- | --- | --- |
-| 4,096 x 4,096 | 142.0 us | 236.4 | 96.5% |
-| 1,024 x 4,096 | 38.1 us | 220.7 | 90.1% |
-| 12,288 x 4,096 | 423.5 us | 237.8 | 97.1% |
-| 4,096 x 12,288 | 426.5 us | 236.1 | 96.4% |
-| 151,936 x 4,096 | 5,311.7 us | 234.4 | 95.7% |
+| 4,096 x 4,096 | 141.2 us | 237.7 | 94.5% |
+| 1,024 x 4,096 | 37.5 us | 223.8 | 89.0% |
+| 12,288 x 4,096 | 414.8 us | 242.8 | 96.5% |
+| 4,096 x 12,288 | 415.7 us | 242.3 | 96.3% |
+| 151,936 x 4,096 | 5,234.3 us | 237.8 | 94.6% |
 
-From these figures the seven projections of a layer take about 1.6 ms, so the weights alone bound a
-decode step of 36 layers to about 64 ms (36 x 1.6 ms, plus 5.3 ms for `lm_head`). The shortest shape
-sits lower. Against the day's ceiling (244.9 GB/s) the bytes of each shape take
-34.3 us (1,024 x 4,096), 137.2 us (4,096 x 4,096), 411.1 us (12,288 x 4,096 and 4,096 x 12,288) and
-5,084 us (`lm_head`); the measured times exceed that by 3.8 us (11%) on the shortest shape, and by
-4.8, 12.4, 15.4 and 228 us (3.5, 3.0, 3.7 and 4.5%) on the large ones. A fixed cost per launch and a
-proportional loss cannot be separated from these five points, so no model is claimed. As estimates:
-the key and value projections cost about 0.3 ms per token at this excess over 36 layers (2 x 36 x
-3.8 to 4.5 us), and merging the K and V weights into one 2,048 x 4,096 launch would recover part of
-it, a change for later.
+From these figures the seven projections of a layer take about 1.6 ms, so the weights alone bound a decode step of 36 layers to about 63 ms (36 x 1.6 ms, plus 5.2 ms for `lm_head`); measured end to end, a decode step takes 69 to 71 ms at short contexts. At the ceiling, the bytes of each shape would take 33.4 us (1,024 x 4,096), 133.5 us (4,096 x 4,096), 400.4 us (12,288 x 4,096 and 4,096 x 12,288) and 4,950 us (`lm_head`); the measured times exceed that by 4.1 us (12%) on the shortest shape, and by 7.7, 14.4, 15.3 and 284 us (5.8, 3.6, 3.8 and 5.7%) on the large ones. A fixed cost per launch and a proportional loss cannot be separated from these five points, so no model is claimed. As an estimate, merging the K and V weights into one 2,048 x 4,096 launch would recover part of the excess of the shortest shape (about 0.3 ms a token over 36 layers), a change for later.
 
 Why M2 has no fast GEMV: the plan asked for a second kernel, with the same order of additions and
 four 16-byte loads in flight per lane (hence bit-identical), kept only if faster on every shape. It
-was written and measured, and it was not: against the figures above it was 0 to 0.7% ahead on four
+was written and measured, and it was not: against the reference's figures of its day it was 0 to 0.7% ahead on four
 shapes and 2% ahead on 1,024 x 4,096 in one run, level in others, and once 0.14% behind, over 15
 timings, which is noise, so it was dropped, and the rule was not loosened to keep it. The streaming
 probes say the same: the one-load-at-a-time probe and the four-loads-in-flight probe both read 1 GiB
@@ -219,4 +223,4 @@ kernel then, checked against this one.
 
 ### What the benchmarks say
 
-The `INFO bench` lines (median of 20 runs, at the largest served shape) set each kernel against the day's measured streaming ceiling: information, not a verdict. All four row kernels move one 2-byte value per thread access and sit between 80% and 97% of the ceiling on the day they were written; a vectorised access would be the first thing to try if one of them ever shows up in a profile.
+The `INFO bench` lines (median of 20 runs, at the largest served shape) set each kernel against the day's measured streaming ceiling: information, not a verdict. All four row kernels move one 2-byte value per thread access and sit between 80% and 95% of the ceiling in the M2 receipts run; a vectorised access would be the first thing to try if one of them ever shows up in a profile.

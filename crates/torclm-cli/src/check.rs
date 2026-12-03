@@ -3,19 +3,11 @@
 use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
 #[cfg(feature = "kernels")]
 use torclm_kernels::bandwidth::{
-    BLOCKS_PER_SM, StreamingConfig, best_per_kernel, ceiling, measure_streaming,
+    BLOCKS_PER_SM, CEILING_METHOD, LARGE_BUFFER_METHOD, best_per_kernel, ceiling, measure_streaming,
 };
 
 use crate::error::CliError;
 use crate::fmt::gib;
-
-/// Bytes each streaming run reads.
-#[cfg(feature = "kernels")]
-const BYTES: usize = 1 << 30;
-#[cfg(feature = "kernels")]
-const WARMUP: usize = 2;
-#[cfg(feature = "kernels")]
-const RUNS: usize = 10;
 
 /// Runs the command.
 pub fn run() -> Result<(), CliError> {
@@ -47,23 +39,20 @@ pub fn run() -> Result<(), CliError> {
 }
 
 /// Measures every streaming kernel and prints each one's best figure and the ceiling, the best
-/// of them. The method, exactly: each probe kernel at each of 3 grid sizes, and the decode GEMV
-/// at its own grid over the same bytes; 2 warm-up runs then 10 timed runs each, over 1 GiB; a
-/// kernel's figure is its fastest timed run over its grid sizes. The ceiling can come from the
-/// GEMV itself.
+/// of them, by [`CEILING_METHOD`] (the GPU checks' benchmarks use the same): each probe kernel
+/// at each of 3 grid sizes, and the decode GEMV at its own grid over the same bytes; a kernel's
+/// figure is its fastest timed run over its grid sizes. The ceiling can come from the GEMV
+/// itself. Then the same over 1 GiB ([`LARGE_BUFFER_METHOD`]), printed as information.
 #[cfg(feature = "kernels")]
 fn streaming_ceiling(gpu: &Gpu) -> Result<(), CliError> {
-    let config = StreamingConfig {
-        bytes: BYTES,
-        warmup: WARMUP,
-        runs: RUNS,
-    };
-    let runs = measure_streaming(gpu, config)?;
+    let method = CEILING_METHOD;
+    let runs = measure_streaming(gpu, method)?;
     println!(
-        "streaming method: {} timed runs after {WARMUP} warm-ups; probes at {} grid sizes, and the decode GEMV at its own grid, over {}",
-        RUNS,
+        "streaming method: {} timed runs after {} warm-ups; probes at {} grid sizes, and the decode GEMV at its own grid, over {} MiB a run",
+        method.runs,
+        method.warmup,
         BLOCKS_PER_SM.len(),
-        gib(BYTES as u64)
+        method.bytes >> 20
     );
     for r in best_per_kernel(&runs) {
         let best = r.best_gb_per_s().unwrap_or(0.0);
@@ -81,6 +70,14 @@ fn streaming_ceiling(gpu: &Gpu) -> Result<(), CliError> {
         "streaming ceiling: {:.1} GB/s, from {}",
         top.best_gb_per_s().unwrap_or(0.0),
         top.kernel
+    );
+    let large = measure_streaming(gpu, LARGE_BUFFER_METHOD)?;
+    let large_top = ceiling(&large).ok_or_else(|| CliError::failed("no streaming kernel ran"))?;
+    println!(
+        "streaming over {} MiB a run (information, not the ceiling): {:.1} GB/s, from {}",
+        LARGE_BUFFER_METHOD.bytes >> 20,
+        large_top.best_gb_per_s().unwrap_or(0.0),
+        large_top.kernel
     );
     Ok(())
 }

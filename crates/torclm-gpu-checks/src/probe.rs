@@ -137,9 +137,10 @@ fn probe_planted_fault_fails(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Information, not a verdict: the read bandwidth of each kernel over 1 GiB, for a few grid
-/// sizes (the same measurement `torclm check` makes, with more runs and a median). It fails only
-/// if a kernel gives a wrong result or does not launch.
+/// Information, not a verdict: the median read bandwidth of each kernel over 1 GiB, for a few
+/// grid sizes (the size of `LARGE_BUFFER_METHOD`, with more runs and a median; the ceiling itself
+/// is measured over 256 MiB, `CEILING_METHOD`). It fails only if a kernel gives a wrong result or
+/// does not launch.
 fn probe_bandwidth(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     const RUNS: usize = 20;
     let config = StreamingConfig {
