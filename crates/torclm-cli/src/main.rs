@@ -4,17 +4,20 @@
 //! - `torclm inspect <model-dir>`: what a checkpoint holds and whether it fits in memory.
 //! - `torclm load <model-dir>`: load the weights onto the GPU and check them against the files.
 //! - `torclm tokenize <model-dir> --messages <file>`: the prompt and token ids of a conversation.
+//! - `torclm chat --model-dir <dir>`: a conversation with the model, one turn a line.
 //!
 //! Output is plain text, one fact a line. Errors go to standard error. Exit codes: 0 done,
 //! 1 failed, 2 the model does not fit in memory, 3 unsupported hardware or driver, 64 wrong
 //! command line.
 
+mod chat;
 mod check;
 mod config;
 mod error;
 mod fmt;
 mod inspect;
 mod load;
+mod stream;
 mod tokenize;
 
 use std::path::PathBuf;
@@ -44,6 +47,9 @@ enum Command {
     Inspect {
         /// Folder with the model's `.safetensors` files.
         model_dir: PathBuf,
+        /// Tokens of context to plan the KV cache and workspace for.
+        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT)]
+        context: usize,
     },
     /// Load a checkpoint onto the GPU and check three tensors against the files.
     Load {
@@ -63,6 +69,21 @@ enum Command {
         /// Set the template's thinking switch (left unset when not given).
         #[arg(long, value_enum)]
         thinking: Option<Switch>,
+    },
+    /// Talk with a model: one turn a line on standard input, the reply streamed.
+    Chat {
+        /// Folder with the model's weights, tokenizer and chat template.
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Ask the chat template not to think.
+        #[arg(long)]
+        no_think: bool,
+        /// Tokens of context: the conversation and the reply must fit (memory is planned for it).
+        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT)]
+        context: usize,
+        /// Stop each reply after this many tokens (default: at its end or the context's).
+        #[arg(long)]
+        max_tokens: Option<usize>,
     },
 }
 
@@ -92,7 +113,9 @@ fn main() -> ExitCode {
 fn run(command: Command) -> Result<(), CliError> {
     match command {
         Command::Check => check::run(),
-        Command::Inspect { model_dir } => inspect::run(&model_dir, &Config::from_env()?),
+        Command::Inspect { model_dir, context } => {
+            inspect::run(&model_dir, context, &Config::from_env()?)
+        }
         Command::Load { model_dir } => load::run(&model_dir, &Config::from_env()?),
         Command::Tokenize {
             model_dir,
@@ -106,6 +129,20 @@ fn run(command: Command) -> Result<(), CliError> {
                 generation_prompt: !no_generation_prompt,
                 thinking: thinking.map(|s| matches!(s, Switch::On)),
             },
+        ),
+        Command::Chat {
+            model_dir,
+            no_think,
+            context,
+            max_tokens,
+        } => chat::run(
+            &model_dir,
+            chat::Options {
+                no_think,
+                context,
+                max_tokens,
+            },
+            &Config::from_env()?,
         ),
     }
 }

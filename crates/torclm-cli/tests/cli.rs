@@ -110,3 +110,28 @@ fn a_wrong_command_line_exits_64_and_help_exits_0() {
     assert_eq!(help.status.code(), Some(0));
     assert!(stdout(&help).contains("inspect"));
 }
+
+#[cfg(not(feature = "kernels"))]
+#[test]
+fn chat_without_kernels_exits_3() {
+    let dir = fixture("");
+    let output = torclm(&["chat", "--model-dir", dir.to_str().unwrap(), "--no-think"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("this build has no GPU kernels"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn chat_needs_a_model_folder() {
+    let output = torclm(&["chat"]);
+    assert_eq!(output.status.code(), Some(64));
+    assert!(
+        stderr(&output).contains("--model-dir"),
+        "{}",
+        stderr(&output)
+    );
+}

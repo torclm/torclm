@@ -6,8 +6,9 @@
 use std::fmt::Display;
 
 use torclm_api::ApiError;
+use torclm_engine::EngineError;
 use torclm_gpu::{GpuError, PlanError};
-use torclm_model::LoadError;
+use torclm_model::{LoadError, ModelError};
 
 /// A failed command: the message for the user and the exit code that goes with it.
 #[derive(Debug, PartialEq, Eq)]
@@ -64,6 +65,27 @@ impl From<LoadError> for CliError {
     fn from(e: LoadError) -> Self {
         match e {
             LoadError::Gpu(gpu) => gpu.into(),
+            other => CliError::Failed(other.to_string()),
+        }
+    }
+}
+
+impl From<ModelError> for CliError {
+    fn from(e: ModelError) -> Self {
+        match e {
+            ModelError::Gpu(gpu) => gpu.into(),
+            ModelError::Load(load) => load.into(),
+            other => CliError::Failed(other.to_string()),
+        }
+    }
+}
+
+impl From<EngineError> for CliError {
+    fn from(e: EngineError) -> Self {
+        match e {
+            EngineError::Gpu(gpu) => gpu.into(),
+            EngineError::Plan(plan) => plan.into(),
+            EngineError::Model(model) => model.into(),
             other => CliError::Failed(other.to_string()),
         }
     }

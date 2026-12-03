@@ -6,7 +6,11 @@
 #   toolchain/run.sh --gpu --no-network target/release/torclm-gpu-checks   # run built code with no network
 #   toolchain/run.sh --gpu --profile nsys profile ...  # a profiler run (see below)
 #   toolchain/run.sh --name <name> ...                 # name the container, so a caller can `docker kill` it
+#   printf 'hello\n' | toolchain/run.sh --stdin --gpu --no-network target/release/torclm chat --model-dir ...
 #   toolchain/run.sh --gpu --no-network --mount-ro /abs/dir target/release/torclm-gpu-checks --model-dir /abs/dir/x
+#
+# `--stdin` passes the caller's standard input to the command (docker drops it otherwise), for a
+# program that reads piped lines, such as `torclm chat`. Off by default so a build never waits on it.
 #
 # `--profile` adds the SYS_ADMIN capability, which Nsight Systems needs to collect GPU data. It
 # widens what the container may do, so it is for profiler runs only, never for builds or checks.
@@ -25,6 +29,7 @@ set -euo pipefail
 
 gpu=0
 profile=0
+stdin=0
 network=()
 name=()
 mounts=()
@@ -32,6 +37,7 @@ while [[ "${1:-}" == --* ]]; do
   case "$1" in
     --gpu) gpu=1 ;;
     --profile) profile=1 ;;
+    --stdin) stdin=1 ;;
     --no-network) network=(--network none) ;;
     --name)
       if [[ ! "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
@@ -96,6 +102,8 @@ fi
 tty=()
 if [[ -t 0 && -t 1 ]]; then
   tty=(-it)
+elif [[ "${stdin}" == 1 ]]; then
+  tty=(-i)
 fi
 
 # Run as the caller so files in the repository stay theirs; the cargo download cache is a

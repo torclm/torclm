@@ -96,7 +96,7 @@ The checks include the kernels: each is compared with a CPU result (and a plante
 
 ### The `torclm` command
 
-`torclm check` (device, driver, memory, streaming ceiling), `torclm inspect <model-dir>`, `torclm load <model-dir>` and `torclm tokenize <model-dir> --messages <file>` print plain text, one fact a line, and exit 0 when done, 1 on failure, 2 when the model does not fit in memory, 3 on unsupported hardware or driver, 64 on a wrong command line. `TORCLM_HOST_RESERVE_GIB` (whole GiB, default 8; 0 is accepted with a warning) changes the memory kept for the system. With no NVIDIA driver or no supported GPU, `check`, `load` exit 3 with a message saying so.
+`torclm check` (device, driver, memory, streaming ceiling), `torclm inspect <model-dir> [--context <tokens>]` (weights, and KV cache and workspace at the context when the model's family is known), `torclm load <model-dir>`, `torclm tokenize <model-dir> --messages <file>` and `torclm chat --model-dir <model-dir>` print plain text, one fact a line, and exit 0 when done, 1 on failure, 2 when the model does not fit in memory, 3 on unsupported hardware or driver, 64 on a wrong command line. `TORCLM_HOST_RESERVE_GIB` (whole GiB, default 8; 0 is accepted with a warning) changes the memory kept for the system. With no NVIDIA driver or no supported GPU, `check`, `load` exit 3 with a message saying so.
 
 The commands that read a model (`inspect`, `load`, `tokenize`) need the model folder visible to the container: add `--mount-ro <folder holding the model>` to the `toolchain/run.sh` line. `check` reads no model and needs no mount. `--mount-ro` refuses any folder with a component starting with `.` (`~/.ssh`, `~/.config`, ...), except inside the Hugging Face cache, `~/.cache/huggingface`. If the model's files are links (the Hugging Face cache links snapshots into `blobs/`), mount the folder that also holds the link targets, for example the cache's `hub` folder, and pass the snapshot path as the model folder.
 
@@ -107,6 +107,17 @@ toolchain/run.sh cargo fetch --locked
 toolchain/run.sh --no-network env CARGO_NET_OFFLINE=true cargo oxide build --arch sm_121a --materialize-cubin -- --release --locked -p torclm-cli --features kernels
 toolchain/run.sh --gpu --no-network target/release/torclm check
 ```
+
+### Trying `torclm chat`
+
+`torclm chat --model-dir <folder>` talks with the model in the folder. It needs the GPU, the `kernels` build above and the model folder mounted read-only. It prints the memory plan (weights, KV cache and workspace at `--context`, 4096 tokens by default), refuses with the numbers when it does not fit (exit 2), loads the model, then reads one turn a line from standard input; `/reset` starts a new conversation and the end of input ends. Each turn prefills the whole conversation again, and the timings go to standard error. On the GPU machine, with `<hub>` the folder holding the model's cache and `<snapshot>` the model folder inside it:
+
+```
+printf 'What is the capital of France?\nAnd of Italy?\n' | \
+  toolchain/run.sh --stdin --gpu --no-network --mount-ro <hub> target/release/torclm chat --model-dir <snapshot> --no-think
+```
+
+Check `MemAvailable` first (the model needs about 18 GB beside whatever else runs), and take the machine's usual locks and coordination before a GPU run. Without the `kernels` build, `chat` says so and exits 3.
 
 ### Profiling
 

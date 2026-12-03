@@ -1,6 +1,6 @@
 [package]
 name = "torclm-cli"
-description = "TorcLM command line: check, inspect, load and tokenize."
+description = "TorcLM command line: check, inspect, load, tokenize and chat."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,9 +22,14 @@ kernels = ["dep:torclm-kernels"]
 clap.workspace = true
 serde_json.workspace = true
 torclm-api = { path = "../torclm-api" }
+torclm-engine = { path = "../torclm-engine" }
+torclm-families = { path = "../../models/families" }
 torclm-gpu = { path = "../torclm-gpu" }
 torclm-kernels = { path = "../torclm-kernels", optional = true }
 torclm-model = { path = "../torclm-model" }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
