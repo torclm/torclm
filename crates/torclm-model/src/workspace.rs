@@ -57,8 +57,8 @@ pub struct Workspace {
 }
 
 /// The step's batch on the device: token ids and positions, one per row, uploaded together.
-/// Validated by [`Workspace::upload_batch`] (the only way to make one), so the ids, the positions and the validated RoPE
-/// positions always describe the same rows.
+/// Validated by [`Workspace::upload_batch`] (the only way to make one), so the ids, the
+/// positions and the validated RoPE positions always describe the same rows.
 pub struct DeviceBatch {
     ids: DeviceBuffer<u32>,
     positions: DeviceBuffer<u32>,

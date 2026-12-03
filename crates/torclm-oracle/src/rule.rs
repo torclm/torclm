@@ -54,6 +54,10 @@ pub fn gap(reference: &OracleFile, i: usize) -> f64 {
 
 /// The tied set at position `i`: the reference's top-20 ids within `delta` of its top-1, empty
 /// unless the position is a near-tie.
+///
+/// NaN-safe in the strict direction: a NaN gap is not `>= delta` and falls through, but the
+/// filter's `<` is false for any NaN, so a NaN entry is left out of the set and a NaN top-1
+/// leaves it empty. A NaN never brings an id into the set, so it cannot excuse a divergence.
 pub fn tied_set(reference: &OracleFile, i: usize, delta: f64) -> Vec<u32> {
     if gap(reference, i) >= delta {
         return Vec::new();
