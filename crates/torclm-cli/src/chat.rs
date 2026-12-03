@@ -241,13 +241,8 @@ fn answer<S: Step>(
     if let Some(e) = failure {
         return Err(e);
     }
-    // What is still held back is a character that never completed: show it as it is.
     let reply = text.tokenizer.decode(&generated.ids, true)?;
-    if let Some(rest) = reply.strip_prefix(printed.as_str()) {
-        out.write_all(rest.as_bytes()).map_err(io)?;
-    }
-    writeln!(out).map_err(io)?;
-    out.flush().map_err(io)?;
+    finish(&printed, &reply, out, err)?;
     writeln!(err, "{}", timings(&generated, settings.weight_bytes)).map_err(io)?;
 
     Ok(match generated.stop {
@@ -273,7 +268,37 @@ fn answer<S: Step>(
     })
 }
 
+/// Ends the streamed reply: prints what `reply` adds to the `printed` text, then a newline. What
+/// is still held back is a character that never completed, shown as it is. When the decoder
+/// revised text already shown, so `printed` is not where `reply` starts, nothing is lost: a note
+/// goes to `err` and the whole reply is printed again on its own line.
+fn finish(
+    printed: &str,
+    reply: &str,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), CliError> {
+    match reply.strip_prefix(printed) {
+        Some(rest) => out.write_all(rest.as_bytes()).map_err(io)?,
+        None => {
+            writeln!(
+                err,
+                "[the tokenizer revised text already shown; the whole reply follows]"
+            )
+            .map_err(io)?;
+            writeln!(out).map_err(io)?;
+            out.write_all(reply.as_bytes()).map_err(io)?;
+        }
+    }
+    writeln!(out).map_err(io)?;
+    out.flush().map_err(io)
+}
+
 /// Prints what `chosen` adds to the `printed` text: only whole characters.
+///
+/// It decodes every id chosen so far at each step, so a reply of `n` tokens costs O(n^2) decode
+/// work. At M2's lengths (a few thousand tokens) that stays far below the time of one decode
+/// step; an incremental decoder (the tokenizer's stream decoder) is the fix when replies grow.
 fn stream_new(
     text: &Text,
     chosen: &[u32],
@@ -310,289 +335,4 @@ fn timings(generated: &Generated, weight_bytes: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use torclm_engine::EngineError;
-    use torclm_model::{RowKind, StepBatch};
-
-    use super::*;
-
-    /// The id of the end-of-reply token in the test tokenizer (after the 256 byte tokens).
-    const END: u32 = 256;
-
-    /// GPT-2's map from a byte to the printable character the byte-level vocabulary spells it with.
-    fn byte_char(byte: u8) -> char {
-        let printable = |b: u8| matches!(b, 33..=126 | 161..=172 | 174..=255);
-        if printable(byte) {
-            return byte as char;
-        }
-        let rank = (0..byte).filter(|&b| !printable(b)).count() as u32;
-        char::from_u32(256 + rank).unwrap()
-    }
-
-    /// A byte-level tokenizer with one token a byte and no merges, so a character of several
-    /// bytes is always split across tokens.
-    fn byte_tokenizer() -> Tokenizer {
-        let vocab: BTreeMap<String, u32> = (0..=255u8)
-            .map(|b| (byte_char(b).to_string(), u32::from(b)))
-            .collect();
-        let json = serde_json::json!({
-            "version": "1.0", "truncation": null, "padding": null,
-            "added_tokens": [{"id": END, "content": "<|end|>", "single_word": false,
-                "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
-            "normalizer": null,
-            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
-                "trim_offsets": true, "use_regex": true},
-            "post_processor": null,
-            "decoder": {"type": "ByteLevel", "add_prefix_space": true,
-                "trim_offsets": true, "use_regex": true},
-            "model": {"type": "BPE", "vocab": vocab, "merges": []},
-        });
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("tokenizer.json"), json.to_string()).unwrap();
-        Tokenizer::from_dir(dir.path()).unwrap()
-    }
-
-    fn text() -> Text {
-        Text {
-            template: ChatTemplate::from_source(
-                "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}\
-                 {% if enable_thinking is false %}(no thinking)\n{% endif %}\
-                 {% if add_generation_prompt %}assistant: {% endif %}",
-            )
-            .unwrap(),
-            tokenizer: byte_tokenizer(),
-            eos: vec![END],
-        }
-    }
-
-    /// A model that answers each prefill with the next scripted reply, one id a step, and
-    /// remembers the prompts it was given.
-    struct Scripted {
-        replies: Vec<Vec<u32>>,
-        next_reply: usize,
-        position: usize,
-        capacity: usize,
-        prompts: Vec<Vec<u32>>,
-    }
-
-    impl Scripted {
-        fn new(replies: &[&str], capacity: usize) -> Scripted {
-            let tokenizer = byte_tokenizer();
-            Scripted {
-                replies: replies
-                    .iter()
-                    .map(|r| {
-                        let mut ids = tokenizer.encode(r, false).unwrap();
-                        ids.push(END);
-                        ids
-                    })
-                    .collect(),
-                next_reply: 0,
-                position: 0,
-                capacity,
-                prompts: Vec::new(),
-            }
-        }
-    }
-
-    impl Step for Scripted {
-        fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
-            if batch.rows()[0].kind == RowKind::Prompt {
-                self.prompts
-                    .push(batch.rows().iter().map(|r| r.token).collect());
-                assert_eq!(
-                    batch.rows()[0].position,
-                    0,
-                    "a turn prefills from the start"
-                );
-                self.position = 0;
-                self.next_reply = self.prompts.len() - 1;
-            }
-            let reply = &self.replies[self.next_reply.min(self.replies.len() - 1)];
-            let id = *reply.get(self.position).unwrap_or(&END);
-            self.position += 1;
-            let mut logits = vec![0.0; self.vocab()];
-            logits[id as usize] = 1.0;
-            Ok(vec![logits])
-        }
-        fn capacity(&self) -> usize {
-            self.capacity
-        }
-        fn vocab(&self) -> usize {
-            300
-        }
-    }
-
-    /// Records every write, to see what was printed and when.
-    #[derive(Default)]
-    struct Chunks(Vec<Vec<u8>>);
-
-    impl Write for Chunks {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.push(buf.to_vec());
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Chunks {
-        fn all(&self) -> String {
-            String::from_utf8(self.0.concat()).unwrap()
-        }
-    }
-
-    fn run_chat(model: &mut Scripted, options: Options, input: &str) -> (Chunks, String) {
-        let mut out = Chunks::default();
-        let mut err = Vec::new();
-        let settings = Settings {
-            options,
-            weight_bytes: 1_000_000,
-            terminal: false,
-        };
-        converse(
-            model,
-            &text(),
-            settings,
-            input.as_bytes(),
-            &mut out,
-            &mut err,
-        )
-        .unwrap();
-        (out, String::from_utf8(err).unwrap())
-    }
-
-    fn options() -> Options {
-        Options {
-            no_think: false,
-            context: 4096,
-            max_tokens: None,
-        }
-    }
-
-    #[test]
-    fn a_character_split_across_tokens_is_printed_once_whole() {
-        // 好 is three tokens, 😀 four: each written only when its last byte has arrived.
-        let mut model = Scripted::new(&["a好😀!"], 4096);
-        let (out, _) = run_chat(&mut model, options(), "hi\n");
-        let printed: Vec<String> = out
-            .0
-            .iter()
-            .map(|c| String::from_utf8(c.clone()).expect("every write is whole characters"))
-            .collect();
-        assert!(
-            printed.iter().all(|c| !c.contains('\u{FFFD}')),
-            "{printed:?}"
-        );
-        assert_eq!(out.all(), "> hi\na好😀!\n");
-        // After the echo of the line (three writes), one write a whole character.
-        let pieces: Vec<&str> = printed[3..].iter().map(String::as_str).collect();
-        assert_eq!(pieces, ["a", "好", "😀", "!", "\n"]);
-    }
-
-    #[test]
-    fn a_character_that_never_completes_is_shown_at_the_end_as_it_is() {
-        // The reply ends after the first byte of 好 (an end token in the middle).
-        let mut model = Scripted::new(&[], 4096);
-        let tokenizer = byte_tokenizer();
-        let mut ids = tokenizer.encode("ok好", false).unwrap();
-        ids.truncate(3);
-        ids.push(END);
-        model.replies = vec![ids];
-        let (out, _) = run_chat(&mut model, options(), "hi\n");
-        assert_eq!(out.all(), "> hi\nok\u{FFFD}\n");
-        assert!(out.0.iter().all(|c| std::str::from_utf8(c).is_ok()));
-    }
-
-    #[test]
-    fn each_turn_prefills_the_whole_conversation_from_the_start() {
-        let mut model = Scripted::new(&["Paris", "Rome"], 4096);
-        let (out, err) = run_chat(&mut model, options(), "capital of France?\nAnd Italy?\n");
-        assert!(
-            out.all().contains("Paris\n> And Italy?\nRome\n"),
-            "{}",
-            out.all()
-        );
-        assert_eq!(model.prompts.len(), 2);
-        assert!(model.prompts[1].len() > model.prompts[0].len());
-        // The second prompt holds the first turn: user, assistant reply, user.
-        let second = byte_tokenizer().decode(&model.prompts[1], false).unwrap();
-        assert_eq!(
-            second,
-            "user: capital of France?\nassistant: Paris<|end|>\nuser: And Italy?\nassistant: "
-                .replace("<|end|>", "")
-        );
-        let lines: Vec<&str> = err.lines().collect();
-        assert_eq!(lines.len(), 2, "{err}");
-        assert!(lines[0].starts_with("prefill "), "{err}");
-        assert!(
-            lines[0].contains(&format!("prefill {} tokens in ", model.prompts[0].len())),
-            "{err}"
-        );
-        assert!(lines[1].contains("decode 4 tokens at "), "{err}");
-        assert!(lines[1].contains(" GB/s read"), "{err}");
-    }
-
-    #[test]
-    fn reset_starts_a_new_conversation_and_no_think_reaches_the_template() {
-        let mut model = Scripted::new(&["one", "two"], 4096);
-        let no_think = Options {
-            no_think: true,
-            ..options()
-        };
-        let (_, err) = run_chat(&mut model, no_think, "first\n/reset\nsecond\n\n");
-        assert!(err.contains("[new conversation]"), "{err}");
-        assert_eq!(model.prompts.len(), 2);
-        let second = byte_tokenizer().decode(&model.prompts[1], false).unwrap();
-        assert_eq!(second, "user: second\n(no thinking)\nassistant: ");
-    }
-
-    #[test]
-    fn max_tokens_stops_a_reply_and_says_so() {
-        let mut model = Scripted::new(&["abcdef"], 4096);
-        let limited = Options {
-            max_tokens: Some(3),
-            ..options()
-        };
-        let (out, err) = run_chat(&mut model, limited, "go\n");
-        assert_eq!(out.all(), "> go\nabc\n");
-        assert!(
-            err.contains("stopped after 3 tokens (--max-tokens)"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn a_message_that_leaves_no_room_for_a_reply_is_not_sent() {
-        let mut model = Scripted::new(&["ok"], 30);
-        let (out, err) = run_chat(
-            &mut model,
-            options(),
-            "a message that is far too long to fit\nhi\n",
-        );
-        assert!(err.contains("the message was not sent"), "{err}");
-        assert!(err.contains("the context holds 30"), "{err}");
-        // The next, short turn still works, and the refused one is not in the conversation.
-        assert!(out.all().ends_with("> hi\nok\n"), "{}", out.all());
-        let prompt = byte_tokenizer().decode(&model.prompts[0], false).unwrap();
-        assert_eq!(prompt, "user: hi\nassistant: ");
-    }
-
-    #[test]
-    fn a_reply_that_fills_the_context_ends_the_conversation() {
-        // The prompt "user: hi\nassistant: " is 20 tokens; the reply runs into the cap of 24.
-        let mut model = Scripted::new(&["abcdefghijklmnop", "next"], 24);
-        let (out, err) = run_chat(&mut model, options(), "hi\nx\n");
-        assert!(
-            err.contains("the context of 24 tokens is full, which ends this conversation"),
-            "{err}"
-        );
-        assert!(out.all().contains("> x\nnext\n"), "{}", out.all());
-        // The second turn started a new conversation: no trace of the first.
-        let prompt = byte_tokenizer().decode(&model.prompts[1], false).unwrap();
-        assert_eq!(prompt, "user: x\nassistant: ");
-    }
-}
+mod tests;
