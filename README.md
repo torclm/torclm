@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/torclm-banner.png" width="100%" alt="TorcLM: Tokens On Rust and CUDA, for language models. A blueprint drawing of a field of tiles, one tile lifted out in amber.">
+</p>
+
 # TorcLM
 
 **Tokens On Rust and CUDA, for language models.** A Rust and CUDA inference engine for local AI on DGX Spark. Built by AIs, designed for humans.
