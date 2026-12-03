@@ -49,7 +49,8 @@ pub fn rms_norm(x: &[f64], width: usize, weight: &[f64], eps: f64) -> Vec<f64> {
 
 /// The RoPE cos/sin table for tokens at `positions`: `head_dim` BF16-exact values per position,
 /// `cos` for the `head_dim / 2` frequencies and then `sin` for the same. The one definition of
-/// the table, for the references and the engine.
+/// the table: the references use it as is, and the engine's `torclm_model::rope::rope_table`
+/// calls it and only converts the (BF16-exact) values to `Bf16`.
 ///
 /// Computed as the Hugging Face model code does it, step by step in FP32:
 /// `inv_freq[i] = 1 / theta^(2i / head_dim)` (the exponent and the power in FP32),

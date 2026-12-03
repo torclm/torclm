@@ -17,9 +17,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 torclm-gpu = { path = "../torclm-gpu" }
 torclm-kernels = { path = "../torclm-kernels" }
+torclm-reference = { path = "../torclm-reference" }
 
 [dev-dependencies]
-torclm-reference = { path = "../torclm-reference" }
 tempfile.workspace = true
 
 [lints]

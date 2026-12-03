@@ -1,4 +1,5 @@
-//! The RoPE angle table, built on the CPU the way the reference model builds it.
+//! The RoPE angle table: the reference's one definition (`torclm_reference::ops::rope_table`),
+//! converted to BF16 for the device.
 //!
 //! The device never computes a `cos` or a `sin`: it reads this table, so the kernel and the
 //! model see the same BF16 values by construction.
@@ -13,21 +14,20 @@ use torclm_kernels::Bf16;
 /// the layout `RopeKernels::apply_and_store` reads. Panics unless `head_dim` is even and
 /// positive.
 pub fn rope_table(theta: f64, head_dim: usize, positions: usize) -> Vec<Bf16> {
-    assert!(
-        head_dim >= 2 && head_dim.is_multiple_of(2),
-        "head_dim must be even"
-    );
-    let half = head_dim / 2;
-    let inv_freq: Vec<f32> = (0..half)
-        .map(|i| 1.0 / (theta as f32).powf((2 * i) as f32 / head_dim as f32))
-        .collect();
-    let mut table = Vec::with_capacity(positions * head_dim);
-    for position in 0..positions {
-        let angles: Vec<f32> = inv_freq.iter().map(|f| position as f32 * f).collect();
-        table.extend(angles.iter().map(|a| Bf16::from_f32(a.cos())));
-        table.extend(angles.iter().map(|a| Bf16::from_f32(a.sin())));
-    }
-    table
+    let all: Vec<usize> = (0..positions).collect();
+    // The reference values are BF16-exact, so the conversion to `f32` and then `Bf16` is exact.
+    torclm_reference::ops::rope_table(head_dim, theta, &all)
+        .into_iter()
+        .map(|v| Bf16::from_f32(v as f32))
+        .collect()
+}
+
+/// The bytes of the table on the device for `positions` positions: what [`upload_rope_table`]
+/// allocates, and what the memory plan counts. An overflow gives `u64::MAX`.
+pub fn rope_table_bytes(head_dim: usize, positions: usize) -> u64 {
+    (head_dim as u64)
+        .saturating_mul(positions as u64)
+        .saturating_mul(std::mem::size_of::<Bf16>() as u64)
 }
 
 /// [`rope_table`] on the device, waiting for the copy. A family builds it once at `bind`, for

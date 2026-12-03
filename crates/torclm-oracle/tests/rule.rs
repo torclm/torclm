@@ -531,3 +531,22 @@ fn tolerances_are_tied_to_their_oracle_folder() {
     renamed[0].id = "01-other".into();
     assert!(refused(&dir, &manifest, &renamed).contains("prompts"));
 }
+
+#[test]
+fn tolerances_with_other_thresholds_than_the_code_are_refused() {
+    let name = "b968826d9c46dd6066d109eabc6255188de91218";
+    let dir = committed(name);
+    let (manifest, files) = read_dir(&dir).unwrap();
+    let text = std::fs::read_to_string(committed("tolerances-b968826d.json")).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    for (key, shifted) in [("uncertain_gap", 2.0), ("plausible_logprob", -20.0)] {
+        let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        doc[key] = serde_json::json!(shifted);
+        let path = scratch.path().join(format!("{key}.json"));
+        std::fs::write(&path, doc.to_string()).unwrap();
+        match read_tolerances_for(&path, &dir, &manifest, &files) {
+            Err(OracleError::Inconsistent(msg)) => assert!(msg.contains(key), "{msg}"),
+            other => panic!("expected a refusal for {key}, got {other:?}"),
+        }
+    }
+}
