@@ -1371,7 +1371,10 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "serde_json",
+ "tempfile",
  "torclm-api",
+ "torclm-engine",
+ "torclm-families",
  "torclm-gpu",
  "torclm-kernels",
  "torclm-model",

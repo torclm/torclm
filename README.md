@@ -4,7 +4,7 @@
 
 ## Status
 
-Pre-alpha. This is milestone M1, the foundations: the workspace, the build and the checks. **Nothing serves yet**, and there is nothing to install. The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+Pre-alpha. This is milestone M2: Qwen3-8B runs on one request at a time, in BF16, with greedy decoding, and its output is checked against an independent reference ([checks](docs/checks.md)). What works is a conversation in the terminal, `torclm chat`. **Nothing serves yet** (no server, no batching), and there is nothing to install: you build it from source. Prefill still runs on the reference GEMM, so a long conversation takes seconds to start answering; decode is the part measured against the memory-bandwidth floor. Timings are printed by the commands as information, and a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
 ## What it will be
 
@@ -19,7 +19,7 @@ The plan is in [docs/design.md](docs/design.md).
 
 ## The command
 
-`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`) and shows how a conversation is tokenized (`torclm tokenize`). How to build and run it is in [CONTRIBUTING.md](CONTRIBUTING.md#the-torclm-command).
+`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`) shows how a conversation is tokenized (`torclm tokenize`) and talks with a model (`torclm chat --model-dir <folder>`: one turn a line, the reply streamed, `--no-think`, `--context`, `--max-tokens`). How to build and run it is in [CONTRIBUTING.md](CONTRIBUTING.md#the-torclm-command).
 
 ## How it is built
 
