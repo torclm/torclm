@@ -23,6 +23,7 @@ A program that prints `PASS name` or `FAIL name: detail` for each check, `INFO` 
 
 - Copy: a 600 MiB file copied from an unaligned offset into an arena region at offset 256 and read back byte for byte; a file shorter than the range is refused; an offset plus length that overflows is refused; an arena of 4 TiB is refused with the right error, and a small one still works afterwards.
 - Load: a checkpoint written on the spot, with tensors of odd sizes and one straddling the 256 MiB chunk boundary, loaded and compared with its files. With `--model-dir`, a real checkpoint is loaded, three tensors are compared, and file-read and device-copy times are printed separately.
+- Tensor cores (`mma_*`): the BF16 `mma.sync` path (`cp.async`, `ldmatrix`, the MMA, the accumulator store) on one 16 x 8 tile against float64 with the tensor-core bound, on exact integer inputs with a bound of zero, and value by value for the fragment layout; a swapped pair of fragment registers and a skipped `k` step must fail the same comparator at the planted place; how the tensor cores round, and their BF16 peak, as information. See [kernels](kernels.md#tensor-cores-on-sm_121-what-was-proven).
 - Kit: data uploaded as BF16 and downloaded comes back bit for bit, a planted one-step fault is caught by the comparator at exactly its element, and the benchmark helper prints an `INFO bench` line for a probe kernel against the day's measured ceiling. See [kernels](kernels.md).
 - Views: a region viewed as words and as BF16 is read by a kernel and through the view and equals the bytes written; a region that is not a whole number of elements, or lies outside the arena, is refused; thousands of views made and dropped leave the arena the only holder of its allocation, and it frees once.
 - Contexts: a staging buffer or an arena made for one GPU handle is refused with another (when two handles on device 0 share a context, the check says so and has nothing to refuse).
@@ -59,12 +60,27 @@ TorcLM's output is compared with Hugging Face `transformers` (the oracles in `or
 - **Spreads** (second reference against the first): `gap_shift` = max |gap_ref − gap_second| over uncertain positions; `top1` = max of (c); `mean_abs` = max over prompts of (d); `nll` = max over prompts of (e); `nll_corpus` = the (f) value. δ, ε, ε̄_mean, ε̄_nll, ε_nll_corpus are twice those; a spread of zero is refused.
 - The rule's full text is the doc comment of `crates/torclm-oracle/src/rule.rs`. The top-k overlap idea is credited in `CREDITS.md`.
 
+## Compute-sanitizer
+
+Every kernel that uses shared memory or `cp.async` must also pass NVIDIA's compute-sanitizer with 0 errors under three tools: `memcheck` (out-of-bounds and misaligned accesses), `racecheck` (shared-memory hazards between threads) and `synccheck` (barriers used wrongly). It runs on reduced shapes, by hand, on the tree that `cargo xtask gpu-checks` has just sent, verified and built (so `target/release/torclm-gpu-checks` is the reviewed code), in the `full` image, which carries `cuda-sanitizer-13-5` pinned in `toolchain/Dockerfile`. On the GPU machine, in the run's remote folder, holding the folder lock first and then the machine locks, in append mode, as the task does:
+
+```sh
+exec 7>>../<remote-dir>.torclm-lock 8>>/tmp/tss-gx10.lock 9>>~/.book-gpu.lock
+flock 7; flock 8; flock 9
+for tool in memcheck racecheck synccheck; do
+  toolchain/run.sh --gpu --no-network compute-sanitizer --tool "$tool" \
+    target/release/torclm-gpu-checks --scratch-dir target --only mma_fragment
+done
+```
+
+Each run must end with `ERROR SUMMARY: 0 errors` (`RACECHECK SUMMARY: 0 hazards displayed` for `racecheck`); the summary lines go in the pull request. `--only` picks the reduced checks of the kernel (the resource gate always runs as well). Under the sanitizer a kernel runs tens of times slower, so a benchmark check is never selected.
+
 ## Where the code is
 
 `xtask/src/rules.rs`, `xtask/src/gpu.rs`, `xtask/src/tolerances.rs`, `crates/torclm-oracle/src/`, `toolchain/run.sh`, `toolchain/Dockerfile`; the engine loop in `crates/torclm-engine/src/`; the GPU checks in `crates/torclm-gpu-checks/src/` (`checks.rs`, `probe.rs`, `load_check.rs`, `oracle_match.rs`, `hidden.rs`), and each family's in `models/<family>/src/checks.rs`. Tests of the task's arguments, scripts, manifest and verification are in `xtask/tests/gpu.rs`.
 
 ## Not done yet
 
-- No compute-sanitizer run, no graph capture tests, no tests of batching several requests (the engine runs one request at a time).
+- Compute-sanitizer runs by hand, not inside `cargo xtask gpu-checks`; no graph capture tests, no tests of batching several requests (the engine runs one request at a time).
 - Extra files on the machine that git ignores are not removed by the sync (`target/` is kept on purpose, as the build cache).
 - The GPU machine is checked by a maintainer on request; nothing starts the GPU checks automatically.
