@@ -48,11 +48,11 @@ fn streaming_ceiling(gpu: &Gpu) -> Result<(), CliError> {
     let method = CEILING_METHOD;
     let runs = measure_streaming(gpu, method)?;
     println!(
-        "streaming method: {} timed runs after {} warm-ups; probes at {} grid sizes, and the decode GEMV at its own grid, over {}",
+        "streaming method: {} timed runs after {} warm-ups; probes at {} grid sizes, and the decode GEMV at its own grid, over {} MiB a run",
         method.runs,
         method.warmup,
         BLOCKS_PER_SM.len(),
-        gib(method.bytes as u64)
+        method.bytes >> 20
     );
     for r in best_per_kernel(&runs) {
         let best = r.best_gb_per_s().unwrap_or(0.0);

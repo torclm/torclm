@@ -152,7 +152,7 @@ pub fn tolerances(spread: &Spread) -> Result<Tolerances, OracleError> {
     })
 }
 
-/// Reads the four tolerances from a file written by `cargo xtask oracle-tolerances`.
+/// Reads the five tolerances from a file written by `cargo xtask oracle-tolerances`.
 pub fn read_tolerances(path: &Path) -> Result<Tolerances, OracleError> {
     let bytes = std::fs::read(path).map_err(|source| OracleError::Io {
         path: path.into(),

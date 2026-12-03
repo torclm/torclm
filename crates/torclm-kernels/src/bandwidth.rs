@@ -31,10 +31,16 @@ pub struct StreamingConfig {
 
 /// The one method behind "the day's streaming ceiling", used by `torclm check` and by every
 /// `INFO bench` line of the GPU checks, so the figure a kernel is held against is the figure the
-/// machine check prints: 1 GiB read per run (far past the L2 cache), 2 warm-up runs, then 10
+/// machine check prints: 256 MiB read per run (ten times the L2 cache), 2 warm-up runs, then 10
 /// timed runs of each kernel at each grid size; the ceiling is the fastest of them ([`ceiling`]).
+///
+/// Why 256 MiB and not more: on a GB10 the same kernels stream about 4% slower over 1 GiB than
+/// over 256 MiB (about 238 against 247 GB/s on one day), and the kernels' own benchmarks read
+/// working sets of at most 256 MiB; a ceiling measured over 1 GiB sat below what they reach, so
+/// they printed more than 100% of it. The ceiling is the best streaming figure measured, so it
+/// is measured where the kernels stream best.
 pub const CEILING_METHOD: StreamingConfig = StreamingConfig {
-    bytes: 1 << 30,
+    bytes: 256 << 20,
     warmup: 2,
     runs: 10,
 };

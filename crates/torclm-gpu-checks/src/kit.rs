@@ -95,8 +95,8 @@ pub(crate) fn ceiling_gb_s(gpu: &Gpu) -> Result<f64, String> {
 }
 
 fn bench_reports_a_kernel(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    /// Bytes the benchmarked probe reads per launch (its own buffer, not the ceiling's).
-    const BYTES: usize = 256 << 20;
+    /// Bytes the benchmarked probe reads per launch: the ceiling's size, its own buffer.
+    const BYTES: usize = CEILING_METHOD.bytes;
     let ceiling_gb_s = ceiling_gb_s(gpu)?;
     let stream = gpu.stream();
     let kernels = ProbeKernels::load(gpu.context()).map_err(|e| e.to_string())?;
