@@ -1,6 +1,6 @@
 # TorcLM: design overview
 
-This is the public overview of the design. It says what TorcLM is for, how it is organised and why. Each subsystem gets its own short note in `docs/` as it is built: [GPU runtime](gpu-runtime.md), [checkpoints](checkpoints.md), [tokenizer and template](tokenizer-and-template.md) and [checks](checks.md) exist today. Where this page and a note disagree, the note is newer.
+This is the public overview of the design. It says what TorcLM is for, how it is organised and why. Each subsystem gets its own short note in `docs/` as it is built: [GPU runtime](gpu-runtime.md), [checkpoints](checkpoints.md), [tokenizer and template](tokenizer-and-template.md), [checks](checks.md), [kernels](kernels.md) and the first model family, [Qwen3](qwen3.md), exist today. Where this page and a note disagree, the note is newer.
 
 ## 1. Intent
 
@@ -50,19 +50,19 @@ The first loop is plain and readable. Overlapping CPU planning of the next step 
 
 ### 5.2 Workspace
 
-Names are indicative. Today the workspace holds `torclm-kernels`, `torclm-gpu`, `torclm-gpu-checks`, `torclm-model`, `torclm-api`, `torclm-cli` and `xtask`; the rest arrives with its milestone. The last column says what milestone M1 implements.
+Names are indicative. Today the workspace holds `torclm-kernels`, `torclm-gpu`, `torclm-gpu-checks`, `torclm-model`, `models/qwen3` and the registry `models/families`, `torclm-engine`, `torclm-api`, `torclm-cli` and `xtask`, plus two crates for the checks, `torclm-reference` (float64 references of the kernels and the one comparator) and `torclm-oracle` (the oracle files and the comparison rule); the rest arrives with its milestone. The last column says what is built as of M2.
 
-| Crate | Holds | Knows models? | In M1 |
+| Crate | Holds | Knows models? | Built (M2) |
 | --- | --- | --- | --- |
-| `torclm-kernels` | Device code, one module per operation (GEMV, GEMM, attention, norms, RoPE, sampling and so on), each with a readable reference kernel and a fast one sharing `#[inline(always)]` cores. One small module wraps the NVFP4 `mma.sync` instructions in inline PTX, the only inline assembly. | No | Two streaming probe kernels and the streaming-ceiling measurement |
+| `torclm-kernels` | Device code, one module per operation (GEMV, GEMM, attention, norms, RoPE, sampling and so on), each with a readable reference kernel and a fast one sharing `#[inline(always)]` cores. One small module wraps the NVFP4 `mma.sync` instructions in inline PTX, the only inline assembly. | No | The streaming probes and the ceiling measurement; reference kernels for embedding, residual add, SwiGLU, RMSNorm, RoPE with the KV-cache write, attention, the prefill GEMM and the decode GEMV ([note](kernels.md)) |
 | `torclm-gpu` | Runtime over `cuda-core`: device and context, memory budget, arenas, streams, events, CUDA graphs, launch helpers with checked launch contracts | No | Device check, memory plan, arena, synchronized and segmented copies, kernel resource read-back; one stream; no graphs yet ([note](gpu-runtime.md)) |
-| `torclm-gpu-checks` | The checks that need a GPU, run by `cargo xtask gpu-checks` | No | Copies, loading, probe kernels, resource gate ([note](checks.md)) |
+| `torclm-gpu-checks` | The checks that need a GPU, run by `cargo xtask gpu-checks` | No | Copies, loading, every kernel against float64 with planted faults, resource gate, each family's checks, the oracle comparison ([note](checks.md)) |
 | `torclm-cache` | One byte pool; per-layer-type state managers (full attention, sliding window, recurrent state); paged blocks; prefix cache; draft slots and rollback | No | Not started |
-| `torclm-model` | The `Family` interface, the step batch, shared forward blocks, safetensors loading | No | Safetensors checkpoints: validation and loading ([note](checkpoints.md)); no `Family` interface yet |
-| `models/<family>` | One folder per family: config, weight map, forward pass, its own fused kernels, its parsers | Yes, only its own | Not started |
-| `torclm-engine` | Requests, scheduler, step loop, sampler, speculative decoding, grammar driving | No | Not started |
+| `torclm-model` | The `Family` interface, the step batch, shared forward blocks, safetensors loading | No | Safetensors checkpoints ([note](checkpoints.md)); the `Family` and `Forward` interfaces, the step batch, a contiguous KV cache for one request, the workspace, the shared blocks and the memory plan |
+| `models/<family>` | One folder per family: config, weight map, forward pass, its own fused kernels, its parsers | Yes, only its own | `qwen3` ([note](qwen3.md)), and the registry that picks a family from `config.json` |
+| `torclm-engine` | Requests, scheduler, step loop, sampler, speculative decoding, grammar driving | No | One request at a time: prefill, greedy decode, stops, teacher-forced scoring |
 | `torclm-api` | OpenAI Chat Completions and Responses, Anthropic Messages, streaming, tool-call and reasoning parsers | No | Tokenizer and chat template only ([note](tokenizer-and-template.md)) |
-| `torclm-cli` | The `torclm` command: `serve`, `chat`, `bench`, `check` | No | `check`, `inspect`, `load` and `tokenize`; the others come later |
+| `torclm-cli` | The `torclm` command: `serve`, `chat`, `bench`, `check` | No | `check`, `inspect`, `load`, `tokenize` and `chat`; `serve` and `bench` come later |
 | `xtask` | Rule checks, oracle generation, benchmark runs and receipts, the resource gate | n/a | `rules` and `gpu-checks`; the resource pins are checked by the GPU checks |
 
 Scripts enforce the layering in CI: no model name outside `models/`; no `unsafe` outside `torclm-kernels` and `torclm-gpu`; no environment-variable reads outside one config module; at most 600 lines per `.rs` file (tests and generated files excepted); kernel names prefixed by their module.
@@ -72,6 +72,8 @@ Scripts enforce the layering in CI: no model name outside `models/`; no `unsafe`
 A family declares, at load time: its configuration, its weight layout, **its per-layer state** (full-attention KV, sliding-window KV with its window, recurrent state with its shapes, or none), its draft heads if any, and its parsers. The engine never branches on the family. It allocates what the declaration asks for and calls the family's forward pass with a **step batch**: a list of rows, each tagged with its request, its position and its kind (prompt chunk, decode token, draft row). Batching several conversations and verifying a draft window are the same operation. A test checks that a row's output never depends on the other rows.
 
 A looped model needs one more kind of state: scratch carried across passes within a single step. A family declares it. This is confirmed against the model's reference code when that model is built.
+
+As built in M2 (`crates/torclm-model/src/family.rs`, `batch.rs`): a `Family` gives its `ModelShape`, its `StateSpec` (one entry per layer; Qwen3 declares full-attention KV in every layer), `check_weights` (headers only, before any allocation) and `bind`, which turns the loaded weights into a `Forward`. A `Forward` has three parts, `embed`, `layers` over a range of layers, and `head`, so a check can stop after any layer and a later pipeline split can cut between layers. A step is a `StepBatch` of rows (request, position, token, kind `Prompt` or `Decode`) and the indices of the rows whose logits are wanted, at most 64. The family receives each layer's KV as an opaque handle, so paged blocks (M3) change the cache, not the family. In M2 a batch holds one request with consecutive positions; that rule sits in the batch check, which M3 relaxes. Draft heads, parsers and the batch-isolation test come with the features that need them.
 
 ### 5.4 Memory on unified memory
 

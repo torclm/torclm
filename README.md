@@ -4,7 +4,9 @@
 
 ## Status
 
-Pre-alpha. This is milestone M2: Qwen3-8B runs on one request at a time, in BF16, with greedy decoding, and its output is checked against an independent reference ([checks](docs/checks.md)). What works is a conversation in the terminal, `torclm chat`. **Nothing serves yet** (no server, no batching), and there is nothing to install: you build it from source. Prefill still runs on the reference GEMM, so a long conversation takes seconds to start answering; decode is the part measured against the memory-bandwidth floor. Timings are printed by the commands as information, and a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+Pre-alpha. Milestone M2 is done: Qwen3-8B runs on one request at a time, in BF16, with greedy decoding, and its output matches Hugging Face `transformers` under a comparison rule and tolerances committed before TorcLM's first forward pass ([checks](docs/checks.md), [Qwen3](docs/qwen3.md)). What works is a conversation in the terminal, `torclm chat`. **Nothing serves yet** (no server, no batching), and there is nothing to install: you build it from source.
+
+Speed, honestly: decode takes about 70 ms a token, about 14 tokens per second for Qwen3-8B, against a floor of about 60 ms set by the memory's streaming speed (the 15.1 GB of weights a token reads, at the measured streaming ceiling of about 250 GB/s); it runs on readable reference kernels. Prefill also runs on the reference GEMM, on CUDA cores, so a long prompt takes seconds before the first token (about 12 s for 1,143 tokens); the fast prefill is M4's work. Timings are printed by the commands as information, and a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
 ## What it will be
 
@@ -23,7 +25,7 @@ The plan is in [docs/design.md](docs/design.md).
 
 ## How it is built
 
-AI agents write the code. A human maintainer directs the work and reviews it. "Designed for humans" is a requirement, not a slogan: each subsystem has a short note in plain words ([GPU runtime](docs/gpu-runtime.md), [checkpoints](docs/checkpoints.md), [tokenizer and template](docs/tokenizer-and-template.md), [checks](docs/checks.md), [kernels](docs/kernels.md)), each milestone ends with a walkthrough a person can follow, and a slower, readable reference path stays beside every fast kernel.
+AI agents write the code. A human maintainer directs the work and reviews it. "Designed for humans" is a requirement, not a slogan: each subsystem has a short note in plain words ([GPU runtime](docs/gpu-runtime.md), [checkpoints](docs/checkpoints.md), [tokenizer and template](docs/tokenizer-and-template.md), [checks](docs/checks.md), [kernels](docs/kernels.md), [Qwen3](docs/qwen3.md)), each milestone ends with a walkthrough a person can follow, and a slower, readable reference path stays beside every fast kernel.
 
 Agents working in this repository follow [AGENTS.md](AGENTS.md). Contributors, human or not, follow [CONTRIBUTING.md](CONTRIBUTING.md).
 

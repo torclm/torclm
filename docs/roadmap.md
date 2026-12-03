@@ -2,13 +2,13 @@
 
 Each milestone ends with its tests and receipts, and a walkthrough a person can follow. M0 was a private spike that settled the toolchain; the public history starts at M1. There are no dates: the project moves at the pace of its review.
 
-Current: **M1**, pre-alpha.
+Current: pre-alpha, M2 complete, M3 next. M2: Qwen3-8B gives the reference's output under a comparison rule fixed in advance, and `torclm chat` works.
 
 | # | Milestone | Done when |
 | --- | --- | --- |
 | M0 | Toolchain spike (private, throwaway) | In the pinned container on a GB10 machine: the streaming read ceiling measured with a plain read kernel; a BF16 decode GEMV, an NVFP4 GEMM, and a decode attention kernel, each in Rust and as a CUDA C++ baseline; cubins built with CUDA 13.5's `ptxas` run on the stock R580 driver; Nsight Systems, Nsight Compute and compute-sanitizer work; weight-loading options measured. The outcome was a go for Rust kernels. Done |
-| M1 | Public repository and foundations | Workspace, rule scripts and CI; the `torclm-gpu` memory budget and arenas; safetensors loading; tokenizer and chat template; oracle generation for Qwen3-8B |
-| M2 | Qwen3-8B, correct | One request, BF16, greedy output matches the oracle; `torclm chat` works |
+| M1 | Public repository and foundations | Workspace, rule scripts and CI; the `torclm-gpu` memory budget and arenas; safetensors loading; tokenizer and chat template; oracle generation for Qwen3-8B. Done |
+| M2 | Qwen3-8B, correct | One request, BF16, greedy output matches the oracle; `torclm chat` works. Done: on all eight oracle prompts, the free run and the teacher-forced run pass the rule and tolerances committed before the first forward pass, and the corpus NLL differs by 0.000238 against a tolerance of 0.0044 ([checks](checks.md#the-oracle-comparison-rule-cratestorclm-oracle)). Speed was not M2's goal: decode takes about 70 ms a token (about 14 tokens per second) against a bandwidth floor of about 60 ms, and prefill still runs on the reference GEMM |
 | M3 | Serving | Engine thread, scheduler, paged KV, chunked prefill, continuous batching, streaming OpenAI Chat API, cancellation; the engine equality tests pass. First release, 0.1 |
 | M4 | Qwen3-8B, fast | NVFP4 path, CUDA graphs and PDL, prefix cache, full sampling, `torclm bench`; at vLLM's level on a GB10 machine |
 | M5 | Qwen3.8-27B | Gated DeltaNet (sequential reference and chunked prefill), recurrent state pool and snapshots, the model's attention specifics, FP8 GEMMs for its FP8 layers; plain decoding at 85 % or more of the measured streaming ceiling |
