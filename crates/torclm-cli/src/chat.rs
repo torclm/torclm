@@ -297,8 +297,8 @@ fn finish(
 /// Prints what `chosen` adds to the `printed` text: only whole characters.
 ///
 /// It decodes every id chosen so far at each step, so a reply of `n` tokens costs O(n^2) decode
-/// work. At M2's lengths (a few thousand tokens) that stays far below the time of one decode
-/// step; an incremental decoder (the tokenizer's stream decoder) is the fix when replies grow.
+/// work. At M2's lengths (a few thousand tokens) that is estimated, not measured, to stay well
+/// below the time of one decode step; an incremental decoder is the fix when replies grow.
 fn stream_new(
     text: &Text,
     chosen: &[u32],

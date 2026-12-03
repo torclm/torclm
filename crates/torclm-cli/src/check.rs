@@ -3,7 +3,7 @@
 use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
 #[cfg(feature = "kernels")]
 use torclm_kernels::bandwidth::{
-    BLOCKS_PER_SM, CEILING_METHOD, best_per_kernel, ceiling, measure_streaming,
+    BLOCKS_PER_SM, CEILING_METHOD, LARGE_BUFFER_METHOD, best_per_kernel, ceiling, measure_streaming,
 };
 
 use crate::error::CliError;
@@ -42,7 +42,7 @@ pub fn run() -> Result<(), CliError> {
 /// of them, by [`CEILING_METHOD`] (the GPU checks' benchmarks use the same): each probe kernel
 /// at each of 3 grid sizes, and the decode GEMV at its own grid over the same bytes; a kernel's
 /// figure is its fastest timed run over its grid sizes. The ceiling can come from the GEMV
-/// itself.
+/// itself. Then the same over 1 GiB ([`LARGE_BUFFER_METHOD`]), printed as information.
 #[cfg(feature = "kernels")]
 fn streaming_ceiling(gpu: &Gpu) -> Result<(), CliError> {
     let method = CEILING_METHOD;
@@ -70,6 +70,14 @@ fn streaming_ceiling(gpu: &Gpu) -> Result<(), CliError> {
         "streaming ceiling: {:.1} GB/s, from {}",
         top.best_gb_per_s().unwrap_or(0.0),
         top.kernel
+    );
+    let large = measure_streaming(gpu, LARGE_BUFFER_METHOD)?;
+    let large_top = ceiling(&large).ok_or_else(|| CliError::failed("no streaming kernel ran"))?;
+    println!(
+        "streaming over {} MiB a run (information, not the ceiling): {:.1} GB/s, from {}",
+        LARGE_BUFFER_METHOD.bytes >> 20,
+        large_top.best_gb_per_s().unwrap_or(0.0),
+        large_top.kernel
     );
     Ok(())
 }

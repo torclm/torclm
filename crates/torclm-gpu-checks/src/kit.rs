@@ -16,7 +16,7 @@ use cuda_core::DeviceBuffer;
 use cuda_device::vector::U32x4;
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::Bf16;
-use torclm_kernels::bandwidth::{CEILING_METHOD, ceiling, measure_streaming};
+use torclm_kernels::bandwidth::{CEILING_METHOD, LARGE_BUFFER_METHOD, ceiling, measure_streaming};
 use torclm_kernels::probe::{BLOCK_THREADS, ProbeKernels};
 use torclm_reference::bf16;
 use torclm_reference::compare::{Mismatch, Stats, compare};
@@ -90,6 +90,14 @@ pub(crate) fn ceiling_gb_s(gpu: &Gpu) -> Result<f64, String> {
         method.bytes >> 20,
         method.runs,
         method.warmup,
+    );
+    let large = measure_streaming(gpu, LARGE_BUFFER_METHOD).map_err(|e| e.to_string())?;
+    let large_top = ceiling(&large).ok_or("no streaming run")?;
+    println!(
+        "INFO the same over {} MiB a run (information, not the ceiling): {:.1} GB/s, from {}",
+        LARGE_BUFFER_METHOD.bytes >> 20,
+        large_top.best_gb_per_s().unwrap_or(0.0),
+        large_top.kernel,
     );
     Ok(*CEILING.get_or_init(|| best))
 }
