@@ -131,6 +131,11 @@ pub fn free_run(reference: &OracleFile, candidate: &[u32], delta: f64) -> FreeRu
     }
 }
 
+/// True when `value` is at most `limit`; false when either is NaN, so a NaN never passes a clause.
+fn within(value: f64, limit: f64) -> bool {
+    value <= limit
+}
+
 /// What a passing teacher-forced comparison measured.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TeacherForcedReport {
@@ -201,8 +206,8 @@ pub enum TeacherForcedFailure {
         /// ε̄_nll.
         limit: f64,
     },
-    /// The corpus has no position: clause (f) has nothing to average.
-    #[error("the corpus has no generated position to compare (clause f)")]
+    /// No generated position to compare (a prompt, or the whole corpus): nothing to average.
+    #[error("no generated position to compare")]
     NoPositions,
     /// Clause (f).
     #[error("corpus NLL differs by {value} > {limit} (clause f)")]
@@ -215,13 +220,18 @@ pub enum TeacherForcedFailure {
 }
 
 /// Compares a teacher-forced candidate with the reference under `tol`: every position by clauses
-/// (a) to (c), then the prompt by (d) and (e). Fails with the first clause broken.
+/// (a) to (c), then the prompt by (d) and (e). Fails with the first clause broken. A reference
+/// with no generated position is refused ([`TeacherForcedFailure::NoPositions`]), and every
+/// limit is compared so that a NaN fails it.
 pub fn teacher_forced(
     reference: &OracleFile,
     candidate: &[PositionScores],
     tol: &Tolerances,
 ) -> Result<TeacherForcedReport, TeacherForcedFailure> {
     let n = reference.top_logprobs.len();
+    if n == 0 {
+        return Err(TeacherForcedFailure::NoPositions);
+    }
     if candidate.len() != n {
         return Err(TeacherForcedFailure::Shape {
             what: format!("positions scored in {}", reference.id),
@@ -276,7 +286,7 @@ pub fn teacher_forced(
             });
         }
         let diff = (ref_lp - c.of_reference_top[0]).abs();
-        if diff > tol.epsilon {
+        if !within(diff, tol.epsilon) {
             return Err(TeacherForcedFailure::Top1Logprob {
                 position: i,
                 diff,
@@ -302,13 +312,13 @@ pub fn teacher_forced(
         sum_abs / count as f64
     };
     let nll_diff = ((nll_ref - nll_cand) / n as f64).abs();
-    if mean_abs > tol.epsilon_mean {
+    if !within(mean_abs, tol.epsilon_mean) {
         return Err(TeacherForcedFailure::MeanAbs {
             value: mean_abs,
             limit: tol.epsilon_mean,
         });
     }
-    if nll_diff > tol.epsilon_nll {
+    if !within(nll_diff, tol.epsilon_nll) {
         return Err(TeacherForcedFailure::Nll {
             value: nll_diff,
             limit: tol.epsilon_nll,
@@ -386,7 +396,7 @@ pub fn corpus_nll(
         return Err(TeacherForcedFailure::NoPositions);
     }
     let value = corpus_nll_diff(reference, candidate);
-    if value > tol.epsilon_nll_corpus {
+    if !within(value, tol.epsilon_nll_corpus) {
         return Err(TeacherForcedFailure::NllCorpus {
             value,
             limit: tol.epsilon_nll_corpus,

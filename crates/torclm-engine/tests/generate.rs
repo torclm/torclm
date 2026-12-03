@@ -271,3 +271,39 @@ fn score_refuses_what_does_not_fit_or_match() {
     assert!(matches!(err, EngineError::Shape(_)), "{err:?}");
     assert!(model.batches.is_empty(), "refused before any step");
 }
+
+#[test]
+fn score_refuses_non_finite_logits_naming_the_position() {
+    // Prefill (position 0) is clean; the NaN appears from the first fed id on (position 1).
+    struct NanAfterPrefill(Fake);
+    impl Step for NanAfterPrefill {
+        fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
+            self.0.nan_at = (!self.0.batches.is_empty()).then_some(5);
+            self.0.step(batch)
+        }
+        fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
+        fn vocab(&self) -> usize {
+            self.0.vocab()
+        }
+    }
+    let mut model = NanAfterPrefill(Fake::new(64));
+    let err = score(
+        &mut model,
+        &[1, 2],
+        &[3, 4, 5],
+        &[vec![1], vec![1], vec![1]],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::NonFinite {
+                position: Some(1),
+                index: 5
+            }
+        ),
+        "{err:?}"
+    );
+}

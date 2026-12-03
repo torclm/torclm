@@ -20,4 +20,6 @@ pub use rule::{
     FreeRun, PLAUSIBLE_LOGPROB, TeacherForcedFailure, TeacherForcedReport, UNCERTAIN_GAP,
     corpus_nll, corpus_nll_diff, free_run, gap, teacher_forced, tied_set,
 };
-pub use tolerances::{Spread, Tolerances, read_tolerances, spread, tolerances};
+pub use tolerances::{
+    Spread, Tolerances, read_tolerances, read_tolerances_for, spread, tolerances,
+};

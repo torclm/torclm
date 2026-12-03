@@ -13,7 +13,7 @@ use std::path::Path;
 use torclm_engine::{GenerateOptions, Generated, Session, SessionOptions, generate, score};
 use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu};
 use torclm_oracle::{
-    FreeRun, OracleFile, PositionScores, corpus_nll, free_run, read_dir, read_tolerances,
+    FreeRun, OracleFile, PositionScores, corpus_nll, free_run, read_dir, read_tolerances_for,
     teacher_forced,
 };
 
@@ -32,7 +32,7 @@ pub fn check(
     tolerances: &Path,
 ) -> Result<(), String> {
     let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
-    let tol = read_tolerances(tolerances).map_err(text)?;
+    let tol = read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
     println!(
         "INFO oracle_match: {} prompts, tolerances δ {}, ε {}, ε̄_mean {}, ε̄_nll {}, ε_nll_corpus {}",
         references.len(),
