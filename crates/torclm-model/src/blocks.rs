@@ -17,9 +17,8 @@ use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 use torclm_kernels::registry::Kernels;
-use torclm_kernels::rope::RopePositions;
 
-use crate::{LayerKv, LayerKvMut, MAX_LOGIT_ROWS, ModelError, ModelShape};
+use crate::{DeviceBatch, LayerKv, LayerKvMut, MAX_LOGIT_ROWS, ModelError, ModelShape};
 
 fn shape_error(block: &'static str, detail: String) -> ModelError {
     ModelError::Shape { block, detail }
@@ -217,9 +216,9 @@ pub fn check_rope_and_store(
 }
 
 /// Rotates the queries and keys by their positions and writes the keys (rotated) and values
-/// into the layer's cache at those positions. `positions` is the validated
-/// [`RopePositions`] of the batch (`Workspace::rope_positions`): the only way positions reach
-/// the kernel.
+/// into the layer's cache at the batch's positions. The batch is the step's [`DeviceBatch`]:
+/// its validated `RopePositions` are the only way positions reach the kernel, and what is
+/// inside the batch is no concern of the model family.
 #[allow(clippy::too_many_arguments)]
 pub fn rope_and_store(
     gpu: &Gpu,
@@ -229,7 +228,7 @@ pub fn rope_and_store(
     q: &DeviceBuffer<Bf16>,
     k: &DeviceBuffer<Bf16>,
     v: &DeviceBuffer<Bf16>,
-    positions: &RopePositions,
+    batch: &DeviceBatch,
     table: &DeviceBuffer<Bf16>,
     q_out: &mut DeviceBuffer<Bf16>,
     cache: LayerKvMut<'_>,
@@ -239,6 +238,7 @@ pub fn rope_and_store(
         v: v_cache,
         capacity,
     } = cache;
+    let positions = batch.rope_positions()?;
     let lens = RopeLens {
         positions: positions.len(),
         q: q.len().min(q_out.len()),
@@ -308,7 +308,7 @@ pub fn attention(
     rows: usize,
     q: &DeviceBuffer<Bf16>,
     cache: LayerKv<'_>,
-    positions: &DeviceBuffer<u32>,
+    batch: &DeviceBatch,
     out: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
     let LayerKv {
@@ -316,6 +316,7 @@ pub fn attention(
         v: v_cache,
         capacity,
     } = cache;
+    let positions = batch.positions();
     check_attention(
         shape,
         rows,

@@ -7,7 +7,8 @@
 //! rotated key and the unchanged value go to the KV cache, in the slot of the token's position.
 //!
 //! The angles come from a table of `cos` and `sin` per position, built once on the CPU by
-//! `torclm_reference::ops::rope_table` and uploaded: the device never computes a `cos` or a
+//! `torclm_reference::ops::rope_table` (through `torclm_model::rope::rope_table`, which only
+//! converts it to BF16) and uploaded: the device never computes a `cos` or a
 //! `sin`, so the kernel and the reference read the same BF16 values by construction.
 //!
 //! Rounding mirrors the model, which applies `(x * cos) + (rotate_half(x) * sin)` on BF16
@@ -305,7 +306,7 @@ impl RopeKernels {
     /// `q_out` (the shape of `q`), the rotated keys and the unchanged values to the caches,
     /// `[position][kv_head][head_dim]` for `capacity` positions. `table` holds, for each of the
     /// `capacity` positions, `head_dim / 2` values of `cos` and then as many of `sin`, BF16
-    /// (`torclm_reference::ops::rope_table`). Asynchronous: ordered on `stream`.
+    /// (`torclm_reference::ops::rope_table`, converted to BF16 by the engine). Asynchronous: ordered on `stream`.
     ///
     /// `positions` were checked when built ([`RopePositions`]): none twice, so no two rows write
     /// one cache slot, and below `capacity` (a position at or past it, possible only through the

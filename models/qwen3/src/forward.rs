@@ -90,8 +90,8 @@ impl Qwen3Forward {
         rms_norm(gpu, kern, &ws.q, &w.q_norm, rows * s.heads, hd, eps, &mut ws.q_normed)?;
         rms_norm(gpu, kern, &ws.k, &w.k_norm, rows * s.kv_heads, hd, eps, &mut ws.k_normed)?;
         rope_and_store(gpu, kern, s, rows, &ws.q_normed, &ws.k_normed, &ws.v,
-            ws.batch.rope_positions()?, &self.rope_table, &mut ws.q, kv.layer_mut(i))?;
-        attention(gpu, kern, s, rows, &ws.q, kv.layer(i), ws.batch.positions(), &mut ws.attn)?;
+            &ws.batch, &self.rope_table, &mut ws.q, kv.layer_mut(i))?;
+        attention(gpu, kern, s, rows, &ws.q, kv.layer(i), &ws.batch, &mut ws.attn)?;
         linear(gpu, kern, &ws.attn, &w.o_proj, rows, hidden, q_width, &mut ws.normed)?;
         add(gpu, kern, &ws.stream_a, &ws.normed, rows * hidden, &mut ws.stream_b)?;
         ws.swap_streams();

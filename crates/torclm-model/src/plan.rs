@@ -4,6 +4,7 @@
 
 use torclm_gpu::MemoryRequest;
 
+use crate::rope::rope_table_bytes;
 use crate::{MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace};
 
 /// What a run of `context` tokens needs beside the `weights` bytes: the state the family
@@ -11,7 +12,10 @@ use crate::{MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace};
 /// is prefilled in one step; M3's chunked prefill shrinks it) and [`MAX_LOGIT_ROWS`] of logits.
 /// An overflow saturates to `u64::MAX`, which no plan accepts. The KV cache and the workspace
 /// are their own device buffers, not part of the weight arena, but they are counted here all
-/// the same.
+/// the same, and so is the RoPE table the family uploads at bind time, for all the model's
+/// `max_positions` whatever the context (10 MiB at 40,960 positions of 128), counted with the workspace. Not
+/// counted: the few KB of per-step temporary index buffers (token ids, positions), which the
+/// host reserve absorbs.
 pub fn run_request(
     weights: u64,
     spec: &StateSpec,
@@ -21,7 +25,8 @@ pub fn run_request(
     MemoryRequest {
         weights,
         state: spec.bytes_per_token().saturating_mul(context as u64),
-        workspace: Workspace::bytes(shape, context, MAX_LOGIT_ROWS),
+        workspace: Workspace::bytes(shape, context, MAX_LOGIT_ROWS)
+            .saturating_add(rope_table_bytes(shape.head_dim, shape.max_positions)),
     }
 }
 

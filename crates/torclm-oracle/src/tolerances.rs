@@ -169,6 +169,8 @@ pub fn read_tolerances(path: &Path) -> Result<Tolerances, OracleError> {
 struct ToleranceFile {
     reference: String,
     free_run_consequences: Vec<Consequence>,
+    uncertain_gap: f64,
+    plausible_logprob: f64,
     #[serde(flatten)]
     tolerances: Tolerances,
 }
@@ -180,7 +182,8 @@ struct Consequence {
 
 /// Reads the tolerances in `path` for the oracle folder `oracle_dir` (read as `manifest` and
 /// `files`), refusing a file derived for another reference: its `reference` must be the folder's
-/// name and the manifest's revision, and its prompts (`free_run_consequences`, in order) the
+/// name and the manifest's revision, its `uncertain_gap` and `plausible_logprob` the code's
+/// [`UNCERTAIN_GAP`] and [`PLAUSIBLE_LOGPROB`], and its prompts (`free_run_consequences`, in order) the
 /// folder's prompt ids. A comparison cannot then run against a subset of the prompts, or with
 /// tolerances measured on other outputs.
 pub fn read_tolerances_for(
@@ -198,6 +201,14 @@ pub fn read_tolerances_for(
             path: path.into(),
             source,
         })?;
+    if file.uncertain_gap != UNCERTAIN_GAP || file.plausible_logprob != PLAUSIBLE_LOGPROB {
+        return Err(OracleError::Inconsistent(format!(
+            "{}: derived with uncertain_gap {} and plausible_logprob {}, but the code's are {UNCERTAIN_GAP} and {PLAUSIBLE_LOGPROB}",
+            path.display(),
+            file.uncertain_gap,
+            file.plausible_logprob
+        )));
+    }
     check_derived_for(
         &file.reference,
         &file.free_run_consequences,

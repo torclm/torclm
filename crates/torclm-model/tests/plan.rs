@@ -3,6 +3,7 @@
 
 use torclm_gpu::{PlanError, plan};
 use torclm_model::plan::{check_context, run_request};
+use torclm_model::rope::rope_table_bytes;
 use torclm_model::{
     Dtype, LayerState, MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace,
 };
@@ -39,15 +40,16 @@ fn run_request_counts_kv_and_workspace() {
     let request = run_request(weights, &spec(), &SHAPE, 4096);
     assert_eq!(request.weights, weights);
     assert_eq!(request.state, 603_979_776);
-    assert_eq!(request.workspace, 548_487_168);
+    // The workspace plus the RoPE table (40,960 positions x 128 x 2 bytes = 10 MiB).
+    assert_eq!(request.workspace, 548_487_168 + 10_485_760);
     assert_eq!(
         request.workspace,
-        Workspace::bytes(&SHAPE, 4096, MAX_LOGIT_ROWS)
+        Workspace::bytes(&SHAPE, 4096, MAX_LOGIT_ROWS) + rope_table_bytes(128, 40_960)
     );
 
     let reserve = 8 << 30;
     let needed = request.total();
-    assert_eq!(needed, weights + 603_979_776 + 548_487_168);
+    assert_eq!(needed, weights + 603_979_776 + 548_487_168 + 10_485_760);
     // Exactly enough fits; one byte short is refused with the three numbers.
     assert!(plan(needed + reserve, reserve, request).is_ok());
     assert_eq!(

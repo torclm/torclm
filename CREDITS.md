@@ -20,6 +20,7 @@ Format: `repo@sha:path`, the repository, the commit that was read, and the file.
 | A written "what every change must include" checklist | `jesdga95/basalt@584bf07c217abd88571b939c795c22b1d0a345de:CONTRIBUTING.md` |
 | Mechanical rules as scripts that fail CI | `jesdga95/basalt@584bf07c217abd88571b939c795c22b1d0a345de:tools/check_model_layering.sh` |
 | A short agent rules file | `jesdga95/basalt@584bf07c217abd88571b939c795c22b1d0a345de:AGENTS.md` |
+| The reference implementation the oracles are generated with, and whose Qwen3 conventions (RoPE table and rotation, attention, RMSNorm and where each result is rounded) the engine mirrors | `huggingface/transformers@52b080b6416a7897e2af90febeb4dfad22b84d19:src/transformers/models/qwen3/modeling_qwen3.py` |
 | Launch contracts that make the host prove buffer lengths before a kernel runs | `midagedev/bloomery@78a44bd5423ef9a3bcaa423c2403950f0314c4b2:docs/cuda-oxide.md` |
 | ReplaySSM: record the accepted inputs and fold them into recurrent state in closed form | `Neroued/ninfer@22c225b6017d228ed21c9bf1464d3d9ff24b46de:docs/maintainer/speculative-decoding.md` |
 
