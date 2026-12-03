@@ -254,7 +254,16 @@ fn answer<S: Step>(
                 generated.ids.len()
             )
             .map_err(io)?;
-            Answer::Reply(reply)
+            let stored = close_unfinished_thinking(&reply);
+            if stored != reply {
+                writeln!(
+                    err,
+                    "[the reply stopped inside its thinking: it is kept in the conversation \
+                     with the thinking closed]"
+                )
+                .map_err(io)?;
+            }
+            Answer::Reply(stored)
         }
         StopReason::ContextFull => {
             writeln!(
@@ -266,6 +275,24 @@ fn answer<S: Step>(
             Answer::ContextFull
         }
     })
+}
+
+/// What closes a thinking block in the model's chat template: a line break, the closing tag and
+/// a blank line. The template splits an assistant message on it, so the next render drops the
+/// thinking as it drops that of any earlier turn.
+const THINK_CLOSE: &str = "\n</think>\n\n";
+
+/// `reply` with its thinking closed when it ends inside one (a `<think>` with no `</think>`
+/// after it), as it is stored in the conversation. A reply stopped by `--max-tokens` can end
+/// there; stored as it is, the next render would show the half-thought as the answer.
+fn close_unfinished_thinking(reply: &str) -> String {
+    let open = reply.rfind("<think>");
+    let close = reply.rfind("</think>");
+    match (open, close) {
+        (Some(o), Some(c)) if c > o => reply.to_string(),
+        (Some(_), _) => format!("{reply}{THINK_CLOSE}"),
+        (None, _) => reply.to_string(),
+    }
 }
 
 /// Ends the streamed reply: prints what `reply` adds to the `printed` text, then a newline. What

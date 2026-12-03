@@ -207,7 +207,7 @@ fn measure_gemv(gpu: &Gpu, config: StreamingConfig) -> Result<StreamingRun, GpuE
     let stream = gpu.stream();
     let n = config.bytes / (2 * GEMV_K);
     if n == 0 {
-        return Err(GpuError::KernelLaunch {
+        return Err(GpuError::LaunchConfig {
             kernel: GEMV_KERNEL,
             detail: format!(
                 "{} bytes hold no row of {GEMV_K} BF16 values; the measurement needs at least {}",

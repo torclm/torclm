@@ -6,10 +6,10 @@
 //! consecutive (a prompt prefilled whole, or one decoded token); M3 fills a batch from several
 //! requests, and `check_batch` below is where that rule is relaxed, not the family.
 //!
-//! A batch is checked in two steps, because two of its limits are not known to it: [`StepBatch::new`]
-//! checks the batch itself, [`check_fits`](StepBatch::check_fits) against a context capacity and
-//! [`check_tokens`](StepBatch::check_tokens) against a vocabulary, both on the CPU before any
-//! launch. The device also bounds-checks ids and positions; this is the clear error first.
+//! A batch is checked in two steps, because two of its limits are not known to it:
+//! [`StepBatch::new`] checks the batch itself, [`check_fits`](StepBatch::check_fits) against a
+//! context capacity and [`check_tokens`](StepBatch::check_tokens) against a vocabulary, both on
+//! the CPU before any launch. The device also bounds-checks ids and positions; this is the clear error first.
 
 /// The most rows whose logits one step may ask for (logits are `vocab` wide: this bounds the
 /// workspace).
@@ -55,6 +55,12 @@ pub enum BatchError {
         row: usize,
         /// Rows in the batch.
         rows: usize,
+    },
+    /// A logit row asked for twice.
+    #[error("logit row {row} is asked for twice")]
+    DuplicateLogitRow {
+        /// The index asked for twice.
+        row: usize,
     },
     /// More logit rows than a step can hold.
     #[error("{found} logit rows asked for; a step holds at most {max}")]
@@ -107,8 +113,7 @@ pub struct StepBatch {
 impl StepBatch {
     /// A batch of `rows`, with logits wanted for the rows at the indices `logit_rows`. Refused
     /// when it is empty, asks for more than [`MAX_LOGIT_ROWS`] logit rows or for a row that is
-    /// not there, mixes requests, or has positions that are not consecutive. A logit row asked
-    /// for twice is computed twice: harmless.
+    /// not there or asked for twice, mixes requests, or has positions that are not consecutive.
     pub fn new(rows: Vec<Row>, logit_rows: Vec<usize>) -> Result<StepBatch, BatchError> {
         if rows.is_empty() {
             return Err(BatchError::Empty);
@@ -125,6 +130,7 @@ impl StepBatch {
                 rows: rows.len(),
             });
         }
+        check_distinct_logit_rows(&logit_rows)?;
         check_batch(&rows)?;
         Ok(StepBatch { rows, logit_rows })
     }
@@ -166,6 +172,17 @@ impl StepBatch {
             None => Ok(()),
         }
     }
+}
+
+/// Refuses a logit row index that appears twice (the first one met again). At most
+/// [`MAX_LOGIT_ROWS`] indices are checked, so the quadratic scan is small and allocates nothing.
+pub(crate) fn check_distinct_logit_rows(logit_rows: &[usize]) -> Result<(), BatchError> {
+    for (i, row) in logit_rows.iter().enumerate() {
+        if logit_rows[..i].contains(row) {
+            return Err(BatchError::DuplicateLogitRow { row: *row });
+        }
+    }
+    Ok(())
 }
 
 /// The M2 rule: one request, consecutive positions. Consecutive positions are also distinct,

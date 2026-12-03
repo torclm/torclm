@@ -6,10 +6,11 @@
 //! Activations are BF16 between kernels (design note, section 3); ids and positions are `u32`.
 //!
 //! The residual stream alternates between `stream_a` and `stream_b`: a residual add reads
-//! [`hidden`](Workspace::hidden) and writes the other one, then [`swap_streams`](Workspace::swap_streams)
-//! makes the result the hidden state.
+//! [`hidden`](Workspace::hidden) and writes the other one, then
+//! [`swap_streams`](Workspace::swap_streams) makes the result the hidden state.
 
 use cuda_core::DeviceBuffer;
+use torclm_gpu::copy::buffer_prefix_to_host;
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::Bf16;
 use torclm_kernels::rope::RopePositions;
@@ -235,18 +236,12 @@ impl Workspace {
     }
 
     /// The first `rows` rows of the logits, as `f32` rows of `vocab` values: row `i` is the
-    /// logits of `batch.logit_rows()[i]`. Waits for the work queued before it. It copies all
-    /// `MAX_LOGIT_ROWS` rows of the buffer every time (fine for M2; a ranged read comes later).
+    /// logits of `batch.logit_rows()[i]`. Waits for the work queued before it. Only the
+    /// `rows x vocab` values wanted cross to the host, not the whole buffer.
     pub fn logits_to_host(&self, gpu: &Gpu, rows: usize) -> Result<Vec<Vec<f32>>, ModelError> {
         let wanted = self.check_rows("logits_to_host", rows, MAX_LOGIT_ROWS)? * self.shape.vocab;
-        gpu.stream()
-            .synchronize()
-            .map_err(GpuError::driver("waiting for the logits"))?;
-        let host = self
-            .logits
-            .to_host_vec(gpu.stream())
-            .map_err(GpuError::driver("reading the logits"))?;
-        Ok(host[..wanted]
+        let host = buffer_prefix_to_host(gpu, &self.logits, wanted)?;
+        Ok(host
             .chunks(self.shape.vocab)
             .map(|row| row.iter().map(|v| v.to_f32()).collect())
             .collect())

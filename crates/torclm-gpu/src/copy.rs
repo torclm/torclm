@@ -5,7 +5,7 @@
 
 use std::fs::File;
 
-use cuda_core::memory;
+use cuda_core::{DeviceBuffer, DeviceCopy, memory};
 
 use crate::{Arena, Gpu, GpuError, Region, Segment, Stager};
 
@@ -119,6 +119,55 @@ pub fn copy_to_host(gpu: &Gpu, arena: &Arena, region: &Region) -> Result<Vec<u8>
     Ok(host)
 }
 
+/// Refuses a prefix of `len` elements of a buffer that holds `available`.
+pub(crate) fn check_prefix(len: usize, available: usize) -> Result<(), GpuError> {
+    if len > available {
+        return Err(GpuError::CopyRange { len, available });
+    }
+    Ok(())
+}
+
+/// Copies the first `len` elements of `buffer` to host memory and returns once they are there
+/// (the stream is synchronized). Only those elements cross the bus: a ranged read of a buffer
+/// of which a step filled a part. `len` past the end of the buffer is [`GpuError::CopyRange`].
+pub fn buffer_prefix_to_host<T: DeviceCopy>(
+    gpu: &Gpu,
+    buffer: &DeviceBuffer<T>,
+    len: usize,
+) -> Result<Vec<T>, GpuError> {
+    check_prefix(len, buffer.len())?;
+    let mut host = Vec::<T>::with_capacity(len);
+    if len == 0 || std::mem::size_of::<T>() == 0 {
+        // SAFETY: nothing is written; zero elements, or zero-sized values with no bytes.
+        unsafe { host.set_len(len) };
+        return Ok(host);
+    }
+    gpu.context()
+        .bind_to_thread()
+        .map_err(GpuError::driver("binding the context"))?;
+    // SAFETY: `check_prefix` showed the buffer holds at least `len` elements, so
+    // `len * size_of::<T>()` device bytes are readable at its start; `host` has capacity for
+    // exactly that many bytes and is not read until the synchronize below returns; the stream
+    // belongs to the context the buffer was allocated in.
+    let submitted = unsafe {
+        memory::memcpy_dtoh_async(
+            host.as_mut_ptr(),
+            buffer.cu_deviceptr(),
+            len * std::mem::size_of::<T>(),
+            gpu.stream().cu_stream(),
+        )
+    };
+    if let Err(e) = gpu.stream().synchronize() {
+        // The driver may still be writing into `host`: leak it rather than free it under the copy.
+        std::mem::forget(host);
+        return Err(GpuError::driver("synchronizing after the copy to the host")(e));
+    }
+    submitted.map_err(GpuError::driver("copying a buffer prefix to the host"))?;
+    // SAFETY: the copy completed and wrote `len` elements of a `DeviceCopy` type (plain bytes).
+    unsafe { host.set_len(len) };
+    Ok(host)
+}
+
 /// Tells the kernel the page cache may drop `len` bytes of `file` from `offset`. A hint: if the
 /// file system ignores or refuses it, the copy is still correct, so the result is not an error.
 pub(crate) fn drop_cached_pages(file: &File, offset: u64, len: u64) {
@@ -128,4 +177,22 @@ pub(crate) fn drop_cached_pages(file: &File, offset: u64, len: u64) {
         std::num::NonZeroU64::new(len),
         rustix::fs::Advice::DontNeed,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_copy_refuses_past_the_end() {
+        assert!(matches!(
+            check_prefix(10, 9),
+            Err(GpuError::CopyRange {
+                len: 10,
+                available: 9
+            })
+        ));
+        assert!(check_prefix(9, 9).is_ok());
+        assert!(check_prefix(0, 0).is_ok());
+    }
 }

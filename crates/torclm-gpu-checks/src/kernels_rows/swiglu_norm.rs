@@ -150,7 +150,8 @@ pub(super) fn rmsnorm_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), Stri
             .map_err(text)?;
         download(gpu, &out)
     };
-    for width in [4096, 128] {
+    // 300 is not a multiple of the 256 threads of a block: threads 0 to 43 take two values.
+    for width in [4096, 128, 300] {
         for rows in [1, 17, 1143, 4096] {
             let mut x = random_bf16(90 + rows as u64, rows * width, 4.0);
             if rows >= 17 {

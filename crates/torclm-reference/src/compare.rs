@@ -157,7 +157,10 @@ pub mod bounds {
     /// reduction, the scale), not a serial worst case; `max_abs_score_terms` is the sum of the
     /// magnitudes of the scaled score products (scale included, as [`crate::ops::Attention`]
     /// reports it). The probabilities and the weighted values are summed serially over the
-    /// context, whence `(context + 2)` roundings.
+    /// context, whence `(context + 2)` roundings. The roundings of `expf` and of `s - max` are
+    /// not counted one by one: each is a single rounding (of at most twice
+    /// `max_abs_score_terms`, or of a probability), negligible next to the `score_depth`
+    /// roundings the score term already carries.
     pub fn attention(
         want: f64,
         max_abs_v: f64,

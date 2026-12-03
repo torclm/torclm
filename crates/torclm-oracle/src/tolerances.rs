@@ -152,8 +152,12 @@ pub fn tolerances(spread: &Spread) -> Result<Tolerances, OracleError> {
     })
 }
 
-/// Reads the five tolerances from a file written by `cargo xtask oracle-tolerances`.
-pub fn read_tolerances(path: &Path) -> Result<Tolerances, OracleError> {
+/// Reads the five tolerances from a file written by `cargo xtask oracle-tolerances`, with no
+/// check of what they were derived for. Not public: [`read_tolerances_for`] is the one reader,
+/// so a comparison cannot run with tolerances measured for another reference. Kept for the
+/// test that the two readers agree.
+#[cfg(test)]
+fn read_tolerances(path: &Path) -> Result<Tolerances, OracleError> {
     let bytes = std::fs::read(path).map_err(|source| OracleError::Io {
         path: path.into(),
         source,
@@ -183,8 +187,8 @@ struct Consequence {
 /// Reads the tolerances in `path` for the oracle folder `oracle_dir` (read as `manifest` and
 /// `files`), refusing a file derived for another reference: its `reference` must be the folder's
 /// name and the manifest's revision, its `uncertain_gap` and `plausible_logprob` the code's
-/// [`UNCERTAIN_GAP`] and [`PLAUSIBLE_LOGPROB`], and its prompts (`free_run_consequences`, in order) the
-/// folder's prompt ids. A comparison cannot then run against a subset of the prompts, or with
+/// [`UNCERTAIN_GAP`] and [`PLAUSIBLE_LOGPROB`], and its prompts (`free_run_consequences`, in
+/// order) the folder's prompt ids. A comparison cannot then run against a subset of the prompts, or with
 /// tolerances measured on other outputs.
 pub fn read_tolerances_for(
     path: &Path,
@@ -203,7 +207,8 @@ pub fn read_tolerances_for(
         })?;
     if file.uncertain_gap != UNCERTAIN_GAP || file.plausible_logprob != PLAUSIBLE_LOGPROB {
         return Err(OracleError::Inconsistent(format!(
-            "{}: derived with uncertain_gap {} and plausible_logprob {}, but the code's are {UNCERTAIN_GAP} and {PLAUSIBLE_LOGPROB}",
+            "{}: derived with uncertain_gap {} and plausible_logprob {}, but the code's are \
+             {UNCERTAIN_GAP} and {PLAUSIBLE_LOGPROB}",
             path.display(),
             file.uncertain_gap,
             file.plausible_logprob
@@ -250,4 +255,32 @@ fn check_derived_for(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The committed oracle folders are under `oracles/<model>/`; the model's own name is not
+    /// spelled here (the rules keep model names out of the shared crates), so the one model
+    /// folder is found by listing.
+    fn committed(name: &str) -> std::path::PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracles");
+        let mut models = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir());
+        let model = models.next().expect("a committed model folder");
+        assert!(models.next().is_none(), "one model folder is committed");
+        model.join(name)
+    }
+
+    #[test]
+    fn the_checked_reader_gives_the_five_tolerances_of_the_file() {
+        let dir = committed("b968826d9c46dd6066d109eabc6255188de91218");
+        let file = committed("tolerances-b968826d.json");
+        let (manifest, files) = crate::read_dir(&dir).unwrap();
+        let checked = read_tolerances_for(&file, &dir, &manifest, &files).unwrap();
+        assert_eq!(checked, read_tolerances(&file).unwrap());
+    }
 }
