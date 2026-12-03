@@ -7,8 +7,10 @@
 //! bound the GEMM will be held to), and the FP32 result to `bounds::dot_mma` against the exact
 //! sum; integer inputs whose every partial sum FP32 holds are held to zero; a layout check puts a
 //! distinct value at every `(row, k)` of `A` and of `B`. Two faults are planted through the same
-//! comparator: the two `B` fragment registers swapped, and the last step of 16 skipped. Two lines
-//! are information only: how the GB10's tensor cores round a sum, and the BF16 MMA peak.
+//! comparator: the two `B` fragment registers swapped, and the last step of 16 skipped. How the
+//! GB10's tensor cores round is printed case by case, with a verdict on the bound's premise
+//! (each case within `dot_mma`, and a model of aligned, truncated sums explains them all); the
+//! BF16 MMA peak is information only.
 
 use std::path::Path;
 
@@ -341,12 +343,19 @@ fn mma_rounding_mode(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     }
     let ulp = 2f64.powi(-23);
     let mut matching = vec![true; models.len()];
+    let mut outside = Vec::new();
     for (r, (what, row)) in cases.iter().enumerate() {
         let observed = got[r * MMA_N];
         if !observed.is_finite() {
             return Err(format!("{what}: the MMA returned {observed}"));
         }
         let exact: f64 = row.iter().sum();
+        // The premise of the bound: every case within `dot_mma` of the exact sum (B is all ones,
+        // so the products are the row's values).
+        let sum_abs: f64 = row.iter().map(|x| x.abs()).sum();
+        if (observed - exact).abs() > bounds::dot_mma(k, sum_abs) {
+            outside.push(*what);
+        }
         println!(
             "INFO mma rounding {what}: got {observed:+.10} ({:+} ulp from the exact sum, FP32 \
              nearest {:+}, toward zero {:+})",
@@ -371,6 +380,24 @@ fn mma_rounding_mode(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         } else {
             names.join("; ")
         }
+    );
+    // The verdict: the bound assumes aligned and truncated (or rounded) sums keeping at least
+    // FP32's bits; every case must be within it, and one of those models must explain them all.
+    if !outside.is_empty() {
+        return Err(format!(
+            "outside dot_mma(32, sum_abs): {}",
+            outside.join(", ")
+        ));
+    }
+    if names.is_empty() {
+        return Err("no model of the bound's premise explains every case".into());
+    }
+    println!(
+        "INFO mma rounding verdict: all {} cases within dot_mma(32, sum_abs), {} of {} models \
+         match",
+        cases.len(),
+        names.len(),
+        models.len()
     );
     Ok(())
 }

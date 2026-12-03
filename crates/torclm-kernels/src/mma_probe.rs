@@ -88,8 +88,9 @@ mod kernels {
 
     /// One warp: `d[r * 8 + c] = sum over j < k of a[r * k + j] · b[c * k + j]`, FP32, for the
     /// 16 x 8 tile, `k` ascending in steps of 16 into one accumulator. `plant` (a [`Plant`]
-    /// code) breaks it on purpose. The host checks that `k` is a non-zero multiple of 16 (so
-    /// every row starts 32-byte aligned) and launches exactly one block of one warp.
+    /// code) breaks it on purpose. The host checks that `k` is a non-zero multiple of 16 and that
+    /// `a` and `b` start 16-byte aligned (so every 16-byte chunk copied is aligned), and launches
+    /// exactly one block of one warp.
     #[kernel]
     #[launch_contract(
         domain = 1,
@@ -122,8 +123,9 @@ mod kernels {
             let k0 = step * MMA_K;
             // A: 16 rows x 2 chunks, one chunk a lane; B: 8 rows x 2 chunks, lanes 0-15.
             // SAFETY: lane < 32 = 16 rows x 2 chunks of A; row lane / 2 < 16 and k0 + 16 <= k, so
-            // the source is inside a (a.len() >= 16 k, launch contract); k and k0 are multiples
-            // of 16 (host check), so it is 16-byte aligned, and so is the shared row (16-byte
+            // the source is inside a (a.len() >= 16 k, launch contract); a starts 16-byte aligned
+            // and k, k0 are multiples of 16 (host checks), so the chunk at a + 2 (row k + k0 +
+            // 8 half) bytes is 16-byte aligned, and so is the shared row (16-byte
             // aligned array, rows of 8 words). Nothing reads the tile before the wait and barrier
             // below, and the barrier at the end of the previous step ended its reads.
             unsafe {
@@ -176,7 +178,8 @@ mod kernels {
         }
     }
 
-    /// Every warp runs `iterations` rounds of 8 independent MMAs (8 accumulators) from registers,
+    /// Every warp runs `iterations` rounds of 8 independent MMAs (8 accumulators, each starting
+    /// from a different value) from registers,
     /// then thread `t` writes the sum of its 32 accumulators to `out[t]`. The fragments depend
     /// on the lane, so no MMA can be folded away.
     #[kernel]
@@ -190,8 +193,10 @@ mod kernels {
         let y = 0x3a80u32 + ((lane >> 3) & 3);
         let a = [x | (y << 16), y | (x << 16), x | (x << 16), y | (y << 16)];
         let b = [y | (x << 16), x | (y << 16)];
-        let (mut c0, mut c1, mut c2, mut c3) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
-        let (mut c4, mut c5, mut c6, mut c7) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+        // Each chain starts from its own accumulator, so no two chains compute the same values and
+        // none can be merged with another.
+        let (mut c0, mut c1, mut c2, mut c3) = ([0.0f32; 4], [1.0f32; 4], [2.0f32; 4], [3.0f32; 4]);
+        let (mut c4, mut c5, mut c6, mut c7) = ([4.0f32; 4], [5.0f32; 4], [6.0f32; 4], [7.0f32; 4]);
         let mut i = 0u32;
         while i < iterations {
             // SAFETY: every thread of the block runs the same number of rounds (`iterations` is
@@ -274,6 +279,16 @@ impl MmaProbeKernels {
         ] {
             if have < need {
                 return Err(fail(format!("{name} holds {have} values; it needs {need}")));
+            }
+        }
+        // cp.async copies 16 bytes from 16-byte aligned addresses: the rows start at multiples of
+        // 32 bytes from the buffer's start (k is a multiple of 16), so the start must be aligned.
+        // A whole allocation is (256 bytes); a view into an arena need not be, so it is checked.
+        for (name, start) in [("a", a.cu_deviceptr()), ("b", b.cu_deviceptr())] {
+            if start % 16 != 0 {
+                return Err(fail(format!(
+                    "{name} starts at a device address that is not 16-byte aligned"
+                )));
             }
         }
         let config = LaunchConfig1D::new(1, FRAGMENT_THREADS, 0);
