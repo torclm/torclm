@@ -36,6 +36,12 @@ pub struct Qwen3Config {
 /// The one head size the attention kernel serves.
 const HEAD_DIM: usize = 128;
 
+/// The most positions accepted: those of the checkpoint this engine is checked with. The RoPE
+/// table is built at `bind` for every position the model supports (10 MiB at this cap) and is
+/// not counted by the memory plan, so the cap keeps it small; a longer context needs a RoPE
+/// scaling, which is refused anyway.
+pub const MAX_POSITIONS: usize = 40_960;
+
 fn refuse(field: &str, detail: impl Into<String>) -> ModelError {
     ModelError::Config {
         field: field.to_string(),
@@ -100,6 +106,15 @@ impl Qwen3Config {
     /// The sizes the kernels need: heads in whole groups, a head of 128, every matrix width a
     /// multiple of 8 (the kernels read 16-byte words).
     fn check_dimensions(&self) -> Result<(), ModelError> {
+        if self.max_position_embeddings > MAX_POSITIONS {
+            return Err(refuse(
+                "max_position_embeddings",
+                format!(
+                    "{}; this engine supports at most {MAX_POSITIONS}",
+                    self.max_position_embeddings
+                ),
+            ));
+        }
         if !self
             .num_attention_heads
             .is_multiple_of(self.num_key_value_heads)
@@ -155,9 +170,20 @@ fn rope_theta(c: &Fields<'_>) -> Result<f64, ModelError> {
             ),
         ));
     }
-    match c.get("rope_theta") {
-        Some(_) => c.positive("rope_theta"),
-        None => Fields(parameters).positive("rope_theta"),
+    let nested = Fields(parameters);
+    match (c.get("rope_theta"), nested.get("rope_theta")) {
+        (Some(_), Some(_)) => {
+            let (top, inner) = (c.positive("rope_theta")?, nested.positive("rope_theta")?);
+            if top != inner {
+                return Err(refuse(
+                    "rope_theta",
+                    format!("{top} at the top level but {inner} in `rope_parameters`"),
+                ));
+            }
+            Ok(top)
+        }
+        (Some(_), None) => c.positive("rope_theta"),
+        (None, _) => nested.positive("rope_theta"),
     }
 }
 

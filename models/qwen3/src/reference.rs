@@ -54,9 +54,12 @@ pub fn layer_f64(
     layer_f64_parts(c, w, x, positions, table).out
 }
 
-/// The two addends of a layer's last residual add, and its result (all BF16 values).
+/// The computed addends of a layer's two residual adds, `o` and `a`, the stream `h` between them,
+/// and the layer's output (all BF16 values).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerParts {
+    /// The attention output, `o` (the `o_proj` output): `h = round(x + o)`.
+    pub attn: Vec<f64>,
     /// The residual stream after attention, `h`.
     pub residual: Vec<f64>,
     /// The feed-forward output, `a` (the down projection).
@@ -65,8 +68,8 @@ pub struct LayerParts {
     pub out: Vec<f64>,
 }
 
-/// [`layer_f64`], keeping the addends of the last residual add: the layer check derives its
-/// bound from them and reports them.
+/// [`layer_f64`], keeping the addends of the residual adds: the layer check derives its bound
+/// from them.
 pub fn layer_f64_parts(
     c: &Qwen3Config,
     w: &LayerWeightsF64,
@@ -120,6 +123,7 @@ pub fn layer_f64_parts(
     let down = ops::matmul_t(&act, &w.down_proj, rows, inter, hidden).0;
     LayerParts {
         out: ops::add(&x, &down),
+        attn: o,
         residual: x,
         mlp: down,
     }

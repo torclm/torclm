@@ -50,14 +50,14 @@ pub struct Workspace {
     /// The logits, `MAX_LOGIT_ROWS x vocab`.
     pub logits: DeviceBuffer<Bf16>,
     /// The batch on the device. Its own field, so a layer reads the positions while it writes
-    /// the activation buffers; only [`upload_batch`](Workspace::upload_batch) makes one.
+    /// the activation buffers. Validated by [`upload_batch`](Workspace::upload_batch).
     pub batch: DeviceBatch,
     shape: ModelShape,
     rows: usize,
 }
 
 /// The step's batch on the device: token ids and positions, one per row, uploaded together.
-/// Made only by [`Workspace::upload_batch`], so the ids, the positions and the validated RoPE
+/// Validated by [`Workspace::upload_batch`] (the only way to make one), so the ids, the positions and the validated RoPE
 /// positions always describe the same rows.
 pub struct DeviceBatch {
     ids: DeviceBuffer<u32>,

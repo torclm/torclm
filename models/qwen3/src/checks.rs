@@ -10,35 +10,42 @@
 //! The bounds come from the precision rules, not from a run. `2^-5` of the row's RMS (the
 //! reference row's) is four BF16 steps of a value as large as the RMS: room for the roundings
 //! the GPU and the reference place identically but resolve differently when FP32 and float64
-//! sums straddle a rounding boundary, and far less than any wrong operation. A layer ends with
-//! a residual add, `out = round(h + a)` (`h` the residual stream after attention, `a` the
-//! feed-forward output), and each of `h`, `a` and `out` is a BF16 rounding of its own that may
-//! resolve differently on the two sides: by one BF16 step of `h`, of `a` and of `out`. Those
-//! steps are not bounded by the RMS: Qwen3's residual stream has outlier columns 10 to 36 times
-//! the row's RMS, and an addend can be larger than the sum. So, per value:
+//! sums straddle a rounding boundary, and far less than any wrong operation.
 //!
-//! - hidden states (the layer check): `2^-5 · rms(row) + step(out) + step(h) + step(a)`, with
-//!   `h`, `a` and `out` the reference's;
+//! A layer has two residual adds: `h = round(x + o)` (`o` the attention's `o_proj` output) and
+//! `out = round(h + a)` (`a` the feed-forward output). The input `x` is the same on both sides
+//! (the check feeds the GPU's input to the reference). Each of `o`, `h`, `a` and `out` is one
+//! BF16 rounding that FP32 and float64 may resolve differently, by one BF16 step of its own
+//! value, and a step in `o` carries through `h` into `out`. Those steps are not bounded by the
+//! RMS: Qwen3's residual stream has outlier columns 10 to 36 times the row's RMS, and an addend
+//! can be larger than the sum. So, per value:
+//!
+//! - hidden states (the layer check):
+//!   `2^-5 · rms(row) + step(out) + step(h) + step(a) + step(o)`, all from the reference;
 //! - logits (the tiny model): `2^-5 · rms(row) + step(out)`.
 //!
-//! How the layer bound was reached (owner's decisions, 2 December 2026). `2^-5 · rms(row)` alone
-//! failed on 5 values of layer 0 and 6 of layer 35, each one step of an outlier value (worst 1.67
-//! and 4.83 times that bound). `max(2^-5 · rms(row), step(out))` still failed on one value of
+//! How the layer bound was reached (owner's decisions, 2 and 3 December 2026). `2^-5 · rms(row)`
+//! alone failed on 5 values of layer 0 and 6 of layer 35, each one step of an outlier value (worst
+//! 1.67 and 4.83 times that bound). `max(2^-5 · rms(row), step(out))` still failed on one value of
 //! layer 35 (row 18, column 1443: −31 against −31.5, 1.015 times the bound). Recording the
 //! addends showed why: `h` was 54 on both sides, `a` was −85 on the GPU and −85.5 in the
-//! reference (one step of `a`), and that step moved the sum by four steps of the sum.
+//! reference (one step of `a`), and that step moved the sum by four steps of the sum. The bound
+//! then counted every rounding of the layer's two residual adds.
 //!
 //! Planted faults, run through the same comparison, must fail it: the reference with every
 //! position moved by one (the check sees positions), and, in the layer check, the reference
 //! with two query heads of different key/value groups swapped (the check sees each head).
+//!
+//! What these checks cannot see: the GPU forward pass and the reference share tensor names and
+//! operation conventions, so a swap of two tensors of the same shape, or a convention both get
+//! wrong, passes them. The comparison with the transformers oracles (the engine's oracle check)
+//! is what covers that.
 
 use std::path::Path;
 
-use cuda_core::DeviceBuffer;
 use safetensors::tensor::TensorView;
 use serde_json::json;
 use torclm_gpu::{Arena, DEFAULT_HOST_RESERVE_BYTES, Gpu, mem_available_bytes, plan};
-use torclm_kernels::Bf16;
 use torclm_kernels::registry::Kernels;
 use torclm_model::plan::run_request;
 use torclm_model::{
@@ -158,13 +165,11 @@ struct RowReport {
 /// The bound of each value (see the module documentation).
 #[derive(Clone, Copy)]
 enum Bound<'a> {
-    /// `2^-5 · rms(row)` plus one BF16 step of the value, of the residual `h` and of the
-    /// feed-forward output `a` (the two addends of the layer's last add): hidden states.
+    /// `2^-5 · rms(row)` plus one BF16 step of the value and of each computed value of the
+    /// layer's two residual adds, `o`, `h` and `a`: hidden states.
     Hidden {
-        /// The reference's `h`.
-        residual: &'a [f64],
-        /// The reference's `a`.
-        mlp: &'a [f64],
+        /// The reference's `o`, `h` and `a`.
+        parts: &'a LayerParts,
     },
     /// `2^-5 · rms(row) + one BF16 step of the value`: logits.
     Logits,
@@ -179,8 +184,9 @@ fn compare_rows(got: &[f64], want: &[f64], width: usize, kind: Bound<'_>) -> Row
     let bound = |i: usize| {
         let (share, step) = (ROW_RMS_SHARE * rms[i / width], bf16::ulp(want[i]));
         match kind {
-            Bound::Hidden { residual, mlp } => {
-                share + step + bf16::ulp(residual[i]) + bf16::ulp(mlp[i])
+            Bound::Hidden { parts } => {
+                let (o, h, a) = (parts.attn[i], parts.residual[i], parts.mlp[i]);
+                share + step + bf16::ulp(o) + bf16::ulp(h) + bf16::ulp(a)
             }
             Bound::Logits => share + step,
         }
@@ -384,7 +390,8 @@ const ORACLE_PROMPT: &str = "01-one-line";
 /// `01-one-line` at positions 0 to 18: layer 0 from the GPU's embedding, layer 35 from the GPU's
 /// hidden state after layers 0 to 34, each against [`layer_f64`] from the same input, with the
 /// weights read from the checkpoint's files on the CPU. Planted: the reference with every
-/// position + 1 must fail on both layers.
+/// position + 1, and the reference with query heads 0 and 4 (different key/value groups)
+/// swapped, must each fail on both layers.
 pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Result<(), String> {
     const CONTEXT: usize = 64;
     let (_, prompts) = torclm_oracle::read_dir(oracle_dir).map_err(text)?;
@@ -400,11 +407,8 @@ pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Resu
     let last = c.num_hidden_layers - 1;
     let step = batch(tokens, 0, Vec::new())?;
     // The hidden state after the embedding, layer 0, layers 1 to 34, and layer 35: the inputs
-    // and outputs of the two layers checked; and, after each checked layer, the two addends of
-    // its last residual add as the GPU computed them (`h` is left in `stream_b` by the final
-    // swap, `a` in `normed`).
+    // and outputs of the two layers checked.
     let mut hidden = Vec::new();
-    let mut addends = Vec::new();
     {
         let l = &mut loaded;
         let mut run = Run {
@@ -419,16 +423,8 @@ pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Resu
             .map_err(text)?;
         l.model.embed(&mut run, &step).map_err(text)?;
         for layers in [0..0, 0..1, 1..last, last..last + 1] {
-            let checked = layers.len() == 1;
             l.model.layers(&mut run, &step, layers).map_err(text)?;
             hidden.push(run.ws.hidden_to_host(gpu, rows).map_err(text)?);
-            if checked {
-                let values = rows * c.hidden_size;
-                addends.push((
-                    host_f64(gpu, &run.ws.stream_b, values)?,
-                    host_f64(gpu, &run.ws.normed, values)?,
-                ));
-            }
         }
     }
     let ckpt = loaded.ckpt.clone();
@@ -442,18 +438,10 @@ pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Resu
     let swapped_heads = format!("query heads 0 and {group} swapped");
     // Both layers are compared and reported before the verdict, so a failure shows both.
     let mut failures = Vec::new();
-    let checked = [
-        (0, &hidden[0], &hidden[1], &addends[0]),
-        (last, &hidden[2], &hidden[3], &addends[1]),
-    ];
-    for (layer, input, output, gpu_addends) in checked {
+    for (layer, input, output) in [(0, &hidden[0], &hidden[1]), (last, &hidden[2], &hidden[3])] {
         let mut weights = read_layer_f64(&ckpt, layer)?;
         let want = layer_f64_parts(&c, &weights, input, &positions, &table);
-        report_final_add(layer, c.hidden_size, output, gpu_addends, &want);
-        let bound = Bound::Hidden {
-            residual: &want.residual,
-            mlp: &want.mlp,
-        };
+        let bound = Bound::Hidden { parts: &want };
         let report = compare_rows(output, &want.out, c.hidden_size, bound);
         let (ratio, row, column) = report.worst;
         let at = row * c.hidden_size + column;
@@ -480,10 +468,7 @@ pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Resu
             ("positions + 1", &moved),
             (swapped_heads.as_str(), &swapped),
         ] {
-            let bound = Bound::Hidden {
-                residual: &planted.residual,
-                mlp: &planted.mlp,
-            };
+            let bound = Bound::Hidden { parts: planted };
             let caught = compare_rows(output, &planted.out, c.hidden_size, bound);
             match caught.verdict {
                 Err(at) => println!(
@@ -502,64 +487,6 @@ pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Resu
         Ok(())
     } else {
         Err(failures.join("; "))
-    }
-}
-
-/// The first `values` values of a device buffer, as float64.
-fn host_f64(gpu: &Gpu, buffer: &DeviceBuffer<Bf16>, values: usize) -> Result<Vec<f64>, String> {
-    let host = buffer.to_host_vec(gpu.stream()).map_err(text)?;
-    Ok(host[..values]
-        .iter()
-        .map(|v| f64::from(v.to_f32()))
-        .collect())
-}
-
-/// Reports the layer's last residual add, `out = round(h + a)`, as the GPU and the reference
-/// computed it: whether the GPU's output is the rounded sum of its own addends, how far each
-/// addend is from the reference's (in BF16 steps of that addend), and, for each value outside
-/// `max(2^-5 · rms(row), one BF16 step of the value)` (the bound before the addends were
-/// counted), both addends on both sides and the reference's unrounded sum.
-fn report_final_add(
-    layer: usize,
-    width: usize,
-    out: &[f64],
-    (h, a): &(Vec<f64>, Vec<f64>),
-    want: &LayerParts,
-) {
-    let not_sum = (0..out.len())
-        .filter(|&i| out[i] != bf16::round(h[i] + a[i]))
-        .count();
-    let steps = |got: &[f64], want: &[f64]| {
-        got.iter()
-            .zip(want)
-            .map(|(g, w)| (g - w).abs() / bf16::ulp(w.abs().max(g.abs())))
-            .fold(0.0, f64::max)
-    };
-    println!(
-        "INFO layer {layer} last add: GPU output != round(GPU h + GPU a) at {not_sum} of {} \
-         values; GPU h vs reference h: at most {} steps of h; GPU a vs reference a: at most {} \
-         steps of a",
-        out.len(),
-        steps(h, &want.residual),
-        steps(a, &want.mlp),
-    );
-    for i in 0..out.len() {
-        let rms = row_rms(&want.out, i / width, width);
-        if (out[i] - want.out[i]).abs() > (ROW_RMS_SHARE * rms).max(bf16::ulp(want.out[i])) {
-            println!(
-                "INFO layer {layer} row {} column {}: GPU h {}, a {}, out {}; reference h {}, \
-                 a {}, h + a {} (unrounded), out {}",
-                i / width,
-                i % width,
-                h[i],
-                a[i],
-                out[i],
-                want.residual[i],
-                want.mlp[i],
-                want.residual[i] + want.mlp[i],
-                want.out[i],
-            );
-        }
     }
 }
 

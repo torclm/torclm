@@ -149,6 +149,19 @@ fn config_refuses_missing_and_malformed_numbers() {
         )),
         "rope_parameters"
     );
+    // More positions than the engine supports (the RoPE table is built for all of them).
+    assert_eq!(
+        refused_field(&with("max_position_embeddings", json!(40_961))),
+        "max_position_embeddings"
+    );
+    // Two RoPE bases that disagree.
+    assert_eq!(
+        refused_field(&with(
+            "rope_parameters",
+            json!({"rope_type": "default", "rope_theta": 10_000.0})
+        )),
+        "rope_theta"
+    );
     assert!(matches!(
         Qwen3Config::parse("not json"),
         Err(ModelError::Config { .. })
