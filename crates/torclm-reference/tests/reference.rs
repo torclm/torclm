@@ -98,7 +98,10 @@ fn bounds_follow_their_formulas() {
     assert_eq!(bounds::rms_norm(1.0), 3.0 / 128.0);
     assert_eq!(bounds::rope(), 0.0);
     let a = bounds::attention(1.0, 2.0, 3.0, 10, 10);
-    let want = 1.0 / 128.0 + 4.0 * (bounds::dot(10, 3.0) + 12.0 * u);
+    // The score error, the rounded `s - max` (2 u (t + d)), a 2-ulp `expf` (4 u) and the
+    // context + 2 = 12 roundings of the sums.
+    let d = bounds::dot(10, 3.0);
+    let want = 1.0 / 128.0 + 4.0 * (d + 2.0 * u * (3.0 + d) + 4.0 * u + 12.0 * u);
     assert_eq!(a, want);
 }
 
