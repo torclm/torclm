@@ -131,6 +131,11 @@ pub fn free_run(reference: &OracleFile, candidate: &[u32], delta: f64) -> FreeRu
     }
 }
 
+/// True when `value` is at most `limit`; false when either is NaN, so a NaN never passes a clause.
+fn within(value: f64, limit: f64) -> bool {
+    value <= limit
+}
+
 /// What a passing teacher-forced comparison measured.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TeacherForcedReport {
@@ -147,9 +152,11 @@ pub struct TeacherForcedReport {
 /// The first clause a teacher-forced comparison broke.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum TeacherForcedFailure {
-    /// The candidate scored a different number of positions, or a list of the wrong length.
-    #[error("the candidate scored {got} positions (or lists), the reference has {expected}")]
+    /// The candidate's scores do not have the reference's shape (`what` says which count).
+    #[error("{what}: the reference has {expected}, the candidate {got}")]
     Shape {
+        /// What was counted, for example `positions of 02-long-text`.
+        what: String,
         /// What the reference has.
         expected: usize,
         /// What the candidate gave.
@@ -199,6 +206,9 @@ pub enum TeacherForcedFailure {
         /// ε̄_nll.
         limit: f64,
     },
+    /// No generated position to compare (a prompt, or the whole corpus): nothing to average.
+    #[error("no generated position to compare")]
+    NoPositions,
     /// Clause (f).
     #[error("corpus NLL differs by {value} > {limit} (clause f)")]
     NllCorpus {
@@ -210,15 +220,21 @@ pub enum TeacherForcedFailure {
 }
 
 /// Compares a teacher-forced candidate with the reference under `tol`: every position by clauses
-/// (a) to (c), then the prompt by (d) and (e). Fails with the first clause broken.
+/// (a) to (c), then the prompt by (d) and (e). Fails with the first clause broken. A reference
+/// with no generated position is refused ([`TeacherForcedFailure::NoPositions`]), and every
+/// limit is compared so that a NaN fails it.
 pub fn teacher_forced(
     reference: &OracleFile,
     candidate: &[PositionScores],
     tol: &Tolerances,
 ) -> Result<TeacherForcedReport, TeacherForcedFailure> {
     let n = reference.top_logprobs.len();
+    if n == 0 {
+        return Err(TeacherForcedFailure::NoPositions);
+    }
     if candidate.len() != n {
         return Err(TeacherForcedFailure::Shape {
+            what: format!("positions scored in {}", reference.id),
             expected: n,
             got: candidate.len(),
         });
@@ -227,10 +243,21 @@ pub fn teacher_forced(
     let (mut nll_ref, mut nll_cand) = (0.0_f64, 0.0_f64);
     let mut near_ties = Vec::new();
     for (i, (c, top)) in candidate.iter().zip(&reference.top_logprobs).enumerate() {
-        if c.of_reference_top.len() != top.len() || c.top.is_empty() {
+        if c.of_reference_top.len() != top.len() {
             return Err(TeacherForcedFailure::Shape {
+                what: format!(
+                    "{}, position {i}: log-probabilities of the reference's top-k",
+                    reference.id
+                ),
                 expected: top.len(),
                 got: c.of_reference_top.len(),
+            });
+        }
+        if c.top.is_empty() {
+            return Err(TeacherForcedFailure::Shape {
+                what: format!("{}, position {i}: the candidate's own top-k", reference.id),
+                expected: top.len(),
+                got: 0,
             });
         }
         let (ref_id, ref_lp) = top[0];
@@ -259,7 +286,7 @@ pub fn teacher_forced(
             });
         }
         let diff = (ref_lp - c.of_reference_top[0]).abs();
-        if diff > tol.epsilon {
+        if !within(diff, tol.epsilon) {
             return Err(TeacherForcedFailure::Top1Logprob {
                 position: i,
                 diff,
@@ -285,13 +312,13 @@ pub fn teacher_forced(
         sum_abs / count as f64
     };
     let nll_diff = ((nll_ref - nll_cand) / n as f64).abs();
-    if mean_abs > tol.epsilon_mean {
+    if !within(mean_abs, tol.epsilon_mean) {
         return Err(TeacherForcedFailure::MeanAbs {
             value: mean_abs,
             limit: tol.epsilon_mean,
         });
     }
-    if nll_diff > tol.epsilon_nll {
+    if !within(nll_diff, tol.epsilon_nll) {
         return Err(TeacherForcedFailure::Nll {
             value: nll_diff,
             limit: tol.epsilon_nll,
@@ -326,25 +353,50 @@ pub fn corpus_nll_diff(reference: &[OracleFile], candidate: &[&[PositionScores]]
 }
 
 /// Clause (f): the corpus-level NLL difference must be within `tol.epsilon_nll_corpus`. Returns
-/// the measured difference.
+/// the measured difference. Refused, naming what differs, when the candidate does not have the
+/// reference's shape (prompts, positions per prompt, log-probabilities per position), and when
+/// the corpus has no position at all (the mean would be 0/0).
 pub fn corpus_nll(
     reference: &[OracleFile],
     candidate: &[&[PositionScores]],
     tol: &Tolerances,
 ) -> Result<f64, TeacherForcedFailure> {
-    let shaped = reference.len() == candidate.len()
-        && reference
-            .iter()
-            .zip(candidate)
-            .all(|(r, c)| r.top_logprobs.len() == c.len());
-    if !shaped {
-        return Err(TeacherForcedFailure::Shape {
-            expected: reference.len(),
-            got: candidate.len(),
-        });
+    let shape = |what: String, expected: usize, got: usize| {
+        Err(TeacherForcedFailure::Shape {
+            what,
+            expected,
+            got,
+        })
+    };
+    if reference.len() != candidate.len() {
+        return shape("prompts".to_string(), reference.len(), candidate.len());
+    }
+    for (r, c) in reference.iter().zip(candidate) {
+        if r.top_logprobs.len() != c.len() {
+            return shape(
+                format!("positions of {}", r.id),
+                r.top_logprobs.len(),
+                c.len(),
+            );
+        }
+        for (i, (top, scores)) in r.top_logprobs.iter().zip(*c).enumerate() {
+            if scores.of_reference_top.len() != top.len() {
+                return shape(
+                    format!(
+                        "{}, position {i}: log-probabilities of the reference's top-k",
+                        r.id
+                    ),
+                    top.len(),
+                    scores.of_reference_top.len(),
+                );
+            }
+        }
+    }
+    if reference.iter().all(|r| r.top_logprobs.is_empty()) {
+        return Err(TeacherForcedFailure::NoPositions);
     }
     let value = corpus_nll_diff(reference, candidate);
-    if value > tol.epsilon_nll_corpus {
+    if !within(value, tol.epsilon_nll_corpus) {
         return Err(TeacherForcedFailure::NllCorpus {
             value,
             limit: tol.epsilon_nll_corpus,

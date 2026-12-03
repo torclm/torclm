@@ -1,0 +1,19 @@
+[package]
+name = "torclm-engine"
+description = "TorcLM: the single-request loop (prefill, greedy decode, stop) and teacher-forced scoring."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+torclm-gpu = { path = "../torclm-gpu" }
+torclm-kernels = { path = "../torclm-kernels" }
+torclm-model = { path = "../torclm-model" }
+torclm-oracle = { path = "../torclm-oracle" }
+
+[lints]
+workspace = true

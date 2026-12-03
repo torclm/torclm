@@ -75,7 +75,7 @@ use std::thread;
 mod folders;
 mod manifest;
 
-use folders::{check_folder, check_model_dir, check_remote_dir, check_repository_folder};
+use folders::{check_folder, check_mounted, check_remote_dir, check_repository_folder};
 pub use manifest::{Manifest, build_manifest};
 
 /// File that marks a remote folder as one this task may wipe and refill.
@@ -134,10 +134,18 @@ pub struct Options {
     /// An oracle folder of the repository for the checks that compare with it (`--oracle-dir`),
     /// relative to the repository root, which is the checks' working folder on the machine.
     pub oracle_dir: Option<String>,
+    /// The tolerances file of the oracle comparison (`--tolerances`), relative to the repository
+    /// root like `--oracle-dir`. Without it (or the oracle or model folder) the comparison is
+    /// skipped.
+    pub tolerances: Option<String>,
+    /// A hidden-state dump of the transformers reference (`--hidden-reference`), a file on the
+    /// machine inside a mounted folder, for the layer-by-layer report.
+    pub hidden_reference: Option<String>,
 }
 
 const USAGE: &str = "usage: cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--remote-dir <dir>] \
-     [--mount-ro <dir>]... [--model-dir <dir>] [--oracle-dir <repository folder>] [--only <prefix>]";
+     [--mount-ro <dir>]... [--model-dir <dir>] [--oracle-dir <repository folder>] [--tolerances <repository file>] \
+     [--hidden-reference <file inside a mount>] [--only <prefix>]";
 
 /// Parses the arguments after `gpu-checks`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -148,6 +156,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut model_dir = None;
     let mut only = None;
     let mut oracle_dir = None;
+    let mut tolerances = None;
+    let mut hidden_reference = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || {
@@ -163,6 +173,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--model-dir" => model_dir = Some(value()?),
             "--only" => only = Some(value()?),
             "--oracle-dir" => oracle_dir = Some(value()?),
+            "--tolerances" => tolerances = Some(value()?),
+            "--hidden-reference" => hidden_reference = Some(value()?),
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -177,7 +189,13 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         check_folder("--mount-ro", mount)?;
     }
     if let Some(dir) = &model_dir {
-        check_model_dir(dir, &mounts)?;
+        check_mounted("--model-dir", dir, &mounts)?;
+    }
+    if let Some(file) = &hidden_reference {
+        check_mounted("--hidden-reference", file, &mounts)?;
+    }
+    if let Some(file) = &tolerances {
+        check_repository_folder("--tolerances", file)?;
     }
     if let Some(dir) = &oracle_dir {
         check_repository_folder("--oracle-dir", dir)?;
@@ -200,6 +218,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         model_dir,
         only,
         oracle_dir,
+        tolerances,
+        hidden_reference,
     })
 }
 
@@ -366,10 +386,16 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
         .model_dir
         .as_ref()
         .map_or(String::new(), |d| format!(" --model-dir {}", quote(d)));
-    let model = match &options.oracle_dir {
-        Some(dir) => format!("{model} --oracle-dir {}", quote(dir)),
-        None => model,
-    };
+    let mut model = model;
+    for (flag, value) in [
+        ("--oracle-dir", &options.oracle_dir),
+        ("--tolerances", &options.tolerances),
+        ("--hidden-reference", &options.hidden_reference),
+    ] {
+        if let Some(value) = value {
+            model += &format!(" {flag} {}", quote(value));
+        }
+    }
     let model = match &options.only {
         Some(prefix) => format!("{model} --only {}", quote(prefix)),
         None => model,

@@ -3,6 +3,7 @@
 
 mod checks;
 mod gate;
+mod hidden;
 mod kernels_attention;
 mod kernels_gemm;
 mod kernels_gemv;
@@ -10,6 +11,7 @@ mod kernels_rows;
 mod kit;
 mod load_check;
 mod model_state;
+mod oracle_match;
 mod probe;
 
 use std::path::Path;
@@ -102,6 +104,49 @@ fn main() -> ExitCode {
             }
         }
     }
+    // The engine against the transformers references: M2's verdict.
+    let tolerances = arg_value("--tolerances");
+    if selected(ORACLE_MATCH) {
+        let missing = oracle_match::missing_inputs(
+            model_dir.as_deref(),
+            oracle_dir.as_deref(),
+            tolerances.as_deref(),
+        );
+        match (&model_dir, &oracle_dir, &tolerances, missing) {
+            (Some(model), Some(oracles), Some(tol), None) => {
+                let (model, oracles, tol) = (Path::new(model), Path::new(oracles), Path::new(tol));
+                match oracle_match::check(&gpu, model, oracles, tol) {
+                    Ok(()) => println!("PASS {ORACLE_MATCH}"),
+                    Err(detail) => {
+                        failed = true;
+                        println!("FAIL {ORACLE_MATCH}: {detail}");
+                    }
+                }
+            }
+            (.., why) => println!("INFO {ORACLE_MATCH} skipped: {}", why.unwrap_or_default()),
+        }
+    }
+    // Information for finding a divergence, only when a transformers dump is given.
+    let hidden_reference = arg_value("--hidden-reference");
+    if selected(HIDDEN_REPORT) {
+        match (&model_dir, &oracle_dir, &hidden_reference) {
+            (Some(model), Some(oracles), Some(dump)) => {
+                let run =
+                    hidden::report(&gpu, Path::new(model), Path::new(oracles), Path::new(dump));
+                if let Err(detail) = run {
+                    failed = true;
+                    println!("FAIL {HIDDEN_REPORT}: {detail}");
+                }
+            }
+            _ if hidden_reference.is_some() => {
+                failed = true;
+                println!(
+                    "FAIL {HIDDEN_REPORT}: --hidden-reference needs --model-dir and --oracle-dir"
+                );
+            }
+            _ => {}
+        }
+    }
     if failed {
         ExitCode::FAILURE
     } else {
@@ -111,6 +156,12 @@ fn main() -> ExitCode {
 
 /// The check that loads a real checkpoint, which runs only with `--model-dir`.
 const LOAD_CHECK: &str = "load_checkpoint_round_trip";
+
+/// The comparison with the transformers references (`--model-dir`, `--oracle-dir`, `--tolerances`).
+const ORACLE_MATCH: &str = "oracle_match";
+
+/// The layer-by-layer report against a transformers dump (`--hidden-reference`).
+const HIDDEN_REPORT: &str = "hidden_states_report";
 
 /// What the model families' checks are named with, before their own names.
 const FAMILY_PREFIX: &str = "family_";
@@ -129,12 +180,13 @@ fn any_check_matches(prefix: &str) -> bool {
     names_match(prefix, &names)
 }
 
-/// True when one of `names`, or the load check, starts with `prefix`.
+/// True when one of `names`, or a check that needs inputs (load, oracle match, hidden-state
+/// report), starts with `prefix`.
 fn names_match(prefix: &str, names: &[&str]) -> bool {
     names
         .iter()
         .copied()
-        .chain([LOAD_CHECK])
+        .chain([LOAD_CHECK, ORACLE_MATCH, HIDDEN_REPORT])
         .any(|name| name.starts_with(prefix))
 }
 
@@ -176,6 +228,11 @@ mod tests {
         let names = ["arena_view_round_trip", "resources_match_pins"];
         assert!(names_match("arena_", &names));
         assert!(names_match("load_", &names), "the load check counts");
+        assert!(names_match("oracle", &names), "the oracle match counts");
+        assert!(
+            names_match("hidden", &names),
+            "the hidden-state report counts"
+        );
         assert!(names_match("resources_match_pins", &names));
         assert!(!names_match("no_such_check", &names));
         assert!(!names_match("arena_viewx", &names));

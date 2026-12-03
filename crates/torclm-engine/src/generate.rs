@@ -1,0 +1,260 @@
+//! The single-request loop and teacher-forced scoring, over anything that runs a step.
+//!
+//! Both have the shape of the reference outputs (`transformers` decoding with a KV cache): one
+//! prefill step over the whole prompt, whose last row gives the first token's logits, then one
+//! row per step at the next position. [`generate`] feeds back its own greedy choice;
+//! [`score`] feeds the ids it is given (the reference's), which is the "forced decode" the
+//! oracle rule compares (owner's decision: the same shape as the references, not one pass over
+//! the whole sequence, so the two differ by the implementation and not by the matrix shapes).
+
+use std::time::Instant;
+
+use torclm_model::{RequestId, Row, RowKind, StepBatch};
+use torclm_oracle::PositionScores;
+
+use crate::EngineError;
+use crate::greedy::{argmax_lowest_id, check_finite, log_softmax, top_k};
+
+/// How many `(id, log-probability)` pairs [`score`] keeps of the candidate's own ranking: the
+/// reference's top-k.
+pub const SCORED_TOP: usize = 20;
+
+/// Something that runs one forward step: a loaded model ([`crate::Session`]) or a test's fake.
+pub trait Step {
+    /// Runs `batch` and returns the logits of its logit rows, in the order of
+    /// `batch.logit_rows()`, each `vocab()` wide.
+    fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError>;
+
+    /// Positions the request may use (the KV cache's size).
+    fn capacity(&self) -> usize;
+
+    /// Width of a row of logits; token ids are below it.
+    fn vocab(&self) -> usize;
+}
+
+/// What a generation is asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerateOptions {
+    /// Stop after this many generated ids (`None`: only an EOS or the context stops it).
+    pub max_tokens: Option<usize>,
+    /// Ids that end the reply. The EOS id itself is returned and streamed.
+    pub eos: Vec<u32>,
+    /// How many `(id, log-probability)` pairs to keep at each generated position (0: none).
+    pub top_logprobs: usize,
+}
+
+/// Why a generation stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model chose this end-of-sequence id (the last of the ids).
+    Eos(u32),
+    /// `max_tokens` ids were generated.
+    MaxTokens,
+    /// The next id would need a position at or past the context capacity.
+    ContextFull,
+}
+
+/// A finished generation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Generated {
+    /// The generated ids, in order.
+    pub ids: Vec<u32>,
+    /// At each generated position, the best `top_logprobs` `(id, log-probability)` pairs (empty
+    /// lists when none were asked for).
+    pub top_logprobs: Vec<Vec<(u32, f64)>>,
+    /// Why it stopped.
+    pub stop: StopReason,
+    /// Tokens of the prompt.
+    pub prompt_tokens: usize,
+    /// Wall-clock seconds of the prefill step, logits included.
+    pub prefill_seconds: f64,
+    /// Wall-clock seconds of the decode steps, all together.
+    pub decode_seconds: f64,
+}
+
+/// Rows of request 0: `tokens` at positions `first..`, with the logits of `logit_rows`.
+fn batch(
+    tokens: &[u32],
+    first: usize,
+    kind: RowKind,
+    logit_rows: Vec<usize>,
+) -> Result<StepBatch, EngineError> {
+    let rows = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, &token)| {
+            let position = u32::try_from(first + i)
+                .map_err(|_| EngineError::Shape(format!("position {} past u32", first + i)))?;
+            Ok(Row {
+                request: RequestId(0),
+                position,
+                token,
+                kind,
+            })
+        })
+        .collect::<Result<Vec<_>, EngineError>>()?;
+    Ok(StepBatch::new(rows, logit_rows)?)
+}
+
+/// Runs `batch` and returns its one logit row, refusing another count or width.
+fn one_row<S: Step>(model: &mut S, batch: &StepBatch) -> Result<Vec<f32>, EngineError> {
+    let mut rows = model.step(batch)?;
+    if rows.len() != 1 || rows[0].len() != model.vocab() {
+        return Err(EngineError::Shape(format!(
+            "a step asked for 1 row of {} logits returned {} rows (first {} wide)",
+            model.vocab(),
+            rows.len(),
+            rows.first().map_or(0, Vec::len)
+        )));
+    }
+    Ok(rows.remove(0))
+}
+
+/// Names the generated position in a non-finite error from the greedy functions.
+fn at_position(position: usize) -> impl Fn(EngineError) -> EngineError {
+    move |e| match e {
+        EngineError::NonFinite { index, .. } => EngineError::NonFinite {
+            position: Some(position),
+            index,
+        },
+        other => other,
+    }
+}
+
+/// Refuses an empty prompt, ids outside the vocabulary and `tokens` positions past the capacity,
+/// before any step.
+fn check_request<S: Step>(model: &S, prompt: &[u32], tokens: usize) -> Result<(), EngineError> {
+    if prompt.is_empty() {
+        return Err(EngineError::EmptyPrompt);
+    }
+    if tokens > model.capacity() {
+        return Err(EngineError::PromptTooLong {
+            tokens,
+            context: model.capacity(),
+        });
+    }
+    batch(prompt, 0, RowKind::Prompt, Vec::new())?.check_tokens(model.vocab())?;
+    Ok(())
+}
+
+/// Generates greedily after `prompt`: one prefill step over every prompt row (the logits of the
+/// last), then one row per step at the next position, each new id streamed to `on_token` as soon
+/// as it is chosen. Stops at an id of `options.eos` (returned), after `options.max_tokens` ids, or
+/// when the next id would need a position at or past the capacity. Refused before any step when
+/// the prompt is empty, longer than the capacity ([`EngineError::PromptTooLong`]) or holds an id
+/// outside the vocabulary; a non-finite logit is an error naming the generated position and the
+/// token index.
+pub fn generate<S: Step>(
+    model: &mut S,
+    prompt: &[u32],
+    options: &GenerateOptions,
+    on_token: &mut dyn FnMut(u32),
+) -> Result<Generated, EngineError> {
+    check_request(model, prompt, prompt.len())?;
+    let mut out = Generated {
+        ids: Vec::new(),
+        top_logprobs: Vec::new(),
+        stop: StopReason::MaxTokens,
+        prompt_tokens: prompt.len(),
+        prefill_seconds: 0.0,
+        decode_seconds: 0.0,
+    };
+    if options.max_tokens == Some(0) {
+        return Ok(out);
+    }
+    let mut step = batch(prompt, 0, RowKind::Prompt, vec![prompt.len() - 1])?;
+    loop {
+        let start = Instant::now();
+        let logits = one_row(model, &step)?;
+        let seconds = start.elapsed().as_secs_f64();
+        if out.ids.is_empty() {
+            out.prefill_seconds = seconds;
+        } else {
+            out.decode_seconds += seconds;
+        }
+
+        let position = out.ids.len();
+        let id = argmax_lowest_id(&logits).map_err(at_position(position))?;
+        let top = if options.top_logprobs > 0 {
+            top_k(&log_softmax(&logits), options.top_logprobs)
+        } else {
+            Vec::new()
+        };
+        out.ids.push(id);
+        out.top_logprobs.push(top);
+        on_token(id);
+
+        if options.eos.contains(&id) {
+            out.stop = StopReason::Eos(id);
+            return Ok(out);
+        }
+        if options.max_tokens == Some(out.ids.len()) {
+            out.stop = StopReason::MaxTokens;
+            return Ok(out);
+        }
+        // The new id is fed at the position after the last one computed.
+        let next = prompt.len() + out.ids.len() - 1;
+        if next >= model.capacity() {
+            out.stop = StopReason::ContextFull;
+            return Ok(out);
+        }
+        step = batch(&[id], next, RowKind::Decode, vec![0])?;
+    }
+}
+
+/// Teacher-forced scoring in the references' forced-decode shape: one prefill step over
+/// `prompt` scores position 0 (its last row), then `continuation[i]` is fed alone at position
+/// `prompt.len() + i` to score position `i + 1`, through the KV cache, for every id but the
+/// last. At each position: the candidate's own top-[`SCORED_TOP`] (log-probability descending,
+/// ties to the lower id, so `top[0]` is the greedy choice) and its log-probabilities of the ids
+/// `reference_top[i]`, in that order.
+///
+/// Refused before any step when `reference_top` does not have one list per continuation id,
+/// an id is outside the vocabulary, or the prompt and the fed ids need more positions than
+/// the capacity ([`EngineError::PromptTooLong`]).
+pub fn score<S: Step>(
+    model: &mut S,
+    prompt: &[u32],
+    continuation: &[u32],
+    reference_top: &[Vec<u32>],
+) -> Result<Vec<PositionScores>, EngineError> {
+    let n = continuation.len();
+    if reference_top.len() != n {
+        return Err(EngineError::Shape(format!(
+            "{n} continuation ids but {} reference top-k lists",
+            reference_top.len()
+        )));
+    }
+    let vocab = model.vocab();
+    let outside = continuation
+        .iter()
+        .chain(reference_top.iter().flatten())
+        .find(|&&id| id as usize >= vocab);
+    if let Some(id) = outside {
+        return Err(EngineError::Shape(format!(
+            "id {id} to score is outside the vocabulary of {vocab}"
+        )));
+    }
+    check_request(model, prompt, prompt.len() + n.saturating_sub(1))?;
+
+    let mut scores = Vec::with_capacity(n);
+    let mut step = batch(prompt, 0, RowKind::Prompt, vec![prompt.len() - 1])?;
+    for (i, wanted) in reference_top.iter().enumerate() {
+        let logits = one_row(model, &step)?;
+        check_finite(&logits).map_err(at_position(i))?;
+        let logprobs = log_softmax(&logits);
+        scores.push(PositionScores {
+            top: top_k(&logprobs, SCORED_TOP),
+            of_reference_top: wanted.iter().map(|&id| logprobs[id as usize]).collect(),
+        });
+        if i + 1 < n {
+            step = batch(
+                &continuation[i..=i],
+                prompt.len() + i,
+                RowKind::Decode,
+                vec![0],
+            )?;
+        }
+    }
+    Ok(scores)
+}

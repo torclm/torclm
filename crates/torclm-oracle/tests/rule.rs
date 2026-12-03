@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use torclm_oracle::{
     FreeRun, OracleError, OracleFile, PositionScores, Spread, TeacherForced, TeacherForcedFailure,
-    Tolerances, corpus_nll, corpus_nll_diff, free_run, read_dir, read_tolerances, spread,
-    teacher_forced, tolerances,
+    Tolerances, corpus_nll, corpus_nll_diff, free_run, read_dir, read_tolerances,
+    read_tolerances_for, spread, teacher_forced, tolerances,
 };
 
 /// A top-20 list: the given head, then ids far below it.
@@ -308,6 +308,7 @@ fn reads_the_committed_oracles() {
     assert_eq!(files.len(), 8);
     assert_eq!(manifest.eos_token_ids, vec![151643, 151645]);
     assert_eq!(manifest.attention, "eager");
+    assert_eq!(manifest.new_tokens, 64);
     let one = &files[0];
     assert_eq!(one.id, "01-one-line");
     assert_eq!((one.input_ids.len(), one.greedy_ids.len()), (19, 11));
@@ -416,4 +417,117 @@ fn corpus_nll_pools_all_positions() {
         ..tight
     };
     assert!(corpus_nll(&files, &scores, &loose).is_ok());
+}
+
+#[test]
+fn corpus_nll_refuses_a_candidate_of_another_shape() {
+    let r = reference(&[10, 11], &[2.0, 2.0], &[]);
+    let full: Vec<PositionScores> = r
+        .top_logprobs
+        .iter()
+        .map(|top| PositionScores {
+            top: top.clone(),
+            of_reference_top: top.iter().map(|t| t.1).collect(),
+        })
+        .collect();
+    let files = [r];
+    let shape_of = |scores: &[&[PositionScores]]| match corpus_nll(&files, scores, &tol(1.0)) {
+        Err(TeacherForcedFailure::Shape {
+            what,
+            expected,
+            got,
+        }) => (what, expected, got),
+        other => panic!("expected a Shape refusal, got {other:?}"),
+    };
+    // Another number of prompts, of positions, of log-probabilities at one position: each is
+    // named, and none panics.
+    assert_eq!(shape_of(&[]), ("prompts".to_string(), 1, 0));
+    assert_eq!(
+        shape_of(&[&full[..1]]),
+        ("positions of synthetic".to_string(), 2, 1)
+    );
+    let mut short = full.clone();
+    short[1].of_reference_top.pop();
+    let (what, expected, got) = shape_of(&[&short]);
+    assert!(what.contains("position 1"), "{what}");
+    assert_eq!((expected, got), (20, 19));
+    assert!(corpus_nll(&files, &[&full], &tol(1.0)).is_ok());
+}
+
+#[test]
+fn corpus_nll_refuses_an_empty_corpus() {
+    assert_eq!(
+        corpus_nll(&[], &[], &tol(1.0)),
+        Err(TeacherForcedFailure::NoPositions)
+    );
+    let empty = reference(&[], &[], &[]);
+    assert_eq!(
+        corpus_nll(&[empty], &[&[]], &tol(1.0)),
+        Err(TeacherForcedFailure::NoPositions)
+    );
+}
+
+#[test]
+fn teacher_forced_refuses_no_positions_and_fails_on_nan() {
+    let empty = reference(&[], &[], &[]);
+    assert_eq!(
+        teacher_forced(&empty, &[], &tol(1.0)),
+        Err(TeacherForcedFailure::NoPositions)
+    );
+    // A NaN log-probability of the reference's top-1 fails clause (c); NaN in a limit too.
+    let r = one_position();
+    let nan = candidate(&[(10, -0.1), (11, -2.5)], f64::NAN);
+    assert!(matches!(
+        teacher_forced(&r, std::slice::from_ref(&nan), &tol(1.0)),
+        Err(TeacherForcedFailure::Top1Logprob { .. })
+    ));
+    let good = candidate(&[(10, -0.1), (11, -2.5)], -0.1);
+    let nan_limit = Tolerances {
+        epsilon_mean: f64::NAN,
+        ..tol(1.0)
+    };
+    assert!(matches!(
+        teacher_forced(&r, std::slice::from_ref(&good), &nan_limit),
+        Err(TeacherForcedFailure::MeanAbs { .. })
+    ));
+    let nan_corpus = Tolerances {
+        epsilon_nll_corpus: f64::NAN,
+        ..tol(1.0)
+    };
+    assert!(matches!(
+        corpus_nll(
+            std::slice::from_ref(&r),
+            &[std::slice::from_ref(&good)],
+            &nan_corpus
+        ),
+        Err(TeacherForcedFailure::NllCorpus { .. })
+    ));
+}
+
+#[test]
+fn tolerances_are_tied_to_their_oracle_folder() {
+    let name = "b968826d9c46dd6066d109eabc6255188de91218";
+    let dir = committed(name);
+    let file = committed("tolerances-b968826d.json");
+    let (manifest, files) = read_dir(&dir).unwrap();
+    let tol = read_tolerances_for(&file, &dir, &manifest, &files).unwrap();
+    assert_eq!(tol, read_tolerances(&file).unwrap());
+
+    let refused = |dir: &std::path::Path, m: &torclm_oracle::Manifest, f: &[OracleFile]| {
+        match read_tolerances_for(&file, dir, m, f) {
+            Err(OracleError::Inconsistent(msg)) => msg,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    };
+    // Another folder (the second reference), another revision, a missing or renamed prompt.
+    let sdpa = committed(&format!("{name}-sdpa"));
+    let (sdpa_manifest, sdpa_files) = read_dir(&sdpa).unwrap();
+    assert!(refused(&sdpa, &sdpa_manifest, &sdpa_files).contains("oracle folder"));
+    let mut other = manifest.clone();
+    other.revision = "0".repeat(40);
+    assert!(refused(&dir, &other, &files).contains("revision"));
+    assert!(refused(&dir, &manifest, &files[..7]).contains("prompts"));
+    let mut renamed = files.clone();
+    renamed[0].id = "01-other".into();
+    assert!(refused(&dir, &manifest, &renamed).contains("prompts"));
 }

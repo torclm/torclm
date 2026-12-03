@@ -1,7 +1,7 @@
 //! The folders a `gpu-checks` command line names, checked before anything runs: each must
 //! mean one plain path to the remote shell, `docker --mount` and rsync alike.
 
-/// A folder of the synced tree, named relative to the repository root: letters, digits, `.`,
+/// A folder (or file) of the synced tree, named relative to the repository root: letters, digits, `.`,
 /// `_`, `-` and `/` only, no empty name, `.`, `..`, absolute path or leading `-`, so it can only
 /// name something inside the tree that was sent and verified.
 pub(super) fn check_repository_folder(flag: &str, dir: &str) -> Result<(), String> {
@@ -15,7 +15,7 @@ pub(super) fn check_repository_folder(flag: &str, dir: &str) -> Result<(), Strin
         Ok(())
     } else {
         Err(format!(
-            "{flag} must be a folder of the repository, relative to its root (letters, digits, `.`, `_`, `-`, `/`), not `{dir}`"
+            "{flag} must be a path of the repository, relative to its root (letters, digits, `.`, `_`, `-`, `/`), not `{dir}`"
         ))
     }
 }
@@ -68,12 +68,13 @@ pub(super) fn check_folder(flag: &str, dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The model folder must be a mounted folder or inside one (compared as written).
-pub(super) fn check_model_dir(model_dir: &str, mounts: &[String]) -> Result<(), String> {
-    check_folder("--model-dir", model_dir)?;
+/// A path the checks read on the machine (`--model-dir`, `--hidden-reference`): a plain path
+/// as [`check_folder`] wants it, and a mounted folder or inside one (compared as written).
+pub(super) fn check_mounted(flag: &str, path: &str, mounts: &[String]) -> Result<(), String> {
+    check_folder(flag, path)?;
     let inside = mounts.iter().any(|m| {
-        model_dir == m
-            || model_dir
+        path == m
+            || path
                 .strip_prefix(m.as_str())
                 .is_some_and(|r| r.starts_with('/'))
     });
@@ -81,7 +82,7 @@ pub(super) fn check_model_dir(model_dir: &str, mounts: &[String]) -> Result<(), 
         Ok(())
     } else {
         Err(format!(
-            "--model-dir `{model_dir}` must be inside a folder given with --mount-ro, or the container cannot see it"
+            "{flag} `{path}` must be inside a folder given with --mount-ro, or the container cannot see it"
         ))
     }
 }

@@ -1378,6 +1378,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "torclm-engine"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+ "torclm-gpu",
+ "torclm-kernels",
+ "torclm-model",
+ "torclm-oracle",
+]
+
+[[package]]
 name = "torclm-families"
 version = "0.0.0"
 dependencies = [
@@ -1404,12 +1415,15 @@ version = "0.0.0"
 dependencies = [
  "cuda-core",
  "cuda-device",
+ "safetensors",
  "serde",
  "toml",
+ "torclm-engine",
  "torclm-families",
  "torclm-gpu",
  "torclm-kernels",
  "torclm-model",
+ "torclm-oracle",
  "torclm-reference",
  "xtask",
 ]

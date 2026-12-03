@@ -163,3 +163,80 @@ pub fn read_tolerances(path: &Path) -> Result<Tolerances, OracleError> {
         source,
     })
 }
+
+/// The parts of a tolerances file that say what it was derived for.
+#[derive(Deserialize)]
+struct ToleranceFile {
+    reference: String,
+    free_run_consequences: Vec<Consequence>,
+    #[serde(flatten)]
+    tolerances: Tolerances,
+}
+
+#[derive(Deserialize)]
+struct Consequence {
+    prompt: String,
+}
+
+/// Reads the tolerances in `path` for the oracle folder `oracle_dir` (read as `manifest` and
+/// `files`), refusing a file derived for another reference: its `reference` must be the folder's
+/// name and the manifest's revision, and its prompts (`free_run_consequences`, in order) the
+/// folder's prompt ids. A comparison cannot then run against a subset of the prompts, or with
+/// tolerances measured on other outputs.
+pub fn read_tolerances_for(
+    path: &Path,
+    oracle_dir: &Path,
+    manifest: &crate::Manifest,
+    files: &[OracleFile],
+) -> Result<Tolerances, OracleError> {
+    let bytes = std::fs::read(path).map_err(|source| OracleError::Io {
+        path: path.into(),
+        source,
+    })?;
+    let file: ToleranceFile =
+        serde_json::from_slice(&bytes).map_err(|source| OracleError::Parse {
+            path: path.into(),
+            source,
+        })?;
+    check_derived_for(
+        &file.reference,
+        &file.free_run_consequences,
+        oracle_dir,
+        manifest,
+        files,
+    )
+    .map_err(|m| OracleError::Inconsistent(format!("{}: {m}", path.display())))?;
+    Ok(file.tolerances)
+}
+
+fn check_derived_for(
+    reference: &str,
+    consequences: &[Consequence],
+    oracle_dir: &Path,
+    manifest: &crate::Manifest,
+    files: &[OracleFile],
+) -> Result<(), String> {
+    let folder = oracle_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if folder != reference {
+        return Err(format!(
+            "derived for the reference `{reference}`, not for the oracle folder `{folder}`"
+        ));
+    }
+    if manifest.revision != reference {
+        return Err(format!(
+            "derived for the reference `{reference}`, but the oracle manifest's revision is `{}`",
+            manifest.revision
+        ));
+    }
+    let derived: Vec<&str> = consequences.iter().map(|c| c.prompt.as_str()).collect();
+    let present: Vec<&str> = files.iter().map(|f| f.id.as_str()).collect();
+    if derived != present {
+        return Err(format!(
+            "derived over the prompts {derived:?}, the oracle folder holds {present:?}"
+        ));
+    }
+    Ok(())
+}

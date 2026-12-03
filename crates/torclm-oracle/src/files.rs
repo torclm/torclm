@@ -46,6 +46,8 @@ pub struct Manifest {
     pub revision: String,
     /// Token ids that end a generation.
     pub eos_token_ids: Vec<u32>,
+    /// The most ids a free run generated (it stops earlier at an EOS id).
+    pub new_tokens: usize,
     /// Attention implementation of the run (`eager` or `sdpa`).
     #[serde(rename = "attention_implementation")]
     pub attention: String,
