@@ -1,7 +1,7 @@
 # TorcLM toolchain: CUDA 13.5, Rust 1.99.1, LLVM 21.1.8, cargo-oxide, pinned.
 #
 #   docker build --target ci   -t torclm-toolchain:ci   toolchain/   # fmt, clippy, tests, deny, kernel compile
-#   docker build --target full -t torclm-toolchain:full toolchain/   # ci + Nsight Systems (GPU machine)
+#   docker build --target full -t torclm-toolchain:full toolchain/   # ci + Nsight Systems, compute-sanitizer (GPU machine)
 #
 # Downloads outside apt are pinned and checked by SHA-256; apt packages come from signed repositories,
 # the CUDA ones at pinned versions. Nothing unchecked is piped to a shell.
@@ -85,9 +85,11 @@ ENV CUDA_TOOLKIT_PATH=/usr/local/cuda \
     BINDGEN_EXTRA_CLANG_ARGS="-isystem /opt/llvm-21/lib/clang/21/include"
 WORKDIR /work
 
-# The GPU machine adds the timeline profiler and rust-analyzer; CI does not need them.
+# The GPU machine adds the timeline profiler, compute-sanitizer (memcheck, racecheck, synccheck
+# of kernels with shared memory or cp.async) and rust-analyzer; CI does not need them.
 FROM ci AS full
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cuda-nsight-systems-13-5=13.5.0-1 \
+         cuda-sanitizer-13-5=13.5.25-1 \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add rust-analyzer --toolchain 1.99.1
