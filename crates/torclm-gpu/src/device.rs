@@ -38,6 +38,9 @@ pub struct DeviceInfo {
     pub sm_count: u32,
     /// L2 cache size in bytes.
     pub l2_bytes: u64,
+    /// The most shared memory one block can use once it opts in (the device's
+    /// `MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`), in bytes: what a kernel's tiles are sized against.
+    pub max_shared_per_block_optin: u32,
 }
 
 /// An open, checked GPU: its context, one stream and what it reports.
@@ -70,6 +73,9 @@ impl Gpu {
                 .l2_cache_size_bytes()
                 .map_err(GpuError::driver("reading the L2 cache size"))?
                 as u64,
+            max_shared_per_block_optin: context.max_opt_in_shared_memory_per_block().map_err(
+                GpuError::driver("reading the opt-in shared memory per block"),
+            )?,
         };
         let stream = context
             .new_stream()
