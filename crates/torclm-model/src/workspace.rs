@@ -17,9 +17,9 @@ use torclm_kernels::rope::RopePositions;
 use crate::{MAX_LOGIT_ROWS, ModelError, ModelShape, StepBatch};
 
 /// The buffers of a step. The activation buffers are `rows` rows long (more than a step uses is
-/// fine: kernels take the row count of the step); `ids` and `positions` are replaced by
-/// [`upload_batch`](Workspace::upload_batch) with exactly the rows of the batch, because the
-/// launchers take their length as the row count.
+/// fine: kernels take the row count of the step); the uploaded [`batch`](Workspace::batch) is
+/// replaced by [`upload_batch`](Workspace::upload_batch) with exactly the rows of the batch,
+/// because the launchers take its length as the row count.
 pub struct Workspace {
     /// The residual stream, `rows x hidden` (one of the two; see [`hidden`](Workspace::hidden)).
     pub stream_a: DeviceBuffer<Bf16>,
@@ -49,12 +49,46 @@ pub struct Workspace {
     pub logit_in: DeviceBuffer<Bf16>,
     /// The logits, `MAX_LOGIT_ROWS x vocab`.
     pub logits: DeviceBuffer<Bf16>,
-    ids: DeviceBuffer<u32>,
-    positions: DeviceBuffer<u32>,
+    /// The batch on the device. Its own field, so a layer reads the positions while it writes
+    /// the activation buffers. Validated by [`upload_batch`](Workspace::upload_batch).
+    pub batch: DeviceBatch,
     shape: ModelShape,
     rows: usize,
-    batch_rows: usize,
+}
+
+/// The step's batch on the device: token ids and positions, one per row, uploaded together.
+/// Validated by [`Workspace::upload_batch`] (the only way to make one), so the ids, the positions and the validated RoPE
+/// positions always describe the same rows.
+pub struct DeviceBatch {
+    ids: DeviceBuffer<u32>,
+    positions: DeviceBuffer<u32>,
     rope_positions: Option<RopePositions>,
+    rows: usize,
+}
+
+impl DeviceBatch {
+    /// The token ids, one per row.
+    pub fn ids(&self) -> &DeviceBuffer<u32> {
+        &self.ids
+    }
+
+    /// The positions, one per row (the ones `rope_positions` validated).
+    pub fn positions(&self) -> &DeviceBuffer<u32> {
+        &self.positions
+    }
+
+    /// Rows of the uploaded batch (zero before the first upload).
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The validated positions, for the RoPE launch.
+    pub fn rope_positions(&self) -> Result<&RopePositions, ModelError> {
+        self.rope_positions.as_ref().ok_or(ModelError::Shape {
+            block: "workspace",
+            detail: "no batch has been uploaded".to_string(),
+        })
+    }
 }
 
 impl Workspace {
@@ -119,14 +153,16 @@ impl Workspace {
             gate: bf16(sizes.inter)?,
             up: bf16(sizes.inter)?,
             act: bf16(sizes.inter)?,
-            ids: words()?,
-            positions: words()?,
             logit_in: bf16(sizes.logit_in)?,
             logits: bf16(sizes.logits)?,
+            batch: DeviceBatch {
+                ids: words()?,
+                positions: words()?,
+                rope_positions: None,
+                rows: 0,
+            },
             shape: *shape,
             rows,
-            batch_rows: 0,
-            rope_positions: None,
         })
     }
 
@@ -166,34 +202,13 @@ impl Workspace {
         gpu.stream()
             .synchronize()
             .map_err(GpuError::driver("waiting for the batch"))?;
-        self.batch_rows = rows.len();
-        self.ids = ids;
-        self.positions = positions;
-        self.rope_positions = Some(rope_positions);
+        self.batch = DeviceBatch {
+            ids,
+            positions,
+            rope_positions: Some(rope_positions),
+            rows: rows.len(),
+        };
         Ok(())
-    }
-
-    /// The token ids of the uploaded batch, one per row.
-    pub fn ids(&self) -> &DeviceBuffer<u32> {
-        &self.ids
-    }
-
-    /// The positions of the uploaded batch, one per row (the ones `rope_positions` validated).
-    pub fn positions(&self) -> &DeviceBuffer<u32> {
-        &self.positions
-    }
-
-    /// Rows of the uploaded batch (zero before the first upload).
-    pub fn batch_rows(&self) -> usize {
-        self.batch_rows
-    }
-
-    /// The validated positions of the uploaded batch, for the RoPE launch.
-    pub fn rope_positions(&self) -> Result<&RopePositions, ModelError> {
-        self.rope_positions.as_ref().ok_or(ModelError::Shape {
-            block: "workspace",
-            detail: "no batch has been uploaded".to_string(),
-        })
     }
 
     /// The residual stream as it is now.

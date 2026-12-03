@@ -26,9 +26,9 @@ mod verify;
 mod workspace;
 
 pub use batch::{BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, StepBatch};
-pub use family::{Family, FamilyEntry, Forward, ModelShape, Run, forward};
+pub use family::{Family, FamilyEntry, Forward, ModelShape, Run, forward, read_config};
 pub use state::{KvCache, LayerKv, LayerKvMut, LayerState, StateSpec};
-pub use workspace::Workspace;
+pub use workspace::{DeviceBatch, Workspace};
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};
 pub use error::{LoadError, ModelError};

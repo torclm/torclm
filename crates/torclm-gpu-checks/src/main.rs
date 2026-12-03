@@ -15,6 +15,7 @@ mod probe;
 use std::path::Path;
 use std::process::ExitCode;
 
+use torclm_families::{CheckInputs, CheckOutcome};
 use torclm_gpu::{Gpu, cuda_version};
 
 fn main() -> ExitCode {
@@ -78,6 +79,29 @@ fn main() -> ExitCode {
         }
         None => {}
     }
+    // The model families' own checks (a forward pass against its float64 reference). Names are
+    // printed with `family_` first, so `--only family` selects them all.
+    let model_dir = arg_value("--model-dir");
+    let oracle_dir = arg_value("--oracle-dir");
+    let inputs = CheckInputs {
+        model_dir: model_dir.as_deref().map(Path::new),
+        oracle_dir: oracle_dir.as_deref().map(Path::new),
+        scratch: &scratch,
+    };
+    for (name, check) in torclm_families::self_checks() {
+        let name = format!("{FAMILY_PREFIX}{name}");
+        if !selected(&name) {
+            continue;
+        }
+        match check(&gpu, &inputs) {
+            Ok(CheckOutcome::Pass) => println!("PASS {name}"),
+            Ok(CheckOutcome::Skip(why)) => println!("INFO {name} skipped: {why}"),
+            Err(detail) => {
+                failed = true;
+                println!("FAIL {name}: {detail}");
+            }
+        }
+    }
     if failed {
         ExitCode::FAILURE
     } else {
@@ -88,9 +112,20 @@ fn main() -> ExitCode {
 /// The check that loads a real checkpoint, which runs only with `--model-dir`.
 const LOAD_CHECK: &str = "load_checkpoint_round_trip";
 
+/// What the model families' checks are named with, before their own names.
+const FAMILY_PREFIX: &str = "family_";
+
 /// True when some check's name starts with `prefix` (so `--only` selects something).
 fn any_check_matches(prefix: &str) -> bool {
-    let names: Vec<&str> = checks::all().iter().map(|(name, _)| *name).collect();
+    let family: Vec<String> = torclm_families::self_checks()
+        .iter()
+        .map(|(name, _)| format!("{FAMILY_PREFIX}{name}"))
+        .collect();
+    let names: Vec<&str> = checks::all()
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(family.iter().map(String::as_str))
+        .collect();
     names_match(prefix, &names)
 }
 

@@ -9,6 +9,8 @@ members = [
     "crates/torclm-api",
     "crates/torclm-cli",
     "crates/torclm-oracle",
+    "models/qwen3",
+    "models/families",
     "xtask",
 ]
 

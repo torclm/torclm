@@ -48,6 +48,7 @@ fn options_are_read() {
             mounts: vec![],
             model_dir: None,
             only: None,
+            oracle_dir: None,
         }
     );
 }
@@ -372,6 +373,7 @@ fn quoting_survives_a_single_quote() {
         mounts: vec![],
         model_dir: None,
         only: None,
+        oracle_dir: None,
     };
     assert!(lock_script(&o).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
@@ -497,6 +499,7 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         mounts: vec!["~/cache/hub".into()],
         model_dir: Some("~/cache/hub/snap".into()),
         only: None,
+        oracle_dir: None,
     };
     let script = remote_script(&o, &manifest());
     assert_eq!(
@@ -646,6 +649,7 @@ fn options() -> Options {
         mounts: vec![],
         model_dir: None,
         only: None,
+        oracle_dir: None,
     }
 }
 
@@ -1071,4 +1075,39 @@ fn only_is_passed_to_both_passes_and_must_be_a_plain_prefix() {
     }
     let none = remote_script(&parse_args(&args(&["--host", "h"])).unwrap(), &manifest());
     assert!(!none.contains("--only"));
+}
+
+#[test]
+fn oracle_dir_is_a_repository_folder_passed_to_both_passes() {
+    let dir = "oracles/qwen3-8b/b968826d9c46dd6066d109eabc6255188de91218";
+    let o = parse_args(&args(&["--host", "h", "--oracle-dir", dir])).unwrap();
+    assert_eq!(o.oracle_dir.as_deref(), Some(dir));
+    let script = remote_script(&o, &manifest());
+    assert_eq!(
+        script.matches(&format!("--oracle-dir '{dir}'")).count(),
+        2,
+        "{script}"
+    );
+    for step in ["cargo fetch", "oxide build"] {
+        let line = script.lines().find(|l| l.contains(step)).unwrap();
+        assert!(!line.contains("--oracle-dir"), "{line}");
+    }
+    for bad in [
+        "",
+        "/abs/oracles",
+        "~/oracles",
+        "../oracles",
+        "oracles/../..",
+        "oracles//x",
+        "./oracles",
+        "-x",
+        "a b",
+        "x;y",
+        "$(id)",
+    ] {
+        assert!(
+            parse_args(&args(&["--host", "h", "--oracle-dir", bad])).is_err(),
+            "`{bad}` was accepted"
+        );
+    }
 }

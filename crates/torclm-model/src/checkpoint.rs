@@ -154,6 +154,22 @@ impl Checkpoint {
             .values()
             .fold(0u64, |sum, t| sum.saturating_add(t.bytes))
     }
+
+    /// The bytes of tensor `name`, read from its file on the CPU (for references and checks;
+    /// the engine itself loads with [`load`](crate::load)).
+    pub fn read_tensor_bytes(&self, name: &str) -> Result<Vec<u8>, LoadError> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| LoadError::UnknownTensor {
+                tensor: name.to_string(),
+            })?;
+        let file = open_regular(&info.file)?;
+        let mut bytes = vec![0u8; usize_of(info.bytes, &info.file)?];
+        file.read_exact_at(&mut bytes, info.offset)
+            .map_err(|e| io(&info.file, e))?;
+        Ok(bytes)
+    }
 }
 
 fn exists(path: &Path) -> Result<bool, LoadError> {
