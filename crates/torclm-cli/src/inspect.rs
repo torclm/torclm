@@ -51,7 +51,12 @@ impl RunSizing {
         shape: &torclm_model::ModelShape,
         context: usize,
     ) -> Result<RunSizing, CliError> {
-        check_context(shape, context)?;
+        check_context(shape, context).map_err(|_| {
+            CliError::failed(format!(
+                "--context {context}: the model supports 1 to {} tokens",
+                shape.max_positions
+            ))
+        })?;
         Ok(RunSizing {
             context,
             request: run_request(weights, spec, shape, context),
@@ -73,7 +78,7 @@ impl RunSizing {
     pub fn lines(&self) -> String {
         let r = &self.request;
         format!(
-            "weights: {}\nKV cache at {} tokens: {}\nworkspace at {} tokens: {}\n\
+            "weights, each tensor padded to {ALIGNMENT} bytes: {}\nKV cache at {} tokens: {}\nworkspace at {} tokens: {}\n\
              total (weights + KV cache + workspace): {}\n",
             size(r.weights),
             self.context,
@@ -125,12 +130,13 @@ pub fn report(
         line(format!("dtype {dtype}: {count} tensors, {}", size(*bytes)));
     }
     line(format!("total: {}", size(ckpt.total_bytes())));
-    line(format!(
-        "device size, each tensor padded to {ALIGNMENT} bytes: {}",
-        size(request.weights)
-    ));
-    if let Some(run) = run {
-        line(run.lines().trim_end().to_string());
+    match run {
+        // The run's lines start with the weights' device size.
+        Some(run) => line(run.lines().trim_end().to_string()),
+        None => line(format!(
+            "device size, each tensor padded to {ALIGNMENT} bytes: {}",
+            size(request.weights)
+        )),
     }
     line(format!("MemAvailable: {}", size(available)));
     line(format!("kept for the system: {}", size(reserve)));

@@ -114,7 +114,7 @@ toolchain/run.sh --gpu --no-network target/release/torclm check
 
 ```
 printf 'What is the capital of France?\nAnd of Italy?\n' | \
-  toolchain/run.sh --gpu --no-network --mount-ro <hub> target/release/torclm chat --model-dir <snapshot> --no-think
+  toolchain/run.sh --stdin --gpu --no-network --mount-ro <hub> target/release/torclm chat --model-dir <snapshot> --no-think
 ```
 
 Check `MemAvailable` first (the model needs about 18 GB beside whatever else runs), and take the machine's usual locks and coordination before a GPU run. Without the `kernels` build, `chat` says so and exits 3.
