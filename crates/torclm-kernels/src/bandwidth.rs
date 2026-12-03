@@ -29,6 +29,16 @@ pub struct StreamingConfig {
     pub runs: usize,
 }
 
+/// The one method behind "the day's streaming ceiling", used by `torclm check` and by every
+/// `INFO bench` line of the GPU checks, so the figure a kernel is held against is the figure the
+/// machine check prints: 1 GiB read per run (far past the L2 cache), 2 warm-up runs, then 10
+/// timed runs of each kernel at each grid size; the ceiling is the fastest of them ([`ceiling`]).
+pub const CEILING_METHOD: StreamingConfig = StreamingConfig {
+    bytes: 1 << 30,
+    warmup: 2,
+    runs: 10,
+};
+
 /// The grid sizes tried for each kernel: blocks of [`BLOCK_THREADS`] threads per multiprocessor.
 pub const BLOCKS_PER_SM: [u32; 3] = [8, 16, 32];
 

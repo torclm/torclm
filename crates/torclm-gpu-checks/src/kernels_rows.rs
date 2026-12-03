@@ -10,18 +10,17 @@ mod gather_add;
 mod swiglu_norm;
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::Bf16;
 use torclm_kernels::add::AddKernels;
-use torclm_kernels::bandwidth::{StreamingConfig, ceiling, measure_streaming};
 use torclm_kernels::embed::EmbedKernels;
 use torclm_kernels::rmsnorm::RmsnormKernels;
 use torclm_kernels::swiglu::SwigluKernels;
 
 use crate::checks::Check;
+pub(crate) use crate::kit::ceiling_gb_s;
 use crate::kit::{random_bf16, upload};
 
 /// Every check of the row kernels, in the order they run.
@@ -147,33 +146,6 @@ fn rows_refuse_wrong_lengths(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         norm.rmsnorm(stream, &eight, &four, &mut out8, 2, 4, f32::NAN),
     )?;
     Ok(())
-}
-
-// ---- benchmarks (information only) ----------------------------------------------------------
-
-/// The day's streaming ceiling in GB/s, measured once per run of the checks.
-pub(crate) fn ceiling_gb_s(gpu: &Gpu) -> Result<f64, String> {
-    static CEILING: OnceLock<f64> = OnceLock::new();
-    if let Some(&c) = CEILING.get() {
-        return Ok(c);
-    }
-    let config = StreamingConfig {
-        bytes: 256 << 20,
-        warmup: 2,
-        runs: 5,
-    };
-    let runs = measure_streaming(gpu, config).map_err(text)?;
-    let top = ceiling(&runs).ok_or("no streaming run")?;
-    let best = top.best_gb_per_s().ok_or("no streaming run")?;
-    println!(
-        "INFO the day's streaming ceiling: {best:.1} GB/s, from {} ({}, 256 MiB)",
-        top.kernel,
-        top.blocks_per_sm.map_or_else(
-            || "its own grid".to_string(),
-            |b| format!("{b} blocks a SM")
-        )
-    );
-    Ok(*CEILING.get_or_init(|| best))
 }
 
 #[cfg(test)]

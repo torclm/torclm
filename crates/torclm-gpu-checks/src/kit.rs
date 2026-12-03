@@ -9,13 +9,14 @@
 //! information line of a kernel's speed.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use cuda_core::DeviceBuffer;
 use cuda_device::vector::U32x4;
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::Bf16;
-use torclm_kernels::bandwidth::{StreamingConfig, ceiling, measure_streaming};
+use torclm_kernels::bandwidth::{CEILING_METHOD, ceiling, measure_streaming};
 use torclm_kernels::probe::{BLOCK_THREADS, ProbeKernels};
 use torclm_reference::bf16;
 use torclm_reference::compare::{Mismatch, Stats, compare};
@@ -67,17 +68,36 @@ fn upload_download_round_trip(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
     }
 }
 
+/// The day's streaming ceiling in GB/s, measured once per run of the checks by
+/// [`CEILING_METHOD`], the method `torclm check` uses, so the two print the same figure.
+pub(crate) fn ceiling_gb_s(gpu: &Gpu) -> Result<f64, String> {
+    static CEILING: OnceLock<f64> = OnceLock::new();
+    if let Some(&c) = CEILING.get() {
+        return Ok(c);
+    }
+    let method = CEILING_METHOD;
+    let runs = measure_streaming(gpu, method).map_err(|e| e.to_string())?;
+    let top = ceiling(&runs).ok_or("no streaming run")?;
+    let best = top.best_gb_per_s().ok_or("no streaming run")?;
+    println!(
+        "INFO the day's streaming ceiling: {best:.1} GB/s, from {} ({}, {} MiB a run, best of {} \
+         timed runs after {} warm-ups)",
+        top.kernel,
+        top.blocks_per_sm.map_or_else(
+            || "its own grid".to_string(),
+            |b| format!("{b} blocks a SM")
+        ),
+        method.bytes >> 20,
+        method.runs,
+        method.warmup,
+    );
+    Ok(*CEILING.get_or_init(|| best))
+}
+
 fn bench_reports_a_kernel(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    /// Bytes the benchmarked probe reads per launch (its own buffer, not the ceiling's).
     const BYTES: usize = 256 << 20;
-    let config = StreamingConfig {
-        bytes: BYTES,
-        warmup: 2,
-        runs: 5,
-    };
-    let runs = measure_streaming(gpu, config).map_err(|e| e.to_string())?;
-    let ceiling_gb_s = ceiling(&runs)
-        .and_then(|run| run.best_gb_per_s())
-        .ok_or("no streaming run")?;
+    let ceiling_gb_s = ceiling_gb_s(gpu)?;
     let stream = gpu.stream();
     let kernels = ProbeKernels::load(gpu.context()).map_err(|e| e.to_string())?;
     let src = DeviceBuffer::<u32>::zeroed(stream, BYTES / 4)
