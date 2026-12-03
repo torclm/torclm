@@ -41,7 +41,7 @@ fn top20(head: &[(u32, f64)]) -> Vec<(u32, f64)> {
 /// A one-position oracle folder. `shift` moves the second reference's scores of the top-2.
 fn write(dir: &Path, attention: &str, teacher: Option<(f64, f64)>) {
     std::fs::create_dir_all(dir).unwrap();
-    let manifest = json!({"model": "m", "revision": "r", "eos_token_ids": [2], "attention_implementation": attention});
+    let manifest = json!({"model": "m", "revision": "r", "eos_token_ids": [2], "new_tokens": 1, "attention_implementation": attention});
     std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
     let top = top20(&[(10, -0.5), (11, -1.0)]);
     let mut file = json!({"id": "p", "input_ids": [1], "greedy_ids": [10], "top_logprobs": [top]});

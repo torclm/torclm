@@ -49,6 +49,8 @@ fn options_are_read() {
             model_dir: None,
             only: None,
             oracle_dir: None,
+            tolerances: None,
+            hidden_reference: None,
         }
     );
 }
@@ -374,6 +376,8 @@ fn quoting_survives_a_single_quote() {
         model_dir: None,
         only: None,
         oracle_dir: None,
+        tolerances: None,
+        hidden_reference: None,
     };
     assert!(lock_script(&o).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
@@ -500,6 +504,8 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         model_dir: Some("~/cache/hub/snap".into()),
         only: None,
         oracle_dir: None,
+        tolerances: None,
+        hidden_reference: None,
     };
     let script = remote_script(&o, &manifest());
     assert_eq!(
@@ -650,6 +656,8 @@ fn options() -> Options {
         model_dir: None,
         only: None,
         oracle_dir: None,
+        tolerances: None,
+        hidden_reference: None,
     }
 }
 
@@ -1107,6 +1115,85 @@ fn oracle_dir_is_a_repository_folder_passed_to_both_passes() {
     ] {
         assert!(
             parse_args(&args(&["--host", "h", "--oracle-dir", bad])).is_err(),
+            "`{bad}` was accepted"
+        );
+    }
+}
+
+#[test]
+fn tolerances_is_a_repository_file_passed_to_both_passes() {
+    let file = "oracles/qwen3-8b/tolerances-b968826d.json";
+    let o = parse_args(&args(&["--host", "h", "--tolerances", file])).unwrap();
+    assert_eq!(o.tolerances.as_deref(), Some(file));
+    let script = remote_script(&o, &manifest());
+    assert_eq!(
+        script.matches(&format!("--tolerances '{file}'")).count(),
+        2,
+        "{script}"
+    );
+    for bad in [
+        "",
+        "/abs/t.json",
+        "~/t.json",
+        "../t.json",
+        "a b",
+        "x;y",
+        "$(id)",
+    ] {
+        assert!(
+            parse_args(&args(&["--host", "h", "--tolerances", bad])).is_err(),
+            "`{bad}` was accepted"
+        );
+    }
+}
+
+#[test]
+fn hidden_reference_must_be_inside_a_mount_and_is_passed_to_both_passes() {
+    let file = "~/scratch/hidden/hidden-01-one-line.safetensors";
+    let o = parse_args(&args(&[
+        "--host",
+        "h",
+        "--mount-ro",
+        "~/scratch/hidden",
+        "--hidden-reference",
+        file,
+    ]))
+    .unwrap();
+    assert_eq!(o.hidden_reference.as_deref(), Some(file));
+    let script = remote_script(&o, &manifest());
+    assert_eq!(
+        script
+            .matches("--hidden-reference \"$HOME\"/'scratch/hidden/hidden-01-one-line.safetensors'")
+            .count(),
+        2,
+        "{script}"
+    );
+    for step in ["cargo fetch", "oxide build"] {
+        let line = script.lines().find(|l| l.contains(step)).unwrap();
+        assert!(!line.contains("--hidden-reference"), "{line}");
+    }
+    // Outside every mount, or not a plain path: refused.
+    for bad in [
+        file,
+        "~/.ssh/hidden-x.safetensors",
+        "~/scratch/hidden/../x",
+        "rel/x",
+    ] {
+        let mounts = if bad == file {
+            "~/elsewhere"
+        } else {
+            "~/scratch/hidden"
+        };
+        assert!(
+            parse_args(&args(&[
+                "--host",
+                "h",
+                "--mount-ro",
+                mounts,
+                "--hidden-reference",
+                bad
+            ]))
+            .is_err(),
             "`{bad}` was accepted"
         );
     }

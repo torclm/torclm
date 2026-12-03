@@ -1,0 +1,48 @@
+//! What can go wrong in the loop, in its own terms.
+
+use torclm_gpu::{GpuError, PlanError};
+use torclm_model::{BatchError, ModelError};
+
+/// What can go wrong running a request.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    /// A logit is NaN or infinite: a broken kernel or weight. Never resolved to a token.
+    #[error("logit {index} is not finite{}", match position {
+        Some(p) => format!(" at generated position {p}"),
+        None => String::new(),
+    })]
+    NonFinite {
+        /// The generated position whose logits these are (0 for the token after the prompt),
+        /// when known.
+        position: Option<usize>,
+        /// The token index of the logit.
+        index: usize,
+    },
+    /// The prompt (with, when scoring, the continuation fed after it) does not fit the context.
+    #[error("{tokens} tokens do not fit a context of {context}")]
+    PromptTooLong {
+        /// Tokens the request needs positions for.
+        tokens: usize,
+        /// The context capacity.
+        context: usize,
+    },
+    /// No prompt tokens: there is nothing to predict from.
+    #[error("the prompt has no tokens")]
+    EmptyPrompt,
+    /// The arguments or a step's result do not have the expected shape (named).
+    #[error("{0}")]
+    Shape(String),
+    /// A batch refused before any launch (a token id outside the vocabulary, a position past the
+    /// context).
+    #[error(transparent)]
+    Batch(#[from] BatchError),
+    /// The model layer refused or failed.
+    #[error(transparent)]
+    Model(#[from] ModelError),
+    /// The device failed.
+    #[error(transparent)]
+    Gpu(#[from] GpuError),
+    /// The run does not fit in memory: refused before any allocation.
+    #[error(transparent)]
+    Plan(#[from] PlanError),
+}

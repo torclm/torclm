@@ -308,6 +308,7 @@ fn reads_the_committed_oracles() {
     assert_eq!(files.len(), 8);
     assert_eq!(manifest.eos_token_ids, vec![151643, 151645]);
     assert_eq!(manifest.attention, "eager");
+    assert_eq!(manifest.new_tokens, 64);
     let one = &files[0];
     assert_eq!(one.id, "01-one-line");
     assert_eq!((one.input_ids.len(), one.greedy_ids.len()), (19, 11));
@@ -416,4 +417,52 @@ fn corpus_nll_pools_all_positions() {
         ..tight
     };
     assert!(corpus_nll(&files, &scores, &loose).is_ok());
+}
+
+#[test]
+fn corpus_nll_refuses_a_candidate_of_another_shape() {
+    let r = reference(&[10, 11], &[2.0, 2.0], &[]);
+    let full: Vec<PositionScores> = r
+        .top_logprobs
+        .iter()
+        .map(|top| PositionScores {
+            top: top.clone(),
+            of_reference_top: top.iter().map(|t| t.1).collect(),
+        })
+        .collect();
+    let files = [r];
+    let shape_of = |scores: &[&[PositionScores]]| match corpus_nll(&files, scores, &tol(1.0)) {
+        Err(TeacherForcedFailure::Shape {
+            what,
+            expected,
+            got,
+        }) => (what, expected, got),
+        other => panic!("expected a Shape refusal, got {other:?}"),
+    };
+    // Another number of prompts, of positions, of log-probabilities at one position: each is
+    // named, and none panics.
+    assert_eq!(shape_of(&[]), ("prompts".to_string(), 1, 0));
+    assert_eq!(
+        shape_of(&[&full[..1]]),
+        ("positions of synthetic".to_string(), 2, 1)
+    );
+    let mut short = full.clone();
+    short[1].of_reference_top.pop();
+    let (what, expected, got) = shape_of(&[&short]);
+    assert!(what.contains("position 1"), "{what}");
+    assert_eq!((expected, got), (20, 19));
+    assert!(corpus_nll(&files, &[&full], &tol(1.0)).is_ok());
+}
+
+#[test]
+fn corpus_nll_refuses_an_empty_corpus() {
+    assert_eq!(
+        corpus_nll(&[], &[], &tol(1.0)),
+        Err(TeacherForcedFailure::NoPositions)
+    );
+    let empty = reference(&[], &[], &[]);
+    assert_eq!(
+        corpus_nll(&[empty], &[&[]], &tol(1.0)),
+        Err(TeacherForcedFailure::NoPositions)
+    );
 }

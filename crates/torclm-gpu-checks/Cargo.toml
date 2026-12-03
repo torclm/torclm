@@ -11,12 +11,15 @@ publish.workspace = true
 [dependencies]
 cuda-core.workspace = true
 cuda-device.workspace = true
+safetensors.workspace = true
 serde.workspace = true
 toml.workspace = true
+torclm-engine = { path = "../torclm-engine" }
 torclm-families = { path = "../../models/families" }
 torclm-gpu = { path = "../torclm-gpu" }
 torclm-kernels = { path = "../torclm-kernels" }
 torclm-model = { path = "../torclm-model" }
+torclm-oracle = { path = "../torclm-oracle" }
 torclm-reference = { path = "../torclm-reference" }
 
 [lints]
