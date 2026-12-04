@@ -204,6 +204,12 @@ fn validate_stop() {
         "stop",
         "got 5",
     );
+    refused(
+        with(json!({"stop": "x".repeat(257)})),
+        "stop",
+        "at most 256 bytes, got one of 257",
+    );
+    assert!(request(with(json!({"stop": "x".repeat(256)}))).is_ok());
     refused(with(json!({"stop": ""})), "stop", "empty");
     assert_eq!(request(with(json!({"stop": "x"}))).unwrap().stops, ["x"]);
     assert_eq!(

@@ -17,7 +17,7 @@ pub enum StopOutcome {
 /// stream would meet first), whatever the piece sizes were.
 #[derive(Debug, Clone)]
 pub struct StopMatcher {
-    stops: Vec<String>,
+    stops: Vec<Stop>,
     held: String,
     stopped: bool,
 }
@@ -26,7 +26,11 @@ impl StopMatcher {
     /// A matcher for `stops`; empty strings are ignored (they would match everywhere).
     pub fn new(stops: Vec<String>) -> StopMatcher {
         StopMatcher {
-            stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
+            stops: stops
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(Stop::new)
+                .collect(),
             held: String::new(),
             stopped: false,
         }
@@ -44,8 +48,8 @@ impl StopMatcher {
             .iter()
             .filter_map(|stop| {
                 self.held
-                    .find(stop.as_str())
-                    .map(|at| (at + stop.len(), at))
+                    .find(stop.text.as_str())
+                    .map(|at| (at + stop.text.len(), at))
             })
             .min();
         if let Some((_, at)) = found {
@@ -65,18 +69,52 @@ impl StopMatcher {
         std::mem::take(&mut self.held)
     }
 
-    /// Length in bytes of the longest tail of `held` that is a proper prefix of a stop string.
+    /// Length in bytes of the longest tail of `held` that is a proper prefix of a stop string:
+    /// one Knuth-Morris-Pratt pass per stop over at most `stop.len() - 1` bytes, so linear in
+    /// the stop strings' lengths whatever the piece sizes.
     fn held_tail_len(&self) -> usize {
-        let longest = self.stops.iter().map(String::len).max().unwrap_or(0);
-        (1..longest.min(self.held.len() + 1))
-            .rev()
-            .find(|&k| {
-                let from = self.held.len() - k;
-                self.held.is_char_boundary(from)
-                    && self.stops.iter().any(|s| {
-                        s.len() > k && s.as_bytes().starts_with(&self.held.as_bytes()[from..])
-                    })
+        let held = self.held.as_bytes();
+        self.stops
+            .iter()
+            .map(|stop| {
+                let pat = stop.text.as_bytes();
+                let mut state = 0;
+                for &b in &held[held.len().saturating_sub(pat.len() - 1)..] {
+                    while state > 0 && pat[state] != b {
+                        state = stop.fail[state - 1];
+                    }
+                    if pat[state] == b {
+                        state += 1;
+                    }
+                }
+                state
             })
+            .max()
             .unwrap_or(0)
+    }
+}
+
+/// A stop string with its Knuth-Morris-Pratt failure table.
+#[derive(Debug, Clone)]
+struct Stop {
+    text: String,
+    fail: Vec<usize>,
+}
+
+impl Stop {
+    fn new(text: String) -> Stop {
+        let pat = text.as_bytes();
+        let mut fail = vec![0; pat.len()];
+        let mut k = 0;
+        for i in 1..pat.len() {
+            while k > 0 && pat[i] != pat[k] {
+                k = fail[k - 1];
+            }
+            if pat[i] == pat[k] {
+                k += 1;
+            }
+            fail[i] = k;
+        }
+        Stop { text, fail }
     }
 }

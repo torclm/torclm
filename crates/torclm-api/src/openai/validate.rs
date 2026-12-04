@@ -44,6 +44,8 @@ pub struct ValidRequest {
 }
 
 const MAX_STOPS: usize = 4;
+/// The longest stop string accepted, in bytes: the matcher holds back up to this much text.
+const MAX_STOP_BYTES: usize = 256;
 
 fn bad<T>(message: impl Into<String>, param: &str) -> Result<T, ApiErrorBody> {
     Err(ApiErrorBody::invalid_request(message, Some(param)))
@@ -162,6 +164,15 @@ pub fn validate(req: ChatRequest) -> Result<ValidRequest, ApiErrorBody> {
             format!(
                 "`stop` holds at most {MAX_STOPS} strings, got {}",
                 stops.len()
+            ),
+            "stop",
+        );
+    }
+    if let Some(long) = stops.iter().find(|s| s.len() > MAX_STOP_BYTES) {
+        return bad(
+            format!(
+                "each `stop` string must be at most {MAX_STOP_BYTES} bytes, got one of {} bytes",
+                long.len()
             ),
             "stop",
         );

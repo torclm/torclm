@@ -90,3 +90,13 @@ fn piece_size_does_not_change_the_result() {
         assert_eq!(out, "alpha beta ", "size {size}");
     }
 }
+
+#[test]
+fn repeating_prefixes_hold_the_right_tail() {
+    let mut m = matcher(&["aaab"]);
+    assert_eq!(m.push("aaaa"), Emit("a".into()));
+    assert_eq!(m.push("b"), Stopped(String::new()));
+    let mut m = matcher(&["abab!"]);
+    assert_eq!(m.push("xababab"), Emit("xab".into()));
+    assert_eq!(m.finish(), "abab");
+}
