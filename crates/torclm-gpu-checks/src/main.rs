@@ -2,6 +2,7 @@
 //! exits 1 if any fails. Run through `cargo xtask gpu-checks`.
 
 mod checks;
+mod engine_equality;
 mod engine_smoke;
 mod gate;
 mod gemm_inputs;
@@ -148,6 +149,36 @@ fn main() -> ExitCode {
             _ => println!("INFO {ENGINE_SMOKE} skipped: needs --model-dir and --oracle-dir"),
         }
     }
+    // The engine equality checks E1-E8: batching, chunking, preemption and cancellation do not
+    // change answers (one load, both modes).
+    if engine_equality::names().any(&selected) {
+        let missing = oracle_match::missing_inputs(
+            model_dir.as_deref(),
+            oracle_dir.as_deref(),
+            tolerances.as_deref(),
+        );
+        match (&model_dir, &oracle_dir, &tolerances, missing) {
+            (Some(model), Some(oracles), Some(tol), None) => engine_equality::run(
+                &gpu,
+                Path::new(model),
+                Path::new(oracles),
+                Path::new(tol),
+                &selected,
+                &mut |name, result| match result {
+                    Ok(()) => println!("PASS {name}"),
+                    Err(detail) => {
+                        failed = true;
+                        println!("FAIL {name}: {detail}");
+                    }
+                },
+            ),
+            (.., why) => {
+                for name in engine_equality::names().filter(|name| selected(name)) {
+                    println!("INFO {name} skipped: {}", why.clone().unwrap_or_default());
+                }
+            }
+        }
+    }
     // Information for finding a divergence, only when a transformers dump is given.
     let hidden_reference = arg_value("--hidden-reference");
     if selected(HIDDEN_REPORT) {
@@ -206,13 +237,14 @@ fn any_check_matches(prefix: &str) -> bool {
 }
 
 /// True when one of `names`, or a check that needs inputs (load, oracle match, engine smoke,
-/// hidden-state report), starts with `prefix`.
+/// the engine equality checks, hidden-state report), starts with `prefix`.
 fn names_match(prefix: &str, names: &[&str]) -> bool {
     names
         .iter()
         .copied()
         .chain([LOAD_CHECK, ORACLE_MATCH, ENGINE_SMOKE, HIDDEN_REPORT])
         .any(|name| name.starts_with(prefix))
+        || engine_equality::names().any(|name| name.starts_with(prefix))
 }
 
 /// Where checks put temporary files: `--scratch-dir <dir>`, else the system temporary directory.
@@ -262,5 +294,14 @@ mod tests {
         assert!(names_match("resources_match_pins", &names));
         assert!(!names_match("no_such_check", &names));
         assert!(!names_match("arena_viewx", &names));
+    }
+
+    #[test]
+    fn only_knows_the_equality_checks() {
+        assert!(names_match("e1_", &[]), "--only e1_ selects E1");
+        for name in engine_equality::names() {
+            assert!(names_match(name, &[]), "{name} is selectable");
+            assert!(name.starts_with('e'), "--only e selects {name}");
+        }
     }
 }

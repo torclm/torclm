@@ -21,9 +21,12 @@ torclm-kernels = { path = "../torclm-kernels" }
 torclm-model = { path = "../torclm-model" }
 torclm-oracle = { path = "../torclm-oracle" }
 torclm-reference = { path = "../torclm-reference" }
+tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+# The paged fake model, for the CPU tests of the equality checks' machinery.
+torclm-engine = { path = "../torclm-engine", features = ["testing"] }
 xtask = { path = "../../xtask" }
