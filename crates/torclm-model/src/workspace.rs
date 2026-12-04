@@ -1,9 +1,10 @@
 //! The activation workspace: every buffer one forward step reads and writes between kernels.
 //!
 //! One set of buffers for the whole model, sized for `R` rows (the most rows a step may hold)
-//! and [`MAX_LOGIT_ROWS`] rows of logits, allocated once and reused by every layer. In M2 a
-//! prompt is prefilled in one step, so `R` is the context; M3's chunked prefill shrinks it.
-//! Activations are BF16 between kernels (design note, section 3); ids and positions are `u32`.
+//! and [`MAX_LOGIT_ROWS`] rows of logits, allocated once and reused by every layer. `R` is the
+//! session's step rows: the context when a prompt is prefilled in one step (M2's geometry),
+//! fewer when a longer prompt is prefilled in chunks. Activations are BF16 between kernels
+//! (design note, section 3); ids, positions, slots and tables are `u32`.
 //!
 //! The residual stream alternates between `stream_a` and `stream_b`: a residual add reads
 //! [`hidden`](Workspace::hidden) and writes the other one, then
@@ -48,18 +49,24 @@ pub struct Workspace {
     pub logit_in: DeviceBuffer<Bf16>,
     /// The logits, `MAX_LOGIT_ROWS x vocab`.
     pub logits: DeviceBuffer<Bf16>,
-    /// The batch on the device. Its own field, so a layer reads the positions while it writes
-    /// the activation buffers. Validated by [`upload_batch`](Workspace::upload_batch).
+    /// The batch on the device. Its own field, so a layer reads the positions and tables while
+    /// it writes the activation buffers. Validated by [`upload_batch`](Workspace::upload_batch).
     pub batch: DeviceBatch,
     shape: ModelShape,
     rows: usize,
 }
 
+/// The 32-bit words the uploaded batch holds per row: the token id, the RoPE rows' position and
+/// slot, the paged rows' position and sequence, and the row's index in its kind's row set.
+pub const INDEX_WORDS_PER_ROW: u64 = 6;
+
 impl Workspace {
     /// The bytes the workspace takes for `rows` rows and `logit_rows` rows of logits: what
-    /// [`Workspace::new`] allocates, and what the memory plan counts. At most, plus a few KB per
-    /// step (the batch's index buffers and `RopePositions` are replaced at every step, with
-    /// exactly the rows of the batch). An overflow gives `u64::MAX`, which no plan accepts.
+    /// [`Workspace::new`] allocates, and what the memory plan counts, with the batch's index
+    /// buffers, replaced at every step with exactly the rows of the batch: [`INDEX_WORDS_PER_ROW`]
+    /// 32-bit words a row. Not counted: the step's block-table matrix (one word per table entry,
+    /// a few KB to a few tens of KB), which the host reserve absorbs. An overflow gives
+    /// `u64::MAX`, which no plan accepts.
     pub fn bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> u64 {
         Self::checked_bytes(shape, rows, logit_rows).unwrap_or(u64::MAX)
     }
@@ -76,7 +83,7 @@ impl Workspace {
             .checked_add(sizes.logits)?;
         bf16_values
             .checked_mul(2)?
-            .checked_add((rows as u64).checked_mul(8)?)
+            .checked_add((rows as u64).checked_mul(4 * INDEX_WORDS_PER_ROW)?)
     }
 
     /// Allocates the workspace for steps of up to `rows` rows. Refused when `rows` is zero or
@@ -120,10 +127,15 @@ impl Workspace {
         })
     }
 
-    /// Checks `batch` (positions below `capacity`, the KV cache's size; ids below the
-    /// vocabulary; no more rows than the workspace holds) and uploads its ids and positions,
-    /// waiting for the copies (the GB10 copy rule). Nothing is launched before this succeeds,
-    /// so a damaged id or position is an error here, never an out-of-bounds access later.
+    /// Checks `batch` (positions below `capacity`, the slots of the KV pool, and blocks inside
+    /// it; ids below the vocabulary; positions inside the model's RoPE table; no more rows than
+    /// the workspace holds) and uploads it: ids, slots, block tables ([`Tables::Identity`]
+    /// resolved to the whole pool in order, blocks `0..capacity / 16`) and the rows by kind,
+    /// waiting for the copies (the GB10 copy rule). A slot twice is refused. Nothing is launched
+    /// before this succeeds, so a damaged id, position or table is an error here, never an
+    /// out-of-bounds access later.
+    ///
+    /// [`Tables::Identity`]: crate::Tables::Identity
     pub fn upload_batch(
         &mut self,
         gpu: &Gpu,
@@ -145,7 +157,7 @@ impl Workspace {
         }
         // Everything is built first and assigned together: an error leaves the previous batch
         // whole.
-        self.batch = DeviceBatch::upload(gpu, rows, capacity)?;
+        self.batch = DeviceBatch::upload(gpu, batch, capacity, self.shape.max_positions)?;
         Ok(())
     }
 

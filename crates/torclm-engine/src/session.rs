@@ -1,29 +1,82 @@
-//! A model loaded for one request: weights, KV cache and workspace on the device, behind
-//! [`Step`].
+//! A loaded model: weights, the KV pool and the workspace on the device, behind [`Step`].
 
 use std::ops::Range;
 use std::path::Path;
 
-use torclm_gpu::{Arena, Gpu, MemoryPlan, mem_available_bytes, plan};
-use torclm_kernels::registry::Kernels;
-use torclm_model::plan::{check_context, run_request};
+use torclm_cache::{BLOCK_SIZE, blocks_for};
+use torclm_gpu::{
+    Arena, Gpu, MemoryPlan, mem_available_bytes, plan, plan_with_device, probe_allocatable,
+};
+use torclm_kernels::registry::{Kernels, LinearRoute};
+use torclm_model::plan::{check_context, serve_request};
 use torclm_model::{
     Checkpoint, Family, Forward, KvCache, LoadStats, ModelShape, Run, StepBatch, Workspace, load,
 };
 
 use crate::{EngineError, Step};
 
+/// The chunk the memory probe allocates at a time: 1 GiB.
+pub const PROBE_CHUNK_BYTES: u64 = 1 << 30;
+
 /// How a session is sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionOptions {
-    /// Positions of context (the KV cache and the largest prefill).
+    /// The most positions one request may use (its context cap).
     pub context: usize,
+    /// Token slots of the KV pool, shared by every request: a multiple of 16 (whole blocks), at
+    /// least `context`.
+    pub kv_tokens: usize,
+    /// The most rows one step may hold (the workspace's rows); a longer prompt is prefilled in
+    /// chunks of this many rows.
+    pub step_rows: usize,
     /// Bytes of `MemAvailable` left to the system.
     pub reserve: u64,
+    /// Every projection on the tensor-core GEMM (`LinearRoute::MmaAlways`), so a row's result
+    /// never depends on the rows beside it.
+    pub reproducible: bool,
 }
 
-/// A checkpoint loaded on `gpu` for one request of up to `context` tokens. The core names no
-/// model: the family, chosen by the caller (the registry), writes the forward pass.
+impl SessionOptions {
+    /// M2's geometry, for one request at a time: a context cap of `context`, a pool of the same
+    /// tokens rounded up to whole blocks, the whole prompt in one step, the default route.
+    pub fn single_request(context: usize, reserve: u64) -> SessionOptions {
+        SessionOptions {
+            context,
+            kv_tokens: blocks_for(context).saturating_mul(BLOCK_SIZE),
+            step_rows: context,
+            reserve,
+            reproducible: false,
+        }
+    }
+
+    /// Refuses options that cannot describe a run: a pool that is not whole blocks or smaller
+    /// than one request's context, or a step of no rows. (The context itself is judged against
+    /// the model when the session opens.)
+    pub fn check(&self) -> Result<(), EngineError> {
+        let SessionOptions {
+            context,
+            kv_tokens,
+            step_rows,
+            ..
+        } = *self;
+        if !kv_tokens.is_multiple_of(BLOCK_SIZE) || kv_tokens < context {
+            return Err(EngineError::Options(format!(
+                "a KV pool of {kv_tokens} tokens; it must be a multiple of {BLOCK_SIZE} and at \
+                 least the context of {context}"
+            )));
+        }
+        if step_rows == 0 {
+            return Err(EngineError::Options(
+                "a step of 0 rows; it must hold at least 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A checkpoint loaded on `gpu`: requests of up to `context` tokens over a KV pool of `kv_tokens`
+/// slots, in steps of up to `step_rows` rows. The core names no model: the family, chosen by the
+/// caller (the registry), writes the forward pass.
 pub struct Session<'g> {
     gpu: &'g Gpu,
     family: Box<dyn Family>,
@@ -32,16 +85,19 @@ pub struct Session<'g> {
     kernels: Kernels,
     kv: KvCache,
     ws: Workspace,
+    context: usize,
+    step_rows: usize,
     plan: MemoryPlan,
     load: LoadStats,
 }
 
 impl<'g> Session<'g> {
-    /// Opens the checkpoint in `dir` as `family`: checks its tensors against the family's
-    /// configuration and plans weights, KV cache and workspace for `options.context` tokens
-    /// against `MemAvailable` minus `options.reserve`, refusing (with the numbers) before any
-    /// allocation; then loads the weights, binds the forward pass, and allocates the cache and
-    /// the workspace.
+    /// Opens the checkpoint in `dir` as `family`: checks the options and the checkpoint's tensors
+    /// against the family's configuration, plans weights, KV pool and workspace against
+    /// `MemAvailable` minus `options.reserve`, then asks the CUDA driver for those bytes (a probe,
+    /// in chunks of [`PROBE_CHUNK_BYTES`], all freed) and plans again with the smaller of the two
+    /// figures; a refusal names every figure, before anything is loaded. Then loads the weights,
+    /// binds the forward pass, and allocates the pool and the workspace.
     pub fn open(
         gpu: &'g Gpu,
         dir: &Path,
@@ -49,19 +105,33 @@ impl<'g> Session<'g> {
         options: &SessionOptions,
     ) -> Result<Session<'g>, EngineError> {
         check_context(family.shape(), options.context)?;
+        options.check()?;
         let ckpt = Checkpoint::open(dir).map_err(torclm_model::ModelError::from)?;
         family.check_weights(&ckpt)?;
         let spec = family.state_spec();
-        let request = run_request(ckpt.device_bytes(), &spec, family.shape(), options.context);
-        let plan = plan(mem_available_bytes()?, options.reserve, request)?;
+        let request = serve_request(
+            ckpt.device_bytes(),
+            &spec,
+            family.shape(),
+            options.kv_tokens,
+            options.step_rows,
+        );
+        let available = mem_available_bytes()?;
+        // The host's figure first: a run it refuses is not worth a probe.
+        plan(available, options.reserve, request)?;
+        let device = probe_allocatable(gpu, request.total(), PROBE_CHUNK_BYTES)?;
+        let plan = plan_with_device(available, options.reserve, device, request)?;
 
         let mut arena = Arena::new(gpu, ckpt.device_bytes())?;
         let (weights, load) =
             load(&ckpt, gpu, &mut arena).map_err(torclm_model::ModelError::from)?;
         let model = family.bind(gpu, &weights)?;
-        let kernels = Kernels::load(gpu.context())?;
-        let kv = KvCache::new(gpu, &spec, options.context)?;
-        let ws = Workspace::new(gpu, family.shape(), options.context)?;
+        let mut kernels = Kernels::load(gpu.context())?;
+        if options.reproducible {
+            kernels.linear_route = LinearRoute::MmaAlways;
+        }
+        let kv = KvCache::new(gpu, &spec, options.kv_tokens)?;
+        let ws = Workspace::new(gpu, family.shape(), options.step_rows)?;
         Ok(Session {
             gpu,
             family,
@@ -70,6 +140,8 @@ impl<'g> Session<'g> {
             kernels,
             kv,
             ws,
+            context: options.context,
+            step_rows: options.step_rows,
             plan,
             load,
         })
@@ -90,9 +162,14 @@ impl<'g> Session<'g> {
         self.family.shape()
     }
 
+    /// `(kv_tokens, step_rows)`: the token slots of the KV pool and the most rows of a step.
+    pub fn geometry(&self) -> (usize, usize) {
+        (self.kv.capacity(), self.step_rows)
+    }
+
     /// Runs part of a step, for the layer and hidden-state checks: when `layers` starts at 0,
     /// uploads `batch` and embeds its tokens first; then runs the decoder layers in `layers` over
-    /// the residual stream (writing their keys and values into the cache). No head, no logits.
+    /// the residual stream (writing their keys and values into the pool). No head, no logits.
     pub fn forward_layers(
         &mut self,
         batch: &StepBatch,
@@ -134,7 +211,15 @@ impl Step for Session<'_> {
     }
 
     fn capacity(&self) -> usize {
-        self.kv.capacity()
+        self.context
+    }
+
+    fn max_rows(&self) -> usize {
+        self.step_rows
+    }
+
+    fn pool_blocks(&self) -> usize {
+        self.kv.blocks()
     }
 
     fn vocab(&self) -> usize {

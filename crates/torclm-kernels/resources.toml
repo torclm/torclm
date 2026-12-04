@@ -47,7 +47,7 @@ local_bytes = 0
 shared_bytes = 0
 
 [attention_reference]
-registers = 40
+registers = 32
 local_bytes = 0
 shared_bytes = 32
 

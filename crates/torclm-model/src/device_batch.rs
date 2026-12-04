@@ -1,20 +1,147 @@
 //! The step's batch on the device: what [`Workspace::upload_batch`](crate::Workspace::upload_batch)
 //! uploads and the blocks read.
+//!
+//! A batch's rows find their keys and values in the paged pool through their requests' block
+//! tables. [`BatchLayout::of`] works that out on the CPU (a pure function, tested without a GPU):
+//! each row's sequence (its request's row in the table matrix) and slot, the padded table
+//! matrix, and the rows by kind. [`DeviceBatch`] is that layout uploaded, as the checked kernel
+//! inputs ([`RopeRows`], [`PagedRows`]).
 
 use cuda_core::DeviceBuffer;
+use torclm_cache::BLOCK_SIZE;
 use torclm_gpu::{Gpu, GpuError};
-use torclm_kernels::rope::RopePositions;
+use torclm_kernels::paged::{NO_BLOCK, PagedRows};
+use torclm_kernels::rope::RopeRows;
 
-use crate::{ModelError, Row};
+use crate::{ModelError, RowKind, StepBatch, Tables};
 
-/// The step's batch on the device: token ids and positions, one per row, uploaded together.
-/// Validated by [`Workspace::upload_batch`](crate::Workspace::upload_batch) (the only way to
-/// make one), so the ids, the positions and the validated RoPE positions always describe the
-/// same rows.
+/// Consecutive prompt rows of one request: where a prefill tile may run without crossing into
+/// another request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptRun {
+    /// The first row of the run, in the batch.
+    pub first_row: u32,
+    /// Rows in the run.
+    pub rows: u32,
+    /// The request's sequence (its row of the table matrix).
+    pub seq: u32,
+}
+
+/// Where the rows of a batch live in a pool of `capacity` slots, worked out on the CPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchLayout {
+    /// Each row's position.
+    pub positions: Vec<u32>,
+    /// Each row's sequence: the index of its request's table.
+    pub seq: Vec<u32>,
+    /// Each row's slot in the pool: `table[position / 16] * 16 + position % 16`.
+    pub slots: Vec<u32>,
+    /// The tables, `[sequence][table_width]`, shorter ones padded with `u32::MAX`.
+    pub tables: Vec<u32>,
+    /// Entries per table: the longest table's length.
+    pub table_width: usize,
+    /// The indices of the decode rows, in order.
+    pub decode_rows: Vec<u32>,
+    /// The indices of the prompt rows, in order.
+    pub prompt_rows: Vec<u32>,
+    /// The prompt rows as runs of consecutive rows of one request, in order.
+    pub prompt_runs: Vec<PromptRun>,
+}
+
+impl BatchLayout {
+    /// The layout of `batch` in a pool of `capacity` slots (`capacity / 16` blocks).
+    /// [`Tables::Identity`] is one request whose table is the whole pool in order, so position
+    /// `p` is slot `p`. Refused when a row is not inside its table, or an index does not fit 32
+    /// bits; the batch's own checks (`check_fits`, `with_tables`) refuse these first, with
+    /// their names.
+    pub fn of(batch: &StepBatch, capacity: usize) -> Result<BatchLayout, ModelError> {
+        let refused = |detail: String| ModelError::Shape {
+            block: "workspace",
+            detail,
+        };
+        let identity: Vec<u32>;
+        let tables: Vec<(crate::RequestId, &[u32])> = match batch.tables() {
+            Tables::Identity => {
+                let blocks = u32::try_from(capacity / BLOCK_SIZE)
+                    .map_err(|_| refused(format!("a pool of {capacity} slots")))?;
+                identity = (0..blocks).collect();
+                let request = batch.rows().first().map(|r| r.request);
+                request
+                    .map(|r| vec![(r, identity.as_slice())])
+                    .unwrap_or_default()
+            }
+            Tables::Explicit(tables) => tables
+                .iter()
+                .map(|t| (t.request, t.blocks.as_slice()))
+                .collect(),
+        };
+        let table_width = tables.iter().map(|(_, b)| b.len()).max().unwrap_or(0);
+        let mut layout = BatchLayout {
+            positions: Vec::with_capacity(batch.rows().len()),
+            seq: Vec::with_capacity(batch.rows().len()),
+            slots: Vec::with_capacity(batch.rows().len()),
+            tables: Vec::with_capacity(tables.len() * table_width),
+            table_width: table_width.max(1),
+            decode_rows: Vec::new(),
+            prompt_rows: Vec::new(),
+            prompt_runs: Vec::new(),
+        };
+        for (_, blocks) in &tables {
+            layout.tables.extend_from_slice(blocks);
+            let padding = layout.table_width - blocks.len();
+            layout.tables.extend(std::iter::repeat_n(NO_BLOCK, padding));
+        }
+        for (index, row) in batch.rows().iter().enumerate() {
+            let (seq, blocks) = tables
+                .iter()
+                .enumerate()
+                .find_map(|(s, (r, b))| (*r == row.request).then_some((s, *b)))
+                .ok_or_else(|| refused(format!("row {index} has no block table")))?;
+            let p = row.position as usize;
+            let block = blocks.get(p / BLOCK_SIZE).ok_or_else(|| {
+                refused(format!(
+                    "row {index} is at position {p}, past its table of {} blocks",
+                    blocks.len()
+                ))
+            })?;
+            let slot = u32::try_from(*block as usize * BLOCK_SIZE + p % BLOCK_SIZE)
+                .map_err(|_| refused(format!("row {index}: block {block} has no 32-bit slot")))?;
+            let (index, seq) = (index as u32, seq as u32);
+            layout.positions.push(row.position);
+            layout.seq.push(seq);
+            layout.slots.push(slot);
+            match row.kind {
+                RowKind::Decode => layout.decode_rows.push(index),
+                RowKind::Prompt => {
+                    layout.prompt_rows.push(index);
+                    match layout.prompt_runs.last_mut() {
+                        Some(run) if run.seq == seq && run.first_row + run.rows == index => {
+                            run.rows += 1;
+                        }
+                        _ => layout.prompt_runs.push(PromptRun {
+                            first_row: index,
+                            rows: 1,
+                            seq,
+                        }),
+                    }
+                }
+            }
+        }
+        Ok(layout)
+    }
+}
+
+/// The step's batch on the device: token ids, and for the kernels the checked [`RopeRows`]
+/// (positions and slots) and [`PagedRows`] (positions, sequences, block tables), plus the rows
+/// by kind. Made only by [`Workspace::upload_batch`](crate::Workspace::upload_batch), so all of
+/// it always describes the same rows.
 pub struct DeviceBatch {
     ids: DeviceBuffer<u32>,
-    positions: DeviceBuffer<u32>,
-    rope_positions: Option<RopePositions>,
+    rope: Option<RopeRows>,
+    paged: Option<PagedRows>,
+    decode_rows: DeviceBuffer<u32>,
+    prompt_rows: DeviceBuffer<u32>,
+    prompt_runs: Vec<PromptRun>,
     rows: usize,
 }
 
@@ -28,37 +155,59 @@ impl DeviceBatch {
         };
         Ok(DeviceBatch {
             ids: words()?,
-            positions: words()?,
-            rope_positions: None,
+            rope: None,
+            paged: None,
+            decode_rows: words()?,
+            prompt_rows: words()?,
+            prompt_runs: Vec::new(),
             rows: 0,
         })
     }
 
-    /// Uploads `rows`, already checked against `capacity` and the vocabulary, and waits for the
-    /// copies (the GB10 copy rule).
+    /// Uploads `batch`, already checked against the pool's `capacity` slots and the
+    /// vocabulary, for a RoPE table of `table_positions` positions. [`RopeRows`] refuses a slot
+    /// twice, the last guard before cache writes; [`PagedRows`] refuses a table entry outside
+    /// the pool. Every copy is waited for (the GB10 copy rule).
     pub(crate) fn upload(
         gpu: &Gpu,
-        rows: &[Row],
+        batch: &StepBatch,
         capacity: usize,
+        table_positions: usize,
     ) -> Result<DeviceBatch, ModelError> {
-        let ids: Vec<u32> = rows.iter().map(|r| r.token).collect();
-        let positions: Vec<u32> = rows.iter().map(|r| r.position).collect();
+        let layout = BatchLayout::of(batch, capacity)?;
+        let stream = gpu.stream();
+        let rope = RopeRows::new(
+            stream,
+            &layout.positions,
+            &layout.slots,
+            table_positions,
+            capacity,
+        )?;
+        let paged = PagedRows::new(
+            stream,
+            &layout.positions,
+            &layout.seq,
+            &layout.tables,
+            layout.table_width,
+            capacity / BLOCK_SIZE,
+        )?;
         let upload = |host: &[u32]| {
-            DeviceBuffer::from_host(gpu.stream(), host)
-                .map_err(GpuError::driver("uploading the batch"))
+            DeviceBuffer::from_host(stream, host).map_err(GpuError::driver("uploading the batch"))
         };
-        // RopePositions refuses a position twice, the last guard before cache writes.
-        let rope_positions = RopePositions::new(gpu.stream(), &positions, capacity)?;
-        let (ids, positions) = (upload(&ids)?, upload(&positions)?);
-        gpu.stream()
+        let ids: Vec<u32> = batch.rows().iter().map(|r| r.token).collect();
+        let batch = DeviceBatch {
+            ids: upload(&ids)?,
+            rope: Some(rope),
+            paged: Some(paged),
+            decode_rows: upload(&layout.decode_rows)?,
+            prompt_rows: upload(&layout.prompt_rows)?,
+            prompt_runs: layout.prompt_runs,
+            rows: ids.len(),
+        };
+        stream
             .synchronize()
             .map_err(GpuError::driver("waiting for the batch"))?;
-        Ok(DeviceBatch {
-            ids,
-            positions,
-            rope_positions: Some(rope_positions),
-            rows: rows.len(),
-        })
+        Ok(batch)
     }
 
     /// The token ids, one per row.
@@ -66,21 +215,40 @@ impl DeviceBatch {
         &self.ids
     }
 
-    /// The positions, one per row (the ones `rope_positions` validated).
-    pub fn positions(&self) -> &DeviceBuffer<u32> {
-        &self.positions
-    }
-
     /// Rows of the uploaded batch (zero before the first upload).
     pub fn rows(&self) -> usize {
         self.rows
     }
 
-    /// The validated positions, for the RoPE launch.
-    pub fn rope_positions(&self) -> Result<&RopePositions, ModelError> {
-        self.rope_positions.as_ref().ok_or(ModelError::Shape {
-            block: "workspace",
-            detail: "no batch has been uploaded".to_string(),
-        })
+    /// The checked positions and slots, for the RoPE launch.
+    pub fn rope_rows(&self) -> Result<&RopeRows, ModelError> {
+        self.rope.as_ref().ok_or_else(not_uploaded)
+    }
+
+    /// The checked positions, sequences and block tables, for the attention launch.
+    pub fn paged_rows(&self) -> Result<&PagedRows, ModelError> {
+        self.paged.as_ref().ok_or_else(not_uploaded)
+    }
+
+    /// The indices of the decode rows, on the device.
+    pub fn decode_rows(&self) -> &DeviceBuffer<u32> {
+        &self.decode_rows
+    }
+
+    /// The indices of the prompt rows, on the device.
+    pub fn prompt_rows(&self) -> &DeviceBuffer<u32> {
+        &self.prompt_rows
+    }
+
+    /// The prompt rows as runs of consecutive rows of one request.
+    pub fn prompt_runs(&self) -> &[PromptRun] {
+        &self.prompt_runs
+    }
+}
+
+fn not_uploaded() -> ModelError {
+    ModelError::Shape {
+        block: "workspace",
+        detail: "no batch has been uploaded".to_string(),
     }
 }

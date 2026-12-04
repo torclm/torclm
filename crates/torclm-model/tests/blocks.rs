@@ -74,14 +74,15 @@ fn other_blocks_name_the_short_buffer() {
         q: 64,
         kv: 32,
         cache: 256,
-        table: 127,
+        table: 511,
         positions: 2,
     };
+    // The table covers the model's 64 positions of 8, whatever the pool's slots.
     assert!(
         detail(check_rope_and_store(&shape, 2, 16, lens), "rope_and_store")
-            .contains("table has 127")
+            .contains("table has 511")
     );
-    let lens = RopeLens { table: 128, ..lens };
+    let lens = RopeLens { table: 512, ..lens };
     assert!(check_rope_and_store(&shape, 2, 16, lens).is_ok());
 
     // Positions uploaded for another step than the one computed are refused (attention, rope, embed).

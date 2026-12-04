@@ -92,10 +92,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         &gpu,
         dir,
         family,
-        &SessionOptions {
-            context: options.context,
-            reserve: config.host_reserve_bytes,
-        },
+        // M2's geometry until the chat moves onto the engine: one request, a pool of its own
+        // context (whole blocks) and the whole prompt in one step.
+        &SessionOptions::single_request(options.context, config.host_reserve_bytes),
     )?;
     println!(
         "loaded {} in {:.1} s",

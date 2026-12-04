@@ -9,6 +9,7 @@ use torclm_kernels::registry::Kernels;
 
 use super::{holds, product, shape_error};
 use crate::{DeviceBatch, LayerKv, LayerKvMut, ModelError, ModelShape};
+
 // ---- rope_and_store ------------------------------------------------------------------------
 
 /// Sizes of the buffers `rope_and_store` touches, in values.
@@ -20,14 +21,14 @@ pub struct RopeLens {
     pub kv: usize,
     /// Each cache buffer.
     pub cache: usize,
-    /// The angle table.
+    /// The angle table: `shape.max_positions` rows of `head_dim` values.
     pub table: usize,
     /// The rows of the uploaded positions.
     pub positions: usize,
 }
 
 /// `rows` tokens of `shape.heads` query heads and `shape.kv_heads` key/value heads, stored in a
-/// cache of `capacity` positions.
+/// pool of `capacity` slots, rotated by a table of the model's `shape.max_positions` positions.
 pub fn check_rope_and_store(
     shape: &ModelShape,
     rows: usize,
@@ -57,14 +58,27 @@ pub fn check_rope_and_store(
         B,
         "table",
         lens.table,
-        product(B, capacity, shape.head_dim)?,
+        product(B, shape.max_positions, shape.head_dim)?,
     )
 }
 
+/// Refuses a batch uploaded for a pool of `uploaded` slots used with a cache of `capacity`.
+fn same_pool(block: &'static str, uploaded: usize, capacity: usize) -> Result<(), ModelError> {
+    if uploaded != capacity {
+        return Err(shape_error(
+            block,
+            format!(
+                "the batch was uploaded for a pool of {uploaded} slots, the cache holds {capacity}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Rotates the queries and keys by their positions and writes the keys (rotated) and values
-/// into the layer's cache at the batch's positions. The batch is the step's [`DeviceBatch`]:
-/// its validated `RopePositions` are the only way positions reach the kernel, and what is
-/// inside the batch is no concern of the model family.
+/// into the layer's cache, each row at its slot of the pool (its request's block table). The
+/// batch is the step's [`DeviceBatch`]: its checked `RopeRows` are the only way positions and
+/// slots reach the kernel, and what is inside the batch is no concern of the model family.
 #[allow(clippy::too_many_arguments)]
 pub fn rope_and_store(
     gpu: &Gpu,
@@ -84,21 +98,22 @@ pub fn rope_and_store(
         v: v_cache,
         capacity,
     } = cache;
-    let positions = batch.rope_positions()?;
+    let rope_rows = batch.rope_rows()?;
     let lens = RopeLens {
-        positions: positions.len(),
+        positions: rope_rows.len(),
         q: q.len().min(q_out.len()),
         kv: k.len().min(v.len()),
         cache: k_cache.len().min(v_cache.len()),
         table: table.len(),
     };
     check_rope_and_store(shape, rows, capacity, lens)?;
+    same_pool("rope_and_store", rope_rows.slot_capacity(), capacity)?;
     Ok(kernels.rope.apply_and_store(
         gpu.stream(),
         q,
         k,
         v,
-        positions,
+        rope_rows,
         table,
         rows,
         shape.heads,
@@ -107,13 +122,12 @@ pub fn rope_and_store(
         q_out,
         k_cache,
         v_cache,
-        capacity,
     )?)
 }
 
 // ---- attention -----------------------------------------------------------------------------
 
-/// `rows` queries of `shape.heads` heads against a cache of `capacity` positions.
+/// `rows` queries of `shape.heads` heads against a pool of `capacity` slots.
 pub fn check_attention(
     shape: &ModelShape,
     rows: usize,
@@ -143,9 +157,9 @@ pub fn check_attention(
     )
 }
 
-/// Causal grouped-query attention of each row against the cache positions up to its own, with
-/// the softmax scale `1 / sqrt(head_dim)`. The rows' keys and values must be stored already
-/// (`rope_and_store`).
+/// Causal grouped-query attention of each row against its request's positions up to its own,
+/// read through its block table, with the softmax scale `1 / sqrt(head_dim)`. The rows' keys
+/// and values must be stored already (`rope_and_store`).
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     gpu: &Gpu,
@@ -162,15 +176,20 @@ pub fn attention(
         v: v_cache,
         capacity,
     } = cache;
-    let positions = batch.positions();
+    let paged = batch.paged_rows()?;
     check_attention(
         shape,
         rows,
         capacity,
         q.len(),
         k_cache.len().min(v_cache.len()),
-        positions.len(),
+        paged.len(),
         out.len(),
+    )?;
+    same_pool(
+        "attention",
+        paged.pool_blocks().saturating_mul(torclm_cache::BLOCK_SIZE),
+        capacity,
     )?;
     let scale = (1.0 / (shape.head_dim as f64).sqrt()) as f32;
     Ok(kernels.attention.attention(
@@ -178,12 +197,11 @@ pub fn attention(
         q,
         k_cache,
         v_cache,
-        positions,
+        paged,
         rows,
         shape.heads,
         shape.kv_heads,
         shape.head_dim,
-        capacity,
         scale,
         out,
     )?)

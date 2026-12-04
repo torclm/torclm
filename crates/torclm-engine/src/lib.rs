@@ -19,4 +19,4 @@ mod session;
 pub use error::EngineError;
 pub use generate::{GenerateOptions, Generated, SCORED_TOP, Step, StopReason, generate, score};
 pub use sample::{Sampling, SamplingRequest, fallback_seed, sample};
-pub use session::{Session, SessionOptions};
+pub use session::{PROBE_CHUNK_BYTES, Session, SessionOptions};
