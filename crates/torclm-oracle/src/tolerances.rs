@@ -188,8 +188,8 @@ struct Consequence {
 /// `files`), refusing a file derived for another reference: its `reference` must be the folder's
 /// name and the manifest's revision, its `uncertain_gap` and `plausible_logprob` the code's
 /// [`UNCERTAIN_GAP`] and [`PLAUSIBLE_LOGPROB`], and its prompts (`free_run_consequences`, in
-/// order) the folder's prompt ids. A comparison cannot then run against a subset of the prompts, or with
-/// tolerances measured on other outputs.
+/// order) the folder's prompt ids. A comparison cannot then run against a subset of the prompts,
+/// or with tolerances measured on other outputs.
 pub fn read_tolerances_for(
     path: &Path,
     oracle_dir: &Path,
@@ -261,18 +261,16 @@ fn check_derived_for(
 mod tests {
     use super::*;
 
-    /// The committed oracle folders are under `oracles/<model>/`; the model's own name is not
-    /// spelled here (the rules keep model names out of the shared crates), so the one model
-    /// folder is found by listing.
+    /// `name` (a revision folder or a tolerances file) under the committed model folder that
+    /// holds it, `oracles/<model>/`. The model's own name is not spelled here (the rules keep
+    /// model names out of the shared crates), so the folder is found by listing.
     fn committed(name: &str) -> std::path::PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracles");
-        let mut models = std::fs::read_dir(&root)
+        std::fs::read_dir(&root)
             .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.is_dir());
-        let model = models.next().expect("a committed model folder");
-        assert!(models.next().is_none(), "one model folder is committed");
-        model.join(name)
+            .map(|e| e.unwrap().path().join(name))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| panic!("no committed model folder holds {name}"))
     }
 
     #[test]

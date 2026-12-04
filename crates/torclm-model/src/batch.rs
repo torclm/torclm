@@ -9,7 +9,8 @@
 //! A batch is checked in two steps, because two of its limits are not known to it:
 //! [`StepBatch::new`] checks the batch itself, [`check_fits`](StepBatch::check_fits) against a
 //! context capacity and [`check_tokens`](StepBatch::check_tokens) against a vocabulary, both on
-//! the CPU before any launch. The device also bounds-checks ids and positions; this is the clear error first.
+//! the CPU before any launch. The device also bounds-checks ids and positions; this is the clear
+//! error first.
 
 /// The most rows whose logits one step may ask for (logits are `vocab` wide: this bounds the
 /// workspace).

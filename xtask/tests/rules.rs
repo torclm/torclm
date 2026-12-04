@@ -295,6 +295,9 @@ fn kernel_functions_sees_a_renamed_import() {
     );
     let braced = "use cuda_device::{kernel as kern, thread};\n#[kern(grid = 1)]\nfn gemv_c() {}\n";
     assert_eq!(kernel_functions(braced), [(3, "gemv_c".to_string())]);
+    let spread =
+        "use cuda_device::{\n    kernel as kern,\n    thread,\n};\n#[kern]\nfn gemv_e() {}\n";
+    assert_eq!(kernel_functions(spread), [(6, "gemv_e".to_string())]);
     // Without the import, `#[k]` is some other attribute.
     assert_eq!(kernel_functions("#[k]\nfn gemv_d() {}\n"), []);
 }

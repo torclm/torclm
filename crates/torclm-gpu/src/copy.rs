@@ -142,6 +142,14 @@ pub fn buffer_prefix_to_host<T: DeviceCopy>(
         unsafe { host.set_len(len) };
         return Ok(host);
     }
+    // The lease marks the buffer as read on this stream until the copy is done, as
+    // `DeviceBuffer::to_host_vec` does.
+    let lease = buffer
+        .storage()
+        .acquire(gpu.stream(), false, false)
+        .map_err(GpuError::driver(
+            "leasing the buffer for a copy to the host",
+        ))?;
     gpu.context()
         .bind_to_thread()
         .map_err(GpuError::driver("binding the context"))?;
@@ -158,10 +166,12 @@ pub fn buffer_prefix_to_host<T: DeviceCopy>(
         )
     };
     if let Err(e) = gpu.stream().synchronize() {
-        // The driver may still be writing into `host`: leak it rather than free it under the copy.
-        std::mem::forget(host);
+        // The driver may still be writing into `host` and reading the buffer: leak both rather
+        // than free them under the copy.
+        std::mem::forget((host, lease));
         return Err(GpuError::driver("synchronizing after the copy to the host")(e));
     }
+    drop(lease);
     submitted.map_err(GpuError::driver("copying a buffer prefix to the host"))?;
     // SAFETY: the copy completed and wrote `len` elements of a `DeviceCopy` type (plain bytes).
     unsafe { host.set_len(len) };

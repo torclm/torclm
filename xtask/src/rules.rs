@@ -264,10 +264,25 @@ fn check_kernel_prefix(text: &str, module: &str, push: &mut impl FnMut(usize, Ru
 /// name `kernel` is imported under (`use cuda_device::kernel as k;`, also inside braces).
 fn kernel_names(text: &str) -> Vec<String> {
     let mut names = vec!["kernel".to_string(), "cuda_device::kernel".to_string()];
+    // Whole `use` items, however many lines they take, up to their `;`.
+    let mut items: Vec<String> = Vec::new();
+    let mut open = false;
     for line in text.lines().map(str::trim) {
-        if !line.starts_with("use ") && !line.starts_with("pub use ") {
+        let starts_use = line.starts_with("use ")
+            || line.starts_with("pub use ")
+            || (line.starts_with("pub(") && line.contains(") use "));
+        if !open && !starts_use {
             continue;
         }
+        if !open {
+            items.push(String::new());
+        }
+        let item = items.last_mut().expect("an item was started");
+        item.push_str(line);
+        item.push(' ');
+        open = !line.contains(';');
+    }
+    for line in &items {
         for (i, _) in line.match_indices("kernel as ") {
             let before_ok = !line[..i].chars().next_back().is_some_and(is_ident);
             let alias: String = line[i + "kernel as ".len()..]
