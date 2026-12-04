@@ -1,0 +1,237 @@
+//! TorcLM's HTTP server: OpenAI's Chat Completions over the engine thread (design §3.6, §3.7).
+//!
+//! - `POST /v1/chat/completions`: the request is parsed and checked ([`torclm_api::validate`]),
+//!   the conversation rendered with the model's chat template and tokenized off the async
+//!   threads, then submitted to the engine through its [`EngineHandle`]. The reply comes back as
+//!   one JSON body, or as server-sent events (`stream: true`): a first chunk with the role,
+//!   content deltas, a last chunk with the finish reason, a usage chunk when asked, `[DONE]`.
+//! - `GET /v1/models`: the one served model. `GET /health`: 200, or 503 once the engine failed.
+//!
+//! Exposure (the calibration's hard rule): the server listens where its caller binds it (`torclm
+//! serve` binds `127.0.0.1` unless `--host` says otherwise); with a key, every `/v1/` route needs
+//! `Authorization: Bearer <key>`; bodies are limited ([`ServerConfig::body_limit`], 413 beyond);
+//! there is no CORS layer, and a request must say `Content-Type: application/json`, so a web
+//! page cannot post to it without the browser asking first (a question nothing here answers).
+//! Each request writes one line to standard error: its id, the token counts, the finish reason
+//! and the seconds, or the status and the field at fault. Never a prompt, a completion, a key,
+//! or an error message (a message can quote the client's values).
+//!
+//! A client that goes away cancels its request: the SSE stream, or the pending JSON response,
+//! owns a guard that sends the engine a cancel when it is dropped. A stop string is found here,
+//! on the text, and also ends the request in the engine.
+
+mod auth;
+mod error;
+mod reply;
+mod routes;
+mod stream;
+
+use std::fmt;
+use std::future::{Future, IntoFuture};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use torclm_api::{ApiError, ChatTemplate, Message, RenderOptions, Tokenizer};
+use torclm_engine::EngineHandle;
+use torclm_model::generation::SamplingDefaults;
+
+pub use reply::{Ending, Outcome, Reply};
+
+/// The default body limit: 8 MiB.
+pub const DEFAULT_BODY_LIMIT: usize = 8 << 20;
+
+/// The default port.
+pub const DEFAULT_PORT: u16 = 8000;
+
+/// How long [`serve`] waits, after its shutdown signal, for open connections to end before it
+/// returns anyway: every stream has been told to end by then, so only a client that stopped
+/// reading is still there.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// How the server is exposed and what it calls its model.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// The address to listen on; `127.0.0.1` unless the operator asks for another.
+    pub host: IpAddr,
+    /// The port.
+    pub port: u16,
+    /// The key every `/v1/` request must carry as `Authorization: Bearer <key>`; `None`: no key.
+    pub api_key: Option<String>,
+    /// The model's name in `/v1/models` and in every response.
+    pub served_model_name: String,
+    /// The largest request body read, in bytes; a larger one is a 413.
+    pub body_limit: usize,
+}
+
+impl ServerConfig {
+    /// The defaults (`127.0.0.1`, port 8000, no key, a body limit of 8 MiB) for a model served
+    /// as `served_model_name` ([`served_name`] gives the model folder's name).
+    pub fn new(served_model_name: impl Into<String>) -> ServerConfig {
+        ServerConfig {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: DEFAULT_PORT,
+            api_key: None,
+            served_model_name: served_model_name.into(),
+            body_limit: DEFAULT_BODY_LIMIT,
+        }
+    }
+}
+
+/// Never shows the key, only whether there is one.
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<set>"))
+            .field("served_model_name", &self.served_model_name)
+            .field("body_limit", &self.body_limit)
+            .finish()
+    }
+}
+
+/// The name a model folder is served as by default: the folder's own name.
+pub fn served_name(dir: &Path) -> String {
+    dir.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "model".to_string())
+}
+
+/// The text side of a model: its chat template and its tokenizer.
+pub struct TextSide {
+    /// The model's chat template.
+    pub template: ChatTemplate,
+    /// The model's tokenizer, shared with every reply's [`torclm_api::TextStream`].
+    pub tokenizer: Arc<Tokenizer>,
+}
+
+/// Why a conversation could not become a prompt.
+#[derive(Debug)]
+pub enum PromptError {
+    /// The chat template refused or failed on these messages: the client's to fix.
+    Render(ApiError),
+    /// The tokenizer failed on the rendered text.
+    Encode(ApiError),
+}
+
+impl fmt::Display for PromptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PromptError::Render(e) | PromptError::Encode(e) => e.fmt(f),
+        }
+    }
+}
+
+impl TextSide {
+    /// Reads the chat template and the tokenizer of the model folder `dir`.
+    pub fn open(dir: &Path) -> Result<TextSide, ApiError> {
+        Ok(TextSide {
+            template: ChatTemplate::from_dir(dir)?,
+            tokenizer: Arc::new(Tokenizer::from_dir(dir)?),
+        })
+    }
+
+    /// The prompt ids of a conversation: rendered by the template, then tokenized (the rendered
+    /// text carries its control tokens, so the tokenizer adds none).
+    pub fn prompt(
+        &self,
+        messages: &[Message],
+        options: &RenderOptions,
+    ) -> Result<Vec<u32>, PromptError> {
+        let text = self
+            .template
+            .render(messages, options)
+            .map_err(PromptError::Render)?;
+        self.tokenizer
+            .encode(&text, false)
+            .map_err(PromptError::Encode)
+    }
+}
+
+/// What every request handler shares.
+#[derive(Clone)]
+pub struct AppState {
+    /// The engine thread's handle.
+    pub engine: EngineHandle,
+    /// Template and tokenizer.
+    pub text: Arc<TextSide>,
+    /// Exposure and names.
+    pub config: Arc<ServerConfig>,
+    /// The checkpoint's sampling defaults (`generation_config.json`), for the fields a request
+    /// leaves out; `None`: greedy.
+    pub defaults: Option<SamplingDefaults>,
+    /// The ids that end a reply.
+    pub eos: Vec<u32>,
+    /// Set when a reply's events stopped without an end: the engine thread is gone.
+    broken: Arc<AtomicBool>,
+    /// Unix seconds when the state was made (the model's `created`).
+    started: u64,
+}
+
+impl AppState {
+    /// The state of a server over `engine`.
+    pub fn new(
+        engine: EngineHandle,
+        text: Arc<TextSide>,
+        config: ServerConfig,
+        defaults: Option<SamplingDefaults>,
+        eos: Vec<u32>,
+    ) -> AppState {
+        AppState {
+            engine,
+            text,
+            config: Arc::new(config),
+            defaults,
+            eos,
+            broken: Arc::new(AtomicBool::new(false)),
+            started: unix_seconds(),
+        }
+    }
+}
+
+/// Seconds since the Unix epoch (0 if the clock is before it).
+pub(crate) fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The routes, with the key check, the body limit and the state.
+pub fn router(state: AppState) -> Router {
+    routes::router(state)
+}
+
+/// Serves `router(state)` on `listener` until `shutdown` completes; then stops accepting, shuts
+/// the engine down (every open stream ends with an error event), and returns once the open
+/// connections are done, or after [`SHUTDOWN_GRACE`].
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let engine = state.engine.clone();
+    let (told, stopping) = tokio::sync::oneshot::channel::<()>();
+    let signal = async move {
+        shutdown.await;
+        engine.shutdown();
+        let _ = told.send(());
+    };
+    let server = axum::serve(listener, router(state))
+        .with_graceful_shutdown(signal)
+        .into_future();
+    let grace = async move {
+        match stopping.await {
+            Ok(()) => tokio::time::sleep(SHUTDOWN_GRACE).await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        served = server => served,
+        () = grace => Ok(()),
+    }
+}

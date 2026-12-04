@@ -5,6 +5,7 @@
 //! - `torclm load <model-dir>`: load the weights onto the GPU and check them against the files.
 //! - `torclm tokenize <model-dir> --messages <file>`: the prompt and token ids of a conversation.
 //! - `torclm chat --model-dir <dir>`: a conversation with the model, one turn a line.
+//! - `torclm serve --model-dir <dir>`: an OpenAI-compatible Chat Completions endpoint.
 //!
 //! Output is plain text, one fact a line. Errors go to standard error. Exit codes: 0 done,
 //! 1 failed, 2 the model does not fit in memory, 3 unsupported hardware or driver, 64 wrong
@@ -17,9 +18,10 @@ mod error;
 mod fmt;
 mod inspect;
 mod load;
-mod stream;
+mod serve;
 mod tokenize;
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -35,6 +37,24 @@ fn context_arg(text: &str) -> Result<usize, String> {
         Ok(0) => Err("a context holds at least 1 token".to_string()),
         Ok(n) => Ok(n),
         Err(e) => Err(format!("`{text}` is not a number of tokens: {e}")),
+    }
+}
+
+/// A `--temperature` value: a number in [0, 2] (0 is greedy).
+fn temperature_arg(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(t) if (0.0..=2.0).contains(&t) => Ok(t),
+        Ok(t) => Err(format!("{t} is outside [0, 2]")),
+        Err(e) => Err(format!("`{text}` is not a number: {e}")),
+    }
+}
+
+/// A count that must be at least 1 (requests running, rows of a step).
+fn positive_arg(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(0) => Err("it must be at least 1".to_string()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(format!("`{text}` is not a whole number: {e}")),
     }
 }
 
@@ -92,6 +112,52 @@ enum Command {
         /// Stop each reply after this many tokens (default: at its end or the context's).
         #[arg(long)]
         max_tokens: Option<usize>,
+        /// Softmax temperature in [0, 2]; 0 is greedy (default: the checkpoint's sampling).
+        #[arg(long, value_parser = temperature_arg)]
+        temperature: Option<f32>,
+        /// The key of the random draws, for a reply that can be drawn again (default: fresh).
+        #[arg(long)]
+        seed: Option<u64>,
+    },
+    /// Serve the model over HTTP: OpenAI's Chat Completions (`/v1/chat/completions`), with
+    /// `/v1/models` and `/health`.
+    Serve {
+        /// Folder with the model's weights, tokenizer and chat template.
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// The address to listen on. Anything but a loopback address exposes the model to the
+        /// network: set a key.
+        #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+        host: IpAddr,
+        /// The port to listen on.
+        #[arg(long, default_value_t = torclm_server::DEFAULT_PORT)]
+        port: u16,
+        /// The model's name in the API (default: the model folder's name).
+        #[arg(long)]
+        served_model_name: Option<String>,
+        /// Require `Authorization: Bearer <key>`. Prefer the TORCLM_API_KEY variable: a flag
+        /// shows in the process list.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Tokens one request holds at most, prompt and reply.
+        #[arg(long, default_value_t = 32_768, value_parser = context_arg)]
+        context: usize,
+        /// Token slots of the KV pool, shared by every request (a multiple of 16).
+        #[arg(long, default_value_t = 131_072, value_parser = positive_arg)]
+        kv_tokens: usize,
+        /// Requests running at once; the others wait.
+        #[arg(long, default_value_t = 8, value_parser = positive_arg)]
+        max_running: usize,
+        /// Rows one step computes at most.
+        #[arg(long, default_value_t = 2048, value_parser = positive_arg)]
+        step_rows: usize,
+        /// Rows of a prompt chunk while another request runs.
+        #[arg(long, default_value_t = 512, value_parser = positive_arg)]
+        prefill_cap: usize,
+        /// Every projection on the tensor-core GEMM, so a reply never depends on the requests
+        /// beside it.
+        #[arg(long)]
+        reproducible: bool,
     },
 }
 
@@ -143,12 +209,44 @@ fn run(command: Command) -> Result<(), CliError> {
             no_think,
             context,
             max_tokens,
+            temperature,
+            seed,
         } => chat::run(
             &model_dir,
             chat::Options {
                 no_think,
                 context,
                 max_tokens,
+                temperature,
+                seed,
+            },
+            &Config::from_env()?,
+        ),
+        Command::Serve {
+            model_dir,
+            host,
+            port,
+            served_model_name,
+            api_key,
+            context,
+            kv_tokens,
+            max_running,
+            step_rows,
+            prefill_cap,
+            reproducible,
+        } => serve::run(
+            &model_dir,
+            serve::Options {
+                host,
+                port,
+                served_model_name,
+                api_key,
+                context,
+                kv_tokens,
+                max_running,
+                step_rows,
+                prefill_cap,
+                reproducible,
             },
             &Config::from_env()?,
         ),
