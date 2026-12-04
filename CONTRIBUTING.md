@@ -123,6 +123,23 @@ Check `MemAvailable` first (the model needs about 18 GB beside whatever else run
 
 `torclm serve --model-dir <folder>` loads the model once and answers OpenAI's Chat Completions on `http://127.0.0.1:8000/v1/chat/completions` (streamed or not), with `/v1/models` and `/health`. It listens on the loopback address unless `--host` gives another; with `TORCLM_API_KEY` set (better than `--api-key`, which shows in the process list) every `/v1/` request needs `Authorization: Bearer <key>`; use a long random key (for example 32 hex digits from `/dev/urandom`). Every request's `Host` header must be a loopback name or address (`localhost`, `127.0.0.1`, `[::1]`), the `--host` address (any IP address when `--host` is `0.0.0.0` or `::`), or a name given with `--allowed-host` (repeatable); anything else is refused with 403, so a web page that rebinds its own name to this machine cannot use the server from a browser. A POST must be `Content-Type: application/json` (415 otherwise), and there is no CORS. Its defaults (a context of 32,768 tokens per request, a KV pool of 131,072 tokens, 8 requests running) need about 36 GB: check `MemAvailable` first, or pass `--kv-tokens 32768`. SIGINT or SIGTERM stop it (exit 0); an engine failure ends it with exit 1. Without the `kernels` build, `serve` says so and exits 3.
 
+In the container with no network, the server's loopback address is the container's own, so a client reaches it from inside the same container. On the GPU machine, holding the machine's usual locks, with `<hub>` and `<snapshot>` as for `chat`:
+
+```
+toolchain/run.sh --gpu --no-network --name torclm-serve --mount-ro <hub> \
+  target/release/torclm serve --model-dir <snapshot> --kv-tokens 32768
+```
+
+wait for `listening on http://127.0.0.1:8000`, then, from another terminal:
+
+```
+docker exec torclm-serve curl -sN http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"stream":true}'
+```
+
+The reply streams as server-sent events (`data: {...}` lines, then `data: [DONE]`). Ctrl-C on `curl` cancels the request; the server's log line says `cancelled (client gone)`. How a request travels through the server and the engine is in [docs/serving.md](docs/serving.md).
+
 ### Profiling
 
 Nsight Systems needs one more capability in the container, so it has its own flag: `mkdir -p target/nsys && toolchain/run.sh --gpu --profile --no-network nsys profile --trace=cuda-sw -o target/nsys/run <binary>`. Keep `--trace=cuda-sw`: on a GB10 the default hardware tracing has been seen to drop kernels launched after the program had been idle on the GPU for several seconds (`Number of incomplete CUPTI events dropped` in the report's diagnostics), and software tracing did not. Profile files stay under `target/`.

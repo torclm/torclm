@@ -1,0 +1,134 @@
+# Serving
+
+How `torclm serve` turns an HTTP request into tokens: who owns what, how a request lives and ends, how the steps are shared, where the keys and values live, how the next id is chosen, what the API accepts, and who may call it. One section each. The kernels behind a step are in [kernels](kernels.md), the checks that hold all of this to the oracle in [checks](checks.md).
+
+The code, crate by crate: `torclm-server` (HTTP), `torclm-api` (request types, validation, chat template, streaming text, stop strings), `torclm-engine` (engine thread, scheduler, sampler, the loaded model), `torclm-cache` (the block allocator), `torclm-model` (the step batch, the paged KV pool, the shared blocks of a forward pass), `torclm-cli` (`serve.rs`, the command).
+
+## Threads and channels
+
+One process, two worlds.
+
+- **The engine thread** is an ordinary OS thread and the GPU's only owner. `torclm_engine::spawn` starts it, and the device, the weights, the KV pool and the workspace are all opened on it, so nothing CUDA ever crosses a thread. It runs a plain loop: take the messages that arrived, run one step, publish the counters, again. When no request waits or runs it blocks on its channel instead of spinning.
+- **The async side** is tokio and axum. It parses and checks requests, renders the chat template and tokenizes (on a blocking task, off the async threads), streams text back, and notices clients that leave. It never touches the GPU.
+
+They talk through channels only (`crates/torclm-engine/src/thread.rs`):
+
+- **The control channel**, bounded (64 messages by default): submissions, cancels, shutdown. A sender that finds it full waits; a burst of requests waits, it is never refused.
+- **A fallback channel**, unbounded, for the two messages that must not wait behind a full queue: a cancel and a shutdown. The thread reads it at every turn of its loop and once more before it blocks, and a shutdown also sets a flag first, so a shutdown is never lost whichever channel carried it.
+- **One events channel per request**, unbounded, from the engine to that request's reply: `Token` events, then exactly one `Finished` or `Error`, then the channel closes. Sending never blocks a step. A stream that closes without a last event means the engine thread is gone, and the reply treats it as an error.
+
+`EngineHandle` is what the async side holds: `submit` (async) and `blocking_submit` (for `torclm chat`), `cancel`, `shutdown`, `health`, `limits`, `stats`, `join`. A submission is checked twice: by the handle, against the engine's limits, before it is queued, and again by the engine.
+
+The idea of one engine thread fed by a bounded channel from the HTTP runtime is mistral.rs's ([credits](../CREDITS.md)).
+
+## The life of a request
+
+From `curl` to the last token (`crates/torclm-server/src/routes.rs`, `crates/torclm-engine/src/core.rs`):
+
+1. **Checked.** The body (at most 8 MiB) is parsed and validated: every field this engine cannot honour is a 400 naming it, before anything reaches the engine (see [the API](#the-api-and-its-limits)).
+2. **Rendered and tokenized**, with the model's own chat template, on a blocking task.
+3. **Submitted.** The handle refuses an empty prompt, or one that leaves no room for a generated token in the context cap (32,768 tokens by default) or in the KV pool: a 400 with the numbers. The engine checks again, with the sampling values and the token ids. Otherwise the request joins the back of the waiting queue.
+4. **Waiting, then running.** Each step the scheduler decides whether it is admitted and how many of its rows run (next section). Its prompt is prefilled in one step if it is alone and fits the step, otherwise in chunks.
+5. **Decoding.** Once its last prompt token has run, every step it is in gives it one row and returns that row's logits; the sampler picks the next id, which goes out at once as a `Token` event and becomes the next row.
+6. **Ending**, in one of five ways:
+   - a stop id (the checkpoint's end-of-sequence ids, 151643 and 151645 for Qwen3-8B): `stop`;
+   - `max_tokens` ids generated: `length`;
+   - prompt plus reply fill the request's bound, the context cap or the pool, whichever is smaller: `length` (the usual `max_model_len` convention: prompt + completion ≤ context);
+   - a stop string, found by the server on the text, which cancels the request in the engine: `stop`;
+   - a cancel: the client went away, or the server shut down.
+
+   A request that ends gives its blocks back in the same step.
+
+**A client that goes away** (a tab closed, `curl` killed, a timeout) cancels its request: the SSE stream, or the pending JSON response, owns a guard whose drop sends the engine a cancel, and the engine also ends any request whose events receiver is gone at the start of every step. Waiting, mid-prefill or mid-decode, its blocks are free within one step, and the other requests' answers do not change (the equality checks E3 and E6 hold that, [checks](checks.md)).
+
+**A failure** of the GPU step fails the engine: `/health` turns 503 first, then every open request gets an `Error` event (a stream ends with an error event, a JSON reply is a 500), every block is freed, later submissions are refused, and `torclm serve` exits 1. A shutdown (SIGINT or SIGTERM) ends every request with an error event, waits at most 10 seconds for connections to close, and exits 0.
+
+## The scheduler
+
+`crates/torclm-engine/src/scheduler.rs`, about 300 lines with its documentation. It is a pure function of the queue and the block allocator: the same state gives the same plan, and the CPU tests drive it without a GPU.
+
+**One budget, no phases.** A step computes at most 2,048 rows (`--step-rows`), prompt rows and decode rows together. Each request has a count of tokens already in the cache (`computed`); a step gives it its next rows from what is left of the budget:
+
+1. every running request that is decoding gets its one row, in admission order;
+2. every running request still prefilling (or recomputing after a preemption) gets its next chunk, in admission order;
+3. then waiting requests are admitted, first come first served, while fewer than 8 run (`--max-running`) and rows are left.
+
+**Chunked prefill.** While any other request runs, a chunk is at most 512 rows (`--prefill-cap`), so a 4,000-token prompt arriving beside a conversation costs that conversation a pause of about a quarter of a second a step, not the whole prefill. Alone, a prompt takes the whole budget. The idea is vLLM's `long_prefill_token_threshold`, disabled when only one request is eligible ([credits](../CREDITS.md)).
+
+**Memory is taken on demand.** Blocks are allocated for exactly the rows a step computes. A waiting request is admitted only when its first chunk's blocks are free: admission never preempts. When a running request cannot get its next block, **the last admitted request is preempted by recompute**: its blocks go back to the pool, its `computed` to 0, and it returns to the front of the waiting queue with the ids it has generated, which it recomputes with its prompt when it is readmitted. Recomputed generated tokens keep their kind (`Decode`), so the same kernels see them. A step that preempted admits nobody, so the request just preempted is not readmitted at once to be preempted again (vLLM V1 has the same guard).
+
+**Why the queue always moves.** The first admitted request is preempted only when it is alone, and alone it always fits: the engine stops a request at `min(context cap, pool)` tokens and refuses at submission a prompt that cannot fit. Every step gives it at least one row (the budget is at least the running limit, checked at start-up), so it finishes and the next one becomes first. A lone request that somehow still lacks a block is reported as never fitting and failed with a message, never left to preempt itself forever. More work than memory therefore means waiting, never refusal for load and never a deadlock.
+
+**What is not here yet**: a prefix cache (every request prefills its whole prompt), longest-prefix-first ordering and aging (they matter once there is a cache to hit), priorities.
+
+## Paged KV
+
+The KV cache is one pool of fixed blocks of 16 token slots (`torclm_cache::BLOCK_SIZE`), allocated once at start-up: 131,072 tokens by default (`--kv-tokens`, a multiple of 16), 8,192 blocks, 147,456 bytes a token for Qwen3-8B (36 layers, 8 key/value heads of 128, keys and values, BF16), 19.3 GB in all.
+
+- **The allocator** (`crates/torclm-cache/src/allocator.rs`) knows which blocks are free; its free list is last in, first out, so the same calls always give the same blocks.
+- **A block table** lists a request's blocks in order: position `p` lives in slot `table[p / 16] * 16 + p % 16` of the pool. A request holds exactly the blocks its computed tokens need, plus those of the rows it is about to compute.
+- **On the device**, the pool is one key buffer and one value buffer per layer, `[slot][key/value head][128]` in BF16. Each step uploads the step's tables as one padded matrix with the rows' positions, slots and sequences (`crates/torclm-model/src/device_batch.rs`). RoPE writes each row's key and value at its slot; the attention kernels read a row's keys through its table. Every kernel checks the table entries it reads against the pool, on the device as well as on the CPU: a launch contract cannot see device memory.
+- **No allocation per step.** The uploads go into two sets of buffers used in turn: a step writes the set the step before last used, so nothing is allocated or freed on the step path (a per-step free had held back the next step's first launches by about 0.7 ms).
+
+**The memory plan.** Before loading, the engine adds the weights (16.38 GB for Qwen3-8B), the pool, the workspace for a step of 2,048 rows and the RoPE table, and compares the total with the smaller of two figures: `MemAvailable` minus a host reserve (8 GiB by default, `TORCLM_HOST_RESERVE_GIB`), and what the CUDA driver actually hands out when asked (a probe allocation, in chunks of 1 GiB, all given back). `cudaMemGetInfo` is never planned from: it misreports free memory on GB10. If it does not fit, `torclm serve` refuses before loading anything and names every figure (exit 2). The defaults need about 36 GB.
+
+## Sampling
+
+On the CPU, one row of logits at a time (`crates/torclm-engine/src/sample.rs`).
+
+- **Settings.** Temperature, top-k, top-p and a seed. A request's values win; a value it does not give comes from the checkpoint's `generation_config.json` (Qwen3-8B: temperature 0.6, top-k 20, top-p 0.95), so a client that sends nothing gets the sampling the model's authors recommend. Ranges: temperature in [0, 2], top-p in (0, 1], top-k −1 or 0 (off) or a count; a top-k at or past the vocabulary is off.
+- **Temperature 0 is greedy**, the oracle's exact path: the largest logit, ties to the lowest id, a non-finite logit an error naming the position.
+- **The draw is keyed.** Every kept token `t` with probability `p_t` gets the time `-ln(u_t) / p_t`, with `u_t` a uniform number from Philox 4x32-10 keyed by (seed, position, token id), and the earliest time wins: an exponential race, which draws `t` with probability `p_t` and needs no cumulative scan. Because the draw depends on nothing but the seed, the position and the logits, a request's sampled reply does not depend on the requests beside it or on being preempted and resumed (in the reproducible mode, where the logits do not either). A request without a seed gets one from the server. Philox is written from the Random123 paper (Salmon et al., 2011), checked against its known answers, because the GPU sampler planned for M4 must compute exactly this function.
+- **Top-k in one pass.** For `k` up to 64 the sampler keeps the `k` best ids in one pass over the 151,936 logits; above 64 it falls back to a selection then a sort (a pass costs `n · k` moves, so a large `k` from a client could otherwise stall the engine thread). Same result either way, best first, ties to the lowest id.
+
+## The API and its limits
+
+OpenAI's Chat Completions, as published in OpenAI's API reference (`crates/torclm-api/src/openai.rs`, `crates/torclm-server/`):
+
+- `POST /v1/chat/completions`: one JSON body, or server-sent events with `stream: true` (a first chunk with the role, content deltas, a last chunk with the finish reason, a usage chunk when `stream_options.include_usage` is set, then `[DONE]`).
+- `GET /v1/models`: the one served model (its name is the model folder's, or `--served-model-name`).
+- `GET /health`: 200, or 503 once the engine failed.
+
+**Honoured**: `messages` (system, user, assistant, tool; content as a string or an array of text parts), `model` (echoed), `max_tokens` and `max_completion_tokens`, `stop` (up to 4 strings of at most 256 bytes; found on the text, wherever the tokens cut it, and never shown even in part), `stream`, `stream_options.include_usage`, `temperature`, `top_p`, `top_k`, `seed`, `tools` and `tool_choice` `auto` or `none` (passed to the chat template), `chat_template_kwargs.enable_thinking`. **Accepted because they change nothing**: `n: 1`, `logprobs: false`, `top_logprobs: 0`, zero penalties, `response_format` of type `text`, `user`, `metadata`, `parallel_tool_calls`. **Refused with a 400 naming the field**: anything else, including an unknown field, `n: 2`, `logprobs: true`, `logit_bias`, a JSON schema, a forced tool, an image part, a duplicated key. A body over 8 MiB is a 413, a POST that is not `Content-Type: application/json` a 415.
+
+**Text.** Ids are turned into text as they arrive with the `tokenizers` crate's streaming decoder, which decodes only a short window of recent ids, so the cost per id does not grow with the reply. A character split over several ids (Chinese, an emoji) is held back until it is whole: no piece ever shows U+FFFD.
+
+**Honest limits of 0.1:**
+
+- **Thinking and tool calls come back as plain text.** Qwen3's `<think>…</think>` block is part of `content`, and a tool call is the model's own text, not a `tool_calls` array. The parsers come once, for every family, in M6.
+- **No prefix cache.** Every request prefills its whole prompt, even a conversation that only grew by one turn. M4.
+- **One model family**: Qwen3 (checked on Qwen3-8B).
+- **Sampling on the CPU**, no logprobs, no penalties, no structured output.
+
+## Exposure and the key
+
+The calibration's hard rule: a local engine is not a public service by accident.
+
+- **Loopback by default.** `torclm serve` listens on `127.0.0.1:8000` unless `--host` and `--port` say otherwise. The socket is bound before the model loads, so a busy port is refused at once.
+- **An optional key.** With `TORCLM_API_KEY` set (better than `--api-key`, which shows in the process list), every `/v1/` route needs `Authorization: Bearer <key>` (RFC 6750), else 401; `/health` stays open. The server keeps only the SHA-256 digest of its key and compares digests in constant time. Use a long random key.
+- **The `Host` header is checked on every route**, against DNS rebinding (a web page whose name is made to resolve to this machine is same-origin with the server, so CORS does not protect it, but its requests still carry its own name): only loopback names and addresses, the `--host` address (any IP literal when listening on all addresses) and names given with `--allowed-host` pass; anything else is a 403.
+- **No CORS**, and a POST must be `Content-Type: application/json`, so a web page cannot post to the server without the browser asking first, a question nothing here answers.
+- **Limits**: bodies of at most 8 MiB, at most 4 stop strings of 256 bytes, the context cap per request; `max_tokens` is clamped to the context and nothing is allocated from it.
+- **Logs**: one line per request on standard error, with its id, token counts, finish reason and seconds, or the status and the field at fault. Never a prompt, a completion, a key, or an error message (a message can quote the client's values).
+
+## Trying it
+
+With the `kernels` build and the model folder mounted read-only (see [CONTRIBUTING](../CONTRIBUTING.md#trying-torclm-serve)):
+
+```sh
+torclm serve --model-dir <snapshot>
+```
+
+then, from the same machine:
+
+```sh
+curl -sN http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"stream":true}'
+```
+
+With a key, add `-H "Authorization: Bearer $TORCLM_API_KEY"`. Any OpenAI client works the same way with its base URL set to `http://127.0.0.1:8000/v1`.
+
+## The reproducible mode
+
+`--reproducible` sends every projection to the tensor-core GEMM, whose bits for a row do not depend on the rows beside it. Then a request gives the same ids and logits alone, beside others, and preempted then resumed, bit for bit (checked by E4). By default, steps of 1 to 16 rows run on the GEMV kernels (one row on `gemv_reference`, 2 to 16 rows on `gemv_rows`, whatever the rows are: decode rows, a short prompt, a small mixed step) and longer steps on the GEMM, which adds in another order; so a request's answer beside others is held to the oracle rule rather than to the bit. The mode costs about 20 % of batch-1 decode speed (measured, [checks](checks.md)).

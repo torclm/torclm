@@ -2,6 +2,8 @@
 
 Every GPU kernel in TorcLM is written in Rust (cuda-oxide), lives in `crates/torclm-kernels/src/<module>.rs`, and is checked the same way. This page explains the kit those checks are made of, the bounds a result is held to, and how to read a kernel; then a table gives every kernel at a glance, and each has its own section below.
 
+M2 brought the readable reference kernels, one request at a time. M3 added the kernels that make serving usable, each checked against those references and against float64: the tensor-core GEMM `gemm_mma` for prompts and the tiled prefill attention and split decode attention over the paged KV pool (together they took the 1,143-token oracle prompt's prefill from 12.4 s in M2 to 0.36 s), and `gemv_rows`, which decodes 2 to 16 rows in one pass over the weights while giving each row exactly the single-row GEMV's bits. Which kernel a projection runs on is decided in one place, `blocks::linear` ([routing](#gemm_mma-the-tensor-core-gemm)); which attention kernel, by row kind ([fast attention](#fast-attention-attention_prefill_tiled-and-attention_decode_split--attention_decode_merge)). How they serve requests is in [serving](serving.md).
+
 ## Precision
 
 Weights are BF16 as stored, activations are BF16 between kernels, and everything inside a kernel is FP32. The roundings to BF16 that the kernels mirror, and the float64 references reproduce, are: the RMSNorm output before the weight multiply, the RoPE cos/sin table (FP32, then BF16) and the two products and the sum of the rotation, the SiLU output before the multiply by `up`, every residual add, and the logits out of the final projection. Attention keeps scores and probabilities in FP32.
@@ -61,26 +63,26 @@ The two probe kernels (`probe.rs`) read a large buffer once and measure the stre
 
 ### At a glance
 
-Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of the M2 receipts run (first pass), against that run's ceiling of 251.5 GB/s; information, not claims. The receipt is the run's manifest digest, `12cd2a694c7360109e3c0be2f94946744207854ed6c43ccc90024113caa5211b`, with the command in the M2 notes pull request.
+Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of the M3 receipts run on `main` at `fe01768` (first pass), against that run's ceiling of 251.8 GB/s and its measured tensor-core peak; information, not claims. The receipt is the run's manifest digest, `07dfe6b873210e935de709bcb74f906dd46cf6f44082ac9e0572ea1d3654e1ab`, with the command in the M3 docs pull request. The per-kernel tables further down keep the figures of the run that introduced each kernel.
 
 | Kernel | What | Registers | Shared | Bound | Speed at the largest served shape |
 | --- | --- | --- | --- | --- | --- |
-| `probe_read_all`, `probe_read_unrolled` | Streaming read, for the ceiling | 18, 34 | 0 | CPU fold, exact | 245.3 GB/s (unrolled, 256 MiB), 97.5% |
-| `embed_gather_rows` | Embedding lookup, logit-row gather | 14 | 0 | `exact()` | 4,096 x 4,096: 333 us, 201.5 GB/s, 80.1% |
-| `add_apply` | Residual add | 12 | 0 | `add`, one step | 4,096 x 4,096: 425 us, 237.0 GB/s, 94.3% |
-| `swiglu_apply` | SwiGLU | 20 | 0 | `swiglu`, three steps | 4,096 x 12,288: 1,274 us, 237.1 GB/s, 94.3% |
-| `rmsnorm_rows` | RMSNorm (also per head) | 26 | 32 B | `rms_norm`, three steps | 4,096 x 4,096: 316 us, 212.3 GB/s, 84.4% |
-| `rope_apply_and_store` | RoPE, KV-cache write by slot | 30 | 0 | `rope()`, zero | 1,207 rows: 130 us, 228.3 GB/s, 90.8% |
-| `attention_reference` | Causal GQA attention, through the block tables (the readable reference; off the serving path) | 40 | 32 B | `attention` | decode at 4,096: 1.29 ms; 1,207-row prefill: 37.6 ms |
+| `probe_read_all`, `probe_read_unrolled` | Streaming read, for the ceiling | 18, 34 | 0 | CPU fold, exact | 248.0 GB/s (unrolled, 256 MiB), 98.5% |
+| `embed_gather_rows` | Embedding lookup, logit-row gather | 14 | 0 | `exact()` | 4,096 x 4,096: 336 us, 199.9 GB/s, 79.4% |
+| `add_apply` | Residual add | 12 | 0 | `add`, one step | 4,096 x 4,096: 428 us, 235.0 GB/s, 93.3% |
+| `swiglu_apply` | SwiGLU | 20 | 0 | `swiglu`, three steps | 4,096 x 12,288: 1,276 us, 236.7 GB/s, 94.0% |
+| `rmsnorm_rows` | RMSNorm (also per head) | 26 | 32 B | `rms_norm`, three steps | 4,096 x 4,096: 318 us, 211.2 GB/s, 83.9% |
+| `rope_apply_and_store` | RoPE, KV-cache write by slot | 30 | 0 | `rope()`, zero | 1,207 rows: 129 us, 230.8 GB/s, 91.7% |
+| `attention_reference` | Causal GQA attention, through the block tables (the readable reference; off the serving path) | 40 | 32 B | `attention` | decode at 4,096: 1.40 ms; 1,207-row prefill: 40.2 ms |
 | `attention_prefill_tiled` | Causal GQA attention of the prompt rows: key tiles of 64 at absolute positions, online softmax | 122 | 48 KiB | `attention_rescaled`, depth 129; zero on exact inputs; chunk-invariant bit for bit | 1,207 rows: 1.53 ms (7.8 TFLOP/s); 4,000 rows: 15.6 ms (8.4 TFLOP/s) |
-| `attention_decode_split`, `attention_decode_merge` | Causal GQA attention of the decode rows: splits of 512 at absolute positions, merged in order | 48, 40 | 16,420 B, 0 | `attention_rescaled`, depth 10; zero on exact inputs; batch-invariant bit for bit | context 4,096: 66 us; 32,768: 671 us (199.9 GB/s, 80.5%) |
-| `gemm_reference` | Prefill projections, `lm_head` | 35 | 2,176 B | `dot_output`, depth `k` | m = 1,143: 1.47 to 1.59 TFLOP/s |
-| `gemv_reference` | Decode projections and `lm_head` of a step of one row | 36 | 0 | `dot_output`; bit-exact to the CPU order | 89.0 to 96.5% of the ceiling (table below) |
-| `gemv_rows` | Decode projections and `lm_head` of a step of 2 to 16 rows | 58 | 16 KiB | `dot_output`, the GEMV's depth; each row bit-identical to `gemv_reference` on that row alone | `m` 2 to 16: 73 to 98% of the ceiling (table below) |
+| `attention_decode_split`, `attention_decode_merge` | Causal GQA attention of the decode rows: splits of 512 at absolute positions, merged in order | 48, 40 | 16,420 B, 0 | `attention_rescaled`, depth 10; zero on exact inputs; batch-invariant bit for bit | context 4,096: 70 us; 32,768: 667 us (201.3 GB/s, 80.0%) |
+| `gemm_reference` | Prefill projections, `lm_head` | 35 | 2,176 B | `dot_output`, depth `k` | m = 1,143: 1.48 to 1.59 TFLOP/s |
+| `gemv_reference` | Decode projections and `lm_head` of a step of one row | 36 | 0 | `dot_output`; bit-exact to the CPU order | 84.5 to 96.9% of the ceiling |
+| `gemv_rows` | Decode projections and `lm_head` of a step of 2 to 16 rows | 58 | 16 KiB | `dot_output`, the GEMV's depth; each row bit-identical to `gemv_reference` on that row alone | `m` 2 to 16: 72 to 96% of the ceiling |
 | `view_copy_words` | Test kernel for arena views | 8 | 0 | exact | — |
 | `mma_probe_fragment` | Tensor-core probe: one 16 x 8 tile through `cp.async`, `ldmatrix`, `mma.sync` | 54 | 768 B | `dot_mma_output`; zero on exact inputs | — (one warp) |
-| `mma_probe_peak` | Tensor-core peak: MMAs from registers | 44 | 0 | — | 116.2 TFLOP/s dense BF16 |
-| `gemm_mma_small`, `gemm_mma_large` | Every projection and `lm_head` of more than 16 rows; every one in the reproducible mode (tensor cores) | 54, 124 | 12 KiB, 48 KiB | `dot_mma_output`, depth `k`; zero on exact inputs; rows bit-invariant | `m` 4,096, 12,288 x 4,096: 75.8 TFLOP/s (65.2% of the peak); `m` 2 to 16: 58 to 82% of the ceiling |
+| `mma_probe_peak` | Tensor-core peak: MMAs from registers | 44 | 0 | — | 116.1 TFLOP/s dense BF16 (116.2 when Task 2 measured it) |
+| `gemm_mma_small`, `gemm_mma_large` | Every projection and `lm_head` of more than 16 rows; every one in the reproducible mode (tensor cores) | 54, 124 | 12 KiB, 48 KiB | `dot_mma_output`, depth `k`; zero on exact inputs; rows bit-invariant | `m` 4,096, 12,288 x 4,096: 75.6 TFLOP/s (65.1% of the peak); `m` 2 to 16: 59 to 82% of the ceiling (since Task 13b the small configuration serves only the reproducible mode) |
 
 No kernel uses local memory (`local_bytes = 0` for all).
 
@@ -288,7 +290,7 @@ kernel then, checked against this one.
 
 ### `gemv_rows`: the decode GEMV over a small batch
 
-What it computes: `y = x . w^T` for `m` rows of `x`, 1 to 16 (`gemv::MAX_ROWS`), with `w` of `n x k` and `y` of `m x n`: what `gemv_reference` computes for each row, in one launch that reads the weight once for all of them (`crates/torclm-kernels/src/gemv.rs`). It is the kernel of every projection of a step of 2 to 16 rows (decode batches, and a short prompt alone) in the default mode; M3's Task 13 measured the tensor-core GEMM's small configuration streaming the weights at 73 to 83% of the ceiling there, which made a 4-request decode step 91.7 ms against the 88.9 ms that decision 4's 45 tokens/s allow.
+What it computes: `y = x . w^T` for `m` rows of `x`, 1 to 16 (`gemv::MAX_ROWS`), with `w` of `n x k` and `y` of `m x n`: what `gemv_reference` computes for each row, in one launch that reads the weight once for all of them (`crates/torclm-kernels/src/gemv.rs`). It is the kernel of every projection of a step of 2 to 16 rows in the default mode, whatever the rows are: decode batches, but also a short prompt alone and a small mixed step (the route looks at the row count, not the row kind; `--reproducible` sends them all to `gemm_mma`); M3's Task 13 measured the tensor-core GEMM's small configuration streaming the weights at 73 to 83% of the ceiling there, which made a 4-request decode step 91.7 ms against the 88.9 ms that decision 4's 45 tokens/s allow.
 
 How it is built: `gemv_reference`'s grid (one warp per weight row, eight a block) and its walk: lane `l` takes words `l`, `l + 32`, `l + 64`, ... of the weight row, and for each word adds its eight products with the same word of every row of `x`, in value order, into that row's own FP32 accumulator (`add_word`, the reference's function); then each row's 32 lane sums go through the reference's butterfly (xor 16, 8, 4, 2, 1), and lane 0 rounds each to BF16 once. **Per row, that is the reference's order of additions, operation for operation**, so every row of `y` has the bits `gemv_reference` gives that row alone: a decode row's result does not depend on how many rows share its step, or on which (`gemv_rows_equals_gemv`). The accumulators are an array of 16 indexed by constants (the loops over rows run to 16 and skip rows past `m`, one value for the grid), so they stay in registers.
 
@@ -389,7 +391,7 @@ Resources: `gemm_mma_small` 54 registers, 12,288 bytes of shared memory; `gemm_m
 
 Prompts reach 51 to 65% of the measured peak on the large projections (59 to 76 TFLOP/s), about twice the 30 TFLOP/s the design's 3-second budget for a 4,000-token prompt assumed. The short ones lose to their grid: 1,024 columns at 512 rows is 32 tiles of 128 x 128 for 48 multiprocessors. `lm_head` at 64 rows is bound by its 1.2 GB weight, not by arithmetic. Decode batches stream the weight at 76 to 82% of the day's 245.6 GB/s ceiling, flat from 2 to 16 rows (the rows cost nothing next to the weight), except 1,024 x 4,096 at 58 to 62%: 32 blocks of 32 columns for 48 multiprocessors. The decode GEMV streams at 89 to 97% for one row; closing that gap for batches (more blocks for the narrow projections, deeper rings) is later tuning, checked against these numbers.
 
-In the model, with `linear` routing every prompt to `gemm_mma`: the 1,143-token oracle prompt prefills in 1.53 s, against 12.38 s on the reference GEMM in M2 (the reference attention is now most of what is left), and the oracle verdict still passes under the unchanged rule and tolerances (corpus NLL difference 0.000216 against 0.0044; M2's was 0.000238).
+In the model, with `linear` routing every prompt to `gemm_mma` (as it did at Task 3; since Task 13b a prompt of 2 to 16 tokens alone goes to `gemv_rows`): the 1,143-token oracle prompt prefills in 1.53 s, against 12.38 s on the reference GEMM in M2 (the reference attention is now most of what is left), and the oracle verdict still passes under the unchanged rule and tolerances (corpus NLL difference 0.000216 against 0.0044; M2's was 0.000238).
 
 ### What the benchmarks say
 
