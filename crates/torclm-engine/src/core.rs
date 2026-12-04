@@ -261,14 +261,14 @@ impl<S: Step> EngineCore<S> {
         let mut rows = logits.into_iter();
         let mut endings = Vec::new();
         for entry in &plan.entries {
+            // The logit rows come in plan order, one per entry that wants logits.
+            let row = entry.wants_logits.then(|| rows.next()).flatten();
+            // `build_batch` found every entry running, and nothing ran since.
             let Some(seq) = self.queue.running.iter_mut().find(|s| s.id == entry.id) else {
                 continue;
             };
             seq.computed += entry.rows;
-            if !entry.wants_logits {
-                continue;
-            }
-            let (Some(row), Some(request)) = (rows.next(), self.requests.get_mut(&entry.id)) else {
+            let (Some(row), Some(request)) = (row, self.requests.get_mut(&entry.id)) else {
                 continue;
             };
             if let Some(ending) = next_id(seq, request, row, bound) {
