@@ -25,8 +25,8 @@ The idea of one engine thread fed by a bounded channel from the HTTP runtime is 
 
 From `curl` to the last token (`crates/torclm-server/src/routes.rs`, `crates/torclm-engine/src/core.rs`):
 
-1. **Checked.** The body (at most 8 MiB) is parsed and validated: every field this engine cannot honour is a 400 naming it, before anything reaches the engine (see [the API](#the-api-and-its-limits)).
-2. **Rendered and tokenized**, with the model's own chat template, on a blocking task.
+1. **Checked.** The body (at most 2 MiB) is parsed and validated: every field this engine cannot honour is a 400 naming it, before anything reaches the engine (see [the API](#the-api-and-its-limits)).
+2. **Rendered and tokenized**, with the model's own chat template. Parsing, rendering and tokenizing run on blocking threads, at most one request per CPU thread at once; the others wait for a turn, holding only their body, so a burst of large requests cannot make the server hold many expanded copies at once (on the DGX Spark, host memory is also the GPU's).
 3. **Submitted.** The handle refuses an empty prompt, or one that leaves no room for a generated token in the context cap (32,768 tokens by default) or in the KV pool: a 400 with the numbers. The engine checks again, with the sampling values and the token ids. Otherwise the request joins the back of the waiting queue.
 4. **Waiting, then running.** Each step the scheduler decides whether it is admitted and how many of its rows run (next section). Its prompt is prefilled in one step if it is alone and fits the step, otherwise in chunks.
 5. **Decoding.** Once its last prompt token has run, every step it is in gives it one row and returns that row's logits; the sampler picks the next id, which goes out at once as a `Token` event and becomes the next row.
@@ -35,7 +35,7 @@ From `curl` to the last token (`crates/torclm-server/src/routes.rs`, `crates/tor
    - `max_tokens` ids generated: `length`;
    - prompt plus reply fill the request's bound, the context cap or the pool, whichever is smaller: `length` (the usual `max_model_len` convention: prompt + completion ≤ context);
    - a stop string, found by the server on the text, which cancels the request in the engine: `stop`;
-   - a cancel: the client went away, or the server shut down.
+   - a cancel: the client went away.
 
    A request that ends gives its blocks back in the same step.
 
@@ -89,7 +89,7 @@ OpenAI's Chat Completions, as published in OpenAI's API reference (`crates/torcl
 - `GET /v1/models`: the one served model (its name is the model folder's, or `--served-model-name`).
 - `GET /health`: 200, or 503 once the engine failed.
 
-**Honoured**: `messages` (system, user, assistant, tool; content as a string or an array of text parts), `model` (echoed), `max_tokens` and `max_completion_tokens`, `stop` (up to 4 strings of at most 256 bytes; found on the text, wherever the tokens cut it, and never shown even in part), `stream`, `stream_options.include_usage`, `temperature`, `top_p`, `top_k`, `seed`, `tools` and `tool_choice` `auto` or `none` (passed to the chat template), `chat_template_kwargs.enable_thinking`. **Accepted because they change nothing**: `n: 1`, `logprobs: false`, `top_logprobs: 0`, zero penalties, `response_format` of type `text`, `user`, `metadata`, `store`, `parallel_tool_calls`, an empty `logit_bias`. **Refused with a 400 naming the field**: anything else, including an unknown field, `n: 2`, `logprobs: true`, a non-empty `logit_bias`, a JSON schema, a forced tool, an image part, a duplicated key. A body over 8 MiB is a 413, a POST that is not `Content-Type: application/json` a 415.
+**Honoured**: `messages` (system, user, assistant, tool; content as a string or an array of text parts), `model` (echoed), `max_tokens` and `max_completion_tokens`, `stop` (up to 4 strings of at most 256 bytes; found on the text, wherever the tokens cut it, and never shown even in part), `stream`, `stream_options.include_usage`, `temperature`, `top_p`, `top_k`, `seed`, `tools` and `tool_choice` `auto` or `none` (passed to the chat template), `chat_template_kwargs.enable_thinking`. **Accepted because they change nothing**: `n: 1`, `logprobs: false`, `top_logprobs: 0`, zero penalties, `response_format` of type `text`, `user`, `metadata`, `store`, `parallel_tool_calls`, an empty `logit_bias`. **Refused with a 400 naming the field**: anything else, including an unknown field, `n: 2`, `logprobs: true`, a non-empty `logit_bias`, a JSON schema, a forced tool, an image part, a duplicated key. A body over 2 MiB is a 413, a POST that is not `Content-Type: application/json` a 415.
 
 **Text.** Ids are turned into text as they arrive with the `tokenizers` crate's streaming decoder, which decodes only a short window of recent ids, so the cost per id does not grow with the reply. A character split over several ids (Chinese, an emoji) is held back until it is whole: no piece ever shows U+FFFD.
 
@@ -98,7 +98,7 @@ OpenAI's Chat Completions, as published in OpenAI's API reference (`crates/torcl
 - **Thinking and tool calls come back as plain text.** Qwen3's `<think>…</think>` block is part of `content`, and a tool call is the model's own text, not a `tool_calls` array. The parsers come once, for every family, in M6.
 - **No prefix cache.** Every request prefills its whole prompt, even a conversation that only grew by one turn. M4.
 - **One model family**: Qwen3 (checked on Qwen3-8B).
-- **Sampling on the CPU**, no logprobs, no penalties, no structured output.
+- **Sampling on the CPU**, no logprobs, no penalties, no structured output. Its cost is the client's choice and shared: with top-k off (`top_k` 0 or −1) and top-p below 1, every row sorts all 151,936 ids, about 9 ms a row on the engine thread (a top-k above 64 sorts that many ids, so a large one costs nearly as much), which every request's step waits for (about 13 % of a 71 ms decode step for one such client; eight double the step). The checkpoint's defaults (top-k 20) take the one-pass path. The GPU sampler of M4 removes this.
 
 ## Exposure and the key
 
@@ -108,7 +108,8 @@ The calibration's hard rule: a local engine is not a public service by accident.
 - **An optional key.** With `TORCLM_API_KEY` set (better than `--api-key`, which shows in the process list), every `/v1/` route needs `Authorization: Bearer <key>` (RFC 6750), else 401; `/health` stays open. The server keeps only the SHA-256 digest of its key and compares digests in constant time. Use a long random key.
 - **The `Host` header is checked on every route**, against DNS rebinding (a web page whose name is made to resolve to this machine is same-origin with the server, so CORS does not protect it, but its requests still carry its own name): only loopback names and addresses, the `--host` address (any IP literal when listening on all addresses) and names given with `--allowed-host` pass; anything else is a 403.
 - **No CORS**, and a POST must be `Content-Type: application/json`, so a web page cannot post to the server without the browser asking first, a question nothing here answers.
-- **Limits**: bodies of at most 8 MiB, at most 4 stop strings of 256 bytes, the context cap per request; `max_tokens` is clamped to the context and nothing is allocated from it.
+- **Limits**: bodies of at most 2 MiB; at most 128 connections open at once (more wait to be accepted until one closes); parsing, rendering and tokenizing for at most one request per CPU thread at once (more wait for a turn); at most 4 stop strings of 256 bytes; the context cap per request; `max_tokens` is clamped to the context and nothing is allocated from it.
+- **No per-connection timeouts.** A client may keep a connection open, or send its headers slowly, for as long as it likes; the connection cap bounds how many it holds, but enough slow clients can hold them all. On a trusted network that is acceptable; beyond one, put `torclm serve` behind a reverse proxy that has timeouts (and TLS). A stream that waits (queued or preempted) sends an SSE comment every 15 seconds, so a proxy's idle timeout does not cut it.
 - **Logs**: one line per request on standard error, with its id, token counts, finish reason and seconds, or the status and the field at fault. Never a prompt, a completion, a key, or an error message (a message can quote the client's values).
 
 ## Trying it

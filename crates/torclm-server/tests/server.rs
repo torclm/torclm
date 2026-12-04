@@ -269,7 +269,9 @@ async fn binds_localhost_by_default() {
     assert_eq!(config.host, Ipv4Addr::LOCALHOST);
     assert_eq!(config.port, 8000);
     assert_eq!(config.api_key, None);
-    assert_eq!(config.body_limit, 8 << 20);
+    assert_eq!(config.body_limit, 2 << 20);
+    assert_eq!(config.max_connections, 128);
+    assert!(config.prompt_workers >= 1);
     let listener = tokio::net::TcpListener::bind((config.host, 0))
         .await
         .unwrap();

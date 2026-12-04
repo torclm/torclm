@@ -109,7 +109,8 @@ pub async fn call_json(app: &Router, request: Request<Body>) -> (StatusCode, Val
 pub fn sse_data(body: &[u8]) -> Vec<String> {
     let text = std::str::from_utf8(body).expect("SSE is text");
     text.split("\n\n")
-        .filter(|event| !event.trim().is_empty())
+        // A keep-alive comment (`:`) carries no data.
+        .filter(|event| event.lines().any(|line| line.starts_with("data: ")))
         .map(|event| {
             event
                 .lines()
