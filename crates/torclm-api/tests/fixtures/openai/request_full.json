@@ -1,0 +1,28 @@
+{
+  "model": "qwen3-8b",
+  "messages": [
+    {"role": "system", "content": [{"type": "text", "text": "You are terse."}]},
+    {"role": "user", "content": [{"type": "text", "text": "Name"}, {"type": "text", "text": "three colors."}]}
+  ],
+  "max_completion_tokens": 64,
+  "stop": ["\n\n", "END"],
+  "stream": true,
+  "stream_options": {"include_usage": true},
+  "seed": -7,
+  "temperature": 0.7,
+  "top_p": 0.9,
+  "top_k": 40,
+  "n": 1,
+  "logprobs": false,
+  "presence_penalty": 0,
+  "frequency_penalty": 0,
+  "logit_bias": {},
+  "response_format": {"type": "text"},
+  "user": "user-1234",
+  "metadata": {"run": "a"},
+  "store": false,
+  "parallel_tool_calls": true,
+  "tool_choice": "auto",
+  "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}],
+  "chat_template_kwargs": {"enable_thinking": false}
+}

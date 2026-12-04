@@ -4,13 +4,28 @@
 //! - [`ChatTemplate`]: a conversation to the prompt text the model was trained on, by running
 //!   the model's own Jinja template.
 //!
-//! Both read the files of a model folder and are checked byte for byte against reference
+//! - [`validate`] and the OpenAI types: a Chat Completions request to a checked [`ValidRequest`],
+//!   and the response shapes.
+//! - [`TextStream`] and [`StopMatcher`]: generated ids to text that never shows a half character
+//!   or a piece of a stop string.
+//!
+//! The tokenizer and template read the files of a model folder and are checked byte for byte against reference
 //! outputs (`oracles/`) produced by the Hugging Face implementation.
 
 mod error;
+mod openai;
+mod stop;
 mod template;
+mod text_stream;
 mod tokenizer;
 
 pub use error::ApiError;
+pub use openai::{
+    ApiErrorBody, ApiErrorDetail, ChatCompletion, ChatCompletionChunk, ChatRequest, Choice,
+    ChunkChoice, Delta, FinishReason, ResponseMessage, SamplingFields, Usage, ValidRequest,
+    chat_completion_id, parse_request, validate,
+};
+pub use stop::{StopMatcher, StopOutcome};
 pub use template::{ChatTemplate, Message, RenderOptions};
+pub use text_stream::TextStream;
 pub use tokenizer::Tokenizer;
