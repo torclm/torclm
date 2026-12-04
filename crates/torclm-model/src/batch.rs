@@ -2,15 +2,17 @@
 //!
 //! A row is one token: which request it belongs to, its position in that request, and its id.
 //! The family's forward pass takes only a [`StepBatch`], so what a step computes is decided
-//! here, not by the family. In M2 every row belongs to one request and the positions are
-//! consecutive (a prompt prefilled whole, or one decoded token); M3 fills a batch from several
-//! requests, and `check_batch` below is where that rule is relaxed, not the family.
+//! here, not by the family. [`StepBatch::new`] is one request whose KV blocks are the whole pool
+//! in order ([`Tables::Identity`]); [`StepBatch::with_tables`] is rows of several requests, each
+//! with the blocks of the pool its tokens live in ([`Tables::Explicit`]).
 //!
 //! A batch is checked in two steps, because two of its limits are not known to it:
 //! [`StepBatch::new`] checks the batch itself, [`check_fits`](StepBatch::check_fits) against a
 //! context capacity and [`check_tokens`](StepBatch::check_tokens) against a vocabulary, both on
 //! the CPU before any launch. The device also bounds-checks ids and positions; this is the clear
 //! error first.
+
+use torclm_cache::BLOCK_SIZE;
 
 /// The most rows whose logits one step may ask for (logits are `vocab` wide: this bounds the
 /// workspace).
@@ -92,6 +94,54 @@ pub enum BatchError {
         /// The capacity.
         capacity: usize,
     },
+    /// A request whose rows are not next to each other.
+    #[error("the rows of request {} are not contiguous", .request.0)]
+    SplitRequest {
+        /// The request.
+        request: RequestId,
+    },
+    /// A prompt row after a decode row of the same request.
+    #[error("row {row} is a prompt row after a decode row of its request")]
+    PromptAfterDecode {
+        /// The row.
+        row: usize,
+    },
+    /// A request with rows but no table.
+    #[error("request {} has rows but no block table", .request.0)]
+    MissingTable {
+        /// The request.
+        request: RequestId,
+    },
+    /// A table for a request with no rows, or a second table for one request.
+    #[error("request {} has a table it should not have (no rows, or two tables)", .request.0)]
+    ExtraTable {
+        /// The request.
+        request: RequestId,
+    },
+    /// A block listed twice, in two tables or twice in one.
+    #[error("block {block} is in two tables")]
+    SharedBlock {
+        /// The block.
+        block: u32,
+    },
+    /// A row at a position its table does not cover.
+    #[error("row {row} is at position {position}, but its table covers {table_tokens} tokens")]
+    PastTable {
+        /// The row.
+        row: usize,
+        /// Its position.
+        position: u32,
+        /// Tokens the table covers.
+        table_tokens: usize,
+    },
+    /// A block that is not a block of a cache of the given capacity.
+    #[error("block {block} is outside a cache of {blocks} blocks")]
+    BlockOutOfRange {
+        /// The block.
+        block: u32,
+        /// Blocks in the cache.
+        blocks: usize,
+    },
     /// A token id outside the vocabulary.
     #[error("row {row} has token id {token}, but the vocabulary has {vocab} tokens")]
     TokenOutOfRange {
@@ -104,11 +154,31 @@ pub enum BatchError {
     },
 }
 
+/// The pool blocks of one request, in order: block `i` holds positions `i * 16 .. (i + 1) * 16`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeqBlocks {
+    /// The request.
+    pub request: RequestId,
+    /// Its blocks.
+    pub blocks: Vec<u32>,
+}
+
+/// Where the rows of a batch find their blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tables {
+    /// One request whose table is the identity over the whole pool (position `p` is slot `p`);
+    /// resolved when the batch is uploaded.
+    Identity,
+    /// One table per request present.
+    Explicit(Vec<SeqBlocks>),
+}
+
 /// The rows of one step and which of them produce logits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepBatch {
     rows: Vec<Row>,
     logit_rows: Vec<usize>,
+    tables: Tables,
 }
 
 impl StepBatch {
@@ -116,24 +186,42 @@ impl StepBatch {
     /// when it is empty, asks for more than [`MAX_LOGIT_ROWS`] logit rows or for a row that is
     /// not there or asked for twice, mixes requests, or has positions that are not consecutive.
     pub fn new(rows: Vec<Row>, logit_rows: Vec<usize>) -> Result<StepBatch, BatchError> {
-        if rows.is_empty() {
-            return Err(BatchError::Empty);
-        }
-        if logit_rows.len() > MAX_LOGIT_ROWS {
-            return Err(BatchError::TooManyLogitRows {
-                found: logit_rows.len(),
-                max: MAX_LOGIT_ROWS,
-            });
-        }
-        if let Some(&row) = logit_rows.iter().find(|&&r| r >= rows.len()) {
-            return Err(BatchError::LogitRowOutOfRange {
-                row,
-                rows: rows.len(),
-            });
-        }
-        check_distinct_logit_rows(&logit_rows)?;
+        check_logit_rows(&rows, &logit_rows)?;
         check_batch(&rows)?;
-        Ok(StepBatch { rows, logit_rows })
+        Ok(StepBatch {
+            rows,
+            logit_rows,
+            tables: Tables::Identity,
+        })
+    }
+
+    /// A batch of rows of several requests, each with its block table. Refused for the reasons
+    /// [`new`](StepBatch::new) refuses (empty, logit rows), and when a request's rows are not
+    /// contiguous ([`BatchError::SplitRequest`]), its positions are not consecutive
+    /// ([`BatchError::PositionGap`]), a prompt row follows a decode row of its request
+    /// ([`BatchError::PromptAfterDecode`]; a resumed request recomputes its prompt, then its
+    /// generated tokens as decode rows), a request lacks its table or a table has no rows
+    /// ([`BatchError::MissingTable`], [`BatchError::ExtraTable`]), a block is in two tables
+    /// ([`BatchError::SharedBlock`]: the RoPE store writes each slot from one row) or a row's
+    /// position is past its table ([`BatchError::PastTable`]).
+    pub fn with_tables(
+        rows: Vec<Row>,
+        logit_rows: Vec<usize>,
+        tables: Vec<SeqBlocks>,
+    ) -> Result<StepBatch, BatchError> {
+        check_logit_rows(&rows, &logit_rows)?;
+        check_requests(&rows)?;
+        check_tables(&rows, &tables)?;
+        Ok(StepBatch {
+            rows,
+            logit_rows,
+            tables: Tables::Explicit(tables),
+        })
+    }
+
+    /// The block tables.
+    pub fn tables(&self) -> &Tables {
+        &self.tables
     }
 
     /// The rows, in order.
@@ -147,14 +235,25 @@ impl StepBatch {
     }
 
     /// Refuses a row at or past `capacity`, the number of positions the KV cache holds.
+    /// Explicit tables also refuse a block outside a cache of `capacity / 16` blocks.
     pub fn check_fits(&self, capacity: usize) -> Result<(), BatchError> {
-        match self.rows.iter().find(|r| r.position as usize >= capacity) {
-            Some(row) => Err(BatchError::PastContext {
+        if let Some(row) = self.rows.iter().find(|r| r.position as usize >= capacity) {
+            return Err(BatchError::PastContext {
                 position: row.position,
                 capacity,
-            }),
-            None => Ok(()),
+            });
         }
+        if let Tables::Explicit(tables) = &self.tables {
+            let blocks = capacity / BLOCK_SIZE;
+            let bad = tables
+                .iter()
+                .flat_map(|t| &t.blocks)
+                .find(|&&b| b as usize >= blocks);
+            if let Some(&block) = bad {
+                return Err(BatchError::BlockOutOfRange { block, blocks });
+            }
+        }
+        Ok(())
     }
 
     /// Refuses a token id outside a vocabulary of `vocab` tokens.
@@ -199,6 +298,98 @@ fn check_batch(rows: &[Row]) -> Result<(), BatchError> {
                 row: index + 1,
                 expected,
                 found: u64::from(pair[1].position),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// What every batch must satisfy: not empty, at most [`MAX_LOGIT_ROWS`] logit rows, each a row of
+/// the batch, none twice.
+fn check_logit_rows(rows: &[Row], logit_rows: &[usize]) -> Result<(), BatchError> {
+    if rows.is_empty() {
+        return Err(BatchError::Empty);
+    }
+    if logit_rows.len() > MAX_LOGIT_ROWS {
+        return Err(BatchError::TooManyLogitRows {
+            found: logit_rows.len(),
+            max: MAX_LOGIT_ROWS,
+        });
+    }
+    if let Some(&row) = logit_rows.iter().find(|&&r| r >= rows.len()) {
+        return Err(BatchError::LogitRowOutOfRange {
+            row,
+            rows: rows.len(),
+        });
+    }
+    check_distinct_logit_rows(logit_rows)
+}
+
+/// Several requests: each one's rows contiguous, its positions consecutive, no prompt row after
+/// a decode row.
+fn check_requests(rows: &[Row]) -> Result<(), BatchError> {
+    let mut finished: Vec<RequestId> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let Some(previous) = index.checked_sub(1).map(|i| &rows[i]) else {
+            continue;
+        };
+        if previous.request != row.request {
+            finished.push(previous.request);
+            if finished.contains(&row.request) {
+                return Err(BatchError::SplitRequest {
+                    request: row.request,
+                });
+            }
+            continue;
+        }
+        let expected = u64::from(previous.position) + 1;
+        if u64::from(row.position) != expected {
+            return Err(BatchError::PositionGap {
+                row: index,
+                expected,
+                found: u64::from(row.position),
+            });
+        }
+        if previous.kind == RowKind::Decode && row.kind == RowKind::Prompt {
+            return Err(BatchError::PromptAfterDecode { row: index });
+        }
+    }
+    Ok(())
+}
+
+/// One table per request present, no block in two tables, every row inside its table.
+fn check_tables(rows: &[Row], tables: &[SeqBlocks]) -> Result<(), BatchError> {
+    for row in rows {
+        if !tables.iter().any(|t| t.request == row.request) {
+            return Err(BatchError::MissingTable {
+                request: row.request,
+            });
+        }
+    }
+    for (i, table) in tables.iter().enumerate() {
+        let twice = tables[..i].iter().any(|t| t.request == table.request);
+        if twice || !rows.iter().any(|r| r.request == table.request) {
+            return Err(BatchError::ExtraTable {
+                request: table.request,
+            });
+        }
+    }
+    let mut seen: Vec<u32> = tables
+        .iter()
+        .flat_map(|t| t.blocks.iter().copied())
+        .collect();
+    seen.sort_unstable();
+    if let Some(pair) = seen.windows(2).find(|w| w[0] == w[1]) {
+        return Err(BatchError::SharedBlock { block: pair[0] });
+    }
+    for (index, row) in rows.iter().enumerate() {
+        let table = tables.iter().find(|t| t.request == row.request);
+        let table_tokens = table.map_or(0, |t| t.blocks.len().saturating_mul(BLOCK_SIZE));
+        if row.position as usize >= table_tokens {
+            return Err(BatchError::PastTable {
+                row: index,
+                position: row.position,
+                table_tokens,
             });
         }
     }

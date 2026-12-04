@@ -15,6 +15,7 @@ safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+torclm-cache = { path = "../torclm-cache" }
 torclm-gpu = { path = "../torclm-gpu" }
 torclm-kernels = { path = "../torclm-kernels" }
 torclm-reference = { path = "../torclm-reference" }

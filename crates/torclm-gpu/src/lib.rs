@@ -25,7 +25,7 @@ pub use device::{DeviceInfo, Gpu, check_device};
 pub use error::{GpuError, cuda_version};
 pub use memory::{
     DEFAULT_HOST_RESERVE_BYTES, MemoryPlan, MemoryRequest, PlanError, mem_available_bytes,
-    parse_mem_available, plan,
+    parse_mem_available, plan, plan_with_device,
 };
 pub use resources::{KernelResources, kernel_resources};
 pub use segments::{Segment, Stager};
