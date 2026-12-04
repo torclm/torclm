@@ -17,6 +17,8 @@ mod bf16;
 pub mod embed;
 pub mod gemm;
 pub mod gemv;
+pub mod mma_probe;
+pub mod mma_tile;
 pub mod probe;
 pub mod registry;
 pub mod rmsnorm;

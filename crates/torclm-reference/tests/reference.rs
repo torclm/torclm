@@ -106,6 +106,38 @@ fn bounds_follow_their_formulas() {
 }
 
 #[test]
+fn gamma_truncating_values() {
+    use torclm_reference::compare::bounds;
+    let ulp32 = 2f64.powi(-23);
+    assert_eq!(bounds::gamma_truncating(1), ulp32 / (1.0 - ulp32));
+    // 4096 x 2^-23 = 2^-11: 2^-11 / (1 - 2^-11) = 1 / 2047.
+    assert!((bounds::dot_mma(4096, 1.0) - 4.885197850512946e-4).abs() < 1e-18);
+    // 12288 x 2^-23 = 3 x 2^-11: 3 / 2045.
+    assert!((bounds::dot_mma(12_288, 1.0) - 1.466992665036675e-3).abs() < 1e-18);
+    assert_eq!(bounds::dot_mma(64, 3.0), bounds::gamma_truncating(64) * 3.0);
+    // The output bound has the shape of `dot_output`, with the tensor-core accumulation error.
+    let d = bounds::dot_mma(4096, 8.0);
+    assert_eq!(
+        bounds::dot_mma_output(1.0, 4096, 8.0),
+        bf16::ulp(1.0 + d) + d
+    );
+    assert_eq!(
+        bounds::dot_mma_output(-1.0, 4096, 8.0),
+        bounds::dot_mma_output(1.0, 4096, 8.0)
+    );
+}
+
+#[test]
+fn dot_mma_is_looser_than_dot() {
+    use torclm_reference::compare::bounds;
+    // One full FP32 ulp per operation instead of half of one: a truncating adder is allowed
+    // what a rounding one is not.
+    for k in [16, 4096] {
+        assert!(bounds::dot_mma(k, 1.0) > bounds::dot(k, 1.0), "k = {k}");
+    }
+}
+
+#[test]
 fn dot_output_counts_the_binade_carry() {
     use torclm_reference::compare::bounds;
     // want is just under 2: the accumulation error can carry the result into [2, 4), where a

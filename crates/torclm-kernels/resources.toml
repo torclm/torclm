@@ -60,3 +60,13 @@ shared_bytes = 2176
 registers = 36
 local_bytes = 0
 shared_bytes = 0
+
+[mma_probe_fragment]
+registers = 54
+local_bytes = 0
+shared_bytes = 768
+
+[mma_probe_peak]
+registers = 44
+local_bytes = 0
+shared_bytes = 0

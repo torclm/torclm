@@ -284,6 +284,17 @@ pub fn bench(
     ceiling_gb_s: f64,
     launch: &mut dyn FnMut() -> Result<(), GpuError>,
 ) -> Result<(), String> {
+    let micros = time_median(what, launch)?;
+    println!("{}", bench_line(what, micros, bytes, flops, ceiling_gb_s));
+    Ok(())
+}
+
+/// The median time of `launch` in microseconds, after 2 warm-ups, over 20 timed runs: what
+/// [`bench`] measures, for a check that prints its own line. `launch` must wait for its work.
+pub fn time_median(
+    what: &str,
+    launch: &mut dyn FnMut() -> Result<(), GpuError>,
+) -> Result<f64, String> {
     for _ in 0..2 {
         launch().map_err(|e| format!("{what}: {e}"))?;
     }
@@ -293,11 +304,7 @@ pub fn bench(
         launch().map_err(|e| format!("{what}: {e}"))?;
         times.push(started.elapsed().as_secs_f64() * 1e6);
     }
-    println!(
-        "{}",
-        bench_line(what, median(times), bytes, flops, ceiling_gb_s)
-    );
-    Ok(())
+    Ok(median(times))
 }
 
 #[cfg(test)]

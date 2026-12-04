@@ -15,6 +15,7 @@ use crate::attention::{self, AttentionKernels};
 use crate::embed::{self, EmbedKernels};
 use crate::gemm::{self, GemmKernels};
 use crate::gemv::{self, GemvKernels};
+use crate::mma_probe::{self, MmaProbeKernels};
 use crate::probe::{self, ProbeKernels};
 use crate::rmsnorm::{self, RmsnormKernels};
 use crate::rope::{self, RopeKernels};
@@ -42,6 +43,7 @@ pub const MODULES: &[ModuleInfo] = &[
     attention::INFO,
     gemm::INFO,
     gemv::INFO,
+    mma_probe::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -66,6 +68,8 @@ pub struct Kernels {
     pub gemm: GemmKernels,
     /// The decode GEMV.
     pub gemv: GemvKernels,
+    /// The tensor-core probe.
+    pub mma_probe: MmaProbeKernels,
 }
 
 impl Kernels {
@@ -82,6 +86,7 @@ impl Kernels {
             attention: AttentionKernels::load(ctx)?,
             gemm: GemmKernels::load(ctx)?,
             gemv: GemvKernels::load(ctx)?,
+            mma_probe: MmaProbeKernels::load(ctx)?,
         })
     }
 
@@ -97,6 +102,7 @@ impl Kernels {
         all.extend(self.attention.resources()?);
         all.extend(self.gemm.resources()?);
         all.extend(self.gemv.resources()?);
+        all.extend(self.mma_probe.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }

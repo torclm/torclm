@@ -7,6 +7,7 @@ mod hidden;
 mod kernels_attention;
 mod kernels_gemm;
 mod kernels_gemv;
+mod kernels_mma;
 mod kernels_rows;
 mod kit;
 mod load_check;
@@ -31,13 +32,15 @@ fn main() -> ExitCode {
     };
     let info = gpu.info();
     println!(
-        "INFO device {} (compute capability {}.{}, driver CUDA {}, {} SMs, {} MiB L2)",
+        "INFO device {} (compute capability {}.{}, driver CUDA {}, {} SMs, {} MiB L2, {} bytes of \
+         shared memory per block with opt-in)",
         info.name,
         info.compute_capability.0,
         info.compute_capability.1,
         cuda_version(info.driver_cuda_version),
         info.sm_count,
         info.l2_bytes >> 20,
+        info.max_shared_per_block_optin,
     );
 
     println!("INFO libcuda in use: {}", loaded_libcuda());

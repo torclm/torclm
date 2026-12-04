@@ -108,6 +108,61 @@ pub mod bounds {
         ulp(want.abs() + d) + d
     }
 
+    /// One full FP32 ulp relative to the value, `2^-23`: the most a truncation (rounding toward
+    /// zero) can lose.
+    pub const TRUNCATION_UNIT: f64 = 1.0 / 8_388_608.0;
+
+    /// `gamma'_h = h u' / (1 - h u')` with `u' = 2^-23`: [`gamma`] with one full FP32 ulp per
+    /// rounded operation instead of half of one, so it holds whether an operation truncates or
+    /// rounds to nearest.
+    pub fn gamma_truncating(depth: usize) -> f64 {
+        let hu = depth as f64 * TRUNCATION_UNIT;
+        hu / (1.0 - hu)
+    }
+
+    /// The error of a dot product of `k` BF16 pairs accumulated in FP32 by tensor-core MMAs
+    /// (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`) into one accumulator:
+    /// `gamma_truncating(k) · sum_abs`, `sum_abs` the sum of the magnitudes of the products.
+    ///
+    /// Why not [`dot`]: it assumes every FP32 addition rounds to nearest, and tensor cores are
+    /// documented not to. On V100, T4 and A100 an MMA computes the products exactly, aligns every
+    /// term (the accumulator included) to the largest exponent among them, drops the bits below
+    /// what it keeps, adds, and truncates the normalised sum to FP32 (Fasi, Higham, Mikaitis,
+    /// Pranesh, "Numerical behavior of NVIDIA tensor cores", PeerJ Computer Science, 2021). The
+    /// GB10's behaviour is not on record, so the bound assumes only that model, with at least
+    /// FP32's 24 bits kept at the alignment.
+    ///
+    /// Derivation, with `u' = 2^-23`. Take one block of the hardware that adds `b` exact products
+    /// to the accumulator (`b = 16` for the whole instruction, fewer if it splits it; 4 on V100
+    /// and 8 on A100 in the paper, so `b >= 2`). Let `M` be
+    /// the largest magnitude among those `b + 1` terms, `2^e <= M < 2^(e+1)`, and `P` the sum of
+    /// the magnitudes of every product so far, this block's included, so that `M <= P` to first
+    /// order. The alignment keeps every term down to `2^(e-23) <= u' M`: each of the `b` terms
+    /// that is not the largest loses less than `u' M`. The aligned sum `S` is a multiple of
+    /// `2^(e-23)`, so without extra alignment bits it is an FP32 value unless `|S| >= 2^(e+1)`;
+    /// then the normalisation loses less than `u' |S|`, but `2^(e-23) <= u' |S| / 2` halves the
+    /// alignment losses. Extra alignment bits halve them at least as much and may add the
+    /// normalisation loss. Either way a block loses at most `max(b, b / 2 + 1) u' P`, which is
+    /// `b u' P` for `b >= 2`. Over the `k / b` blocks, `P <= sum_abs`, so
+    /// the error is at most `k u' sum_abs` to first order, and the `1 / (1 - k u')` covers the
+    /// second-order terms (the accumulated error carried in `P`), as Higham's `gamma` does. `b`
+    /// cancels: the bound is the serial depth `k`, the loosest order, whatever tree the hardware
+    /// uses inside an MMA and whether it truncates or rounds.
+    ///
+    /// Not covered: products or sums below the FP32 normal range (a tensor core may flush them);
+    /// the checks use values far from it.
+    pub fn dot_mma(k: usize, sum_abs: f64) -> f64 {
+        gamma_truncating(k) * sum_abs
+    }
+
+    /// A tensor-core dot product rounded to BF16, the shape of [`dot_output`]: `d = dot_mma(k,
+    /// sum_abs)`, then one BF16 step at the largest value the result can reach, `ulp(|want| +
+    /// d)`, plus `d`.
+    pub fn dot_mma_output(want: f64, k: usize, sum_abs: f64) -> f64 {
+        let d = dot_mma(k, sum_abs);
+        ulp(want.abs() + d) + d
+    }
+
     /// An operation that must not change a value (a gather, a copy): exactly zero.
     pub fn exact() -> f64 {
         0.0
