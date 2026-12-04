@@ -3,28 +3,33 @@
 //! Each line of standard input is one user turn. Every turn renders the whole conversation with
 //! the model's chat template and prefills it again from the start: the template drops the
 //! thinking of earlier assistant turns, so the tokens of earlier turns are not the ones the
-//! model computed last time, and reusing their keys and values would be wrong. The reply is
-//! greedy and streamed as text (see [`crate::stream`]). Timings go to standard error.
+//! model computed last time, and reusing their keys and values would be wrong. Each turn is
+//! submitted to the engine thread, as `torclm serve` submits a request, and the reply is
+//! streamed as whole characters through the same [`Reply`] the server uses. Sampling follows the
+//! checkpoint's defaults unless `--temperature` says otherwise (`--temperature 0` is M2's greedy
+//! chat). Timings go to standard error.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
+use std::time::Instant;
 
-use torclm_api::{ChatTemplate, Message, RenderOptions, Tokenizer};
+use torclm_api::{Message, RenderOptions};
 use torclm_engine::{
-    GenerateOptions, Generated, Session, SessionOptions, Step, StopReason, generate,
+    EngineConfig, EngineHandle, Event, FinishReason, RequestOptions, Sampling, SamplingRequest,
+    SessionOptions, fallback_seed,
 };
-use torclm_gpu::{Gpu, mem_available_bytes};
-use torclm_model::Checkpoint;
-use torclm_model::generation::eos_ids;
+use torclm_gpu::mem_available_bytes;
+use torclm_model::generation::{SamplingDefaults, eos_ids, sampling_defaults};
+use torclm_model::{Checkpoint, ModelShape};
+use torclm_server::{Ending, Outcome, PromptError, Reply, TextSide};
 
 use crate::config::Config;
 use crate::error::CliError;
-use crate::fmt::size;
 use crate::inspect::RunSizing;
-use crate::stream::new_text;
+use crate::serve::{NO_KERNELS, print_started, start_engine};
 
 /// What the command line asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
     /// Ask the template not to think (`enable_thinking=false`).
     pub no_think: bool,
@@ -32,14 +37,16 @@ pub struct Options {
     pub context: usize,
     /// Stop a reply after this many tokens (`None`: at the end of the reply or the context).
     pub max_tokens: Option<usize>,
+    /// Softmax temperature (`None`: the checkpoint's; 0: greedy).
+    pub temperature: Option<f32>,
+    /// The key of the draws (`None`: a fresh one per turn).
+    pub seed: Option<u64>,
 }
 
 /// The text side of a model folder: how a conversation becomes ids and ids become text.
 pub struct Text {
-    /// The model's chat template.
-    pub template: ChatTemplate,
-    /// The model's tokenizer.
-    pub tokenizer: Tokenizer,
+    /// The chat template and the tokenizer.
+    pub side: TextSide,
     /// The ids that end a reply.
     pub eos: Vec<u32>,
 }
@@ -48,80 +55,85 @@ impl Text {
     /// Reads the template, the tokenizer and the end-of-sequence ids of the folder `dir`.
     pub fn open(dir: &Path) -> Result<Text, CliError> {
         Ok(Text {
-            template: ChatTemplate::from_dir(dir)?,
-            tokenizer: Tokenizer::from_dir(dir)?,
+            side: TextSide::open(dir)?,
             eos: eos_ids(dir)?,
         })
     }
 }
 
 /// How a conversation is run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
     /// What the command line asked for.
     pub options: Options,
-    /// Bytes of weights read once for every decoded token (for the GB/s figure).
-    pub weight_bytes: u64,
+    /// The checkpoint's sampling defaults.
+    pub defaults: Option<SamplingDefaults>,
+    /// Bytes one decoded token reads (for the GB/s figure): see [`bytes_per_token`].
+    pub bytes_per_token: u64,
     /// Standard input is a terminal: show a prompt rather than echo what was read.
     pub terminal: bool,
 }
 
-/// What a command without GPU kernels says.
-const NO_KERNELS: &str = "this build has no GPU kernels, so it cannot run a model; build with \
-    `cargo oxide build --arch sm_121a --materialize-cubin -- --release -p torclm-cli \
-    --features kernels`";
+/// Bytes of a BF16 value, the only weight type the families load.
+const BF16_BYTES: u64 = 2;
+
+/// The bytes a decoded token reads from `weights` bytes of weights: every weight once, except
+/// the embedding table, of which it reads one row (its token's). The families keep the head as
+/// its own tensor (tied embeddings are refused), so the table is not read again as the head.
+pub fn bytes_per_token(weights: u64, shape: &ModelShape) -> u64 {
+    let row = shape.hidden as u64 * BF16_BYTES;
+    let table = shape.vocab as u64 * row;
+    weights.saturating_sub(table) + row
+}
 
 /// Runs the command.
 pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError> {
     if !cfg!(feature = "kernels") {
         return Err(CliError::Unsupported(NO_KERNELS.to_string()));
     }
-    let ckpt = Checkpoint::open(dir)?;
+    // Refused before the load, with the hint, when the context does not fit.
     let family = torclm_families::open(dir)?;
-    let sizing = RunSizing::of(&*family, &ckpt, options.context)?;
-    let memory = sizing.plan(mem_available_bytes()?, config.host_reserve_bytes)?;
-    print!("{}", sizing.lines());
-    println!("MemAvailable: {}", size(memory.available));
-    println!("kept for the system: {}", size(memory.reserve));
-    println!("usable: {}", size(memory.usable));
-    println!("plan: fits");
-
+    RunSizing::of(&*family, &Checkpoint::open(dir)?, options.context)?
+        .plan(mem_available_bytes()?, config.host_reserve_bytes)?;
     let text = Text::open(dir)?;
-    let gpu = Gpu::open(0)?;
-    let mut session = Session::open(
-        &gpu,
-        dir,
-        family,
-        // M2's geometry until the chat moves onto the engine: one request, a pool of its own
-        // context (whole blocks) and the whole prompt in one step.
-        &SessionOptions::single_request(options.context, config.host_reserve_bytes),
-    )?;
-    println!(
-        "loaded {} in {:.1} s",
-        size(session.load_stats().bytes),
-        session.load_stats().seconds
-    );
+    let defaults = sampling_defaults(dir)?;
+    // M2's geometry, on the engine thread: one request, a pool of its own context (whole
+    // blocks), the whole prompt in one step.
+    let session = SessionOptions::single_request(options.context, config.host_reserve_bytes);
+    let engine = EngineConfig {
+        max_running: 1,
+        step_rows: options.context,
+        prefill_cap: options.context,
+        ..EngineConfig::default()
+    };
+    let started = start_engine(dir, session, engine)?;
+    print_started(&started, options.context);
     let stdin = std::io::stdin();
     let settings = Settings {
         options,
-        weight_bytes: session.load_stats().bytes,
+        defaults,
+        bytes_per_token: bytes_per_token(started.load.bytes, &started.shape),
         terminal: stdin.is_terminal(),
     };
     println!("one line is one turn; /reset starts a new conversation; end of input ends");
-    converse(
-        &mut session,
+    let talked = converse(
+        &started.engine,
         &text,
         settings,
         stdin.lock(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
-    )
+    );
+    started.engine.shutdown();
+    let joined = started.engine.join();
+    talked?;
+    joined.map_err(CliError::from)
 }
 
 /// Reads one turn a line from `input` until its end, answering each on `out` and reporting
 /// timings and notes on `err`. A line `/reset` starts a new conversation.
-pub fn converse<S: Step>(
-    model: &mut S,
+pub fn converse(
+    engine: &EngineHandle,
     text: &Text,
     settings: Settings,
     mut input: impl BufRead,
@@ -152,7 +164,7 @@ pub fn converse<S: Step>(
             continue;
         }
         messages.push(message("user", turn));
-        match answer(model, text, settings, &messages, out, err)? {
+        match answer(engine, text, settings, &messages, out, err)? {
             Answer::Reply(reply) => messages.push(message("assistant", &reply)),
             Answer::Refused => {
                 messages.pop();
@@ -185,76 +197,113 @@ enum Answer {
     ContextFull,
 }
 
-/// Renders, prefills and streams the reply to `messages`, whose last one is the user's.
-fn answer<S: Step>(
-    model: &mut S,
+/// Renders the conversation, submits it to the engine and streams the reply to `messages`,
+/// whose last one is the user's.
+fn answer(
+    engine: &EngineHandle,
     text: &Text,
     settings: Settings,
     messages: &[Message],
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<Answer, CliError> {
-    let prompt = text.template.render(
-        messages,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: settings.options.no_think.then_some(false),
-            tools: None,
-        },
-    )?;
-    let prompt_ids = text.tokenizer.encode(&prompt, false)?;
-    let context = model.capacity();
-    if prompt_ids.len() >= context {
+    let prompt = text
+        .side
+        .prompt(
+            messages,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: settings.options.no_think.then_some(false),
+                tools: None,
+            },
+        )
+        .map_err(|e| match e {
+            PromptError::Render(e) | PromptError::Encode(e) => CliError::from(e),
+        })?;
+    let limits = engine.limits();
+    let context = limits.bound();
+    let prompt_tokens = prompt.len();
+    if limits.check_prompt(prompt_tokens).is_err() {
         writeln!(
             err,
-            "[this conversation is {} tokens with your message, and the context holds {context}, \
-             with no room left for a reply: the message was not sent; /reset starts a new \
-             conversation, or run again with a larger --context]",
-            prompt_ids.len()
+            "[this conversation is {prompt_tokens} tokens with your message, and the context \
+             holds {context}, with no room left for a reply: the message was not sent; /reset \
+             starts a new conversation, or run again with a larger --context]"
         )
         .map_err(io)?;
         return Ok(Answer::Refused);
     }
-
-    let mut chosen: Vec<u32> = Vec::new();
-    let mut printed = String::new();
-    let mut failure: Option<CliError> = None;
-    let generated = generate(
-        model,
-        &prompt_ids,
-        &GenerateOptions {
-            max_tokens: settings.options.max_tokens,
-            eos: text.eos.clone(),
-            top_logprobs: 0,
+    let sampling = Sampling::resolve(
+        &SamplingRequest {
+            temperature: settings.options.temperature,
+            top_k: None,
+            top_p: None,
+            seed: settings.options.seed,
         },
-        &mut |id| {
-            if failure.is_some() {
-                return;
-            }
-            chosen.push(id);
-            if let Err(e) = stream_new(text, &chosen, &mut printed, out) {
-                failure = Some(e);
-            }
-        },
+        settings.defaults.as_ref(),
+        fallback_seed(),
     )?;
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    let reply = text.tokenizer.decode(&generated.ids, true)?;
-    finish(&printed, &reply, out, err)?;
-    writeln!(err, "{}", timings(&generated, settings.weight_bytes)).map_err(io)?;
+    let options = RequestOptions {
+        max_tokens: settings.options.max_tokens,
+        stop_ids: text.eos.clone(),
+        sampling,
+        top_logprobs: 0,
+        forced: Vec::new(),
+        capture_logits: false,
+    };
 
-    Ok(match generated.stop {
-        StopReason::Eos(_) => Answer::Reply(reply),
-        StopReason::MaxTokens => {
+    let submitted = Instant::now();
+    let (_, mut events) = engine
+        .blocking_submit(prompt, options)
+        .map_err(|e| CliError::failed(format!("the engine refused the turn: {e}")))?;
+    let mut reply = Reply::new(&text.side.tokenizer, Vec::new(), prompt_tokens);
+    let mut stored = String::new();
+    let mut first: Option<Instant> = None;
+    let (ending, completion_tokens) = loop {
+        let event = events.blocking_recv();
+        if first.is_none() && matches!(event, Some(Event::Token { .. })) {
+            first = Some(Instant::now());
+        }
+        match reply.on_event(event) {
+            Outcome::Text(piece) => {
+                write_piece(out, &piece)?;
+                stored.push_str(&piece);
+            }
+            Outcome::Done {
+                text: piece,
+                ending,
+                completion_tokens,
+                ..
+            } => {
+                write_piece(out, &piece)?;
+                stored.push_str(&piece);
+                writeln!(out).map_err(io)?;
+                out.flush().map_err(io)?;
+                break (ending, completion_tokens);
+            }
+            Outcome::Failed { message, .. } => {
+                return Err(CliError::failed(format!("the engine failed: {message}")));
+            }
+        }
+    };
+    let ended = Instant::now();
+    let timing = Timing {
+        prompt_tokens,
+        completion_tokens,
+        prefill_seconds: first.map_or(0.0, |f| (f - submitted).as_secs_f64()),
+        decode_seconds: first.map_or(0.0, |f| (ended - f).as_secs_f64()),
+    };
+    writeln!(err, "{}", timing.line(settings.bytes_per_token)).map_err(io)?;
+
+    Ok(match ending {
+        Ending::Engine(FinishReason::MaxTokens) => {
             writeln!(
                 err,
-                "[stopped after {} tokens (--max-tokens)]",
-                generated.ids.len()
+                "[stopped after {completion_tokens} tokens (--max-tokens)]"
             )
             .map_err(io)?;
-            let stored = close_unfinished_thinking(&reply);
-            if stored != reply {
+            let closed = close_unfinished_thinking(&stored);
+            if closed != stored {
                 writeln!(
                     err,
                     "[the reply stopped inside its thinking: it is kept in the conversation \
@@ -262,9 +311,9 @@ fn answer<S: Step>(
                 )
                 .map_err(io)?;
             }
-            Answer::Reply(stored)
+            Answer::Reply(closed)
         }
-        StopReason::ContextFull => {
+        Ending::Engine(FinishReason::ContextFull) => {
             writeln!(
                 err,
                 "[the context of {context} tokens is full, which ends this conversation; the \
@@ -273,7 +322,17 @@ fn answer<S: Step>(
             .map_err(io)?;
             Answer::ContextFull
         }
+        Ending::Engine(_) | Ending::StopString => Answer::Reply(stored),
     })
+}
+
+/// Writes a piece of the reply at once (whole characters only).
+fn write_piece(out: &mut impl Write, piece: &str) -> Result<(), CliError> {
+    if !piece.is_empty() {
+        out.write_all(piece.as_bytes()).map_err(io)?;
+        out.flush().map_err(io)?;
+    }
+    Ok(())
 }
 
 /// What closes a thinking block in the model's chat template: a line break, the closing tag and
@@ -294,70 +353,34 @@ fn close_unfinished_thinking(reply: &str) -> String {
     }
 }
 
-/// Ends the streamed reply: prints what `reply` adds to the `printed` text, then a newline. What
-/// is still held back is a character that never completed, shown as it is. When the decoder
-/// revised text already shown, so `printed` is not where `reply` starts, nothing is lost: a note
-/// goes to `err` and the whole reply is printed again on its own line.
-fn finish(
-    printed: &str,
-    reply: &str,
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> Result<(), CliError> {
-    match reply.strip_prefix(printed) {
-        Some(rest) => out.write_all(rest.as_bytes()).map_err(io)?,
-        None => {
-            writeln!(
-                err,
-                "[the tokenizer revised text already shown; the whole reply follows]"
-            )
-            .map_err(io)?;
-            writeln!(out).map_err(io)?;
-            out.write_all(reply.as_bytes()).map_err(io)?;
+/// One turn's times: the prefill is the time to the first token (it comes out of the prefill
+/// step), the decode the time from it to the end, over one fewer step than tokens.
+struct Timing {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    prefill_seconds: f64,
+    decode_seconds: f64,
+}
+
+impl Timing {
+    /// `prefill 19 tokens in 1.20 s; decode 63 tokens at 7.10 tokens/s, 107.4 GB/s read`, where
+    /// the bandwidth is [`bytes_per_token`] over the time of a decode step.
+    fn line(&self, bytes_per_token: u64) -> String {
+        let prefill = format!(
+            "prefill {} tokens in {:.2} s",
+            self.prompt_tokens, self.prefill_seconds
+        );
+        let steps = self.completion_tokens.saturating_sub(1);
+        if steps == 0 || self.decode_seconds <= 0.0 {
+            return format!("{prefill}; decode 0 tokens");
         }
+        let per_token = self.decode_seconds / steps as f64;
+        format!(
+            "{prefill}; decode {steps} tokens at {:.2} tokens/s, {:.1} GB/s read",
+            1.0 / per_token,
+            bytes_per_token as f64 / per_token / 1e9
+        )
     }
-    writeln!(out).map_err(io)?;
-    out.flush().map_err(io)
-}
-
-/// Prints what `chosen` adds to the `printed` text: only whole characters.
-///
-/// It decodes every id chosen so far at each step, so a reply of `n` tokens costs O(n^2) decode
-/// work. At M2's lengths (a few thousand tokens) that is estimated, not measured, to stay well
-/// below the time of one decode step; an incremental decoder is the fix when replies grow.
-fn stream_new(
-    text: &Text,
-    chosen: &[u32],
-    printed: &mut String,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    let decoded = text.tokenizer.decode(chosen, true)?;
-    if let Some(new) = new_text(printed, &decoded).filter(|new| !new.is_empty()) {
-        out.write_all(new.as_bytes()).map_err(io)?;
-        out.flush().map_err(io)?;
-        printed.push_str(new);
-    }
-    Ok(())
-}
-
-/// `prefill 19 tokens in 1.20 s; decode 63 tokens at 7.1 tokens/s, 116.3 GB/s read`: the first
-/// token comes out of the prefill, so the decode steps are one fewer than the tokens chosen. The
-/// bandwidth assumes every weight byte is read once per decoded token.
-fn timings(generated: &Generated, weight_bytes: u64) -> String {
-    let prefill = format!(
-        "prefill {} tokens in {:.2} s",
-        generated.prompt_tokens, generated.prefill_seconds
-    );
-    let steps = generated.ids.len().saturating_sub(1);
-    if steps == 0 || generated.decode_seconds <= 0.0 {
-        return format!("{prefill}; decode 0 tokens");
-    }
-    let per_token = generated.decode_seconds / steps as f64;
-    format!(
-        "{prefill}; decode {steps} tokens at {:.2} tokens/s, {:.1} GB/s read",
-        1.0 / per_token,
-        weight_bytes as f64 / per_token / 1e9
-    )
 }
 
 #[cfg(test)]

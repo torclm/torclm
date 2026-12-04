@@ -435,6 +435,9 @@ impl EngineInbox {
                 if !core.is_idle() {
                     continue;
                 }
+                // A cancel applied since the last step freed blocks without a step: the counts
+                // say so before the thread waits.
+                self.publish(&core, None);
                 match self.control.blocking_recv() {
                     Some(message) => {
                         if apply(&mut core, message) {
@@ -450,7 +453,7 @@ impl EngineInbox {
         }
     }
 
-    /// Updates the shared counts after a step (`None`: at start-up).
+    /// Updates the shared counts after a step (`None`: at start-up, or before the thread waits).
     fn publish<S: Step>(&self, core: &EngineCore<S>, report: Option<&StepReport>) {
         let mut stats = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(report) = report {

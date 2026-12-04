@@ -96,7 +96,7 @@ The checks include the kernels: each is compared with a CPU result (and a plante
 
 ### The `torclm` command
 
-`torclm check` (device, driver, memory, streaming ceiling), `torclm inspect <model-dir> [--context <tokens>]` (weights, and KV cache and workspace at the context when the model's family is known), `torclm load <model-dir>`, `torclm tokenize <model-dir> --messages <file>` and `torclm chat --model-dir <model-dir>` print plain text, one fact a line, and exit 0 when done, 1 on failure, 2 when the model does not fit in memory, 3 on unsupported hardware or driver, 64 on a wrong command line. `TORCLM_HOST_RESERVE_GIB` (whole GiB, default 8; 0 is accepted with a warning) changes the memory kept for the system. With no NVIDIA driver or no supported GPU, `check`, `load` exit 3 with a message saying so.
+`torclm check` (device, driver, memory, streaming ceiling), `torclm inspect <model-dir> [--context <tokens>]` (weights, and KV cache and workspace at the context when the model's family is known), `torclm load <model-dir>`, `torclm tokenize <model-dir> --messages <file>`, `torclm chat --model-dir <model-dir>` and `torclm serve --model-dir <model-dir>` print plain text, one fact a line, and exit 0 when done, 1 on failure, 2 when the model does not fit in memory, 3 on unsupported hardware or driver, 64 on a wrong command line. `TORCLM_HOST_RESERVE_GIB` (whole GiB, default 8; 0 is accepted with a warning) changes the memory kept for the system. With no NVIDIA driver or no supported GPU, `check`, `load` exit 3 with a message saying so.
 
 The commands that read a model (`inspect`, `load`, `tokenize`) need the model folder visible to the container: add `--mount-ro <folder holding the model>` to the `toolchain/run.sh` line. `check` reads no model and needs no mount. `--mount-ro` refuses any folder with a component starting with `.` (`~/.ssh`, `~/.config`, ...), except inside the Hugging Face cache, `~/.cache/huggingface`. If the model's files are links (the Hugging Face cache links snapshots into `blobs/`), mount the folder that also holds the link targets, for example the cache's `hub` folder, and pass the snapshot path as the model folder.
 
@@ -110,7 +110,7 @@ toolchain/run.sh --gpu --no-network target/release/torclm check
 
 ### Trying `torclm chat`
 
-`torclm chat --model-dir <folder>` talks with the model in the folder. It needs the GPU, the `kernels` build above and the model folder mounted read-only. It prints the memory plan (weights, KV cache and workspace at `--context`, 4096 tokens by default), refuses with the numbers when it does not fit (exit 2), loads the model, then reads one turn a line from standard input; `/reset` starts a new conversation and the end of input ends. Each turn prefills the whole conversation again, and the timings go to standard error. On the GPU machine, with `<hub>` the folder holding the model's cache and `<snapshot>` the model folder inside it:
+`torclm chat --model-dir <folder>` talks with the model in the folder. It needs the GPU, the `kernels` build above and the model folder mounted read-only. It prints the memory plan (weights, KV cache and workspace at `--context`, 4096 tokens by default), refuses with the numbers when it does not fit (exit 2), loads the model, then reads one turn a line from standard input; `/reset` starts a new conversation and the end of input ends. Each turn prefills the whole conversation again, through the same engine thread `torclm serve` uses, and the timings go to standard error. Replies follow the checkpoint's sampling settings (`generation_config.json`) unless `--temperature` says otherwise: `--temperature 0` is greedy, the reply M2 checked against the oracle; `--seed` makes a sampled reply repeatable. On the GPU machine, with `<hub>` the folder holding the model's cache and `<snapshot>` the model folder inside it:
 
 ```
 printf 'What is the capital of France?\nAnd of Italy?\n' | \
@@ -118,6 +118,10 @@ printf 'What is the capital of France?\nAnd of Italy?\n' | \
 ```
 
 Check `MemAvailable` first (the model needs about 18 GB beside whatever else runs), and take the machine's usual locks and coordination before a GPU run. Without the `kernels` build, `chat` says so and exits 3.
+
+### Trying `torclm serve`
+
+`torclm serve --model-dir <folder>` loads the model once and answers OpenAI's Chat Completions on `http://127.0.0.1:8000/v1/chat/completions` (streamed or not), with `/v1/models` and `/health`. It listens on the loopback address unless `--host` gives another; with `TORCLM_API_KEY` set (better than `--api-key`, which shows in the process list) every `/v1/` request needs `Authorization: Bearer <key>`; use a long random key (for example 32 hex digits from `/dev/urandom`). Every request's `Host` header must be a loopback name or address (`localhost`, `127.0.0.1`, `[::1]`), the `--host` address (any IP address when `--host` is `0.0.0.0` or `::`), or a name given with `--allowed-host` (repeatable); anything else is refused with 403, so a web page that rebinds its own name to this machine cannot use the server from a browser. A POST must be `Content-Type: application/json` (415 otherwise), and there is no CORS. Its defaults (a context of 32,768 tokens per request, a KV pool of 131,072 tokens, 8 requests running) need about 36 GB: check `MemAvailable` first, or pass `--kv-tokens 32768`. SIGINT or SIGTERM stop it (exit 0); an engine failure ends it with exit 1. Without the `kernels` build, `serve` says so and exits 3.
 
 ### Profiling
 
