@@ -15,9 +15,8 @@ use crate::tokenizer::Tokenizer;
 ///
 /// A reply that is cut in the middle of a character (at `max_tokens`, say) never shows it: the
 /// incomplete trailing bytes are dropped, so the text ends at the last whole character. While the
-/// text so far ends in U+FFFD, each `push` decodes the held ids again; that window only grows
-/// until the character completes, and a reply is at most `max_tokens` ids, so the work is bounded
-/// by it.
+/// text so far ends in U+FFFD, each `push` decodes the held window again: the cost is quadratic
+/// in the window, which holds at most `max_tokens` ids, so it is bounded by that.
 ///
 /// `DecodeStream` itself borrows the tokenizer; this type holds an `Arc` instead, so a server's
 /// `'static` response stream can own it.

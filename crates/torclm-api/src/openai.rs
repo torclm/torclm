@@ -109,8 +109,9 @@ pub struct StreamOptions {
 /// 400 error body naming the field in `param` (`messages[2].role` for a nested one). Fields this
 /// server does not know are kept in [`ChatRequest::unknown`] for [`validate`] to refuse.
 pub fn parse_request(body: &[u8]) -> Result<ChatRequest, ApiErrorBody> {
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|e| ApiErrorBody::invalid_request(format!("invalid request body: {e}"), None))?;
+    let StrictValue(value) = serde_json::from_slice(body).map_err(|e| {
+        ApiErrorBody::invalid_request(format!("invalid request body: {}", validate::show(e)), None)
+    })?;
     let Value::Object(mut map) = value else {
         return Err(ApiErrorBody::invalid_request(
             "invalid request body: expected a JSON object",
@@ -193,12 +194,12 @@ fn request_message(index: usize, value: Value) -> Result<RequestMessage, ApiErro
     };
     Ok(RequestMessage {
         role,
-        content: map.remove("content"),
+        content: map.remove("content").filter(|v| !v.is_null()),
         reasoning_content: field(
             map.remove("reasoning_content"),
             &format!("{at}.reasoning_content"),
         )?,
-        tool_calls: map.remove("tool_calls"),
+        tool_calls: map.remove("tool_calls").filter(|v| !v.is_null()),
     })
 }
 
@@ -495,5 +496,73 @@ impl ChatCompletionChunk {
     /// The chunk after the last one, when `include_usage` was asked: no choices, the counts.
     pub fn usage(id: &str, created: u64, model: &str, usage: Usage) -> Self {
         Self::with(id, created, model, None, Some(usage))
+    }
+}
+
+/// A JSON value that refuses an object with a repeated key, at any depth. `serde_json::Value`
+/// keeps the last of two equal keys, so two parsers could read the same body differently.
+struct StrictValue(Value);
+
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E: Error>(self, v: f64) -> Result<Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("number is not finite"))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                Ok(Value::String(v.to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Value, E> {
+                Ok(Value::String(v))
+            }
+            fn visit_none<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(StrictValue(v)) = seq.next_element()? {
+                    items.push(v);
+                }
+                Ok(Value::Array(items))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
+                let mut map = serde_json::Map::new();
+                while let Some((key, StrictValue(v))) =
+                    access.next_entry::<String, StrictValue>()?
+                {
+                    if map.contains_key(&key) {
+                        return Err(A::Error::custom(format!(
+                            "duplicate field `{}`",
+                            validate::show(&key)
+                        )));
+                    }
+                    map.insert(key, v);
+                }
+                Ok(Value::Object(map))
+            }
+        }
+        d.deserialize_any(V).map(StrictValue)
     }
 }

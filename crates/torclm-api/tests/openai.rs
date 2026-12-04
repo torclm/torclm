@@ -383,3 +383,33 @@ fn echoed_values_are_short_and_content_is_never_echoed() {
     let err = request(with(json!({"response_format": {"type": long}}))).unwrap_err();
     assert!(err.error.message.chars().count() < 300);
 }
+
+#[test]
+fn null_content_and_tool_calls_are_absent() {
+    let v =
+        request(json!({"messages": [{"role": "assistant", "content": null, "tool_calls": null}]}))
+            .unwrap();
+    assert_eq!(v.messages[0].content, "");
+    assert_eq!(v.messages[0].tool_calls, None);
+}
+
+#[test]
+fn duplicate_keys_are_refused_at_every_level() {
+    let top = parse_err(r#"{"messages": [{"role": "user", "content": "x"}], "n": 1, "n": 2}"#);
+    assert_eq!(top.status(), 400);
+    assert!(
+        top.error.message.contains("duplicate field `n`"),
+        "{}",
+        top.error.message
+    );
+    let inner = parse_err(r#"{"messages": [{"role": "user", "role": "system", "content": "x"}]}"#);
+    assert!(
+        inner.error.message.contains("duplicate field `role`"),
+        "{}",
+        inner.error.message
+    );
+    let deep = parse_err(
+        r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "a", "text": "b"}]}]}"#,
+    );
+    assert!(deep.error.message.contains("duplicate field `text`"));
+}
