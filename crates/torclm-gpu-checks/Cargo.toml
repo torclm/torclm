@@ -13,7 +13,9 @@ cuda-core.workspace = true
 cuda-device.workspace = true
 safetensors.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
+torclm-api = { path = "../torclm-api" }
 torclm-engine = { path = "../torclm-engine" }
 torclm-families = { path = "../../models/families" }
 torclm-gpu = { path = "../torclm-gpu" }
@@ -21,7 +23,9 @@ torclm-kernels = { path = "../torclm-kernels" }
 torclm-model = { path = "../torclm-model" }
 torclm-oracle = { path = "../torclm-oracle" }
 torclm-reference = { path = "../torclm-reference" }
-tokio = { workspace = true, features = ["sync"] }
+torclm-server = { path = "../torclm-server" }
+# The speed checks: the server on 127.0.0.1 in this process, and a minimal HTTP client.
+tokio = { workspace = true, features = ["sync", "rt-multi-thread", "net", "io-util", "time", "macros"] }
 
 [lints]
 workspace = true
