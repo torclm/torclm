@@ -1366,6 +1366,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "torclm-cache"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "torclm-cli"
 version = "0.0.0"
 dependencies = [
@@ -1453,6 +1460,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "torclm-cache",
  "torclm-gpu",
  "torclm-kernels",
  "torclm-reference",

@@ -2,7 +2,7 @@
 //! allocation.
 
 use torclm_gpu::{PlanError, plan};
-use torclm_model::plan::{check_context, run_request};
+use torclm_model::plan::{check_context, run_request, serve_request};
 use torclm_model::rope::rope_table_bytes;
 use torclm_model::{
     Dtype, LayerState, MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace,
@@ -57,15 +57,16 @@ fn run_request_counts_kv_and_workspace() {
         Err(PlanError::DoesNotFit {
             needed,
             usable: needed - 1,
-            reserve
+            reserve,
+            device: None
         })
     );
 }
 
 #[test]
 fn a_longer_context_costs_more_state_and_workspace() {
-    let short = run_request(0, &spec(), &SHAPE, 1000);
-    let long = run_request(0, &spec(), &SHAPE, 2000);
+    let short = run_request(0, &spec(), &SHAPE, 1024);
+    let long = run_request(0, &spec(), &SHAPE, 2048);
     assert_eq!(long.state, 2 * short.state);
     assert!(long.workspace > short.workspace);
 }
@@ -94,4 +95,29 @@ fn sizes_that_overflow_are_never_planned() {
     let request = run_request(0, &spec(), &SHAPE, usize::MAX);
     assert_eq!(request.state, u64::MAX);
     assert!(plan(1 << 40, 0, request).is_err());
+}
+
+#[test]
+fn serve_request_counts_the_pool() {
+    let big = serve_request(0, &spec(), &SHAPE, 131_072, 2_048);
+    assert_eq!(big.state, 19_327_352_832);
+    assert_eq!(
+        big.workspace,
+        Workspace::bytes(&SHAPE, 2_048, MAX_LOGIT_ROWS) + rope_table_bytes(128, 40_960)
+    );
+    assert_eq!(
+        serve_request(0, &spec(), &SHAPE, 32_768, 2_048).state,
+        4_831_838_208
+    );
+}
+
+#[test]
+fn the_pool_is_counted_in_whole_blocks() {
+    // A context of 4001 is allocated as 251 blocks of 16 = 4016 slots; M2's `--context 4001`
+    // keeps working and the plan counts what is allocated.
+    let odd = serve_request(0, &spec(), &SHAPE, 4001, 4001);
+    assert_eq!(odd.state, 4016 * 147_456);
+    assert_eq!(odd, run_request(0, &spec(), &SHAPE, 4001));
+    assert_eq!(serve_request(0, &spec(), &SHAPE, 4016, 1).state, odd.state);
+    assert_eq!(serve_request(0, &spec(), &SHAPE, 0, 1).state, 0);
 }
