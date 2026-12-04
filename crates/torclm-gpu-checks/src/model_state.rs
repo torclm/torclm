@@ -237,7 +237,8 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let (seq, matrix) = (read(paged.seq())?, read(paged.tables())?);
     let none = u32::MAX;
     let want_matrix = [100, 5, none, 9, 2047, 33, 1500, none, none];
-    let (decode, prompt) = (read(ws.batch.decode_rows())?, read(ws.batch.prompt_rows())?);
+    let decode = read(ws.batch.decode_rows().map_err(text)?.rows())?;
+    let prompt = read(ws.batch.prompt_rows().map_err(text)?.set().rows())?;
     let runs = [
         PromptRun {
             first_row: 0,
@@ -296,6 +297,11 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 fn memory_probe(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     const GIB: u64 = 1 << 30;
     let gib = |b: u64| b as f64 / GIB as f64;
+    // Let the memory earlier checks dropped come back first: cuda-core frees a buffer on a
+    // worker thread after its stream's work is done, so wait for the device, then give that
+    // thread a moment. Then "before" is settled, and a loss across the probe is the probe's.
+    gpu.context().synchronize().map_err(text)?;
+    std::thread::sleep(std::time::Duration::from_millis(500));
     let before = mem_available_bytes().map_err(text)?;
     let wanted = 36_000_000_000u64.min(before.saturating_sub(12 * GIB));
     let mut during = None;
@@ -316,8 +322,7 @@ fn memory_probe(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         gib(during),
         gib(after)
     );
-    // Memory other checks freed just before can still come back during the probe (cuda-core
-    // retires buffers on a worker thread), so only a loss counts.
+    // Other processes move MemAvailable too, so only a loss of more than 1 GiB counts.
     if after.saturating_add(GIB) < before {
         return Err(format!(
             "MemAvailable fell from {:.2} GiB to {:.2} GiB across the probe",
