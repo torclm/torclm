@@ -1,0 +1,101 @@
+//! A request's state on the engine side, and the queue of requests waiting and running.
+
+use std::collections::VecDeque;
+
+use torclm_cache::{BlockAllocator, BlockTable, CacheError};
+use torclm_model::{RequestId, RowKind};
+
+/// One request: its tokens (prompt, then the tokens generated so far), how many of them the KV
+/// cache holds, and the blocks that hold them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seq {
+    /// The request.
+    pub id: RequestId,
+    /// The prompt, then every generated token, in order.
+    pub tokens: Vec<u32>,
+    /// Tokens of the prompt: the rows at index `prompt_len` and after are
+    /// [`RowKind::Decode`], also when they are recomputed after a preemption.
+    pub prompt_len: usize,
+    /// Tokens whose K and V are in the cache (the next row to compute is at this position).
+    pub computed: usize,
+    /// The request's blocks, covering at least its `computed` tokens.
+    pub table: BlockTable,
+}
+
+impl Seq {
+    /// A request with `prompt` and nothing computed. The prompt must not be empty (the engine
+    /// refuses an empty prompt before it gets here).
+    pub fn new(id: RequestId, prompt: Vec<u32>) -> Seq {
+        Seq {
+            id,
+            prompt_len: prompt.len(),
+            tokens: prompt,
+            computed: 0,
+            table: BlockTable::new(),
+        }
+    }
+
+    /// Rows still to compute: every token not yet in the cache.
+    pub fn remaining(&self) -> usize {
+        self.tokens.len().saturating_sub(self.computed)
+    }
+
+    /// The kind of the row at `position`: prompt before `prompt_len`, decode after.
+    pub fn kind(&self, position: usize) -> RowKind {
+        if position < self.prompt_len {
+            RowKind::Prompt
+        } else {
+            RowKind::Decode
+        }
+    }
+
+    /// Gives the request's blocks back to `alloc` and empties its table.
+    ///
+    /// Blocks are always released from the request's own table, through this method, never from
+    /// a copy: the table is cleared only once `alloc` accepted the blocks, so a refused release
+    /// ([`CacheError::NotAllocated`]) loses nothing and leaves the table as it was. A refusal is
+    /// a bug (a table holding a block the allocator does not count as allocated); do not retry.
+    pub fn release(&mut self, alloc: &mut BlockAllocator) -> Result<(), CacheError> {
+        alloc.release(self.table.blocks())?;
+        self.table.take();
+        Ok(())
+    }
+}
+
+/// The requests the engine holds: waiting ones (first come, first served; a preempted request
+/// goes back to the front) and running ones, in admission order. A waiting request holds no
+/// blocks and has nothing computed; a running one holds the blocks of what it computed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Queue {
+    /// Requests not admitted yet, or preempted, in the order they are admitted.
+    pub waiting: VecDeque<Seq>,
+    /// Admitted requests, in admission order (the last one is the first preempted).
+    pub running: Vec<Seq>,
+}
+
+impl Queue {
+    /// An empty queue.
+    pub fn new() -> Queue {
+        Queue::default()
+    }
+
+    /// Adds a new request behind every waiting one.
+    pub fn push_waiting(&mut self, seq: Seq) {
+        self.waiting.push_back(seq);
+    }
+
+    /// Takes the request out, waiting or running. Its blocks are still in its table: release
+    /// them with [`Seq::release`].
+    pub fn remove(&mut self, id: RequestId) -> Option<Seq> {
+        if let Some(at) = self.running.iter().position(|s| s.id == id) {
+            return Some(self.running.remove(at));
+        }
+        let at = self.waiting.iter().position(|s| s.id == id)?;
+        self.waiting.remove(at)
+    }
+
+    /// Whether no request waits or runs.
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_empty() && self.running.is_empty()
+    }
+}

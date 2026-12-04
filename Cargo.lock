@@ -1392,6 +1392,7 @@ name = "torclm-engine"
 version = "0.0.0"
 dependencies = [
  "thiserror",
+ "torclm-cache",
  "torclm-gpu",
  "torclm-kernels",
  "torclm-model",
