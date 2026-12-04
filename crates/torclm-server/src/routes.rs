@@ -1,6 +1,9 @@
 //! The routes: chat completions (JSON or SSE), the model list, health.
 
-use std::sync::atomic::Ordering;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -8,7 +11,7 @@ use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::from_fn_with_state;
-use axum::response::sse::Sse;
+use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
@@ -18,12 +21,14 @@ use torclm_api::{
 };
 use torclm_engine::{Event, Health, RequestOptions, Sampling, SamplingRequest, fallback_seed};
 use torclm_model::RequestId;
+use torclm_model::generation::SamplingDefaults;
 
 use crate::auth::{AllowedHosts, KeyDigest, require_host, require_key};
 use crate::error::{HttpError, RequestLog, json, sampling_refused};
+use crate::limit::with_permit;
 use crate::reply::{Outcome, Reply};
 use crate::stream::{CancelOnDrop, ChunkHeader, ReplyStream};
-use crate::{AppState, PromptError, unix_seconds};
+use crate::{AppState, PromptError, TextSide, unix_seconds};
 
 pub(crate) fn router(state: AppState) -> Router {
     let mut v1 = Router::new()
@@ -44,17 +49,30 @@ pub(crate) fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// A fresh `chatcmpl-` id. Ids must be unique, not secret: 128 bits from the engine's
-/// process-wide seed sequence (randomly keyed at start-up).
+/// A fresh `chatcmpl-` id. Ids must be unique, not secret, and must show nothing else: a
+/// process-wide counter through two randomly keyed hashers (the standard library's SipHash), 128
+/// bits. Not the sampler's seed sequence, whose next values an id would otherwise reveal.
 fn new_id() -> String {
-    let high = u128::from(fallback_seed());
-    let low = u128::from(fallback_seed());
-    chat_completion_id(high << 64 | low)
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static KEYS: OnceLock<(RandomState, RandomState)> = OnceLock::new();
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (high, low) = KEYS.get_or_init(|| (RandomState::new(), RandomState::new()));
+    chat_completion_id(u128::from(high.hash_one(n)) << 64 | u128::from(low.hash_one(n)))
+}
+
+/// What a request keeps once its prompt is made: the conversation and the tools are gone, so a
+/// long reply does not hold them (only the prompt ids, in the engine).
+struct Kept {
+    max_tokens: Option<usize>,
+    stops: Vec<String>,
+    stream: bool,
+    include_usage: bool,
+    sampling: Sampling,
 }
 
 /// A request accepted by the engine.
 struct Admitted {
-    valid: ValidRequest,
+    kept: Kept,
     prompt_tokens: usize,
     request: RequestId,
     events: UnboundedReceiver<Event>,
@@ -74,30 +92,34 @@ async fn chat_completions(
         }
     };
     let Admitted {
-        valid,
+        kept,
         prompt_tokens,
         request,
         events,
     } = admitted;
     log.counts(prompt_tokens, 0);
     let guard = CancelOnDrop::new(state.engine.clone(), request);
-    let reply = Reply::new(&state.text.tokenizer, valid.stops, prompt_tokens);
+    let reply = Reply::new(&state.text.tokenizer, kept.stops, prompt_tokens);
     let header = ChunkHeader {
         id: log.id().to_string(),
         created: unix_seconds(),
         model: state.config.served_model_name.clone(),
     };
-    if valid.stream {
+    if kept.stream {
         let stream = ReplyStream::new(
             events,
             reply,
             guard,
             log,
             header,
-            valid.include_usage,
+            kept.include_usage,
             state.broken.clone(),
         );
-        Sse::new(stream).into_response()
+        // A comment every 15 s while nothing else is sent (waiting, or preempted), so a proxy or
+        // a client with an idle timeout does not close the stream; OpenAI clients ignore it.
+        Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response()
     } else {
         whole(&state, events, reply, guard, log, header).await
     }
@@ -127,38 +149,16 @@ async fn admit(
             "the request body must be JSON, sent with `Content-Type: application/json`",
         ));
     }
-    let valid = parse_request(&body)
-        .and_then(validate)
-        .map_err(HttpError::from_body)?;
-    drop(body);
-
-    let fields = valid.sampling;
-    let sampling = Sampling::resolve(
-        &SamplingRequest {
-            temperature: fields.temperature,
-            top_k: fields.top_k,
-            top_p: fields.top_p,
-            // OpenAI's seed is a signed integer: its bit pattern keys the draws.
-            seed: fields.seed.map(|s| s as u64),
-        },
-        state.defaults.as_ref(),
-        fallback_seed(),
-    )
-    .map_err(sampling_refused)?;
-
-    // Rendering and tokenizing are CPU work proportional to the body: off the async threads.
+    // Parsing, rendering and tokenizing are CPU work and memory proportional to the body: off
+    // the async threads, and at most `prompt_workers` requests at once; the others wait for a
+    // turn (never refused for load, as the engine's queue), holding only their body.
     let text = state.text.clone();
-    let (messages, render) = (valid.messages.clone(), valid.render.clone());
-    let prompt = tokio::task::spawn_blocking(move || text.prompt(&messages, &render))
-        .await
-        .map_err(|_| HttpError::server("rendering the prompt failed"))?
-        .map_err(|e| match e {
-            PromptError::Render(e) => HttpError::invalid(
-                format!("the chat template could not render `messages`: {e}"),
-                Some("messages"),
-            ),
-            PromptError::Encode(e) => HttpError::server(format!("tokenizing the prompt: {e}")),
-        })?;
+    let defaults = state.defaults;
+    let (kept, prompt) = with_permit(&state.prompt_permits, move || {
+        prepare(&text, defaults.as_ref(), &body)
+    })
+    .await
+    .ok_or_else(|| HttpError::server("rendering the prompt failed"))??;
     let prompt_tokens = prompt.len();
     state
         .engine
@@ -168,20 +168,68 @@ async fn admit(
 
     // Every field set here, none from a default: a client's request is never greedy by accident.
     let options = RequestOptions {
-        max_tokens: valid.max_tokens,
+        max_tokens: kept.max_tokens,
         stop_ids: state.eos.clone(),
-        sampling,
+        sampling: kept.sampling,
         top_logprobs: 0,
         forced: Vec::new(),
         capture_logits: false,
     };
     let (request, events) = state.engine.submit(prompt, options).await?;
     Ok(Admitted {
-        valid,
+        kept,
         prompt_tokens,
         request,
         events,
     })
+}
+
+/// Parses and checks a body, resolves its sampling, renders and tokenizes its conversation: what
+/// the request keeps, and its prompt ids. Runs on a blocking thread.
+fn prepare(
+    text: &TextSide,
+    defaults: Option<&SamplingDefaults>,
+    body: &[u8],
+) -> Result<(Kept, Vec<u32>), HttpError> {
+    let ValidRequest {
+        model: _,
+        messages,
+        render,
+        max_tokens,
+        stops,
+        stream,
+        include_usage,
+        sampling: fields,
+    } = parse_request(body)
+        .and_then(validate)
+        .map_err(HttpError::from_body)?;
+    let sampling = Sampling::resolve(
+        &SamplingRequest {
+            temperature: fields.temperature,
+            top_k: fields.top_k,
+            top_p: fields.top_p,
+            // OpenAI's seed is a signed integer: its bit pattern keys the draws.
+            seed: fields.seed.map(|s| s as u64),
+        },
+        defaults,
+        fallback_seed(),
+    )
+    .map_err(sampling_refused)?;
+    let prompt = text.prompt(&messages, &render).map_err(|e| match e {
+        PromptError::Render(e) => HttpError::invalid(
+            format!("the chat template could not render `messages`: {e}"),
+            Some("messages"),
+        ),
+        PromptError::Encode(e) => HttpError::server(format!("tokenizing the prompt: {e}")),
+    })?;
+    let kept = Kept {
+        max_tokens,
+        stops,
+        stream,
+        include_usage,
+        sampling,
+    };
+    Ok((kept, prompt))
 }
 
 /// A non-streamed reply: every event read, then one `chat.completion`. If the client goes away

@@ -258,8 +258,6 @@ mod tests {
             .collect()
     }
 
-    /// The order `sample` gives its candidates, whichever path it takes: `best_k` up to
-    /// `BEST_K_MAX`, the selection above.
     /// A `top_k` near the vocabulary on a rising row (every id would enter `best_k`'s list):
     /// the selection path, the same ids in the same order, and fast (`best_k` at this `k` would
     /// move 151,936 x 100,000 entries, minutes; a regression shows as a slow test). The bound,

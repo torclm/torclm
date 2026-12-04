@@ -175,8 +175,8 @@ impl Lab<'_, '_> {
         let rates: Vec<f64> = runs.iter().map(|w| w.tokens_per_s).collect();
         let steps: Vec<f64> = runs.iter().map(|w| w.ms_per_step).collect();
         let window = Window {
-            tokens_per_s: median(&rates),
-            ms_per_step: median(&steps),
+            tokens_per_s: median(&rates)?,
+            ms_per_step: median(&steps)?,
         };
         println!(
             "INFO speed {label}: {n} request(s), prompt {} tokens, {DECODE_TOKENS} decode steps: \
@@ -294,10 +294,10 @@ impl Lab<'_, '_> {
                  request's gaps: mean {:.1} ms, max {:.1} ms ({} gaps); the prompt's first id \
                  after {:.2} s (runs: mean {} ms; max {} ms; first id {} s)",
                 long.len(),
-                median(&means),
-                median(&maxes),
+                median(&means)?,
+                median(&maxes)?,
                 runs[0].gaps,
-                median(&ttfts),
+                median(&ttfts)?,
                 list(&means, 1),
                 list(&maxes, 1),
                 list(&ttfts, 2)
@@ -339,7 +339,7 @@ impl Lab<'_, '_> {
             }
             end(&mut core, &live)?;
             drop(core);
-            let (upload, step_ms) = (median(&timed.uploads_us), median(&timed.steps_ms));
+            let (upload, step_ms) = (median(&timed.uploads_us)?, median(&timed.steps_ms)?);
             let share = upload / 1000.0 / step_ms;
             worst = worst.max(share);
             println!(

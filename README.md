@@ -10,7 +10,7 @@
 
 Pre-alpha. Milestone M3, serving, is built and awaiting the owner's review; the first release, 0.1, comes after that review. `torclm serve` loads Qwen3-8B once and answers OpenAI's Chat Completions API, streamed or not, for one person and a few agents at once: requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, a client that goes away stops costing anything within one step, and requests beyond capacity wait instead of being refused. Answers are held to the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, alone and batched, and a `--reproducible` mode makes a reply bit-identical whatever runs beside it ([checks](docs/checks.md), [serving](docs/serving.md)). There is nothing to install yet: you build it from source.
 
-Speed, measured on a DGX Spark with receipts (`torclm serve`'s defaults, median of 5 runs):
+Speed, measured on a DGX Spark with receipts (`torclm serve`'s defaults, median of 5 runs; decode is measured on the engine core, an upper bound for `torclm serve`, and the first token also over HTTP):
 
 | What | Measured | Target |
 | --- | --- | --- |
@@ -37,7 +37,7 @@ The plan is in [docs/design.md](docs/design.md).
 
 ## The command
 
-`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model-dir <folder>`: one turn a line, the reply streamed; `--no-think`, `--context`, `--max-tokens`, `--temperature`, `--seed`) and serves it (`torclm serve --model-dir <folder>`: OpenAI Chat Completions on `http://127.0.0.1:8000/v1`, loopback only unless `--host` says otherwise, an optional key in `TORCLM_API_KEY`). Once `serve` says it is listening:
+`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model-dir <folder>`: one turn a line, the reply streamed; `--no-think`, `--context`, `--max-tokens`, `--temperature`, `--seed`) and serves it (`torclm serve --model-dir <folder>`: OpenAI Chat Completions on `http://127.0.0.1:8000/v1`, loopback only unless `--host` says otherwise, an optional key in `TORCLM_API_KEY`; it has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy, see [serving](docs/serving.md#exposure-and-the-key)). Once `serve` says it is listening:
 
 ```sh
 curl -sN http://127.0.0.1:8000/v1/chat/completions \

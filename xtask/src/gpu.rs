@@ -58,7 +58,9 @@
 //! The copy is verified. Before anything runs, the laptop lists every file it sends as
 //! `sha256  path` (the manifest), the machine checks each file against that list with
 //! `sha256sum -c` and aborts on any difference, and the manifest's own digest is printed as the
-//! receipt of what ran. The remote folder is wiped and refilled by `rsync --delete`, so it must be
+//! receipt of what ran. Files are compared by content and copied without their times (`rsync
+//! -rlpD --checksum`), so a changed file is always newer than the remote build and cargo
+//! rebuilds it: the receipt never names a tree that did not run. The remote folder is wiped and refilled by `rsync --delete`, so it must be
 //! empty or carry the marker file `.torclm-sync` that an earlier sync wrote; any other folder is
 //! refused.
 //!
@@ -507,9 +509,15 @@ pub fn session(
     let source = format!("{}/", root.display());
     let destination = format!("{}:{}/", options.host, options.remote_dir);
     let copy = Command::new(rsync)
+        // Content, not times: `-a` would keep the laptop's modification times, and a file whose
+        // content changed but whose time is older than the remote build's would be judged fresh
+        // by cargo, so an old binary would run under the new tree's receipt. With `--checksum`
+        // and no `-t`, an unchanged file is skipped and keeps its remote time, a changed one
+        // lands with the copy's time, newer than any earlier build, and is rebuilt.
         // A stalled copy ends instead of holding the locks.
         .args([
-            "-a",
+            "-rlpD",
+            "--checksum",
             "--delete",
             "--timeout=120",
             "-e",

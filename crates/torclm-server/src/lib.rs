@@ -10,6 +10,10 @@
 //! Exposure (the calibration's hard rule): the server listens where its caller binds it (`torclm
 //! serve` binds `127.0.0.1` unless `--host` says otherwise); with a key, every `/v1/` route needs
 //! `Authorization: Bearer <key>`; bodies are limited ([`ServerConfig::body_limit`], 413 beyond);
+//! at most [`ServerConfig::max_connections`] connections are open at once (more wait to be
+//! accepted), and at most [`ServerConfig::prompt_workers`] requests are parsed, rendered and
+//! tokenized at once (more wait for a turn), so the work done on requests before the engine sees
+//! them is bounded in size and in number;
 //! there is no CORS layer, and a request must say `Content-Type: application/json`, so a web
 //! page cannot post to it without the browser asking first (a question nothing here answers).
 //! Every route checks the `Host` header (DNS rebinding: a page whose name is made to resolve to
@@ -27,6 +31,7 @@
 
 mod auth;
 mod error;
+mod limit;
 mod reply;
 mod routes;
 mod stream;
@@ -34,6 +39,7 @@ mod stream;
 use std::fmt;
 use std::future::{Future, IntoFuture};
 use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -47,8 +53,14 @@ use torclm_model::generation::SamplingDefaults;
 pub use auth::normalize_host;
 pub use reply::{Ending, Outcome, Reply};
 
-/// The default body limit: 8 MiB.
-pub const DEFAULT_BODY_LIMIT: usize = 8 << 20;
+/// The default body limit: 2 MiB. A prompt at the 32,768-token context cap is about 130 to 200 KB
+/// of text, so this leaves ample room for a long conversation and its tool schemas, while a body
+/// can never cost much to parse, render and tokenize before the context check refuses it.
+pub const DEFAULT_BODY_LIMIT: usize = 2 << 20;
+
+/// The default cap on open connections: 128, far above the few clients the engine serves, and
+/// with [`DEFAULT_BODY_LIMIT`] a bound of 256 MiB on the bodies waiting for a turn.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 /// The default port.
 pub const DEFAULT_PORT: u16 = 8000;
@@ -71,14 +83,20 @@ pub struct ServerConfig {
     pub served_model_name: String,
     /// The largest request body read, in bytes; a larger one is a 413.
     pub body_limit: usize,
+    /// The most connections open at once; more wait in the listen queue until one closes.
+    pub max_connections: usize,
+    /// The most requests parsed, rendered and tokenized at once (the machine's CPU threads by
+    /// default); more wait for a turn.
+    pub prompt_workers: usize,
     /// Host names a request's `Host` header may carry besides the loopback names and addresses
     /// and [`host`](ServerConfig::host) (a name the machine is reached by, `--allowed-host`).
     pub allowed_hosts: Vec<String>,
 }
 
 impl ServerConfig {
-    /// The defaults (`127.0.0.1`, port 8000, no key, a body limit of 8 MiB, no extra host name) for a model served
-    /// as `served_model_name` ([`served_name`] gives the model folder's name).
+    /// The defaults (`127.0.0.1`, port 8000, no key, a body limit of 2 MiB, 128 connections, one
+    /// prompt worker a CPU thread, no extra host name) for a model served as `served_model_name`
+    /// ([`served_name`] gives the model folder's name).
     pub fn new(served_model_name: impl Into<String>) -> ServerConfig {
         ServerConfig {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -86,6 +104,8 @@ impl ServerConfig {
             api_key: None,
             served_model_name: served_model_name.into(),
             body_limit: DEFAULT_BODY_LIMIT,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            prompt_workers: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
             allowed_hosts: Vec::new(),
         }
     }
@@ -100,6 +120,8 @@ impl fmt::Debug for ServerConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "<set>"))
             .field("served_model_name", &self.served_model_name)
             .field("body_limit", &self.body_limit)
+            .field("max_connections", &self.max_connections)
+            .field("prompt_workers", &self.prompt_workers)
             .field("allowed_hosts", &self.allowed_hosts)
             .finish()
     }
@@ -180,6 +202,8 @@ pub struct AppState {
     pub eos: Vec<u32>,
     /// Set when a reply's events stopped without an end: the engine thread is gone.
     broken: Arc<AtomicBool>,
+    /// One permit a request being parsed, rendered and tokenized ([`ServerConfig::prompt_workers`]).
+    prompt_permits: Arc<tokio::sync::Semaphore>,
     /// Unix seconds when the state was made (the model's `created`).
     started: u64,
 }
@@ -193,10 +217,12 @@ impl AppState {
         defaults: Option<SamplingDefaults>,
         eos: Vec<u32>,
     ) -> AppState {
+        let prompt_permits = Arc::new(tokio::sync::Semaphore::new(config.prompt_workers.max(1)));
         AppState {
             engine,
             text,
             config: Arc::new(config),
+            prompt_permits,
             defaults,
             eos,
             broken: Arc::new(AtomicBool::new(false)),
@@ -217,15 +243,17 @@ pub fn router(state: AppState) -> Router {
     routes::router(state)
 }
 
-/// Serves `router(state)` on `listener` until `shutdown` completes; then stops accepting, shuts
-/// the engine down (every open stream ends with an error event), and returns once the open
-/// connections are done, or after [`SHUTDOWN_GRACE`].
+/// Serves `router(state)` on `listener`, with at most [`ServerConfig::max_connections`] open at
+/// once, until `shutdown` completes; then stops accepting, shuts the engine down (every open
+/// stream ends with an error event), and returns once the open connections are done, or after
+/// [`SHUTDOWN_GRACE`].
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: AppState,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let engine = state.engine.clone();
+    let listener = limit::Limited::new(listener, state.config.max_connections);
     let (told, stopping) = tokio::sync::oneshot::channel::<()>();
     let signal = async move {
         shutdown.await;

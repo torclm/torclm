@@ -335,11 +335,15 @@ fn open_session<'g>(
     }
 }
 
-/// The median (the upper middle for an even count).
-fn median(values: &[f64]) -> f64 {
+/// The median (the upper middle for an even count); an error, not a panic, when there is no
+/// value (no timed step of the kind asked for), so the check fails and the others still run.
+fn median(values: &[f64]) -> Result<f64, String> {
     let mut values = values.to_vec();
     values.sort_by(f64::total_cmp);
-    values[values.len() / 2]
+    values
+        .get(values.len() / 2)
+        .copied()
+        .ok_or_else(|| "no measurement to take the median of".to_string())
 }
 
 fn list(values: &[f64], digits: usize) -> String {
@@ -366,5 +370,17 @@ fn verdict(met: bool, what: String) -> Result<(), String> {
     } else {
         println!("INFO speed verdict: {what}: missed");
         Err(format!("{what}: missed"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::median;
+
+    #[test]
+    fn the_median_of_nothing_is_an_error_not_a_panic() {
+        assert_eq!(median(&[5.0, 1.0, 3.0]), Ok(3.0));
+        assert_eq!(median(&[4.0, 1.0]), Ok(4.0));
+        assert!(median(&[]).is_err());
     }
 }

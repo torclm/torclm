@@ -156,3 +156,18 @@ fn bitwise_sees_a_sign_of_zero_and_a_different_id() {
     d.ids[1] = 3;
     assert!(bitwise(&a, &d).unwrap_err().starts_with("id 1"));
 }
+
+#[test]
+fn e5_needs_a_victim_with_a_generated_id_compared_past_its_preemption() {
+    use super::pressure::resumed_judged;
+    // Submission 0 preempted with 3 ids, compared through 10: judged.
+    assert!(resumed_judged(&[(0, 3)], &[Some(10)]));
+    // Compared only up to its preemption point: says nothing about the resume.
+    assert!(!resumed_judged(&[(0, 3)], &[Some(3)]));
+    // Preempted before its first id: the resume recomputed no generated token.
+    assert!(!resumed_judged(&[(0, 0)], &[Some(10)]));
+    // Not judged (failed): not counted.
+    assert!(!resumed_judged(&[(0, 3)], &[None]));
+    // One good victim among others is enough.
+    assert!(resumed_judged(&[(0, 0), (1, 2)], &[Some(10), Some(5)]));
+}

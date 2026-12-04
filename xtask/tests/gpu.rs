@@ -307,6 +307,18 @@ mod protocol {
         );
         let rsync_call = &log[position(&log, "rsync ")];
         assert!(rsync_call.contains("--timeout=120"), "{rsync_call}");
+        // By content, and without the laptop's times: a stale remote object can never pass
+        // for the new tree (cargo judges freshness by time).
+        let flags: Vec<&str> = rsync_call.split_whitespace().collect();
+        assert!(flags.contains(&"-rlpD"), "{rsync_call}");
+        assert!(flags.contains(&"--checksum"), "{rsync_call}");
+        assert!(
+            !flags.iter().any(|f| *f == "-a"
+                || *f == "--archive"
+                || *f == "--times"
+                || (f.starts_with('-') && !f.starts_with("--") && f.contains('t'))),
+            "times must not be preserved: {rsync_call}"
+        );
         assert!(
             rsync_call.contains("ssh -o BatchMode=yes -o ServerAliveInterval=15"),
             "{rsync_call}"
