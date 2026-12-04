@@ -2,6 +2,9 @@
 //!
 //! - `TORCLM_HOST_RESERVE_GIB` (optional): memory kept for the system, in whole GiB, instead of
 //!   the default of 8.
+//! - `TORCLM_API_KEY` (optional): the key `torclm serve` requires of every `/v1/` request. Better
+//!   than `--api-key`, which other users of the machine can read in the process list. Never
+//!   printed.
 
 use torclm_gpu::DEFAULT_HOST_RESERVE_BYTES;
 
@@ -10,15 +13,30 @@ use crate::error::CliError;
 /// The variable that overrides the host memory reserve.
 pub const RESERVE_VARIABLE: &str = "TORCLM_HOST_RESERVE_GIB";
 
+/// The variable that holds `torclm serve`'s API key.
+pub const API_KEY_VARIABLE: &str = "TORCLM_API_KEY";
+
 /// The largest reserve accepted: 1 TiB, far above any machine this engine runs on. A bigger
 /// number is a typo (bytes given for GiB, for instance).
 const MAX_RESERVE_GIB: u64 = 1024;
 
 /// What the commands need to know about their environment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     /// Bytes of `MemAvailable` kept for the system.
     pub host_reserve_bytes: u64,
+    /// The API key from `TORCLM_API_KEY`, if set.
+    pub api_key: Option<String>,
+}
+
+/// Never shows the key, only whether there is one.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("host_reserve_bytes", &self.host_reserve_bytes)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<set>"))
+            .finish()
+    }
 }
 
 impl Config {
@@ -33,7 +51,27 @@ impl Config {
                 )));
             }
         };
-        Config::from_reserve_gib(value.as_deref())
+        let api_key = match std::env::var(API_KEY_VARIABLE) {
+            Ok(key) => Some(key),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(CliError::failed(format!(
+                    "{API_KEY_VARIABLE} is not valid text"
+                )));
+            }
+        };
+        Config::from_reserve_gib(value.as_deref())?.with_api_key(api_key)
+    }
+
+    /// The configuration with an API key (`None`: `TORCLM_API_KEY` not set). An empty key is
+    /// refused: set but empty is a mistake, and taking it as "no key" would open the server.
+    pub fn with_api_key(self, api_key: Option<String>) -> Result<Config, CliError> {
+        if api_key.as_deref().is_some_and(str::is_empty) {
+            return Err(CliError::failed(format!(
+                "{API_KEY_VARIABLE} is set but empty; give a key, or unset it to serve without one"
+            )));
+        }
+        Ok(Config { api_key, ..self })
     }
 
     /// The configuration for a value of `TORCLM_HOST_RESERVE_GIB` (`None`: not set).
@@ -60,7 +98,10 @@ impl Config {
                 gib << 30
             }
         };
-        Ok(Config { host_reserve_bytes })
+        Ok(Config {
+            host_reserve_bytes,
+            api_key: None,
+        })
     }
 }
 
@@ -86,6 +127,20 @@ mod tests {
                 .host_reserve_bytes,
             0
         );
+    }
+
+    #[test]
+    fn an_empty_key_is_refused_and_a_key_is_never_shown() {
+        let config = Config::from_reserve_gib(None).unwrap();
+        let error = config
+            .clone()
+            .with_api_key(Some(String::new()))
+            .unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        assert!(error.message().contains(API_KEY_VARIABLE));
+        let keyed = config.with_api_key(Some("key-text".to_string())).unwrap();
+        assert_eq!(keyed.api_key.as_deref(), Some("key-text"));
+        assert!(!format!("{keyed:?}").contains("key-text"));
     }
 
     #[test]

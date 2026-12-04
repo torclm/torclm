@@ -1,0 +1,1 @@
+{% for m in messages %}{% if m.role == 'tool' %}{{ raise_exception('this template takes no tool messages') }}{% endif %}<|{{ m.role }}|> {{ m.content }} <|end|> {% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}

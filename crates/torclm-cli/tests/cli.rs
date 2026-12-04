@@ -13,6 +13,7 @@ fn torclm(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_torclm"))
         .args(args)
         .env_remove("TORCLM_HOST_RESERVE_GIB")
+        .env_remove("TORCLM_API_KEY")
         .output()
         .expect("the torclm binary runs")
 }
@@ -156,5 +157,66 @@ fn context_out_of_range_exits_64() {
         );
         assert!(stderr(&output).contains("--context"), "{}", stderr(&output));
         assert!(stdout(&output).is_empty());
+    }
+}
+
+#[cfg(not(feature = "kernels"))]
+#[test]
+fn serve_without_kernels_exits_3() {
+    let dir = fixture("");
+    let output = Command::new(env!("CARGO_BIN_EXE_torclm"))
+        .args(["serve", "--model-dir", dir.to_str().unwrap()])
+        .env_remove("TORCLM_HOST_RESERVE_GIB")
+        .env("TORCLM_API_KEY", "cli-test-key-text")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("this build has no GPU kernels"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).is_empty());
+    assert!(!stderr(&output).contains("cli-test-key-text"));
+}
+
+#[test]
+fn serve_listens_on_localhost_by_default() {
+    let help = torclm(&["serve", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let text = stdout(&help);
+    assert!(text.contains("[default: 127.0.0.1]"), "{text}");
+    assert!(text.contains("[default: 8000]"), "{text}");
+    assert!(text.contains("TORCLM_API_KEY"), "{text}");
+}
+
+#[test]
+fn serve_and_chat_refuse_bad_numbers_with_64() {
+    let dir = fixture("");
+    let dir = dir.to_str().unwrap();
+    for args in [
+        vec!["serve", "--model-dir", dir, "--max-running", "0"],
+        vec!["serve", "--model-dir", dir, "--host", "localhost"],
+        vec!["serve", "--model-dir", dir, "--port", "70000"],
+        vec!["chat", "--model-dir", dir, "--temperature", "2.5"],
+        vec!["chat", "--model-dir", dir, "--temperature", "-1"],
+        vec!["chat", "--model-dir", dir, "--seed", "-3"],
+        vec![
+            "serve",
+            "--model-dir",
+            dir,
+            "--allowed-host",
+            "box.lan:8000",
+        ],
+        vec!["serve", "--model-dir", dir, "--allowed-host", "[::1]"],
+        vec!["serve", "--model-dir", dir, "--allowed-host", ""],
+    ] {
+        let output = torclm(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{args:?}: {}",
+            stderr(&output)
+        );
     }
 }
