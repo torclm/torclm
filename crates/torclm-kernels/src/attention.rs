@@ -66,8 +66,9 @@ mod kernels {
     /// thread `d` writing value `d`, rounded to BF16 once.
     ///
     /// A row whose sequence has no table, whose position is past its table's width, or whose
-    /// table holds an entry that is not a block of the pool writes nothing (the CPU refuses them
-    /// first, and a launch contract cannot see device memory). So does anything the kernel cannot
+    /// table holds an entry it reads that is not a block of the pool writes nothing (the CPU
+    /// refuses them first, and a launch contract cannot see device memory); all of it is checked
+    /// before the two passes. So does anything the kernel cannot
     /// serve: a head size other than 128, or `heads` not a multiple of `kv_heads`. Every thread
     /// of a block reads the same indices and takes the same early exit, so the barriers below are
     /// reached by all of them or by none.
@@ -128,6 +129,17 @@ mod kernels {
             return;
         }
         let first = sequence * width;
+        // Every entry the row reads is a block of the pool, checked before the loops so their
+        // bodies stay M2's: the same arithmetic in the same order, only the address differs.
+        let mut b = 0usize;
+        while b <= position / BLOCK_SIZE {
+            // SAFETY: b <= position / 16 < width, so first + b < first + width <= tables.len()
+            // (checked above).
+            if u64::from(unsafe { *tables.get_unchecked(first + b) }) >= pool_blocks {
+                return;
+            }
+            b += 1;
+        }
         let context = position + 1;
         let d = thread::threadIdx_x() as usize;
         let kv = head / (heads / kv_heads);
@@ -145,15 +157,11 @@ mod kernels {
             while p < context {
                 // SAFETY: p <= position, so p / 16 < width and first + p / 16 < first + width <=
                 // tables.len() (checked above).
-                let entry = u64::from(unsafe { *tables.get_unchecked(first + p / BLOCK_SIZE) });
-                if entry >= pool_blocks {
-                    // Every thread of the block reads this entry: they all leave here, before
-                    // this score's barrier, and nothing is written.
-                    return;
-                }
-                let slot = entry as usize * BLOCK_SIZE + p % BLOCK_SIZE;
-                // SAFETY: entry < pool_blocks, so slot < pool_blocks * 16, and kv < kv_heads, so
-                // the index is below pool_blocks * 16 * kv_heads * 128 <= k_cache.len() (launch
+                let entry = unsafe { *tables.get_unchecked(first + p / BLOCK_SIZE) } as usize;
+                let slot = entry * BLOCK_SIZE + p % BLOCK_SIZE;
+                // SAFETY: the entry is below pool_blocks (checked before the passes; no one writes
+                // the tables during a launch), so slot < pool_blocks * 16, and kv < kv_heads: the
+                // index is below pool_blocks * 16 * kv_heads * 128 <= k_cache.len() (launch
                 // contract).
                 let key =
                     unsafe { k_cache.get_unchecked((slot * kv_heads + kv) * 128 + d) }.to_f32();
