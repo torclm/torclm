@@ -97,7 +97,7 @@ fn ttft_engine(handle: &EngineHandle, inputs: &Inputs) -> Result<(), String> {
         }
         Ok(seconds)
     })?;
-    let ttft = median(&runs);
+    let ttft = median(&runs)?;
     println!(
         "INFO speed ttft engine: a {}-token prompt alone, submit to the first id: {ttft:.3} s \
          (runs: {} s)",
@@ -156,7 +156,7 @@ fn ttft_http(handle: &EngineHandle, model_dir: &Path, inputs: &Inputs) -> Result
         let _ = server.await;
         Ok::<_, String>(runs.split_off(WARMUPS))
     })?;
-    let ttft = median(&runs);
+    let ttft = median(&runs)?;
     println!(
         "INFO speed ttft http: the same prompt over HTTP (streaming, 127.0.0.1), request written \
          to the first content chunk: {ttft:.3} s (runs: {} s)",

@@ -103,15 +103,10 @@ pub(super) fn e5(b: &mut Bench<'_, '_>) -> Result<(), String> {
     if outcome.preemptions == 0 {
         failures.push(format!("no preemption on {E5_BLOCKS} blocks"));
     }
-    // A resumed request must be compared past the id where it was preempted, or the check says
-    // nothing about the resume.
-    let resumed_judged = outcome
-        .victims
-        .iter()
-        .any(|&(i, ids)| judged.compared[i].is_some_and(|compared| compared > ids));
-    if outcome.preemptions > 0 && !resumed_judged {
+    if outcome.preemptions > 0 && !resumed_judged(&outcome.victims, &judged.compared) {
         failures.push(format!(
-            "no preempted request was compared past its preemption ({:?}; compared {:?})",
+            "no preempted request with a generated id was compared past its preemption ({:?}; \
+             compared {:?})",
             victims(&b.references, &outcome, &keys),
             judged.compared
         ));
@@ -127,6 +122,18 @@ pub(super) fn e5(b: &mut Bench<'_, '_>) -> Result<(), String> {
         judged.max_delta
     );
     verdict(failures)
+}
+
+/// Whether a victim that had at least one generated id when it was preempted was compared past
+/// that point. A resumed request must be compared past the id where it was preempted, or the
+/// check says nothing about the resume; and it must have had a generated id then, or the resume
+/// recomputed no `Decode`-kind token (design §5.1), which is what E5 is there to exercise in the
+/// default mode. `victims` holds `(submission, ids at preemption)`; `compared[i]` how far
+/// submission `i` was compared with its solo run.
+pub(super) fn resumed_judged(victims: &[(usize, usize)], compared: &[Option<usize>]) -> bool {
+    victims
+        .iter()
+        .any(|&(i, ids)| ids >= 1 && compared.get(i).copied().flatten().is_some_and(|c| c > ids))
 }
 
 /// E6: cancelled requests end at once and give their blocks back; the others are unchanged.
