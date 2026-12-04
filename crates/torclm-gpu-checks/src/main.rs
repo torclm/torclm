@@ -12,6 +12,7 @@ mod kernels_attention_fast;
 mod kernels_gemm;
 mod kernels_gemm_mma;
 mod kernels_gemv;
+mod kernels_gemv_rows;
 mod kernels_mma;
 mod kernels_rows;
 mod kit;

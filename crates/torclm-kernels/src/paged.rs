@@ -22,7 +22,7 @@
 //! disjoint sets write disjoint rows of the output.
 
 use cuda_core::{CudaStream, DeviceBuffer};
-use torclm_gpu::GpuError;
+use torclm_gpu::{GpuError, UploadBuffer};
 
 /// Token slots per block, for device code. The host's one definition is
 /// `torclm_cache::BLOCK_SIZE`; this crate keeps a copy because its kernels cannot depend on a
@@ -132,7 +132,35 @@ impl PagedRows {
         pool_blocks: usize,
     ) -> Result<Self, GpuError> {
         check_paged_rows(positions, seq, tables, table_width, pool_blocks).map_err(refusal)?;
-        Self::upload(stream, positions, seq, tables, table_width, pool_blocks)
+        let up = &mut |_: usize, host: &[u32]| fresh(stream, host, "uploading paged rows");
+        Self::upload(
+            stream,
+            (positions, seq, tables),
+            table_width,
+            pool_blocks,
+            up,
+        )
+    }
+
+    /// [`new`](Self::new), uploading into `buffers` (positions, sequences, tables) instead of
+    /// fresh allocations: a step's batch then costs no `cuMemAlloc` or `cuMemFree`. The same
+    /// checks.
+    pub fn new_in(
+        stream: &CudaStream,
+        buffers: &mut [UploadBuffer<u32>; 3],
+        (positions, seq, tables): (&[u32], &[u32], &[u32]),
+        table_width: usize,
+        pool_blocks: usize,
+    ) -> Result<Self, GpuError> {
+        check_paged_rows(positions, seq, tables, table_width, pool_blocks).map_err(refusal)?;
+        let up = &mut |i: usize, host: &[u32]| buffers[i].upload(stream, host);
+        Self::upload(
+            stream,
+            (positions, seq, tables),
+            table_width,
+            pool_blocks,
+            up,
+        )
     }
 
     /// Like [`new`](Self::new) but accepting table entries and sequences the kernels must ignore,
@@ -148,24 +176,29 @@ impl PagedRows {
         pool_blocks: usize,
     ) -> Result<Self, GpuError> {
         check_shape(positions, seq, tables, table_width).map_err(refusal)?;
-        Self::upload(stream, positions, seq, tables, table_width, pool_blocks)
+        let up = &mut |_: usize, host: &[u32]| fresh(stream, host, "uploading paged rows");
+        Self::upload(
+            stream,
+            (positions, seq, tables),
+            table_width,
+            pool_blocks,
+            up,
+        )
     }
 
+    /// Uploads checked rows with `up` (given the field's index and its values; it returns a
+    /// buffer holding exactly those values: a private closure of this type's constructors).
     fn upload(
         stream: &CudaStream,
-        positions: &[u32],
-        seq: &[u32],
-        tables: &[u32],
+        (positions, seq, tables): (&[u32], &[u32], &[u32]),
         table_width: usize,
         pool_blocks: usize,
+        up: Uploader<'_>,
     ) -> Result<Self, GpuError> {
-        let up = |host: &[u32]| {
-            DeviceBuffer::from_host(stream, host).map_err(GpuError::driver("uploading paged rows"))
-        };
         let rows = Self {
-            positions: up(positions)?,
-            seq: up(seq)?,
-            tables: up(tables)?,
+            positions: up(0, positions)?,
+            seq: up(1, seq)?,
+            tables: up(2, tables)?,
             table_width,
             pool_blocks,
             positions_end: positions.iter().map(|&p| p as usize + 1).max().unwrap_or(0),
@@ -251,9 +284,32 @@ impl RowSet {
     /// rule). Refused with [`GpuError::KernelLaunch`] naming the entry.
     pub fn new(stream: &CudaStream, rows: &[u32], batch_rows: usize) -> Result<Self, GpuError> {
         check_row_set(rows, batch_rows).map_err(refusal)?;
+        let up = &mut |_: usize, host: &[u32]| fresh(stream, host, "uploading a row set");
+        Self::upload(stream, rows, batch_rows, up)
+    }
+
+    /// [`new`](Self::new), uploading into `buffer` instead of a fresh allocation. The same check.
+    pub fn new_in(
+        stream: &CudaStream,
+        buffer: &mut UploadBuffer<u32>,
+        rows: &[u32],
+        batch_rows: usize,
+    ) -> Result<Self, GpuError> {
+        check_row_set(rows, batch_rows).map_err(refusal)?;
+        Self::upload(stream, rows, batch_rows, &mut |_, host| {
+            buffer.upload(stream, host)
+        })
+    }
+
+    /// Uploads a checked set with `up` (a private closure of this type's constructors).
+    fn upload(
+        stream: &CudaStream,
+        rows: &[u32],
+        batch_rows: usize,
+        up: Uploader<'_>,
+    ) -> Result<Self, GpuError> {
         let set = Self {
-            rows: DeviceBuffer::from_host(stream, rows)
-                .map_err(GpuError::driver("uploading a row set"))?,
+            rows: up(0, rows)?,
             batch_rows,
         };
         stream
@@ -288,4 +344,20 @@ fn refusal(detail: String) -> GpuError {
         kernel: "paged attention",
         detail,
     }
+}
+
+/// How the checked row types upload their fields: given a field's index and its values, a
+/// buffer holding exactly those values. Only the types' own constructors make one (a fresh
+/// allocation, or an [`UploadBuffer`], which never overwrites a live upload), so the values a
+/// type checked on the host are the values its kernels read.
+pub(crate) type Uploader<'a> =
+    &'a mut dyn FnMut(usize, &[u32]) -> Result<DeviceBuffer<u32>, GpuError>;
+
+/// `host` in a fresh device allocation, the copy waited for.
+pub(crate) fn fresh(
+    stream: &CudaStream,
+    host: &[u32],
+    what: &'static str,
+) -> Result<DeviceBuffer<u32>, GpuError> {
+    DeviceBuffer::from_host(stream, host).map_err(GpuError::driver(what))
 }

@@ -9,21 +9,23 @@
 //! Everything is asynchronous on the GPU's one stream. Buffers are BF16, weights are
 //! `[out][in]` row-major.
 //!
-//! **Decode or prefill is chosen in one place: [`linear`].** One row goes to the decode GEMV
-//! (the reference kernel, about 95% of the streaming ceiling), more rows to the tensor-core
-//! GEMM; under `LinearRoute::MmaAlways` (the reproducible mode) every row goes to the GEMM.
-//! The other blocks do not care how many rows they get.
+//! **Decode or prefill is chosen in one place: [`linear`].** Up to 16 rows (a decode batch) go
+//! to the GEMV kernels, which stream the weight at about 95% of the ceiling (one row to the
+//! reference GEMV, 2 to 16 to `gemv_rows`, which gives each row the reference's bits), more rows
+//! to the tensor-core GEMM; under `LinearRoute::MmaAlways` (the reproducible mode) every row goes
+//! to the GEMM. The other blocks do not care how many rows they get.
 //!
 //! **What a family's shapes must allow:** the tensor-core GEMM takes `k` (the input width of a
 //! projection) only as a multiple of 32, and the GEMV as a multiple of 8. [`check_linear`] checks
 //! the GEMV's 8, because it is a pure function of the sizes and does not know the route; a `k`
 //! that is a multiple of 8 but not of 32 is refused by the GEMM at launch (`KernelLaunch`) for
-//! every multi-row call, and for every call under `LinearRoute::MmaAlways`. A family whose hidden
+//! every call of more than 16 rows, and for every call under `LinearRoute::MmaAlways`. A family whose hidden
 //! or intermediate size is not a multiple of 32 cannot run prompts until a kernel takes it.
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
+use torclm_kernels::gemv::MAX_ROWS as GEMV_MAX_ROWS;
 use torclm_kernels::registry::{Kernels, LinearRoute};
 
 use crate::{MAX_LOGIT_ROWS, ModelError};
@@ -156,17 +158,21 @@ pub fn check_linear(
 /// The kernel [`linear`] runs for `rows` rows under `route`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinearKernel {
-    /// The decode GEMV (`gemv_reference`).
+    /// The decode GEMV (`gemv_reference`), for one row.
     Gemv,
+    /// The decode GEMV over a small batch (`gemv_rows`), for 2 to `gemv::MAX_ROWS` rows.
+    GemvRows,
     /// The tensor-core GEMM (`gemm_mma`), which needs `k` a multiple of 32.
     Mma,
 }
 
-/// One row under [`LinearRoute::GemvForOneRow`] runs on the decode GEMV; everything else on the
-/// tensor-core GEMM.
+/// Under [`LinearRoute::GemvForSmallBatches`], one row runs on the decode GEMV, 2 to
+/// `gemv::MAX_ROWS` (16) on `gemv_rows`, more on the tensor-core GEMM; under
+/// [`LinearRoute::MmaAlways`], every row count on the GEMM.
 pub fn linear_kernel(rows: usize, route: LinearRoute) -> LinearKernel {
     match (rows, route) {
-        (1, LinearRoute::GemvForOneRow) => LinearKernel::Gemv,
+        (1, LinearRoute::GemvForSmallBatches) => LinearKernel::Gemv,
+        (2..=GEMV_MAX_ROWS, LinearRoute::GemvForSmallBatches) => LinearKernel::GemvRows,
         _ => LinearKernel::Mma,
     }
 }
@@ -188,6 +194,7 @@ pub fn linear(
     check_linear(rows, n, k, x.len(), w.len(), y.len())?;
     match linear_kernel(rows, kernels.linear_route) {
         LinearKernel::Gemv => kernels.gemv.reference(gpu.stream(), x, w, n, k, y)?,
+        LinearKernel::GemvRows => kernels.gemv.rows(gpu.stream(), x, w, rows, n, k, y)?,
         LinearKernel::Mma => kernels
             .gemm_mma
             .matmul_t(gpu.stream(), x, w, rows, n, k, y)?,

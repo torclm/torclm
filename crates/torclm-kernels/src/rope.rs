@@ -42,9 +42,10 @@ use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread};
-use torclm_gpu::{GpuError, KernelResources, kernel_resources};
+use torclm_gpu::{GpuError, KernelResources, UploadBuffer, kernel_resources};
 
 use crate::Bf16;
+use crate::paged::Uploader;
 use crate::registry::ModuleInfo;
 
 /// Threads in a block: the kernel's `block = (256, 1, 1)`, kept equal by hand.
@@ -279,7 +280,38 @@ impl RopeRows {
         slot_capacity: usize,
     ) -> Result<Self, GpuError> {
         check_rope_rows(positions, slots, table_positions, slot_capacity).map_err(Self::refusal)?;
-        Self::upload(stream, positions, slots, table_positions, slot_capacity)
+        Self::upload(
+            stream,
+            positions,
+            slots,
+            table_positions,
+            slot_capacity,
+            &mut |_, host| {
+                DeviceBuffer::from_host(stream, host)
+                    .map_err(GpuError::driver("uploading RoPE rows"))
+            },
+        )
+    }
+
+    /// [`new`](Self::new), uploading into `buffers` (positions, then slots) instead of fresh
+    /// allocations: a step's batch then costs no `cuMemAlloc` or `cuMemFree`. The same checks.
+    pub fn new_in(
+        stream: &CudaStream,
+        buffers: &mut [UploadBuffer<u32>; 2],
+        positions: &[u32],
+        slots: &[u32],
+        table_positions: usize,
+        slot_capacity: usize,
+    ) -> Result<Self, GpuError> {
+        check_rope_rows(positions, slots, table_positions, slot_capacity).map_err(Self::refusal)?;
+        Self::upload(
+            stream,
+            positions,
+            slots,
+            table_positions,
+            slot_capacity,
+            &mut |i, host| buffers[i].upload(stream, host),
+        )
     }
 
     /// Like [`new`](Self::new) but accepting positions and slots out of range, which the kernel
@@ -297,7 +329,17 @@ impl RopeRows {
         check_lengths(positions, slots)
             .and_then(|()| check_distinct_slots(slots))
             .map_err(Self::refusal)?;
-        Self::upload(stream, positions, slots, table_positions, slot_capacity)
+        Self::upload(
+            stream,
+            positions,
+            slots,
+            table_positions,
+            slot_capacity,
+            &mut |_, host| {
+                DeviceBuffer::from_host(stream, host)
+                    .map_err(GpuError::driver("uploading RoPE rows"))
+            },
+        )
     }
 
     fn refusal(detail: String) -> GpuError {
@@ -307,19 +349,19 @@ impl RopeRows {
         }
     }
 
+    /// Uploads checked rows with `up` (given the field's index and its values; it returns a
+    /// buffer holding exactly those values: a private closure of this type's constructors).
     fn upload(
         stream: &CudaStream,
         positions: &[u32],
         slots: &[u32],
         table_positions: usize,
         slot_capacity: usize,
+        up: Uploader<'_>,
     ) -> Result<Self, GpuError> {
-        let up = |host: &[u32]| {
-            DeviceBuffer::from_host(stream, host).map_err(GpuError::driver("uploading RoPE rows"))
-        };
         let rows = Self {
-            positions: up(positions)?,
-            slots: up(slots)?,
+            positions: up(0, positions)?,
+            slots: up(1, slots)?,
             table_positions,
             slot_capacity,
         };

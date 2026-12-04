@@ -180,7 +180,7 @@ fn gemv_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 /// Values of every size and sign, cheap to make: BF16 with the exponent in `2^-7 .. 2^0` and a
 /// random mantissa. Sums of these round differently in different orders, which is what the
 /// bit-for-bit check needs; it does not need a float64 reference, so it avoids the cost of one.
-fn scattered_bf16(seed: u64, n: usize) -> Vec<Bf16> {
+pub(crate) fn scattered_bf16(seed: u64, n: usize) -> Vec<Bf16> {
     let mut state = seed;
     (0..n)
         .map(|_| {

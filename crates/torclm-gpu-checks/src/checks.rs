@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{
-    Arena, Gpu, GpuError, Region, Segment, Stager, copy_file_to_device, copy_to_host,
+    Arena, Gpu, GpuError, Region, Segment, Stager, UploadBuffer, copy_file_to_device, copy_to_host,
 };
 use torclm_kernels::Bf16;
 use torclm_kernels::view::ViewKernels;
@@ -47,6 +47,10 @@ pub fn all() -> Vec<Check> {
             arena_view_refuses_untyped_regions,
         ),
         ("arena_views_are_released", arena_views_are_released),
+        (
+            "upload_buffer_reuses_and_keeps_live_uploads",
+            upload_buffer_reuses_and_keeps_live_uploads,
+        ),
     ];
     checks.push(("resources_match_pins", crate::gate::resources_match_pins));
     checks.extend(crate::kit::all());
@@ -56,6 +60,7 @@ pub fn all() -> Vec<Check> {
     checks.extend(crate::kernels_attention_fast::all());
     checks.extend(crate::kernels_gemm::all());
     checks.extend(crate::kernels_gemv::all());
+    checks.extend(crate::kernels_gemv_rows::all());
     checks.extend(crate::kernels_mma::all());
     checks.extend(crate::kernels_gemm_mma::all());
     checks.extend(crate::model_state::all());
@@ -484,5 +489,49 @@ fn arena_views_are_released(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         .bind_to_thread()
         .map_err(|e| format!("context after the frees: {e}"))?;
     drop(arena);
+    Ok(())
+}
+
+/// `UploadBuffer`: each upload holds exactly its values; an upload while an earlier one is alive
+/// goes to a new allocation and leaves the earlier one's values alone; once the earlier ones are
+/// dropped, the allocation is reused (the same device address); an upload past the capacity
+/// grows it; an empty upload is empty.
+fn upload_buffer_reuses_and_keeps_live_uploads(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let s = gpu.stream();
+    let read = |b: &DeviceBuffer<u32>| b.to_host_vec(s).map_err(|e| e.to_string());
+    let mut buffer = UploadBuffer::<u32>::new();
+    let first = buffer.upload(s, &[1, 2, 3]).map_err(|e| e.to_string())?;
+    let second = buffer.upload(s, &[4, 5]).map_err(|e| e.to_string())?;
+    if read(&first)? != [1, 2, 3] || read(&second)? != [4, 5] {
+        return Err("a live upload was overwritten, or an upload holds the wrong values".into());
+    }
+    if first.cu_deviceptr() == second.cu_deviceptr() {
+        return Err("an upload reused the allocation of a live one".into());
+    }
+    let reused_at = second.cu_deviceptr();
+    drop((first, second));
+    if !buffer.reusable() {
+        return Err("the buffer is not reusable once its uploads are dropped".into());
+    }
+    let third = buffer.upload(s, &[6, 7, 8]).map_err(|e| e.to_string())?;
+    if third.cu_deviceptr() != reused_at || read(&third)? != [6, 7, 8] {
+        return Err(
+            "an upload did not reuse the free allocation, or holds the wrong values".into(),
+        );
+    }
+    if buffer.reusable() {
+        return Err("the buffer is reusable while an upload is alive".into());
+    }
+    drop(third);
+    let wide: Vec<u32> = (0..1000).collect();
+    let fourth = buffer.upload(s, &wide).map_err(|e| e.to_string())?;
+    if read(&fourth)? != wide || buffer.capacity() < 1000 {
+        return Err("an upload past the capacity did not grow the buffer".into());
+    }
+    drop(fourth);
+    let empty = buffer.upload(s, &[]).map_err(|e| e.to_string())?;
+    if !empty.is_empty() {
+        return Err("an empty upload is not empty".into());
+    }
     Ok(())
 }

@@ -76,35 +76,37 @@ pub struct Kernels {
     pub attention_decode: AttentionDecodeKernels,
     /// The reference GEMM (readable, checked; not on the serving path).
     pub gemm: GemmKernels,
-    /// The decode GEMV.
+    /// The decode GEMV: one row, and decode batches of up to 16 rows.
     pub gemv: GemvKernels,
     /// The tensor-core probe.
     pub mma_probe: MmaProbeKernels,
-    /// The tensor-core GEMM: every multi-row projection.
+    /// The tensor-core GEMM: every projection of more than 16 rows (every one, reproducible).
     pub gemm_mma: GemmMmaKernels,
-    /// Which kernel a one-row projection runs on (`blocks::linear`).
+    /// Which kernel a projection of up to 16 rows runs on (`blocks::linear`).
     pub linear_route: LinearRoute,
 }
 
 /// How `blocks::linear` chooses a projection's kernel.
 ///
-/// More than one row always goes to the tensor-core GEMM (`gemm_mma`). One row (a lone decode
-/// step) goes to the decode GEMV by default, M2's decode kernel. But the GEMV adds in another
-/// order than the GEMM, so a row's result would then depend on whether it was decoded alone or
-/// in a batch. [`LinearRoute::MmaAlways`] sends every row to the GEMM, whose bits for a row do
-/// not depend on the rows beside it: the reproducible mode.
+/// By default ([`LinearRoute::GemvForSmallBatches`]) a step of up to [`gemv::MAX_ROWS`] rows
+/// (decode batches) runs on the GEMV kernels, which stream the weight at nearly the memory's
+/// ceiling: one row on `gemv_reference`, 2 to 16 on `gemv_rows`, which gives each row the bits
+/// `gemv_reference` gives it alone. More rows (prompts) go to the tensor-core GEMM (`gemm_mma`).
+/// The GEMV adds in another order than the GEMM, so a row's result then depends on whether its
+/// step had more than 16 rows. [`LinearRoute::MmaAlways`] sends every row to the GEMM, whose bits
+/// for a row do not depend on the rows beside it: the reproducible mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LinearRoute {
-    /// One row on the decode GEMV, more on the tensor-core GEMM (the default).
+    /// Up to 16 rows on the GEMV kernels, more on the tensor-core GEMM (the default).
     #[default]
-    GemvForOneRow,
+    GemvForSmallBatches,
     /// Every row on the tensor-core GEMM, so a row's result never depends on the batch.
     MmaAlways,
 }
 
 impl Kernels {
     /// Loads every module from the artifact compiled into this program, with
-    /// [`LinearRoute::GemvForOneRow`].
+    /// [`LinearRoute::GemvForSmallBatches`].
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
         Ok(Self {
             probe: ProbeKernels::load(ctx)?,
@@ -121,7 +123,7 @@ impl Kernels {
             gemv: GemvKernels::load(ctx)?,
             mma_probe: MmaProbeKernels::load(ctx)?,
             gemm_mma: GemmMmaKernels::load(ctx)?,
-            linear_route: LinearRoute::GemvForOneRow,
+            linear_route: LinearRoute::GemvForSmallBatches,
         })
     }
 

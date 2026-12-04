@@ -6,8 +6,8 @@
 //! `cudaMemGetInfo` misreports on a unified-memory machine and is never used for planning.
 //!
 //! Layers, each in its own file: [`memory`] and [`arena`] are pure arithmetic and bookkeeping
-//! (testable without a GPU); [`device`], [`arena::Arena`], [`copy`], [`resources`] and
-//! [`probe_alloc`] are the only places that call the CUDA driver.
+//! (testable without a GPU); [`device`], [`arena::Arena`], [`copy`], [`resources`],
+//! [`probe_alloc`] and [`upload`] are the only places that call the CUDA driver.
 
 pub mod arena;
 pub mod copy;
@@ -17,6 +17,7 @@ pub mod memory;
 pub mod probe_alloc;
 pub mod resources;
 mod segments;
+pub mod upload;
 
 pub use arena::{
     ALIGNMENT, Arena, ArenaError, ArenaLayout, Region, RegionView, padded_size, typed_len,
@@ -31,3 +32,4 @@ pub use memory::{
 pub use probe_alloc::{probe_allocatable, probe_allocatable_then};
 pub use resources::{KernelResources, kernel_resources};
 pub use segments::{Segment, Stager};
+pub use upload::UploadBuffer;
