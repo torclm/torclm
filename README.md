@@ -20,7 +20,7 @@ Speed, measured on a DGX Spark with receipts (`torclm serve`'s defaults, median 
 | Decode, 4 requests at 1K context, in total | 55 tokens/s | ≥ 45 |
 | Decode, 8 requests at 1K context, in total (information) | 101 tokens/s | |
 
-One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs about 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 20 to 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
 Honest limits of what is built: thinking and tool calls come back as plain text inside the reply until M6 (no `reasoning_content`, no `tool_calls` array); there is no prefix cache yet, so every request prefills its whole conversation; one model family (Qwen3, checked on Qwen3-8B); sampling runs on the CPU, with temperature, top-k, top-p and a seed, and no logprobs or penalties.
 

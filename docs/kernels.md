@@ -63,7 +63,7 @@ The two probe kernels (`probe.rs`) read a large buffer once and measure the stre
 
 ### At a glance
 
-Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of the M3 receipts run on `main` at `fe01768` (first pass), against that run's ceiling of 251.8 GB/s and its measured tensor-core peak; information, not claims. The receipt is the run's manifest digest, `07dfe6b873210e935de709bcb74f906dd46cf6f44082ac9e0572ea1d3654e1ab`, with the command in the M3 docs pull request. The per-kernel tables further down keep the figures of the run that introduced each kernel.
+Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of the M3 receipts run on `main` at `fe01768` (first pass), against that run's ceiling of 251.8 GB/s, and the `gemm_mma` percentages against Task 2's tensor-core peak of 116.2 TFLOP/s (this run measured 116.1); information, not claims. The receipt is the run's manifest digest, `07dfe6b873210e935de709bcb74f906dd46cf6f44082ac9e0572ea1d3654e1ab`, with the command in the M3 docs pull request. The per-kernel tables further down keep the figures of the run that introduced each kernel.
 
 | Kernel | What | Registers | Shared | Bound | Speed at the largest served shape |
 | --- | --- | --- | --- | --- | --- |
@@ -77,12 +77,12 @@ Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of
 | `attention_prefill_tiled` | Causal GQA attention of the prompt rows: key tiles of 64 at absolute positions, online softmax | 122 | 48 KiB | `attention_rescaled`, depth 129; zero on exact inputs; chunk-invariant bit for bit | 1,207 rows: 1.53 ms (7.8 TFLOP/s); 4,000 rows: 15.6 ms (8.4 TFLOP/s) |
 | `attention_decode_split`, `attention_decode_merge` | Causal GQA attention of the decode rows: splits of 512 at absolute positions, merged in order | 48, 40 | 16,420 B, 0 | `attention_rescaled`, depth 10; zero on exact inputs; batch-invariant bit for bit | context 4,096: 70 us; 32,768: 667 us (201.3 GB/s, 80.0%) |
 | `gemm_reference` | Prefill projections, `lm_head` | 35 | 2,176 B | `dot_output`, depth `k` | m = 1,143: 1.48 to 1.59 TFLOP/s |
-| `gemv_reference` | Decode projections and `lm_head` of a step of one row | 36 | 0 | `dot_output`; bit-exact to the CPU order | 84.5 to 96.9% of the ceiling |
-| `gemv_rows` | Decode projections and `lm_head` of a step of 2 to 16 rows | 58 | 16 KiB | `dot_output`, the GEMV's depth; each row bit-identical to `gemv_reference` on that row alone | `m` 2 to 16: 72 to 96% of the ceiling |
+| `gemv_reference` | Projections of one row (a step of one row; `lm_head` when one row wants logits) | 36 | 0 | `dot_output`; bit-exact to the CPU order | 84.5 to 96.9% of the ceiling |
+| `gemv_rows` | Projections of 2 to 16 rows (a step of 2 to 16 rows; `lm_head` when 2 to 16 rows want logits) | 58 | 16 KiB | `dot_output`, the GEMV's depth; each row bit-identical to `gemv_reference` on that row alone | `m` 2 to 16: 72 to 96% of the ceiling |
 | `view_copy_words` | Test kernel for arena views | 8 | 0 | exact | — |
 | `mma_probe_fragment` | Tensor-core probe: one 16 x 8 tile through `cp.async`, `ldmatrix`, `mma.sync` | 54 | 768 B | `dot_mma_output`; zero on exact inputs | — (one warp) |
 | `mma_probe_peak` | Tensor-core peak: MMAs from registers | 44 | 0 | — | 116.1 TFLOP/s dense BF16 (116.2 when Task 2 measured it) |
-| `gemm_mma_small`, `gemm_mma_large` | Every projection and `lm_head` of more than 16 rows; every one in the reproducible mode (tensor cores) | 54, 124 | 12 KiB, 48 KiB | `dot_mma_output`, depth `k`; zero on exact inputs; rows bit-invariant | `m` 4,096, 12,288 x 4,096: 75.6 TFLOP/s (65.1% of the peak); `m` 2 to 16: 59 to 82% of the ceiling (since Task 13b the small configuration serves only the reproducible mode) |
+| `gemm_mma_small`, `gemm_mma_large` | Every projection of more than 16 rows (`lm_head`: more than 16 rows wanting logits); every one in the reproducible mode (tensor cores) | 54, 124 | 12 KiB, 48 KiB | `dot_mma_output`, depth `k`; zero on exact inputs; rows bit-invariant | `m` 4,096, 12,288 x 4,096: 75.6 TFLOP/s (65.1% of Task 2's 116.2 TFLOP/s peak); `m` 2 to 16: 59 to 82% of the ceiling (since Task 13b the small configuration serves only the reproducible mode) |
 
 No kernel uses local memory (`local_bytes = 0` for all).
 
@@ -339,7 +339,7 @@ The prompt GEMM of M3 runs on tensor cores through cuda-oxide's typed intrinsics
 
 What it computes: what `gemm_reference` computes, `y = x . w^T` with `x` of `m x k`, `w` of `n x k` (`[out, in]`) and `y` of `m x n`, BF16 in, FP32 accumulation, one rounding to BF16 per output, but on the tensor cores, through the path proven above (`crates/torclm-kernels/src/gemm_mma.rs`, the tiling arithmetic in `gemm_mma/tiling.rs`). It is the kernel of every projection of more than 16 rows (prompts and mixed steps), and of every projection in the reproducible mode.
 
-**Routing.** `blocks::linear` is the one place that chooses. `Kernels::linear_route` is `LinearRoute::GemvForSmallBatches` by default: one row goes to `gemv_reference`, 2 to 16 rows to `gemv_rows` (each row with `gemv_reference`'s bits), more rows to `gemm_mma`. `LinearRoute::MmaAlways`, the reproducible mode, sends every row to `gemm_mma`, because the GEMV adds in another order and a row would otherwise not give the same bits in a step of 16 rows or fewer as in a longer one. `gemm_reference` is off the serving path. (Until M3's Task 13b, every step of 2 to 16 rows went to `gemm_mma_small`.)
+**Routing.** `blocks::linear` is the one place that chooses. `Kernels::linear_route` is `LinearRoute::GemvForSmallBatches` by default, by the number of rows the projection gets (the step's rows; for `lm_head`, the rows whose logits are wanted): one row goes to `gemv_reference`, 2 to 16 rows to `gemv_rows` (each row with `gemv_reference`'s bits), more rows to `gemm_mma`. `LinearRoute::MmaAlways`, the reproducible mode, sends every row to `gemm_mma`, because the GEMV adds in another order and a row would otherwise not give the same bits in a step of 16 rows or fewer as in a longer one. `gemm_reference` is off the serving path. (Until M3's Task 13b, every step of 2 to 16 rows went to `gemm_mma_small`.)
 
 **Two configurations of one module**, chosen by `m` alone:
 
