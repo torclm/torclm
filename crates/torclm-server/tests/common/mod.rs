@@ -72,13 +72,17 @@ pub fn user(content: &str) -> Value {
 /// `POST /v1/chat/completions` with `body` as JSON.
 pub fn post(body: &Value) -> Request<Body> {
     Request::post("/v1/chat/completions")
+        .header("host", "localhost:8000")
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap()
 }
 
 pub fn get(path: &str) -> Request<Body> {
-    Request::get(path).body(Body::empty()).unwrap()
+    Request::get(path)
+        .header("host", "127.0.0.1:8000")
+        .body(Body::empty())
+        .unwrap()
 }
 
 /// Sends `request` to `app`; the status, headers and whole body.

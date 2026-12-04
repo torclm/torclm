@@ -29,6 +29,8 @@ pub struct Options {
     pub host: IpAddr,
     /// The port.
     pub port: u16,
+    /// Host names clients may use besides the loopback ones and `host` (`--allowed-host`).
+    pub allowed_hosts: Vec<String>,
     /// The model's name in the API (default: the folder's name).
     pub served_model_name: Option<String>,
     /// The key from `--api-key` (wins over `TORCLM_API_KEY`).
@@ -230,6 +232,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         .clone()
         .unwrap_or_else(|| served_name(dir));
     println!("model: {name}");
+    if !options.allowed_hosts.is_empty() {
+        println!("host names allowed: {}", options.allowed_hosts.join(", "));
+    }
     println!("listening on http://{address}");
 
     let server = ServerConfig {
@@ -237,6 +242,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         port: address.port(),
         api_key,
         served_model_name: name,
+        allowed_hosts: options.allowed_hosts.clone(),
         ..ServerConfig::new(String::new())
     };
     let engine = started.engine.clone();

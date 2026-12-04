@@ -132,6 +132,11 @@ enum Command {
         /// The port to listen on.
         #[arg(long, default_value_t = torclm_server::DEFAULT_PORT)]
         port: u16,
+        /// A host name clients reach the server by (repeatable). Requests whose `Host` header
+        /// is not a loopback name or address, the `--host` address, or one of these, are refused
+        /// (a defence against DNS rebinding).
+        #[arg(long = "allowed-host", value_name = "NAME")]
+        allowed_hosts: Vec<String>,
         /// The model's name in the API (default: the model folder's name).
         #[arg(long)]
         served_model_name: Option<String>,
@@ -226,6 +231,7 @@ fn run(command: Command) -> Result<(), CliError> {
             model_dir,
             host,
             port,
+            allowed_hosts,
             served_model_name,
             api_key,
             context,
@@ -239,6 +245,7 @@ fn run(command: Command) -> Result<(), CliError> {
             serve::Options {
                 host,
                 port,
+                allowed_hosts,
                 served_model_name,
                 api_key,
                 context,

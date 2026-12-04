@@ -12,6 +12,11 @@
 //! `Authorization: Bearer <key>`; bodies are limited ([`ServerConfig::body_limit`], 413 beyond);
 //! there is no CORS layer, and a request must say `Content-Type: application/json`, so a web
 //! page cannot post to it without the browser asking first (a question nothing here answers).
+//! Every route checks the `Host` header (DNS rebinding: a page whose name is made to resolve to
+//! this machine is same-origin with the server, so CORS does not protect it, but its requests
+//! still carry its own name): only loopback names and addresses, the configured address, any
+//! IP literal when listening on all addresses, and the names given in
+//! [`ServerConfig::allowed_hosts`] pass; anything else is a 403.
 //! Each request writes one line to standard error: its id, the token counts, the finish reason
 //! and the seconds, or the status and the field at fault. Never a prompt, a completion, a key,
 //! or an error message (a message can quote the client's values).
@@ -65,10 +70,13 @@ pub struct ServerConfig {
     pub served_model_name: String,
     /// The largest request body read, in bytes; a larger one is a 413.
     pub body_limit: usize,
+    /// Host names a request's `Host` header may carry besides the loopback names and addresses
+    /// and [`host`](ServerConfig::host) (a name the machine is reached by, `--allowed-host`).
+    pub allowed_hosts: Vec<String>,
 }
 
 impl ServerConfig {
-    /// The defaults (`127.0.0.1`, port 8000, no key, a body limit of 8 MiB) for a model served
+    /// The defaults (`127.0.0.1`, port 8000, no key, a body limit of 8 MiB, no extra host name) for a model served
     /// as `served_model_name` ([`served_name`] gives the model folder's name).
     pub fn new(served_model_name: impl Into<String>) -> ServerConfig {
         ServerConfig {
@@ -77,6 +85,7 @@ impl ServerConfig {
             api_key: None,
             served_model_name: served_model_name.into(),
             body_limit: DEFAULT_BODY_LIMIT,
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -90,6 +99,7 @@ impl fmt::Debug for ServerConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "<set>"))
             .field("served_model_name", &self.served_model_name)
             .field("body_limit", &self.body_limit)
+            .field("allowed_hosts", &self.allowed_hosts)
             .finish()
     }
 }

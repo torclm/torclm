@@ -225,6 +225,7 @@ async fn body_limit_is_413() {
 async fn json_content_type_is_required() {
     let app = app(engine(fake(256), 64));
     let request = axum::http::Request::post("/v1/chat/completions")
+        .header("host", "localhost")
         .header("content-type", "text/plain")
         .body(axum::body::Body::from(
             json!({"messages": [user("a")]}).to_string(),
@@ -443,4 +444,72 @@ async fn both_paths_release_a_held_stop_prefix_at_the_end() {
         })
         .collect();
     assert_eq!(text, full);
+}
+
+/// `GET /health` with `host` as the Host header (`None`: none).
+fn health_at(host: Option<&str>) -> axum::http::Request<axum::body::Body> {
+    let mut request = get("/health");
+    request.headers_mut().remove("host");
+    if let Some(host) = host {
+        request.headers_mut().insert("host", host.parse().unwrap());
+    }
+    request
+}
+
+#[tokio::test]
+async fn a_foreign_host_is_refused_on_every_route() {
+    // DNS rebinding: a page whose own name now resolves to this machine still sends its name.
+    let engine = engine(fake(256), 64);
+    let app = app(engine.clone());
+    for host in [
+        None,
+        Some("evil.example"),
+        Some("evil.example:8000"),
+        Some("10.1.2.3"),
+    ] {
+        let (status, reply) = call_json(&app, health_at(host)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{host:?}");
+        assert_eq!(reply["error"]["type"], "invalid_request_error");
+    }
+    let mut chat = post(&json!({"messages": [user("a")]}));
+    chat.headers_mut()
+        .insert("host", "rebound.example:8000".parse().unwrap());
+    assert_eq!(call(&app, chat).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(engine.stats().steps, 0, "nothing reached the engine");
+    for host in [
+        "localhost",
+        "localhost:8000",
+        "127.0.0.1:8000",
+        "[::1]:8000",
+    ] {
+        assert_eq!(
+            call(&app, health_at(Some(host))).await.0,
+            StatusCode::OK,
+            "{host}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_configured_host_and_allowed_names_are_accepted() {
+    let app = router(state(engine(fake(256), 64), |c| {
+        c.host = "192.168.7.7".parse().unwrap();
+        c.allowed_hosts = vec!["gpu-box.lan".to_string()];
+    }));
+    for host in [
+        "192.168.7.7:8000",
+        "gpu-box.lan:8000",
+        "GPU-BOX.lan",
+        "localhost",
+    ] {
+        assert_eq!(
+            call(&app, health_at(Some(host))).await.0,
+            StatusCode::OK,
+            "{host}"
+        );
+    }
+    assert_eq!(
+        call(&app, health_at(Some("192.168.7.8"))).await.0,
+        StatusCode::FORBIDDEN
+    );
 }

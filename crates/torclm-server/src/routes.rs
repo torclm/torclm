@@ -19,7 +19,7 @@ use torclm_api::{
 use torclm_engine::{Event, Health, RequestOptions, Sampling, SamplingRequest, fallback_seed};
 use torclm_model::RequestId;
 
-use crate::auth::{KeyDigest, require_key};
+use crate::auth::{AllowedHosts, KeyDigest, require_host, require_key};
 use crate::error::{HttpError, RequestLog, json, sampling_refused};
 use crate::reply::{Outcome, Reply};
 use crate::stream::{CancelOnDrop, ChunkHeader, ReplyStream};
@@ -33,11 +33,14 @@ pub(crate) fn router(state: AppState) -> Router {
         v1 = v1.route_layer(from_fn_with_state(KeyDigest::of(key), require_key));
     }
     let limit = state.config.body_limit;
+    let hosts = AllowedHosts::new(state.config.host, &state.config.allowed_hosts);
     Router::new()
         .merge(v1)
         .route("/health", get(health))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(limit))
+        // Outermost: every route, the fallback included, checks the Host first.
+        .layer(from_fn_with_state(hosts, require_host))
         .with_state(state)
 }
 
