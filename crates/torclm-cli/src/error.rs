@@ -130,7 +130,8 @@ mod tests {
             CliError::from(PlanError::DoesNotFit {
                 needed: 2,
                 usable: 1,
-                reserve: 0
+                reserve: 0,
+                device: None
             })
             .exit_code(),
             2

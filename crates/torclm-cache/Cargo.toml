@@ -1,0 +1,15 @@
+[package]
+name = "torclm-cache"
+description = "TorcLM: paged KV cache bookkeeping (block allocator and block tables), CPU only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true
