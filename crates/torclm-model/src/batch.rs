@@ -22,8 +22,9 @@ pub const MAX_LOGIT_ROWS: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RequestId(pub u64);
 
-/// Whether a row is part of a prompt being prefilled or a token being decoded. The family does
-/// not look at it in M2; schedulers will.
+/// Whether a row is part of a prompt being prefilled or a token being decoded. The scheduler sets
+/// it, and `blocks::attention` chooses the attention kernel by it, never by row count (a
+/// generated token recomputed after a preemption keeps `Decode`, so the same kernel sees it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
     /// A token of the prompt.
