@@ -39,7 +39,7 @@ pub struct ModelShape {
 }
 
 /// Everything a step touches besides the model's own weights: the device, the kernels, the
-/// arena that holds the weights, and the two buffers a step writes (KV cache, workspace).
+/// arena that holds the weights, and the two buffers a step writes (the KV pool, the workspace).
 pub struct Run<'a> {
     /// The device.
     pub gpu: &'a Gpu,
@@ -47,7 +47,7 @@ pub struct Run<'a> {
     pub kernels: &'a Kernels,
     /// The weights: a family takes views of its regions from here at each call.
     pub arena: &'a Arena,
-    /// The request's KV cache.
+    /// The KV pool, shared by the requests of the step through their block tables.
     pub kv: &'a mut KvCache,
     /// The activation buffers.
     pub ws: &'a mut Workspace,
@@ -77,8 +77,8 @@ pub trait Forward {
     fn head(&self, run: &mut Run<'_>, batch: &StepBatch) -> Result<(), ModelError>;
 }
 
-/// One step: uploads and checks the batch against the cache, then embeds, runs the first
-/// `layer_count` layers and the head.
+/// One step: uploads and checks the batch against the pool (its tables resolved to slots), then
+/// embeds, runs the first `layer_count` layers and the head.
 pub fn forward(
     model: &dyn Forward,
     run: &mut Run<'_>,

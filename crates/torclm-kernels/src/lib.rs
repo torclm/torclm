@@ -20,6 +20,7 @@ pub mod gemm_mma;
 pub mod gemv;
 pub mod mma_probe;
 pub mod mma_tile;
+pub mod paged;
 pub mod probe;
 pub mod registry;
 pub mod rmsnorm;

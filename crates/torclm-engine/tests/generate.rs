@@ -5,9 +5,10 @@ use torclm_model::{BatchError, StepBatch};
 
 /// A fake model: for each logit row, the logits favour the row's token + 1 (logit 1.0 for it,
 /// 0.0 for the rest), over a vocabulary of `VOCAB`. It records every batch it is given and
-/// refuses one that does not fit its capacity, as a real session does.
+/// refuses one that does not fit its capacity or its step rows, as a real session does.
 struct Fake {
     capacity: usize,
+    max_rows: usize,
     batches: Vec<StepBatch>,
     /// When set, the logit at this index is NaN in every row.
     nan_at: Option<usize>,
@@ -19,6 +20,7 @@ impl Fake {
     fn new(capacity: usize) -> Fake {
         Fake {
             capacity,
+            max_rows: capacity,
             batches: Vec::new(),
             nan_at: None,
         }
@@ -29,6 +31,12 @@ impl Step for Fake {
     fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
         batch.check_fits(self.capacity)?;
         batch.check_tokens(VOCAB)?;
+        assert!(
+            batch.rows().len() <= self.max_rows,
+            "a step of {} rows, the model holds {}",
+            batch.rows().len(),
+            self.max_rows
+        );
         self.batches.push(batch.clone());
         Ok(batch
             .logit_rows()
@@ -47,6 +55,14 @@ impl Step for Fake {
 
     fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
+    fn pool_blocks(&self) -> usize {
+        self.capacity.div_ceil(16)
     }
 
     fn vocab(&self) -> usize {
@@ -284,6 +300,12 @@ fn score_refuses_non_finite_logits_naming_the_position() {
         fn capacity(&self) -> usize {
             self.0.capacity()
         }
+        fn max_rows(&self) -> usize {
+            self.0.max_rows()
+        }
+        fn pool_blocks(&self) -> usize {
+            self.0.pool_blocks()
+        }
         fn vocab(&self) -> usize {
             self.0.vocab()
         }
@@ -306,4 +328,60 @@ fn score_refuses_non_finite_logits_naming_the_position() {
         ),
         "{err:?}"
     );
+}
+
+#[test]
+fn long_prompt_is_chunked() {
+    // Steps of at most 4 rows: a prompt of 10 is prefilled in steps of 4, 4 and 2 rows at
+    // consecutive positions, with logits only on the last row of the last step.
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let mut chunked = Fake::new(64);
+    chunked.max_rows = 4;
+    let out = generate(&mut chunked, &prompt, &options(Some(3), &[]), &mut |_| {}).unwrap();
+    let prefill: Vec<Vec<(u32, u32)>> = chunked.batches[..3].iter().map(rows).collect();
+    assert_eq!(
+        prefill,
+        vec![
+            vec![(1, 0), (2, 1), (3, 2), (4, 3)],
+            vec![(5, 4), (6, 5), (7, 6), (8, 7)],
+            vec![(9, 8), (10, 9)],
+        ]
+    );
+    let logit_rows: Vec<&[usize]> = chunked.batches[..3]
+        .iter()
+        .map(|b| b.logit_rows())
+        .collect();
+    assert_eq!(logit_rows, vec![&[][..], &[][..], &[1][..]]);
+    assert_eq!(
+        rows(&chunked.batches[3]),
+        vec![(11, 10)],
+        "then one row a step"
+    );
+
+    // The same ids as a model that prefills the prompt in one step, and the same for scoring.
+    let mut whole = Fake::new(64);
+    let unchunked = generate(&mut whole, &prompt, &options(Some(3), &[]), &mut |_| {}).unwrap();
+    assert_eq!(out.ids, unchunked.ids);
+    assert_eq!(whole.batches[0].rows().len(), 10);
+    let reference_top = vec![vec![11], vec![12]];
+    let mut chunked = Fake::new(64);
+    chunked.max_rows = 4;
+    let scored = score(&mut chunked, &prompt, &[11, 12], &reference_top).unwrap();
+    let mut whole = Fake::new(64);
+    assert_eq!(
+        scored,
+        score(&mut whole, &prompt, &[11, 12], &reference_top).unwrap()
+    );
+    assert_eq!(
+        chunked.batches.len(),
+        3 + 1,
+        "three prefill steps, one forced decode"
+    );
+    // A prompt that is exactly a whole number of steps ends on a full step.
+    let mut exact = Fake::new(64);
+    exact.max_rows = 5;
+    generate(&mut exact, &prompt, &options(Some(1), &[]), &mut |_| {}).unwrap();
+    let sizes: Vec<usize> = exact.batches.iter().map(|b| b.rows().len()).collect();
+    assert_eq!(sizes, vec![5, 5]);
+    assert_eq!(exact.batches[1].logit_rows(), &[4]);
 }

@@ -4,7 +4,9 @@
 //! Each new token has a position. Its query and key vectors are rotated by an angle that depends
 //! on that position, pair by pair: element `i` of a head with element `i + head_dim / 2` ("rotate
 //! half", not neighbours). The rotated query goes to `q_out` in the order of the batch; the
-//! rotated key and the unchanged value go to the KV cache, in the slot of the token's position.
+//! rotated key and the unchanged value go to the KV cache, in the token's slot of the paged pool
+//! (`table[p / 16] * 16 + p % 16` of its request's block table, resolved on the CPU: see
+//! [`crate::paged`]).
 //!
 //! The angles come from a table of `cos` and `sin` per position, built once on the CPU by
 //! `torclm_reference::ops::rope_table` (through `torclm_model::rope::rope_table`, which only
@@ -28,11 +30,13 @@
 //! multiply that flushes subnormals to zero (`.ftz`), would break the first point; products of
 //! real activations and table values do not reach that range (below about 1e-38).
 //!
-//! Positions are validated on the CPU by [`RopePositions`]: no position twice in one launch,
-//! always (two rows with one position would write one cache slot from two threads, the property
-//! the kernel's safety relies on), and each below the capacity (except for the constructor that
-//! exists to test the kernel's own range check). The kernel checks the range itself, as a
-//! launch contract cannot see device memory.
+//! Positions and slots are validated on the CPU by [`RopeRows`]: no slot twice in one launch,
+//! always (two rows with one slot would write one cache slot from two threads, the property the
+//! kernel's safety relies on; it holds because no block is in two tables, which the batch
+//! refuses first), each position inside the angle table and each slot inside the cache (except
+//! for the constructor that exists to test the kernel's own range checks). Two rows of different
+//! requests may share a position: only slots must differ. The kernel checks the ranges itself,
+//! as a launch contract cannot see device memory.
 
 use std::sync::Arc;
 
@@ -58,14 +62,15 @@ mod kernels {
 
     /// One thread per pair `(i, i + head_dim / 2)` of one head of one row, for the `heads`
     /// query heads and then the `kv_heads` key heads of each row. A row is one token: row `r`
-    /// has position `positions[r]`, and the table holds `cos` for `i < head_dim / 2` and then
-    /// `sin` for the same, per position.
+    /// has position `positions[r]` (its angle) and slot `slots[r]` (where its key and value go);
+    /// the table holds `cos` for `i < head_dim / 2` and then `sin` for the same, per position.
     ///
     /// The thread of a query pair writes the rotated pair to `q_out[r][head]`. The thread of a
-    /// key pair writes the rotated pair to `k_cache[position][kv_head]` and copies the two
-    /// values of the same pair of `v` to `v_cache[position][kv_head]`. A position at or past
-    /// `capacity` writes nothing: the CPU refuses it first, and a launch contract cannot see
-    /// device memory, so the kernel checks it too (the row's query is then left as it was).
+    /// key pair writes the rotated pair to `k_cache[slot][kv_head]` and copies the two values of
+    /// the same pair of `v` to `v_cache[slot][kv_head]`. A position at or past `table_positions`
+    /// or a slot at or past `slot_capacity` writes nothing, not even the row's query: the CPU
+    /// refuses them first, and a launch contract cannot see device memory, so the kernel checks
+    /// them too.
     #[kernel]
     #[allow(clippy::too_many_arguments)]
     #[launch_contract(
@@ -75,10 +80,10 @@ mod kernels {
             q.len() >= rows * heads * head_dim,
             k.len() >= rows * kv_heads * head_dim,
             v.len() >= rows * kv_heads * head_dim,
-            table.len() >= capacity * head_dim,
+            table.len() >= table_positions * head_dim,
             q_out.len() >= rows * heads * head_dim,
-            k_cache.len() >= capacity * kv_heads * head_dim,
-            v_cache.len() >= capacity * kv_heads * head_dim
+            k_cache.len() >= slot_capacity * kv_heads * head_dim,
+            v_cache.len() >= slot_capacity * kv_heads * head_dim
         )
     )]
     pub fn rope_apply_and_store(
@@ -86,12 +91,14 @@ mod kernels {
         k: &[Bf16],
         v: &[Bf16],
         positions: &[u32],
+        slots: &[u32],
         table: &[Bf16],
         rows: u64,
         heads: u64,
         kv_heads: u64,
         head_dim: u64,
-        capacity: u64,
+        table_positions: u64,
+        slot_capacity: u64,
         mut q_out: DisjointSlice<Bf16>,
         mut k_cache: DisjointSlice<Bf16>,
         mut v_cache: DisjointSlice<Bf16>,
@@ -110,27 +117,32 @@ mod kernels {
         }
         let t = thread::index_1d().get();
         let row = t / per_row;
-        if row >= rows || row >= positions.len() {
+        if row >= rows || row >= positions.len() || row >= slots.len() {
             return;
         }
-        // SAFETY: row < positions.len(), checked just above.
-        let position = u64::from(unsafe { *positions.get_unchecked(row) });
-        if position >= capacity {
+        // SAFETY: row < positions.len() and row < slots.len(), checked just above.
+        let (position, slot) = unsafe {
+            (
+                u64::from(*positions.get_unchecked(row)),
+                u64::from(*slots.get_unchecked(row)),
+            )
+        };
+        if position >= table_positions || slot >= slot_capacity {
             return;
         }
-        let position = position as usize;
-        let slot = t % per_row;
-        let is_query = slot < heads * half;
+        let (position, slot) = (position as usize, slot as usize);
+        let pair = t % per_row;
+        let is_query = pair < heads * half;
         // The head (of the queries or of the keys) and the pair index `i` inside it.
         let (head, i) = if is_query {
-            (slot / half, slot % half)
+            (pair / half, pair % half)
         } else {
-            ((slot - heads * half) / half, (slot - heads * half) % half)
+            ((pair - heads * half) / half, (pair - heads * half) % half)
         };
 
-        // SAFETY: position < capacity and i < half, so position * head_dim + i < capacity *
-        // head_dim <= table.len() (launch contract); the sin entry is `half` further, still
-        // inside the position's row of `head_dim` values.
+        // SAFETY: position < table_positions and i < half, so position * head_dim + i <
+        // table_positions * head_dim <= table.len() (launch contract); the sin entry is `half`
+        // further, still inside the position's row of `head_dim` values.
         let (cos, sin) = unsafe {
             (
                 table.get_unchecked(position * head_dim + i).to_f32(),
@@ -153,12 +165,13 @@ mod kernels {
             }
         } else {
             let from = (row * kv_heads + head) * head_dim + i;
-            let to = (position * kv_heads + head) * head_dim + i;
+            let to = (slot * kv_heads + head) * head_dim + i;
             // SAFETY: row < rows and head < kv_heads, so from + half < rows * kv_heads *
-            // head_dim <= k.len() and v.len(); position < capacity, so to + half < capacity *
-            // kv_heads * head_dim <= k_cache.len() and v_cache.len() (launch contract). The
-            // rows of one launch have distinct positions (the invariant of `RopePositions`, the only
-            // way the host launcher gets positions), so only this thread writes these four values.
+            // head_dim <= k.len() and v.len(); slot < slot_capacity, so to + half <
+            // slot_capacity * kv_heads * head_dim <= k_cache.len() and v_cache.len() (launch
+            // contract). The rows of one launch have distinct slots (the invariant of
+            // `RopeRows`, the only way the host launcher gets slots), so only this thread
+            // writes these four values.
             unsafe {
                 let (a, b) = (
                     k.get_unchecked(from).to_f32(),
@@ -191,65 +204,100 @@ mod kernels {
     }
 }
 
-/// The first problem with `positions` for a cache of `capacity` slots, if any, as text naming
-/// the index and the value: a position at or past `capacity`, or one that appears twice.
-#[doc(hidden)] // the pure check behind `RopePositions::new`, public only so its unit tests can run
-pub fn check_positions(positions: &[u32], capacity: usize) -> Result<(), String> {
-    if let Some((index, &position)) = positions
-        .iter()
-        .enumerate()
-        .find(|&(_, &p)| p as usize >= capacity)
-    {
-        return Err(format!(
-            "position {position} at index {index} is not below the capacity {capacity}"
-        ));
+/// The first problem with the rows of a RoPE launch, if any, as text naming the row: lengths
+/// that differ, a position at or past `table_positions`, a slot at or past `slot_capacity`, or a
+/// slot already used by an earlier row.
+#[doc(hidden)] // the pure check behind `RopeRows::new`, public so the CPU tests can run it
+pub fn check_rope_rows(
+    positions: &[u32],
+    slots: &[u32],
+    table_positions: usize,
+    slot_capacity: usize,
+) -> Result<(), String> {
+    check_lengths(positions, slots)?;
+    for (row, (&position, &slot)) in positions.iter().zip(slots).enumerate() {
+        if position as usize >= table_positions {
+            return Err(format!(
+                "row {row}: position {position} is not below the table's {table_positions} positions"
+            ));
+        }
+        if slot as usize >= slot_capacity {
+            return Err(format!(
+                "row {row}: slot {slot} is not below the slot capacity {slot_capacity}"
+            ));
+        }
     }
-    check_distinct(positions)
+    check_distinct_slots(slots)
 }
 
-/// The first position that appears twice, as text naming the value and both indices.
-fn check_distinct(positions: &[u32]) -> Result<(), String> {
-    let mut sorted: Vec<(u32, usize)> = positions.iter().copied().zip(0..).collect();
+fn check_lengths(positions: &[u32], slots: &[u32]) -> Result<(), String> {
+    if positions.len() != slots.len() {
+        return Err(format!(
+            "{} positions for {} slots",
+            positions.len(),
+            slots.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The first slot used twice, as text naming the later row, the slot and the earlier row.
+fn check_distinct_slots(slots: &[u32]) -> Result<(), String> {
+    let mut sorted: Vec<(u32, usize)> = slots.iter().copied().zip(0..).collect();
     sorted.sort_unstable();
     match sorted.windows(2).find(|w| w[0].0 == w[1].0) {
         Some(pair) => Err(format!(
-            "position {} appears at indices {} and {}",
-            pair[0].0, pair[0].1, pair[1].1
+            "row {}: slot {} is also the slot of row {}",
+            pair[1].1, pair[0].0, pair[0].1
         )),
         None => Ok(()),
     }
 }
 
-/// The positions of the rows of one RoPE launch, checked on the CPU and uploaded. Invariant: no
-/// position appears twice, always (this is what makes the kernel's writes to the KV cache
-/// disjoint, the property its safety relies on); and every position is below `capacity`, unless
-/// built by `new_allowing_out_of_range`, which exists to test the kernel's own range check and
-/// is harmless because of it. [`RopeKernels::apply_and_store`] takes this type, never a raw
-/// buffer.
-pub struct RopePositions {
-    buffer: DeviceBuffer<u32>,
-    capacity: usize,
+/// The rows of one RoPE launch, checked on the CPU and uploaded: each row's position (its
+/// angle) and slot (where its key and value are written). Invariant: no slot appears twice,
+/// always (this is what makes the kernel's writes to the KV cache disjoint, the property its
+/// safety relies on); and every position is below `table_positions` and every slot below
+/// `slot_capacity`, unless built by `new_allowing_out_of_range`, which exists to test the
+/// kernel's own range checks and is harmless because of them. [`RopeKernels::apply_and_store`]
+/// takes this type, never raw buffers.
+pub struct RopeRows {
+    positions: DeviceBuffer<u32>,
+    slots: DeviceBuffer<u32>,
+    table_positions: usize,
+    slot_capacity: usize,
 }
 
-impl RopePositions {
-    /// Checks `positions` against `capacity` ([`check_positions`]) and uploads them, waiting for
-    /// the copy. Refused with [`GpuError::KernelLaunch`] naming the offending index and value.
-    pub fn new(stream: &CudaStream, positions: &[u32], capacity: usize) -> Result<Self, GpuError> {
-        check_positions(positions, capacity).map_err(Self::refusal)?;
-        Self::upload(stream, positions, capacity)
+impl RopeRows {
+    /// Checks the rows ([`check_rope_rows`]) and uploads them, waiting for the copies. Refused
+    /// with [`GpuError::KernelLaunch`] naming the row.
+    pub fn new(
+        stream: &CudaStream,
+        positions: &[u32],
+        slots: &[u32],
+        table_positions: usize,
+        slot_capacity: usize,
+    ) -> Result<Self, GpuError> {
+        check_rope_rows(positions, slots, table_positions, slot_capacity).map_err(Self::refusal)?;
+        Self::upload(stream, positions, slots, table_positions, slot_capacity)
     }
 
-    /// Like [`new`](Self::new) but accepting positions at or past `capacity`, which the kernel
-    /// ignores: it exists to check that the kernel's own range check works. Duplicates are still
-    /// refused (they are what could make the kernel's writes race).
-    #[doc(hidden)] // only for checking the kernel's own range check; the duplicate check stays
+    /// Like [`new`](Self::new) but accepting positions and slots out of range, which the kernel
+    /// ignores: it exists to check that the kernel's own range checks work. Unequal lengths and
+    /// a slot twice are still refused (a slot twice is what could make the kernel's writes
+    /// race).
+    #[doc(hidden)] // only for checking the kernel's own range checks; the slot check stays
     pub fn new_allowing_out_of_range(
         stream: &CudaStream,
         positions: &[u32],
-        capacity: usize,
+        slots: &[u32],
+        table_positions: usize,
+        slot_capacity: usize,
     ) -> Result<Self, GpuError> {
-        check_distinct(positions).map_err(Self::refusal)?;
-        Self::upload(stream, positions, capacity)
+        check_lengths(positions, slots)
+            .and_then(|()| check_distinct_slots(slots))
+            .map_err(Self::refusal)?;
+        Self::upload(stream, positions, slots, table_positions, slot_capacity)
     }
 
     fn refusal(detail: String) -> GpuError {
@@ -259,29 +307,52 @@ impl RopePositions {
         }
     }
 
-    fn upload(stream: &CudaStream, positions: &[u32], capacity: usize) -> Result<Self, GpuError> {
-        let buffer = DeviceBuffer::from_host(stream, positions)
-            .map_err(GpuError::driver("uploading the positions"))?;
-        // The copy must finish before the kernel reads (GB10 copy rule).
+    fn upload(
+        stream: &CudaStream,
+        positions: &[u32],
+        slots: &[u32],
+        table_positions: usize,
+        slot_capacity: usize,
+    ) -> Result<Self, GpuError> {
+        let up = |host: &[u32]| {
+            DeviceBuffer::from_host(stream, host).map_err(GpuError::driver("uploading RoPE rows"))
+        };
+        let rows = Self {
+            positions: up(positions)?,
+            slots: up(slots)?,
+            table_positions,
+            slot_capacity,
+        };
+        // The copies must finish before the kernel reads (GB10 copy rule).
         stream
             .synchronize()
-            .map_err(GpuError::driver("waiting for the positions"))?;
-        Ok(Self { buffer, capacity })
+            .map_err(GpuError::driver("waiting for RoPE rows"))?;
+        Ok(rows)
     }
 
     /// The number of rows.
     pub fn len(&self) -> usize {
-        self.buffer.len()
+        self.positions.len()
     }
 
     /// True when there are no rows.
     pub fn is_empty(&self) -> bool {
-        self.buffer.is_empty()
+        self.positions.is_empty()
     }
 
-    /// The capacity these positions were checked against.
-    pub fn capacity(&self) -> usize {
-        self.capacity
+    /// The positions of the angle table these rows were checked against.
+    pub fn table_positions(&self) -> usize {
+        self.table_positions
+    }
+
+    /// The cache slots these rows were checked against.
+    pub fn slot_capacity(&self) -> usize {
+        self.slot_capacity
+    }
+
+    /// Each row's slot, on the device.
+    pub fn slots(&self) -> &DeviceBuffer<u32> {
+        &self.slots
     }
 }
 
@@ -302,19 +373,21 @@ impl RopeKernels {
     }
 
     /// Rotates `rows` tokens and stores them. `q` is `[row][heads][head_dim]`, `k` and `v` are
-    /// `[row][kv_heads][head_dim]`; row `r` is at `positions[r]`. The rotated queries go to
-    /// `q_out` (the shape of `q`), the rotated keys and the unchanged values to the caches,
-    /// `[position][kv_head][head_dim]` for `capacity` positions. `table` holds, for each of the
-    /// `capacity` positions, `head_dim / 2` values of `cos` and then as many of `sin`, BF16
-    /// (`torclm_reference::ops::rope_table`, converted to BF16 by the engine). Asynchronous: ordered on `stream`.
+    /// `[row][kv_heads][head_dim]`; row `r` is at position `positions[r]` and goes to slot
+    /// `slots[r]` of `rope_rows`. The rotated queries go to `q_out` (the shape of `q`), the
+    /// rotated keys and the unchanged values to the caches, `[slot][kv_head][head_dim]` for the
+    /// rows' `slot_capacity` slots. `table` holds, for each of the rows' `table_positions`
+    /// positions, `head_dim / 2` values of `cos` and then as many of `sin`, BF16
+    /// (`torclm_reference::ops::rope_table`, converted to BF16 by the engine). Asynchronous:
+    /// ordered on `stream`.
     ///
-    /// `positions` were checked when built ([`RopePositions`]): none twice, so no two rows write
-    /// one cache slot, and below `capacity` (a position at or past it, possible only through the
-    /// constructor that exists to test this, is ignored by the kernel and writes nothing).
+    /// The rows were checked when built ([`RopeRows`]): no slot twice, so no two rows write one
+    /// cache slot, and every position and slot in range (one out of range, possible only through
+    /// the constructor that exists to test this, is ignored by the kernel and writes nothing).
     ///
     /// Refused ([`GpuError::KernelLaunch`]) when `head_dim` is zero or odd, `heads` or
-    /// `kv_heads` is zero, `positions` does not hold `rows` values, or a buffer is shorter than
-    /// the sizes above need.
+    /// `kv_heads` is zero, `rope_rows` does not hold `rows` rows, or a buffer is shorter than the
+    /// sizes above need.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_and_store(
         &self,
@@ -322,7 +395,7 @@ impl RopeKernels {
         q: &DeviceBuffer<Bf16>,
         k: &DeviceBuffer<Bf16>,
         v: &DeviceBuffer<Bf16>,
-        positions: &RopePositions,
+        rope_rows: &RopeRows,
         table: &DeviceBuffer<Bf16>,
         rows: usize,
         heads: usize,
@@ -331,7 +404,6 @@ impl RopeKernels {
         q_out: &mut DeviceBuffer<Bf16>,
         k_cache: &mut DeviceBuffer<Bf16>,
         v_cache: &mut DeviceBuffer<Bf16>,
-        capacity: usize,
     ) -> Result<(), GpuError> {
         let launch_error = |detail: String| GpuError::KernelLaunch {
             kernel: "rope_apply_and_store",
@@ -342,18 +414,14 @@ impl RopeKernels {
                 "heads {heads}, kv_heads {kv_heads}, head_dim {head_dim}: all must be positive and head_dim even"
             )));
         }
-        if positions.len() != rows {
+        if rope_rows.len() != rows {
             return Err(launch_error(format!(
-                "{} positions for {rows} rows",
-                positions.len()
+                "{} RoPE rows for {rows} rows",
+                rope_rows.len()
             )));
         }
-        if positions.capacity() != capacity {
-            return Err(launch_error(format!(
-                "positions checked against a capacity of {}, launched with {capacity}",
-                positions.capacity()
-            )));
-        }
+        let (table_positions, slot_capacity) =
+            (rope_rows.table_positions(), rope_rows.slot_capacity());
         // Sizes in u64 with overflow checks: a size that overflows is refused, not wrapped.
         let size = |a: usize, b: usize, c: usize| {
             a.checked_mul(b)
@@ -362,8 +430,8 @@ impl RopeKernels {
         };
         let need_q = size(rows, heads, head_dim)?;
         let need_kv = size(rows, kv_heads, head_dim)?;
-        let need_cache = size(capacity, kv_heads, head_dim)?;
-        let need_table = size(capacity, head_dim, 1)?;
+        let need_cache = size(slot_capacity, kv_heads, head_dim)?;
+        let need_table = size(table_positions, head_dim, 1)?;
         for (what, have, need) in [
             ("q", q.len(), need_q),
             ("q_out", q_out.len(), need_q),
@@ -397,13 +465,15 @@ impl RopeKernels {
                 q,
                 k,
                 v,
-                &positions.buffer,
+                &rope_rows.positions,
+                &rope_rows.slots,
                 table,
                 rows as u64,
                 heads as u64,
                 kv_heads as u64,
                 head_dim as u64,
-                capacity as u64,
+                table_positions as u64,
+                slot_capacity as u64,
                 q_out,
                 k_cache,
                 v_cache,

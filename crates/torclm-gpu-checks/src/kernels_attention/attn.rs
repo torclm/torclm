@@ -1,4 +1,6 @@
-//! Checks of `attention_reference`.
+//! Checks of `attention_reference` at the identity table (M2's contiguous cache): the
+//! exact-input case, a huge score, the refusals and the bench. The paged checks are in
+//! [`super::paged`].
 
 use std::path::Path;
 
@@ -6,30 +8,29 @@ use cuda_core::DeviceBuffer;
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::Bf16;
 use torclm_kernels::attention::{AttentionKernels, SCORE_DEPTH};
+use torclm_kernels::paged::PagedRows;
 use torclm_reference::compare::bounds;
 use torclm_reference::ops::{self, Attention};
 
-use super::{CAPACITY, HEAD_DIM, HEADS, KV_HEADS, SLOT};
-use crate::kernels_rows::{ceiling_gb_s, text, upload_ids, zeroed};
-use crate::kit::{
-    bench, download, expect_pass, expect_planted, random_bf16, small_integers, upload,
-};
+use super::{CAPACITY, HEAD_DIM, HEADS, KV_HEADS, SLOT, identity_rows};
+use crate::kernels_rows::{ceiling_gb_s, text, zeroed};
+use crate::kit::{bench, download, expect_pass, random_bf16, small_integers, upload};
 
 /// The served score scale, `1 / sqrt(128)`, as the kernel takes it.
-fn scale() -> f32 {
+pub(super) fn scale() -> f32 {
     (1.0 / (HEAD_DIM as f64).sqrt()) as f32
 }
 
 /// A pair of caches on the device and the same values on the host.
-struct Caches {
-    k: Vec<f64>,
-    v: Vec<f64>,
-    k_device: DeviceBuffer<Bf16>,
-    v_device: DeviceBuffer<Bf16>,
+pub(super) struct Caches {
+    pub(super) k: Vec<f64>,
+    pub(super) v: Vec<f64>,
+    pub(super) k_device: DeviceBuffer<Bf16>,
+    pub(super) v_device: DeviceBuffer<Bf16>,
 }
 
 impl Caches {
-    fn new(gpu: &Gpu, k: Vec<f64>, v: Vec<f64>) -> Result<Self, String> {
+    pub(super) fn new(gpu: &Gpu, k: Vec<f64>, v: Vec<f64>) -> Result<Self, String> {
         Ok(Self {
             k_device: upload(gpu, &k)?,
             v_device: upload(gpu, &v)?,
@@ -40,7 +41,7 @@ impl Caches {
 
     /// Random caches over the whole capacity: keys in [-1, 1], values in [-2, 2], so a key past
     /// a row's position (a mask fault) holds a real, different value.
-    fn random(gpu: &Gpu, seed: u64) -> Result<Self, String> {
+    pub(super) fn random(gpu: &Gpu, seed: u64) -> Result<Self, String> {
         Self::new(
             gpu,
             random_bf16(seed, CAPACITY * SLOT, 1.0),
@@ -49,7 +50,8 @@ impl Caches {
     }
 }
 
-/// Runs the kernel for rows at `device_positions` and returns its output.
+/// Runs the kernel for rows at `device_positions` of one request at the identity table over the
+/// `CAPACITY` slots of `caches`, and returns its output.
 fn run(
     gpu: &Gpu,
     kernels: &AttentionKernels,
@@ -65,12 +67,11 @@ fn run(
             &upload(gpu, q)?,
             &caches.k_device,
             &caches.v_device,
-            &upload_ids(gpu, device_positions)?,
+            &identity_rows(gpu, device_positions, CAPACITY)?,
             device_positions.len(),
             HEADS,
             KV_HEADS,
             HEAD_DIM,
-            CAPACITY,
             scale,
             &mut out,
         )
@@ -80,7 +81,7 @@ fn run(
 
 /// The float64 reference for `tokens` rows at positions `first..first + tokens`, over the prefix
 /// of the caches those rows can see.
-fn reference(caches: &Caches, q: &[f64], first: usize, scale: f32) -> Attention {
+pub(super) fn reference(caches: &Caches, q: &[f64], first: usize, scale: f32) -> Attention {
     let tokens = q.len() / (HEADS * HEAD_DIM);
     let seen = (first + tokens) * SLOT;
     ops::attention(
@@ -97,7 +98,7 @@ fn reference(caches: &Caches, q: &[f64], first: usize, scale: f32) -> Attention 
 
 /// The bound of output element `i` of rows at positions `first..`: `bounds::attention` with that
 /// (row, head)'s numbers from the reference and the kernel's own score depth.
-fn bound(want: &Attention, first: usize, i: usize) -> f64 {
+pub(super) fn bound(want: &Attention, first: usize, i: usize) -> f64 {
     let th = i / HEAD_DIM;
     let context = first + th / HEADS + 1;
     bounds::attention(
@@ -115,7 +116,12 @@ fn bound(want: &Attention, first: usize, i: usize) -> f64 {
 /// above zero as a share of the bound's FP32 terms (`bound - ulp(want)`), and how many values
 /// differ from the float64 one at all (each by one step or less). It is information; the pass
 /// or fail is [`expect_pass`]'s.
-fn report_fp32_part(what: &str, got: &[f64], want: &[f64], bound: &dyn Fn(usize) -> f64) {
+pub(super) fn report_fp32_part(
+    what: &str,
+    got: &[f64],
+    want: &[f64],
+    bound: &dyn Fn(usize) -> f64,
+) {
     let (mut worst, mut worst_excess, mut differ) = (0.0f64, 0.0f64, 0usize);
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
         let diff = (g - w).abs();
@@ -134,96 +140,6 @@ fn report_fp32_part(what: &str, got: &[f64], want: &[f64], bound: &dyn Fn(usize)
         worst * 100.0,
         got.len()
     );
-}
-
-pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let kernels = AttentionKernels::load(gpu.context()).map_err(text)?;
-    let caches = Caches::random(gpu, 1)?;
-    // Decode: one row at the last position of a context of 1, 2, 31, 1,207 and 4,096 tokens.
-    for context in [1usize, 2, 31, 1207, 4096] {
-        let q = random_bf16(100 + context as u64, HEADS * HEAD_DIM, 1.0);
-        let first = context - 1;
-        let want = reference(&caches, &q, first, scale());
-        let got = run(gpu, &kernels, &caches, &q, &[first as u32], scale())?;
-        expect_pass(
-            &format!("attention decode, context {context}"),
-            &got,
-            &want.out,
-            &|i| bound(&want, first, i),
-        )?;
-        report_fp32_part(
-            &format!("attention decode, context {context}"),
-            &got,
-            &want.out,
-            &|i| bound(&want, first, i),
-        );
-    }
-    // Prefill: 31 and 1,207 rows at positions 0..n; row t sees t + 1 keys.
-    for rows in [31usize, 1207] {
-        let q = random_bf16(200 + rows as u64, rows * HEADS * HEAD_DIM, 1.0);
-        let positions: Vec<u32> = (0..rows as u32).collect();
-        let want = reference(&caches, &q, 0, scale());
-        let got = run(gpu, &kernels, &caches, &q, &positions, scale())?;
-        expect_pass(
-            &format!("attention prefill, {rows} rows"),
-            &got,
-            &want.out,
-            &|i| bound(&want, 0, i),
-        )?;
-        report_fp32_part(
-            &format!("attention prefill, {rows} rows"),
-            &got,
-            &want.out,
-            &|i| bound(&want, 0, i),
-        );
-    }
-    // A prefill that starts past position 0 (the second chunk of a long prompt).
-    let (first, rows) = (1000usize, 40usize);
-    let q = random_bf16(300, rows * HEADS * HEAD_DIM, 1.0);
-    let positions: Vec<u32> = (first as u32..(first + rows) as u32).collect();
-    let want = reference(&caches, &q, first, scale());
-    let got = run(gpu, &kernels, &caches, &q, &positions, scale())?;
-    expect_pass(
-        "attention prefill from position 1000",
-        &got,
-        &want.out,
-        &|i| bound(&want, first, i),
-    )?;
-    report_fp32_part(
-        "attention prefill from position 1000",
-        &got,
-        &want.out,
-        &|i| bound(&want, first, i),
-    );
-
-    // The planted faults: the device is given a position one too high for one row, so the
-    // mask lets it see a key from the future. That row's output differs, no other row's does.
-    let rows = 31;
-    let q = random_bf16(400, rows * HEADS * HEAD_DIM, 1.0);
-    let positions: Vec<u32> = (0..rows as u32).collect();
-    let want = reference(&caches, &q, 0, scale());
-    const PLANTED_ROW: usize = 17;
-    let mut faulty = positions.clone();
-    faulty[PLANTED_ROW] += 1;
-    let got = run(gpu, &kernels, &caches, &q, &faulty, scale())?;
-    expect_planted(
-        "attention planted position in a prefill",
-        &got,
-        &want.out,
-        &|i| bound(&want, 0, i),
-        &|i| i / (HEADS * HEAD_DIM) == PLANTED_ROW,
-    )?;
-    // The same in decode, where the future key is a real cached one.
-    let q = random_bf16(401, HEADS * HEAD_DIM, 1.0);
-    let want = reference(&caches, &q, 1206, scale());
-    let got = run(gpu, &kernels, &caches, &q, &[1207], scale())?;
-    expect_planted(
-        "attention planted position in a decode",
-        &got,
-        &want.out,
-        &|i| bound(&want, 1206, i),
-        &|i| i < HEADS * HEAD_DIM,
-    )
 }
 
 /// The exact-input case. Softmax cannot be made exact in general (`exp` of a general score is
@@ -302,32 +218,34 @@ pub(super) fn attention_survives_a_huge_score(gpu: &Gpu, _scratch: &Path) -> Res
 /// A launch whose sizes or values are wrong is refused with `KernelLaunch`, before anything runs.
 pub(super) fn attention_refuses_bad_launches(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = AttentionKernels::load(gpu.context()).map_err(text)?;
-    let (rows, capacity) = (2usize, 3usize);
+    // Two rows of two heads, one key/value head, a pool of one block (16 slots).
+    let (rows, slots) = (2usize, 16usize);
     let buf = |n: usize| upload(gpu, &random_bf16(80, n, 1.0));
     let q = buf(rows * 2 * HEAD_DIM)?;
-    let cache = buf(capacity * HEAD_DIM)?;
-    let positions = upload_ids(gpu, &[0, 1])?;
+    let cache = buf(slots * HEAD_DIM)?;
+    let paged = identity_rows(gpu, &[0, 1], slots)?;
+    let bigger_pool = identity_rows(gpu, &[0, 1], 2 * slots)?;
+    let one_row = identity_rows(gpu, &[0], slots)?;
     let mut out = zeroed(gpu, rows * 2 * HEAD_DIM)?;
-    // (what, heads, kv_heads, head_dim, capacity, scale)
+    // (heads, kv_heads, head_dim, scale)
     let launch = |what: &str,
                   q: &DeviceBuffer<Bf16>,
                   cache: &DeviceBuffer<Bf16>,
-                  positions: &DeviceBuffer<u32>,
-                  shape: (usize, usize, usize, usize, f32),
+                  paged: &PagedRows,
+                  shape: (usize, usize, usize, f32),
                   out: &mut DeviceBuffer<Bf16>|
      -> Result<bool, String> {
-        let (heads, kv, hd, cap, scale) = shape;
+        let (heads, kv, hd, scale) = shape;
         match kernels.attention(
             gpu.stream(),
             q,
             cache,
             cache,
-            positions,
+            paged,
             rows,
             heads,
             kv,
             hd,
-            cap,
             scale,
             out,
         ) {
@@ -336,63 +254,41 @@ pub(super) fn attention_refuses_bad_launches(gpu: &Gpu, _scratch: &Path) -> Resu
             Err(other) => Err(format!("{what}: wrong error: {other}")),
         }
     };
-    let good = (2, 1, HEAD_DIM, capacity, 0.5);
-    if !launch("a valid launch", &q, &cache, &positions, good, &mut out)? {
+    let good = (2, 1, HEAD_DIM, 0.5);
+    if !launch("a valid launch", &q, &cache, &paged, good, &mut out)? {
         return Err("a valid launch was refused".into());
     }
     gpu.stream().synchronize().map_err(text)?;
     let short = buf(HEAD_DIM)?;
-    let one_position = upload_ids(gpu, &[0])?;
     let mut short_out = zeroed(gpu, HEAD_DIM)?;
     let cases = [
         (
             "q too short",
-            launch("q", &short, &cache, &positions, good, &mut out)?,
+            launch("q", &short, &cache, &paged, good, &mut out)?,
         ),
         (
             "cache too short",
-            launch("cache", &q, &short, &positions, good, &mut out)?,
+            launch("cache", &q, &short, &paged, good, &mut out)?,
         ),
         (
             "output too short",
-            launch("out", &q, &cache, &positions, good, &mut short_out)?,
+            launch("out", &q, &cache, &paged, good, &mut short_out)?,
         ),
         (
-            "capacity beyond the cache",
-            launch(
-                "capacity",
-                &q,
-                &cache,
-                &positions,
-                (2, 1, HEAD_DIM, capacity + 1, 0.5),
-                &mut out,
-            )?,
+            "a pool beyond the cache",
+            launch("pool", &q, &cache, &bigger_pool, good, &mut out)?,
         ),
         (
-            "positions of the wrong count",
-            launch("positions", &q, &cache, &one_position, good, &mut out)?,
+            "rows of the wrong count",
+            launch("rows", &q, &cache, &one_row, good, &mut out)?,
         ),
         (
             "head_dim 64",
-            launch(
-                "head_dim",
-                &q,
-                &cache,
-                &positions,
-                (2, 1, 64, capacity, 0.5),
-                &mut out,
-            )?,
+            launch("head_dim", &q, &cache, &paged, (2, 1, 64, 0.5), &mut out)?,
         ),
         (
             "heads not a multiple of kv_heads",
-            launch(
-                "group",
-                &q,
-                &cache,
-                &positions,
-                (3, 2, HEAD_DIM, capacity, 0.5),
-                &mut out,
-            )?,
+            launch("group", &q, &cache, &paged, (3, 2, HEAD_DIM, 0.5), &mut out)?,
         ),
         (
             "zero heads",
@@ -400,8 +296,8 @@ pub(super) fn attention_refuses_bad_launches(gpu: &Gpu, _scratch: &Path) -> Resu
                 "zero heads",
                 &q,
                 &cache,
-                &positions,
-                (0, 1, HEAD_DIM, capacity, 0.5),
+                &paged,
+                (0, 1, HEAD_DIM, 0.5),
                 &mut out,
             )?,
         ),
@@ -411,8 +307,8 @@ pub(super) fn attention_refuses_bad_launches(gpu: &Gpu, _scratch: &Path) -> Resu
                 "zero kv",
                 &q,
                 &cache,
-                &positions,
-                (2, 0, HEAD_DIM, capacity, 0.5),
+                &paged,
+                (2, 0, HEAD_DIM, 0.5),
                 &mut out,
             )?,
         ),
@@ -422,8 +318,8 @@ pub(super) fn attention_refuses_bad_launches(gpu: &Gpu, _scratch: &Path) -> Resu
                 "nan",
                 &q,
                 &cache,
-                &positions,
-                (2, 1, HEAD_DIM, capacity, f32::NAN),
+                &paged,
+                (2, 1, HEAD_DIM, f32::NAN),
                 &mut out,
             )?,
         ),
@@ -433,26 +329,6 @@ pub(super) fn attention_refuses_bad_launches(gpu: &Gpu, _scratch: &Path) -> Resu
             return Err(format!("attention, {what}: was accepted"));
         }
     }
-    // Positions at or past the capacity: nothing is written, whatever the buffer held.
-    let marker = random_bf16(81, rows * 2 * HEAD_DIM, 1.0);
-    let mut out = upload(gpu, &marker)?;
-    let beyond = upload_ids(gpu, &[capacity as u32, u32::MAX])?;
-    if !launch(
-        "positions past the capacity",
-        &q,
-        &cache,
-        &beyond,
-        good,
-        &mut out,
-    )? {
-        return Err("positions past the capacity are the kernel's to ignore, not to refuse".into());
-    }
-    expect_pass(
-        "attention with positions past the capacity leaves the output alone",
-        &download(gpu, &out)?,
-        &marker,
-        &|_| bounds::exact(),
-    )?;
     Ok(())
 }
 
@@ -463,7 +339,7 @@ pub(super) fn attention_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
     for (rows, first) in [(1usize, 4095usize), (1207, 0)] {
         let q = upload(gpu, &random_bf16(2, rows * HEADS * HEAD_DIM, 1.0))?;
         let positions: Vec<u32> = (first as u32..(first + rows) as u32).collect();
-        let ids = upload_ids(gpu, &positions)?;
+        let ids = identity_rows(gpu, &positions, CAPACITY)?;
         let mut out = zeroed(gpu, rows * HEADS * HEAD_DIM)?;
         // The bytes are the KV cache read once (K and V, 2 bytes each, every position the rows
         // can see); the kernel reads K twice and shares each group's keys through the cache.
@@ -489,7 +365,6 @@ pub(super) fn attention_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
                     HEADS,
                     KV_HEADS,
                     HEAD_DIM,
-                    CAPACITY,
                     scale(),
                     &mut out,
                 )?;

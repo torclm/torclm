@@ -26,4 +26,4 @@ pub use generate::{GenerateOptions, Generated, SCORED_TOP, Step, StopReason, gen
 pub use request::{Queue, Seq};
 pub use sample::{Sampling, SamplingRequest, fallback_seed, sample};
 pub use scheduler::{Plan, PlanEntry, build_batch, schedule};
-pub use session::{Session, SessionOptions};
+pub use session::{PROBE_CHUNK_BYTES, Session, SessionOptions};
