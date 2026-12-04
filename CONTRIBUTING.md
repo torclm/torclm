@@ -144,3 +144,18 @@ The reply streams as server-sent events (`data: {...}` lines, then `data: [DONE]
 ### Profiling
 
 Nsight Systems needs one more capability in the container, so it has its own flag: `mkdir -p target/nsys && toolchain/run.sh --gpu --profile --no-network nsys profile --trace=cuda-sw -o target/nsys/run <binary>`. Keep `--trace=cuda-sw`: on a GB10 the default hardware tracing has been seen to drop kernels launched after the program had been idle on the GPU for several seconds (`Number of incomplete CUPTI events dropped` in the report's diagnostics), and software tracing did not. Profile files stay under `target/`.
+
+## Making a release
+
+A release is a signed tag on `main`, its notes (the version's entry in `CHANGELOG.md`, in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format) and one archive, `torclm-<version>-aarch64-linux-sm_121a.tar.gz`, with its `SHA256SUMS`. The archive holds the `torclm` binary (its kernels compiled in), `LICENSE`, `NOTICE`, `CHANGELOG.md` and `THIRD-PARTY-LICENSES.html`. Before it, on the release commit: the full GPU checks with the model, the oracles and the tolerances, the speed checks, compute-sanitizer over every kernel module ([checks](docs/checks.md#compute-sanitizer)), `cargo deny check`, and gitleaks over the whole history. Then, on the GPU machine, in the tree `cargo xtask gpu-checks` has just sent and verified (it has no `.git`, so the commit is passed in: `torclm --version` prints it):
+
+```
+toolchain/run.sh cargo fetch --locked
+toolchain/run.sh --no-network env CARGO_NET_OFFLINE=true TORCLM_COMMIT=<full commit id> \
+  cargo oxide build --arch sm_121a --materialize-cubin -- --release --locked -p torclm-cli --features kernels
+TORCLM_TOOLCHAIN_IMAGE=torclm-toolchain:full toolchain/run.sh cargo about generate --locked --fail \
+  -m crates/torclm-cli/Cargo.toml --features kernels -o target/THIRD-PARTY-LICENSES.html about.hbs
+```
+
+`cargo about` (pinned in the `full` image) lists the licence of every crate linked into the binary (`about.toml` accepts the same licences as `deny.toml`). The archive is then smoke-tested in a fresh container with no network: `torclm --version`, `torclm check`, and `torclm serve` answering one streamed and one plain request. Nothing is published before the maintainer's go.
+

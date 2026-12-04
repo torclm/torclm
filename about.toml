@@ -1,0 +1,24 @@
+# cargo-about: the third-party licence notices shipped with a release (THIRD-PARTY-LICENSES.html,
+# rendered with about.hbs). The release archive's command, in the `full` toolchain image:
+#
+#   cargo about generate --locked --fail -m crates/torclm-cli/Cargo.toml --features kernels \
+#     -o THIRD-PARTY-LICENSES.html about.hbs
+#
+# Accepted licences: the same list as deny.toml's (cargo deny check enforces it on every pull
+# request); where a crate offers a choice, the first accepted one here is shown.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+# The released binary's platform only.
+targets = ["aarch64-unknown-linux-gnu"]
+# Only what is linked into the binary: build scripts' and tests' dependencies are not shipped.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The workspace's own crates are TorcLM (LICENSE, NOTICE), not third parties.
+private = { ignore = true }
