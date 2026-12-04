@@ -13,6 +13,13 @@
 //! (the reference kernel, about 95% of the streaming ceiling), more rows to the tensor-core
 //! GEMM; under `LinearRoute::MmaAlways` (the reproducible mode) every row goes to the GEMM.
 //! The other blocks do not care how many rows they get.
+//!
+//! **What a family's shapes must allow:** the tensor-core GEMM takes `k` (the input width of a
+//! projection) only as a multiple of 32, and the GEMV as a multiple of 8. [`check_linear`] checks
+//! the GEMV's 8, because it is a pure function of the sizes and does not know the route; a `k`
+//! that is a multiple of 8 but not of 32 is refused by the GEMM at launch (`KernelLaunch`) for
+//! every multi-row call, and for every call under `LinearRoute::MmaAlways`. A family whose hidden
+//! or intermediate size is not a multiple of 32 cannot run prompts until a kernel takes it.
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;

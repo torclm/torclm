@@ -9,7 +9,7 @@ use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 use torclm_kernels::gemm_mma::GemmMmaKernels;
 
-use crate::kernels_gemm::{CHUNK_VALUES, LM_HEAD, PROJECTIONS};
+use crate::gemm_inputs::{CHUNK_VALUES, LM_HEAD, PROJECTIONS};
 use crate::kernels_rows::{ceiling_gb_s, text, zeroed};
 use crate::kit::random_bf16;
 

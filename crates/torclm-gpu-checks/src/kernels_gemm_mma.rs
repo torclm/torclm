@@ -12,7 +12,8 @@
 //! - `gemm_mma_exact_small_integers`: integers whose every partial sum FP32 holds, bound zero,
 //!   in each configuration; a planted change of `x` in the last 16 columns must fail row 0.
 //! - `gemm_mma_rows_are_invariant`: seven fixed rows at the top of batches from 1 to 4,096
-//!   rows give bit-identical outputs: the invariance M3 is built on.
+//!   rows, and at rows 9 and 133 of a batch of 300, give bit-identical outputs: the invariance
+//!   M3's batching is built on.
 //! - Refusals: `k` not a multiple of 32, `x` or `w` off a 16-byte boundary.
 //! - `gemm_mma_bench` (in `bench`): TFLOP/s for prompts, GB/s for decode batches.
 
@@ -29,7 +30,7 @@ use torclm_reference::compare::bounds;
 use torclm_reference::ops::matmul_t;
 
 use crate::checks::Check;
-use crate::kernels_gemm::{
+use crate::gemm_inputs::{
     CHUNK_VALUES, Keep, LM_HEAD, Mat, Outputs, PROJECTIONS, Plan, SAMPLED_COLUMNS_BETWEEN, gather,
     sample, weight,
 };
@@ -266,19 +267,25 @@ fn gemm_mma_exact_small_integers(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
 /// Batch sizes the invariance is checked at: around both configurations' tiles, prompt sizes,
 /// and the step budget's 2,048 and twice it.
 const INVARIANT_ROWS: [usize; 9] = [1, 2, 7, 16, 17, 128, 1143, 2048, 4096];
-/// The fixed rows at the top of every batch.
+/// The fixed rows placed in every batch.
 const FIXED_ROWS: usize = 7;
+/// Where else the fixed rows are placed, inside one batch of [`OFFSET_BATCH`] rows: at row 9
+/// (rows 9 to 15: the second half of a 16-row MMA tile, fragment registers a1 and a3) and at
+/// row 133 (the second 128-row tile, another block).
+const OFFSETS: [usize; 2] = [9, 133];
+const OFFSET_BATCH: usize = 300;
 
-/// `m x k` BF16 values on the device: the `fixed` rows first (as many as fit), random rows from
-/// `seed` after them, generated a chunk at a time (no float64 copy of a big batch).
+/// `m x k` BF16 values on the device: random rows from `seed`, generated a chunk at a time (no
+/// float64 copy of a big batch), with the `fixed` rows written from row `at` (as many as fit).
 fn batch(
     gpu: &Gpu,
     fixed: &[Bf16],
     m: usize,
     k: usize,
     seed: u64,
+    at: usize,
 ) -> Result<DeviceBuffer<Bf16>, String> {
-    let mut host: Vec<Bf16> = fixed[..fixed.len().min(m * k)].to_vec();
+    let mut host: Vec<Bf16> = Vec::with_capacity(m * k);
     let mut chunk = 0;
     while host.len() < m * k {
         let len = CHUNK_VALUES.min(m * k - host.len());
@@ -286,15 +293,18 @@ fn batch(
         host.extend(fresh.iter().map(|&v| Bf16::from_f32(v as f32)));
         chunk += 1;
     }
+    let start = (at * k).min(m * k);
+    let len = fixed.len().min(m * k - start);
+    host[start..start + len].copy_from_slice(&fixed[..len]);
     let device = DeviceBuffer::from_host(gpu.stream(), &host).map_err(text)?;
     gpu.stream().synchronize().map_err(text)?;
     Ok(device)
 }
 
-/// Seven fixed rows of `x` at the top of batches of every size: their outputs must have the same
-/// bits in every batch (the first `m` of them when `m < 7`), for every served shape. A result
-/// that depended on the tile a row fell in, on the configuration (16 rows against 17), or on
-/// the rows beside it would differ here.
+/// Seven fixed rows of `x` at the top of batches of every size, and at rows 9 and 133 of a batch
+/// of 300: their outputs must have the same bits in every placement (the first `m` of them when
+/// `m < 7`), for every served shape. A result that depended on the tile a row fell in, its place
+/// in the tile, the configuration (16 rows against 17), or the rows beside it would differ here.
 fn gemm_mma_rows_are_invariant(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = load(gpu)?;
     let shapes = PROJECTIONS
@@ -317,22 +327,23 @@ fn gemm_mma_rows_are_invariant(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
             .collect();
         let mut first: Option<Vec<u16>> = None;
         // The seven-row batch first: it holds every fixed row, the baseline of the others.
-        let order =
-            std::iter::once(FIXED_ROWS).chain(rows.iter().copied().filter(|&m| m != FIXED_ROWS));
-        for m in order {
-            let x = batch(gpu, &fixed, m, k, 180 + m as u64)?;
+        let order = std::iter::once((FIXED_ROWS, 0))
+            .chain(rows.iter().filter(|&&m| m != FIXED_ROWS).map(|&m| (m, 0)))
+            .chain(OFFSETS.map(|at| (OFFSET_BATCH, at)));
+        for (m, at) in order {
+            let x = batch(gpu, &fixed, m, k, 180 + (m + at) as u64, at)?;
             let y = run(gpu, &kernels, &x, &w, m)?;
             let top = m.min(FIXED_ROWS) * n;
-            let bits: Vec<u16> = buffer_prefix_to_host(gpu, &y, top)
-                .map_err(text)?
+            let bits: Vec<u16> = buffer_prefix_to_host(gpu, &y, at * n + top).map_err(text)?
+                [at * n..]
                 .iter()
                 .map(|v| v.to_bits())
                 .collect();
             let base = first.get_or_insert_with(|| bits.clone());
             if let Some(i) = (0..top).find(|&i| bits[i] != base[i]) {
                 return Err(format!(
-                    "n {n} k {k}: in a batch of {m} rows, output ({}, {}) has bits {:#06x}, \
-                     in the batch of {FIXED_ROWS} {:#06x}",
+                    "n {n} k {k}: in a batch of {m} rows at row {at}, fixed output ({}, {}) has \
+                     bits {:#06x}, in the batch of {FIXED_ROWS} {:#06x}",
                     i / n,
                     i % n,
                     bits[i],
@@ -342,11 +353,12 @@ fn gemm_mma_rows_are_invariant(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
         }
         println!(
             "INFO gemm_mma rows invariant n {n} k {k}: the {FIXED_ROWS} fixed rows bit-identical \
-             at m {}",
+             at m {}, and at rows {} of m {OFFSET_BATCH}",
             rows.iter()
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            OFFSETS.map(|o| o.to_string()).join(" and ")
         );
     }
     Ok(())
