@@ -1,9 +1,10 @@
 //! Block shape checks and the RoPE table, on the CPU.
 
 use torclm_kernels::Bf16;
+use torclm_kernels::registry::LinearRoute;
 use torclm_model::blocks::{
-    RopeLens, check_add, check_attention, check_embed, check_gather_logit_rows, check_linear,
-    check_lm_head, check_rms_norm, check_rope_and_store,
+    LinearKernel, RopeLens, check_add, check_attention, check_embed, check_gather_logit_rows,
+    check_linear, check_lm_head, check_rms_norm, check_rope_and_store, linear_kernel,
 };
 use torclm_model::rope::rope_table;
 use torclm_model::{ModelError, ModelShape};
@@ -23,6 +24,20 @@ fn linear_shape_is_checked() {
     assert!(detail(check_linear(2, 4, 8, 16, 31, 8), "linear").contains("w has 31"));
     assert!(detail(check_linear(2, 4, 8, 16, 32, 7), "linear").contains("y has 7"));
     assert!(detail(check_linear(2, 4, 12, 24, 48, 8), "linear").contains("multiple of 8"));
+}
+
+#[test]
+fn linear_routes_one_row_to_the_gemv_unless_reproducible() {
+    use LinearKernel::{Gemv, Mma};
+    use LinearRoute::{GemvForOneRow, MmaAlways};
+    assert_eq!(LinearRoute::default(), GemvForOneRow);
+    assert_eq!(linear_kernel(1, GemvForOneRow), Gemv);
+    for rows in [2, 16, 17, 1143] {
+        assert_eq!(linear_kernel(rows, GemvForOneRow), Mma, "{rows} rows");
+    }
+    for rows in [1, 2, 17] {
+        assert_eq!(linear_kernel(rows, MmaAlways), Mma, "{rows} rows");
+    }
 }
 
 #[test]
