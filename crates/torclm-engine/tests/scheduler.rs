@@ -4,7 +4,7 @@
 
 use torclm_cache::{BLOCK_SIZE, BlockAllocator, blocks_for};
 use torclm_engine::{EngineConfig, Plan, Queue, Seq, build_batch, schedule};
-use torclm_model::{RequestId, RowKind};
+use torclm_model::{BatchError, RequestId, RowKind};
 
 /// The token the fake engine appends when a plan entry wants logits.
 const NEXT: u32 = 7;
@@ -288,6 +288,29 @@ fn a_preempting_step_admits_nobody() {
 }
 
 #[test]
+fn a_lone_request_past_the_pool_never_fits() {
+    // Two blocks (32 tokens); the request breaks the contract and grows past them.
+    let mut alloc = BlockAllocator::new(2);
+    let mut queue = Queue::new();
+    queue.push_waiting(prompt(0, 20));
+    let config = EngineConfig::default();
+    for _ in 0..100 {
+        let plan = schedule(&mut queue, &mut alloc, &config);
+        if !plan.never_fits.is_empty() {
+            assert_eq!(plan.never_fits, ids([0]));
+            assert!(plan.entries.is_empty());
+            assert!(plan.preempted.is_empty(), "not preempted to come back");
+            assert!(queue.is_empty(), "out of the queue");
+            assert_eq!(alloc.free_blocks(), 2, "its blocks released");
+            return;
+        }
+        assert!(plan.preempted.is_empty());
+        apply(&mut queue, &plan);
+    }
+    panic!("the request looped instead of being reported");
+}
+
+#[test]
 fn resumed_rows_keep_decode_kind() {
     let (mut queue, mut alloc) = exhausted_pool();
     let plan = schedule(&mut queue, &mut alloc, &EngineConfig::default());
@@ -408,9 +431,29 @@ fn drain(seed: u64) -> Vec<Plan> {
     let (config, mut alloc, mut queue, lengths) = random_setup(seed);
     let mut plans = Vec::new();
     while !(queue.running.is_empty() && queue.waiting.is_empty()) {
+        let before: Vec<RequestId> = queue.running.iter().map(|s| s.id).collect();
         let plan = schedule(&mut queue, &mut alloc, &config);
         let rows: usize = plan.entries.iter().map(|e| e.rows).sum();
         assert!(rows <= config.step_rows, "seed {seed}: {rows} rows");
+        // Every victim was the last admitted at the time: they come off the end, in order.
+        assert!(
+            plan.never_fits.is_empty(),
+            "seed {seed}: every request fits alone"
+        );
+        let last_admitted: Vec<RequestId> = before.iter().rev().copied().collect();
+        assert_eq!(
+            plan.preempted[..],
+            last_admitted[..plan.preempted.len()],
+            "seed {seed}"
+        );
+        // A chunk past the cap only for a request alone when planned: the first entry, the
+        // first running request.
+        for (i, entry) in plan.entries.iter().enumerate() {
+            if entry.rows > config.prefill_cap {
+                assert_eq!(i, 0, "seed {seed}: chunk of {} rows", entry.rows);
+                assert_eq!(entry.id, queue.running[0].id, "seed {seed}");
+            }
+        }
         assert!(queue.running.len() <= config.max_running, "seed {seed}");
         check_blocks(&queue, &alloc, &plan);
         if !plan.entries.is_empty() {
@@ -481,7 +524,19 @@ fn build_batch_refuses_an_unknown_request() {
     let mut queue = Queue::new();
     queue.push_waiting(prompt(0, 3));
     let plan = schedule(&mut queue, &mut alloc, &EngineConfig::default());
+    // A stale plan, past the request's tokens, is refused, not a panic.
+    queue.running[0].tokens.truncate(2);
+    assert!(matches!(
+        build_batch(&queue, &plan),
+        Err(BatchError::PastContext {
+            position: 2,
+            capacity: 2
+        })
+    ));
     let mut seq = queue.remove(RequestId(0)).unwrap();
     seq.release(&mut alloc).unwrap();
-    assert!(build_batch(&queue, &plan).is_err());
+    assert!(matches!(
+        build_batch(&queue, &plan),
+        Err(BatchError::MissingTable { .. })
+    ));
 }

@@ -16,8 +16,9 @@
 //! admitted only when its first chunk's blocks are free: admission never preempts.
 //!
 //! Why the queue always moves: the first admitted request is preempted only when it is alone
-//! (it is then the last admitted too), and alone it fits, since the engine refuses a request
-//! whose tokens cannot fit the pool and stops one at the context cap. Every step gives it a row
+//! (it is then the last admitted too), and alone it fits, by the contract on [`schedule`]; a
+//! lone request that does not fit anyway is reported in [`Plan::never_fits`] and leaves the
+//! queue, rather than preempting itself and coming back forever. Every step gives it a row
 //! (the budget is at least the running limit, [`EngineConfig::check`]), so it finishes, and the
 //! next one becomes the first. A step that preempted admits nobody, so the request just preempted
 //! is not readmitted at once to be preempted again.
@@ -53,17 +54,30 @@ pub struct Plan {
     /// Requests preempted this step, in the order they were preempted (they are now at the front
     /// of the waiting queue, first preempted last).
     pub preempted: Vec<RequestId>,
+    /// Requests that can never get their next block: alone, with every other block of the pool
+    /// free, they still lack one (they outgrew the pool, which the contract on [`schedule`] rules
+    /// out). They are out of the queue, their blocks released; the engine fails them.
+    pub never_fits: Vec<RequestId>,
 }
 
 /// Plans the next step: moves admitted requests from `waiting` to `running`, preempted ones back
 /// to the front of `waiting`, and allocates from `alloc` the blocks the planned rows need. An
 /// empty plan means nothing can run now (no request, or the first waiting one waits for blocks).
 ///
+/// # Contract
+///
+/// `config` passed [`EngineConfig::check`]. The engine stops a request before its next position
+/// reaches `min(context cap, allocator blocks × 16)` and refuses at submit a prompt that does not
+/// fit that bound, so a request alone always fits the pool. One that breaks it is reported in
+/// [`Plan::never_fits`], never left to loop. Cancels and finished requests are removed (and their
+/// blocks released) before `schedule`, never between `schedule` and [`build_batch`].
+///
 /// # Panics
 ///
 /// When the allocator refuses a preempted request's blocks: a table holding a block the allocator
 /// does not count as allocated is a bug, not a state to recover from.
 pub fn schedule(queue: &mut Queue, alloc: &mut BlockAllocator, config: &EngineConfig) -> Plan {
+    debug_assert!(config.check().is_ok(), "{:?}", config.check());
     let mut plan = Plan::default();
     let mut budget = config.step_rows;
     let order: Vec<RequestId> = queue.running.iter().map(|s| s.id).collect();
@@ -86,6 +100,9 @@ pub fn schedule(queue: &mut Queue, alloc: &mut BlockAllocator, config: &EngineCo
                 usize::MAX
             };
             let planned = entry(seq, seq.remaining().min(budget).min(cap));
+            if planned.rows == 0 {
+                continue;
+            }
             if reserve(queue, id, planned.rows, alloc, &mut plan, &mut budget) {
                 plan.entries.push(planned);
                 budget -= planned.rows;
@@ -122,7 +139,8 @@ fn entry(seq: &Seq, rows: usize) -> PlanEntry {
 }
 
 /// Gives the running request `id` the blocks for `rows` more rows, preempting the last admitted
-/// request until they are free or `id` itself was preempted (then `false`).
+/// request until they are free or `id` itself was preempted (then `false`). When `id` is the
+/// only request running and still lacks blocks, it can never fit: it goes to `never_fits`.
 fn reserve(
     queue: &mut Queue,
     id: RequestId,
@@ -144,6 +162,10 @@ fn reserve(
             return false;
         };
         let preempted_self = victim.id == id;
+        if preempted_self && queue.running.is_empty() {
+            never_fits(victim, alloc, plan);
+            return false;
+        }
         preempt(victim, queue, alloc, plan, budget);
         if preempted_self {
             return false;
@@ -160,18 +182,29 @@ fn preempt(
     plan: &mut Plan,
     budget: &mut usize,
 ) {
-    if let Err(err) = victim.release(alloc) {
-        panic!(
-            "request {}'s table holds a block the allocator refuses: {err}",
-            victim.id.0
-        );
-    }
+    release(&mut victim, alloc);
     victim.computed = 0;
     if let Some(at) = plan.entries.iter().position(|e| e.id == victim.id) {
         *budget += plan.entries.remove(at).rows;
     }
     plan.preempted.push(victim.id);
     queue.waiting.push_front(victim);
+}
+
+/// Takes `seq` out for good: alone with the whole pool, it still lacks a block.
+fn never_fits(mut seq: Seq, alloc: &mut BlockAllocator, plan: &mut Plan) {
+    release(&mut seq, alloc);
+    plan.never_fits.push(seq.id);
+}
+
+/// Releases `seq`'s blocks; a refusal is a bug (see [`Seq::release`]).
+fn release(seq: &mut Seq, alloc: &mut BlockAllocator) {
+    if let Err(err) = seq.release(alloc) {
+        panic!(
+            "request {}'s table holds a block the allocator refuses: {err}",
+            seq.id.0
+        );
+    }
 }
 
 /// Admits waiting requests in order while the running limit, the budget and the free blocks
@@ -214,13 +247,10 @@ fn admit(
 /// [`RowKind::Decode`](torclm_model::RowKind::Decode) after, also when recomputed), its table,
 /// and the logit rows of the entries that want logits, in plan order.
 ///
-/// An entry for a request no longer running (cancelled after the plan) is refused as
-/// [`BatchError::MissingTable`].
-///
-/// # Panics
-///
-/// When an entry's rows go past its request's tokens: the plan must come from [`schedule`] on
-/// this queue, with only removals in between.
+/// An entry for a request no longer running is refused as [`BatchError::MissingTable`]; it does
+/// not happen when cancels are applied before [`schedule`], never between it and `build_batch`.
+/// An entry whose rows go past its request's tokens (a stale plan) is refused as
+/// [`BatchError::PastContext`], with the request's token count as the capacity.
 pub fn build_batch(queue: &Queue, plan: &Plan) -> Result<StepBatch, BatchError> {
     let total: usize = plan.entries.iter().map(|e| e.rows).sum();
     let mut rows = Vec::with_capacity(total);
@@ -232,7 +262,14 @@ pub fn build_batch(queue: &Queue, plan: &Plan) -> Result<StepBatch, BatchError> 
             .iter()
             .find(|s| s.id == entry.id)
             .ok_or(BatchError::MissingTable { request: entry.id })?;
-        let tokens = &seq.tokens[entry.start..entry.start + entry.rows];
+        let end = entry.start.saturating_add(entry.rows);
+        let tokens = seq
+            .tokens
+            .get(entry.start..end)
+            .ok_or(BatchError::PastContext {
+                position: u32::try_from(end.saturating_sub(1)).unwrap_or(u32::MAX),
+                capacity: seq.tokens.len(),
+            })?;
         for (i, &token) in tokens.iter().enumerate() {
             let position = entry.start + i;
             rows.push(Row {

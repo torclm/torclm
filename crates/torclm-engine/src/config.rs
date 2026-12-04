@@ -18,6 +18,12 @@ pub struct EngineConfig {
     pub control_capacity: usize,
     /// Blocks the engine uses, when fewer than the pool (a check on a small pool); `None` uses
     /// the whole pool.
+    ///
+    /// # Contract
+    ///
+    /// The allocator then has fewer blocks than the context cap may need: the engine stops a
+    /// request at `min(context cap, allocator blocks × 16)` tokens and refuses at submit a prompt
+    /// past that bound, so a request alone always fits (see [`schedule`](crate::schedule)).
     pub block_limit: Option<u32>,
 }
 
@@ -66,6 +72,9 @@ impl EngineConfig {
     /// Refuses limits the scheduler cannot make progress with: a zero, more running requests than
     /// [`MAX_LOGIT_ROWS`], or a step budget below the running limit (so the first admitted
     /// request always gets a row, which is what keeps the queue moving).
+    ///
+    /// The engine calls it before the first [`schedule`](crate::schedule): the scheduler's
+    /// liveness assumes it (`schedule` asserts it in debug builds).
     pub fn check(&self) -> Result<(), ConfigError> {
         let zero = [
             ("max_running", self.max_running),
