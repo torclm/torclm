@@ -14,6 +14,7 @@ use std::time::Duration;
 use torclm_cache::BLOCK_SIZE;
 use torclm_model::{RequestId, StepBatch, Tables};
 
+pub use crate::thread::{Hooks, spawn_with_hooks};
 use crate::{EngineError, Step};
 
 /// The favoured id's logit; every other id has 0. At temperature 0.6 over 32 ids the favoured

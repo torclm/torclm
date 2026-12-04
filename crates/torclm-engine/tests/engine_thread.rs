@@ -4,13 +4,16 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Duration;
 
 use common::*;
-use torclm_engine::testing::PagedFake;
+use torclm_engine::testing::{Hooks, PagedFake, spawn_with_hooks};
 use torclm_engine::{
     ConfigError, EngineConfig, EngineError, Event, FinishReason, Health, SubmitError, spawn,
 };
+use torclm_model::RequestId;
 
 #[tokio::test]
 async fn burst_waits_never_refused() {
@@ -143,34 +146,78 @@ fn a_body_that_fails_is_returned_by_spawn() {
     ));
 }
 
-/// Runs `f` on a plain thread and waits at most `PATIENCE` for it: a hang fails the test.
-fn within_patience<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    let (tx, rx) = std::sync::mpsc::channel();
+/// Runs `f` on a plain thread and waits at most `within` for it: a hang fails the test.
+fn finishes_within<T: Send + 'static>(
+    within: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std_mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(PATIENCE).expect("no hang")
+    rx.recv_timeout(within).expect("it hangs")
+}
+
+/// A hook that, while `on`, tells the test it arrived and waits for a resume. When the engine
+/// ends, the hook is dropped, and `arrived` reports it (`recv` fails).
+struct Pause {
+    on: Arc<AtomicBool>,
+    arrived: std_mpsc::Receiver<()>,
+    resume: std_mpsc::Sender<()>,
+}
+
+fn pause_hook() -> (Box<dyn FnMut() + Send>, Pause) {
+    let on = Arc::new(AtomicBool::new(false));
+    let (arrived_tx, arrived) = std_mpsc::channel();
+    let (resume, resume_rx) = std_mpsc::channel::<()>();
+    let flag = Arc::clone(&on);
+    let hook = Box::new(move || {
+        if flag.load(Ordering::SeqCst) {
+            let _ = arrived_tx.send(());
+            let _ = resume_rx.recv();
+        }
+    });
+    (
+        hook,
+        Pause {
+            on,
+            arrived,
+            resume,
+        },
+    )
+}
+
+impl Pause {
+    /// Pauses the engine at its next hook call and waits until it is there.
+    fn hold(&self) {
+        self.on.store(true, Ordering::SeqCst);
+        self.arrived.recv().expect("the engine reaches the hook");
+        self.on.store(false, Ordering::SeqCst);
+    }
 }
 
 #[tokio::test]
 async fn cancel_and_shutdown_fall_back_when_the_control_channel_is_full() {
-    // A control channel of 1 and slow steps: cancels sent during a step find it full.
+    let (after_drain, pause) = pause_hook();
+    let hooks = Hooks {
+        after_drain: Some(after_drain),
+        ..Hooks::default()
+    };
     let cfg = EngineConfig {
         control_capacity: 1,
         ..config(8, 8, 4)
     };
-    let fake = PagedFake::new(VOCAB, 64, 64, 8).with_delay(Duration::from_millis(100));
-    let handle = spawn(cfg, move |inbox| inbox.run(fake)).unwrap();
-    let (id, mut rx) = handle.submit(prompt(5, 1), greedy(None)).await.unwrap();
-    let first = tokio::time::timeout(PATIENCE, rx.recv()).await.unwrap();
-    assert!(matches!(first, Some(Event::Token { .. })), "{first:?}");
-    // The engine is in a step: one unknown cancel fills the channel, the real one falls back.
-    handle.cancel(torclm_model::RequestId(u64::MAX));
+    let fake = PagedFake::new(VOCAB, 64, 64, 8);
+    let handle = spawn_with_hooks(cfg, hooks, move |inbox| inbox.run(fake)).unwrap();
+    let (id, rx) = handle.submit(prompt(5, 1), greedy(None)).await.unwrap();
+
+    // Held after a drain (the control channel empty): one unknown cancel fills it, so the real
+    // cancel finds it full and takes the fallback.
+    pause.hold();
+    handle.cancel(RequestId(u64::MAX));
     handle.cancel(id);
-    assert!(
-        handle.stats().fallbacks >= 1,
-        "the cancel took the fallback"
-    );
+    assert_eq!(handle.stats().fallbacks, 1, "the cancel took the fallback");
+    pause.resume.send(()).unwrap();
     let reply = tokio::time::timeout(PATIENCE, read_all(rx)).await.unwrap();
     assert!(
         matches!(
@@ -183,42 +230,69 @@ async fn cancel_and_shutdown_fall_back_when_the_control_channel_is_full() {
         "{reply:?}"
     );
 
-    // Idle now; fill the channel again and shut down: the shutdown is not lost.
-    let (_, mut rx) = handle.submit(prompt(5, 2), greedy(None)).await.unwrap();
-    let first = tokio::time::timeout(PATIENCE, rx.recv()).await.unwrap();
-    assert!(matches!(first, Some(Event::Token { .. })), "{first:?}");
-    let fallbacks = handle.stats().fallbacks;
-    handle.cancel(torclm_model::RequestId(u64::MAX - 1));
+    // Idle: a message wakes the engine to the hook; the channel filled again, the shutdown takes
+    // the fallback and still stops the engine.
+    pause.on.store(true, Ordering::SeqCst);
+    handle.cancel(RequestId(u64::MAX - 1));
+    pause.arrived.recv().unwrap();
+    pause.on.store(false, Ordering::SeqCst);
+    handle.cancel(RequestId(u64::MAX - 2));
     handle.shutdown();
-    assert!(
-        handle.stats().fallbacks > fallbacks,
+    assert_eq!(
+        handle.stats().fallbacks,
+        2,
         "the shutdown took the fallback"
     );
-    let reply = tokio::time::timeout(PATIENCE, read_all(rx)).await.unwrap();
-    assert_eq!(reply.end, Some(Event::Error("shutting down".to_string())));
+    pause.resume.send(()).unwrap();
     let joiner = handle.clone();
-    within_patience(move || joiner.join()).unwrap();
+    finishes_within(PATIENCE, move || joiner.join()).unwrap();
 }
 
+/// The interleaving that lost a shutdown before the loop re-checked before blocking: the
+/// shutdown finds the control channel full and is held between that refusal and its fallback
+/// send, while the engine drains the control channel, finds nothing to run, and goes to wait.
+/// With the old loop the engine blocks for good and `join` hangs; now it sees the flag.
 #[test]
-fn a_shutdown_reaches_an_idle_engine() {
-    // Nothing runs: the engine waits on the control channel (capacity 1), which a few cancels
-    // fill as the shutdown is sent, so it goes to either channel. The exact lost-shutdown
-    // interleaving (the shutdown on the fallback after the loop read it, while the engine drains
-    // the control channel and goes idle) is too narrow to force without a hook in the loop; the
-    // re-check before `blocking_recv` closes it by construction (see `EngineInbox::run`).
-    for round in 0..50 {
-        let cfg = EngineConfig {
-            control_capacity: 1,
-            ..config(8, 8, 4)
-        };
-        let fake = PagedFake::new(VOCAB, 64, 64, 8);
-        let handle = spawn(cfg, move |inbox| inbox.run(fake)).unwrap();
-        for i in 0..round % 5 {
-            handle.cancel(torclm_model::RequestId(1_000 + i as u64));
-        }
-        handle.shutdown();
-        let joiner = handle.clone();
-        within_patience(move || joiner.join()).unwrap();
+fn a_shutdown_held_before_the_fallback_still_stops_an_idle_engine() {
+    let (after_drain, pause) = pause_hook();
+    let (full_tx, full_rx) = std_mpsc::channel();
+    let (release_tx, release_rx) = std_mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let hooks = Hooks {
+        after_full: Some(Box::new(move || {
+            let _ = full_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        })),
+        after_drain: Some(after_drain),
+    };
+    let cfg = EngineConfig {
+        control_capacity: 1,
+        ..config(8, 8, 4)
+    };
+    let fake = PagedFake::new(VOCAB, 64, 64, 8);
+    let handle = spawn_with_hooks(cfg, hooks, move |inbox| inbox.run(fake)).unwrap();
+
+    // Wake the idle engine and hold it after its drain: the control channel is empty.
+    pause.on.store(true, Ordering::SeqCst);
+    handle.cancel(RequestId(1));
+    pause.arrived.recv().unwrap();
+    // Fill the channel, then shut down from another thread: it finds the channel full and is
+    // held before the fallback.
+    handle.cancel(RequestId(2));
+    let shutter = handle.clone();
+    let shutting = std::thread::spawn(move || shutter.shutdown());
+    full_rx.recv().unwrap();
+    // Let the engine go: it takes the cancel, drains, and comes back to the hook (old loop) on
+    // its way to waiting; or it sees the flag and ends (now), dropping the hook.
+    pause.resume.send(()).unwrap();
+    let back_at_the_hook = pause.arrived.recv().is_ok();
+    // Only now does the shutdown reach the fallback, past the loop's last read of it.
+    release_tx.send(()).unwrap();
+    if back_at_the_hook {
+        pause.on.store(false, Ordering::SeqCst);
+        pause.resume.send(()).unwrap();
     }
+    shutting.join().unwrap();
+    let joiner = handle.clone();
+    finishes_within(Duration::from_secs(10), move || joiner.join()).unwrap();
 }

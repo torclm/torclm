@@ -13,7 +13,7 @@
 //! sets before it sends anything: a shutdown is never lost, whichever channel carried it. Each
 //! request's events go out on its own unbounded channel: a send never blocks a step.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 
@@ -74,6 +74,22 @@ struct Shared {
     next_id: AtomicU64,
     limits: Limits,
     thread: Mutex<Option<JoinHandle<Result<(), EngineError>>>>,
+    #[cfg(feature = "testing")]
+    after_full: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// Points where a test pauses the engine to force an interleaving (feature `testing`; empty
+/// otherwise). Reached through `testing::spawn_with_hooks`.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct Hooks {
+    /// Called in `cancel` or `shutdown` after the control channel refused the message as full,
+    /// before it is sent on the fallback.
+    #[cfg(feature = "testing")]
+    pub after_full: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Called by the engine loop after each drain of the control channel.
+    #[cfg(feature = "testing")]
+    pub after_drain: Option<Box<dyn FnMut() + Send>>,
 }
 
 /// The engine as the async side sees it: submit, cancel, shut down, ask its health.
@@ -92,6 +108,8 @@ pub struct EngineInbox {
     health: Arc<HealthCell>,
     stats: Arc<Mutex<EngineStats>>,
     closing: Arc<AtomicBool>,
+    #[cfg(feature = "testing")]
+    after_drain: Option<Box<dyn FnMut() + Send>>,
 }
 
 /// Starts the engine thread with `config`. `body` runs on it: it opens the device and the model
@@ -101,6 +119,21 @@ pub fn spawn<F>(config: EngineConfig, body: F) -> Result<EngineHandle, EngineErr
 where
     F: FnOnce(EngineInbox) -> Result<(), EngineError> + Send + 'static,
 {
+    spawn_with_hooks(config, Hooks::default(), body)
+}
+
+/// [`spawn`] with test hook points (see [`Hooks`]).
+#[doc(hidden)]
+pub fn spawn_with_hooks<F>(
+    config: EngineConfig,
+    hooks: Hooks,
+    body: F,
+) -> Result<EngineHandle, EngineError>
+where
+    F: FnOnce(EngineInbox) -> Result<(), EngineError> + Send + 'static,
+{
+    #[cfg(not(feature = "testing"))]
+    let Hooks {} = hooks;
     config.check()?;
     let (control_tx, control_rx) = mpsc::channel(config.control_capacity);
     let (fallback_tx, fallback_rx) = mpsc::unbounded_channel();
@@ -116,6 +149,8 @@ where
         health: Arc::clone(&health),
         stats: Arc::clone(&stats),
         closing: Arc::clone(&closing),
+        #[cfg(feature = "testing")]
+        after_drain: hooks.after_drain,
     };
     let thread = std::thread::Builder::new()
         .name("torclm-engine".to_string())
@@ -145,6 +180,8 @@ where
             next_id: AtomicU64::new(0),
             limits,
             thread: Mutex::new(Some(thread)),
+            #[cfg(feature = "testing")]
+            after_full: hooks.after_full,
         }),
     })
 }
@@ -199,10 +236,17 @@ impl EngineHandle {
         options: RequestOptions,
     ) -> Result<(RequestId, UnboundedReceiver<Event>), SubmitError> {
         let (id, control, reply, events) = self.prepare(prompt, options)?;
-        self.shared
-            .control
-            .blocking_send(control)
-            .map_err(|_| self.closed())?;
+        match self.shared.control.try_send(control) {
+            Ok(()) => {}
+            Err(TrySendError::Full(control)) => {
+                self.shared.control_waits.fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .control
+                    .blocking_send(control)
+                    .map_err(|_| self.closed())?;
+            }
+            Err(TrySendError::Closed(_)) => return Err(self.closed()),
+        }
         reply.blocking_recv().map_err(|_| self.closed())??;
         Ok((id, events))
     }
@@ -259,12 +303,22 @@ impl EngineHandle {
     /// next step boundary, and the thread ends. Never waits.
     pub fn shutdown(&self) {
         self.shared.closing.store(true, Ordering::SeqCst);
+        // The flag store must be ordered before the channel operations in `urgent`, as the
+        // thread's channel reads are ordered before its flag load (the fence in `run`): with a
+        // SeqCst fence on each side, either the thread sees the flag, or this side sees the
+        // channels as the thread left them. Without them the store could sit in a store buffer
+        // while both sides read stale state (the store-buffering, Dekker, pattern).
+        fence(Ordering::SeqCst);
         self.urgent(Control::Shutdown);
     }
 
     /// Sends `message` on the control channel, or on the fallback when it is full.
     fn urgent(&self, message: Control) {
         if let Err(TrySendError::Full(message)) = self.shared.control.try_send(message) {
+            #[cfg(feature = "testing")]
+            if let Some(hook) = &self.shared.after_full {
+                hook();
+            }
             // The thread reads the fallback at every turn of its loop and before it blocks.
             self.shared.fallbacks.fetch_add(1, Ordering::Relaxed);
             let _ = self.shared.fallback.send(message);
@@ -355,6 +409,10 @@ impl EngineInbox {
                     Err(TryRecvError::Disconnected) => open = false,
                 }
             }
+            #[cfg(feature = "testing")]
+            if let Some(hook) = self.after_drain.as_mut() {
+                hook();
+            }
             if core.is_idle() {
                 if !open {
                     return Ok(());
@@ -368,6 +426,8 @@ impl EngineInbox {
                         return Ok(());
                     }
                 }
+                // Pairs with the fence in `EngineHandle::shutdown` (see there).
+                fence(Ordering::SeqCst);
                 if self.closing.load(Ordering::SeqCst) {
                     core.shutdown();
                     return Ok(());
