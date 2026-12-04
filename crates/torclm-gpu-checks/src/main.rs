@@ -3,9 +3,11 @@
 
 mod checks;
 mod gate;
+mod gemm_inputs;
 mod hidden;
 mod kernels_attention;
 mod kernels_gemm;
+mod kernels_gemm_mma;
 mod kernels_gemv;
 mod kernels_mma;
 mod kernels_rows;

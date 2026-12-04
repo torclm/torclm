@@ -14,6 +14,7 @@ use crate::add::{self, AddKernels};
 use crate::attention::{self, AttentionKernels};
 use crate::embed::{self, EmbedKernels};
 use crate::gemm::{self, GemmKernels};
+use crate::gemm_mma::{self, GemmMmaKernels};
 use crate::gemv::{self, GemvKernels};
 use crate::mma_probe::{self, MmaProbeKernels};
 use crate::probe::{self, ProbeKernels};
@@ -44,6 +45,7 @@ pub const MODULES: &[ModuleInfo] = &[
     gemm::INFO,
     gemv::INFO,
     mma_probe::INFO,
+    gemm_mma::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -64,16 +66,37 @@ pub struct Kernels {
     pub rope: RopeKernels,
     /// The reference attention.
     pub attention: AttentionKernels,
-    /// The reference GEMM.
+    /// The reference GEMM (readable, checked; not on the serving path).
     pub gemm: GemmKernels,
     /// The decode GEMV.
     pub gemv: GemvKernels,
     /// The tensor-core probe.
     pub mma_probe: MmaProbeKernels,
+    /// The tensor-core GEMM: every multi-row projection.
+    pub gemm_mma: GemmMmaKernels,
+    /// Which kernel a one-row projection runs on (`blocks::linear`).
+    pub linear_route: LinearRoute,
+}
+
+/// How `blocks::linear` chooses a projection's kernel.
+///
+/// More than one row always goes to the tensor-core GEMM (`gemm_mma`). One row (a lone decode
+/// step) goes to the decode GEMV by default, M2's decode kernel. But the GEMV adds in another
+/// order than the GEMM, so a row's result would then depend on whether it was decoded alone or
+/// in a batch. [`LinearRoute::MmaAlways`] sends every row to the GEMM, whose bits for a row do
+/// not depend on the rows beside it: the reproducible mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinearRoute {
+    /// One row on the decode GEMV, more on the tensor-core GEMM (the default).
+    #[default]
+    GemvForOneRow,
+    /// Every row on the tensor-core GEMM, so a row's result never depends on the batch.
+    MmaAlways,
 }
 
 impl Kernels {
-    /// Loads every module from the artifact compiled into this program.
+    /// Loads every module from the artifact compiled into this program, with
+    /// [`LinearRoute::GemvForOneRow`].
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
         Ok(Self {
             probe: ProbeKernels::load(ctx)?,
@@ -87,6 +110,8 @@ impl Kernels {
             gemm: GemmKernels::load(ctx)?,
             gemv: GemvKernels::load(ctx)?,
             mma_probe: MmaProbeKernels::load(ctx)?,
+            gemm_mma: GemmMmaKernels::load(ctx)?,
+            linear_route: LinearRoute::GemvForOneRow,
         })
     }
 
@@ -103,6 +128,7 @@ impl Kernels {
         all.extend(self.gemm.resources()?);
         all.extend(self.gemv.resources()?);
         all.extend(self.mma_probe.resources()?);
+        all.extend(self.gemm_mma.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }
