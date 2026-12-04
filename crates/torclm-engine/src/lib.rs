@@ -1,8 +1,9 @@
 //! TorcLM's engine core: the loop that prefills a prompt and decodes greedily until a stop
 //! ([`generate`]), teacher-forced scoring in the same shape ([`score`]), the greedy choice and
-//! log-probabilities on the CPU ([`greedy`]), a loaded model behind one [`Step`] interface
-//! ([`Session`]), and the scheduler that shares steps and KV blocks between requests
-//! ([`schedule`], over a [`Queue`] of [`Seq`]s, turned into a step batch by [`build_batch`]).
+//! log-probabilities on the CPU ([`greedy`]), keyed sampling ([`sample`], [`philox`]), a loaded
+//! model behind one [`Step`] interface ([`Session`]), and the scheduler that shares steps and KV
+//! blocks between requests ([`schedule`], over a [`Queue`] of [`Seq`]s, turned into a step batch
+//! by [`build_batch`]).
 //!
 //! The core names no model: a [`Session`] takes the [`Family`](torclm_model::Family) the
 //! registry chose, and the loop only sees [`Step`], so the CPU tests drive it with a fake.
@@ -13,7 +14,9 @@ mod config;
 mod error;
 mod generate;
 pub mod greedy;
+pub mod philox;
 mod request;
+pub mod sample;
 mod scheduler;
 mod session;
 
@@ -21,5 +24,6 @@ pub use config::{ConfigError, EngineConfig};
 pub use error::EngineError;
 pub use generate::{GenerateOptions, Generated, SCORED_TOP, Step, StopReason, generate, score};
 pub use request::{Queue, Seq};
+pub use sample::{Sampling, SamplingRequest, fallback_seed, sample};
 pub use scheduler::{Plan, PlanEntry, build_batch, schedule};
 pub use session::{Session, SessionOptions};

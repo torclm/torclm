@@ -1,0 +1,302 @@
+//! The keyed CPU sampler: Philox known answers, the exponential race, the filters, resolution.
+
+use torclm_engine::EngineError;
+use torclm_engine::greedy::argmax_lowest_id;
+use torclm_engine::philox::{philox4x32_10, uniform, unit_from_bits};
+use torclm_engine::sample::{Sampling, SamplingRequest, sample};
+use torclm_model::generation::SamplingDefaults;
+
+fn sampling(temperature: f32, top_k: usize, top_p: f32, seed: u64) -> Sampling {
+    Sampling {
+        temperature,
+        top_k,
+        top_p,
+        seed,
+    }
+}
+
+#[test]
+fn philox_known_answers() {
+    // Random123 kat_vectors (philox4x32, 10 rounds).
+    assert_eq!(
+        philox4x32_10([0; 4], [0; 2]),
+        [0x6627_e8d5, 0xe169_c58d, 0xbc57_ac4c, 0x9b00_dbd8]
+    );
+    assert_eq!(
+        philox4x32_10([u32::MAX; 4], [u32::MAX; 2]),
+        [0x408f_276d, 0x41c8_3b0e, 0xa20b_c7c6, 0x6d54_51fd]
+    );
+    assert_eq!(
+        philox4x32_10(
+            [0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344],
+            [0xa409_3822, 0x299f_31d0]
+        ),
+        [0xd16c_fe09, 0x94fd_cceb, 0x5001_e420, 0x2412_6ea1]
+    );
+}
+
+#[test]
+fn uniform_is_in_zero_exclusive_one_inclusive() {
+    for p in 0..2000 {
+        let u = uniform(3, p, 17);
+        assert!(u > 0.0 && u <= 1.0, "{u}");
+    }
+    // The extremes of the mapping: all-zero bits give 2^-53, all-one bits give exactly 1.
+    assert_eq!(unit_from_bits(0), (-53_f64).exp2());
+    assert_eq!(unit_from_bits((1 << 53) - 1), 1.0);
+    assert_ne!(uniform(0, 0, 0), uniform(0, 1, 0));
+    assert_ne!(uniform(0, 0, 0), uniform(1, 0, 0));
+    assert_ne!(uniform(0, 0, 0), uniform(0, 0, 1));
+    assert_ne!(uniform(1, 0, 0), uniform(1 << 32, 0, 0));
+}
+
+#[test]
+fn temperature_zero_is_greedy() {
+    let rows: [&[f32]; 3] = [&[0.1, 2.0, -1.0], &[1.0, 3.0, 3.0, 2.0], &[5.0]];
+    for row in rows {
+        for position in 0..5 {
+            assert_eq!(
+                sample(row, &sampling(0.0, 20, 0.95, 9), position).unwrap(),
+                argmax_lowest_id(row).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn top_k_one_is_greedy() {
+    let row = [0.5_f32, 2.0, 2.0, -3.0, 1.9];
+    for position in 0..200 {
+        assert_eq!(
+            sample(&row, &sampling(1.5, 1, 1.0, 4), position).unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn signed_zeros_are_ties() {
+    // -0.0 and +0.0 are equal logits: the lowest id wins, as in the greedy choice.
+    for row in [[-0.0_f32, 0.0], [0.0, -0.0]] {
+        assert_eq!(argmax_lowest_id(&row).unwrap(), 0);
+        for position in 0..50 {
+            assert_eq!(
+                sample(&row, &sampling(1.5, 1, 1.0, 4), position).unwrap(),
+                0
+            );
+            assert_eq!(
+                sample(&row, &sampling(1.5, 1, 0.5, 4), position).unwrap(),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn same_key_same_token() {
+    let row: Vec<f32> = (0..64).map(|i| (i % 7) as f32 * 0.3).collect();
+    let s = sampling(1.0, 0, 1.0, 11);
+    let first: Vec<u32> = (0..50).map(|p| sample(&row, &s, p).unwrap()).collect();
+    let again: Vec<u32> = (0..50).map(|p| sample(&row, &s, p).unwrap()).collect();
+    assert_eq!(first, again);
+    // Another seed draws another sequence.
+    let other: Vec<u32> = (0..50)
+        .map(|p| sample(&row, &sampling(1.0, 0, 1.0, 12), p).unwrap())
+        .collect();
+    assert_ne!(first, other);
+}
+
+#[test]
+fn frequencies_follow_the_distribution() {
+    let row = [0.0_f32, 3.0_f32.ln()];
+    let s = sampling(1.0, 0, 1.0, 7);
+    let n = 20_000;
+    let ones = (0..n)
+        .filter(|&p| sample(&row, &s, p).unwrap() == 1)
+        .count();
+    let share = ones as f64 / f64::from(n);
+    assert!((share - 0.75).abs() < 0.01, "{share}");
+}
+
+#[test]
+fn top_p_cuts_the_tail() {
+    let row = [0.6_f32.ln(), 0.3_f32.ln(), 0.1_f32.ln()];
+    let s = sampling(1.0, 0, 0.85, 5);
+    let mut seen = [0usize; 3];
+    for p in 0..10_000 {
+        seen[sample(&row, &s, p).unwrap() as usize] += 1;
+    }
+    assert_eq!(seen[2], 0);
+    assert!(seen[0] > 0 && seen[1] > 0);
+}
+
+#[test]
+fn top_p_keeps_at_least_one() {
+    let row = [0.6_f32.ln(), 0.3_f32.ln(), 0.1_f32.ln()];
+    let s = sampling(1.0, 0, 0.1, 5);
+    for p in 0..1000 {
+        assert_eq!(sample(&row, &s, p).unwrap(), 0);
+    }
+}
+
+#[test]
+fn non_finite_and_empty_rows_are_refused() {
+    let s = sampling(1.0, 0, 1.0, 1);
+    assert!(matches!(
+        sample(&[0.0, f32::NAN], &s, 0),
+        Err(EngineError::NonFinite { index: 1, .. })
+    ));
+    assert!(matches!(
+        sample(&[f32::INFINITY, 0.0], &s, 0),
+        Err(EngineError::NonFinite { index: 0, .. })
+    ));
+    assert!(matches!(sample(&[], &s, 0), Err(EngineError::Shape(_))));
+}
+
+#[test]
+fn large_logits_do_not_overflow() {
+    let row = [1000.0_f32, 999.0, -1000.0];
+    let s = sampling(0.5, 0, 1.0, 2);
+    for p in 0..100 {
+        assert!(sample(&row, &s, p).unwrap() < 2);
+    }
+}
+
+#[test]
+fn resolve_prefers_request_then_checkpoint() {
+    let defaults = SamplingDefaults {
+        temperature: 0.6,
+        top_k: 20,
+        top_p: 0.95,
+    };
+    // Nothing at all: greedy.
+    let none = SamplingRequest::default();
+    assert_eq!(Sampling::resolve(&none, None, 5).unwrap().temperature, 0.0);
+    // The checkpoint's values, the fallback seed.
+    let s = Sampling::resolve(&none, Some(&defaults), 5).unwrap();
+    assert_eq!(
+        (s.temperature, s.top_k, s.top_p, s.seed),
+        (0.6, 20, 0.95, 5)
+    );
+    // The request wins field by field.
+    let req = SamplingRequest {
+        temperature: Some(1.0),
+        top_k: Some(-1),
+        top_p: None,
+        seed: Some(42),
+    };
+    let s = Sampling::resolve(&req, Some(&defaults), 5).unwrap();
+    assert_eq!(
+        (s.temperature, s.top_k, s.top_p, s.seed),
+        (1.0, 0, 0.95, 42)
+    );
+    // Request fields without a temperature and no checkpoint stay greedy.
+    let req = SamplingRequest {
+        top_p: Some(0.5),
+        ..SamplingRequest::default()
+    };
+    assert_eq!(Sampling::resolve(&req, None, 5).unwrap().temperature, 0.0);
+    // top_k 0 and -1 both mean off.
+    for k in [0, -1] {
+        let req = SamplingRequest {
+            top_k: Some(k),
+            ..SamplingRequest::default()
+        };
+        assert_eq!(Sampling::resolve(&req, None, 5).unwrap().top_k, 0);
+    }
+}
+
+#[test]
+fn resolve_refuses_out_of_range() {
+    let bad = |req: SamplingRequest| Sampling::resolve(&req, None, 0).unwrap_err();
+    let r = SamplingRequest::default();
+    let message = bad(SamplingRequest {
+        top_p: Some(0.0),
+        ..r
+    })
+    .to_string();
+    assert!(message.contains("(0, 1]"), "{message}");
+    assert!(matches!(
+        bad(SamplingRequest {
+            temperature: Some(2.5),
+            ..r
+        }),
+        EngineError::Sampling {
+            field: "temperature",
+            ..
+        }
+    ));
+    assert!(matches!(
+        bad(SamplingRequest {
+            temperature: Some(-0.1),
+            ..r
+        }),
+        EngineError::Sampling {
+            field: "temperature",
+            ..
+        }
+    ));
+    assert!(matches!(
+        bad(SamplingRequest {
+            temperature: Some(f32::NAN),
+            ..r
+        }),
+        EngineError::Sampling {
+            field: "temperature",
+            ..
+        }
+    ));
+    assert!(matches!(
+        bad(SamplingRequest {
+            top_p: Some(0.0),
+            ..r
+        }),
+        EngineError::Sampling { field: "top_p", .. }
+    ));
+    assert!(matches!(
+        bad(SamplingRequest {
+            top_p: Some(1.5),
+            ..r
+        }),
+        EngineError::Sampling { field: "top_p", .. }
+    ));
+    assert!(matches!(
+        bad(SamplingRequest {
+            top_k: Some(-2),
+            ..r
+        }),
+        EngineError::Sampling { field: "top_k", .. }
+    ));
+}
+
+#[test]
+fn fallback_seeds_differ() {
+    let a = torclm_engine::sample::fallback_seed();
+    let b = torclm_engine::sample::fallback_seed();
+    assert_ne!(a, b);
+}
+
+/// Information for the PR: microseconds per row on the vocabulary of Qwen3.
+/// `cargo test --release -p torclm-engine --test sample -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_row_cost() {
+    let n = 151_936;
+    let row: Vec<f32> = (0..n)
+        .map(|i| ((i as u64).wrapping_mul(2_654_435_761) % 1000) as f32 / 50.0)
+        .collect();
+    for (label, top_k, top_p) in [
+        ("top-k 20, top-p 0.95", 20, 0.95),
+        ("top-k off, top-p 0.95", 0, 0.95),
+        ("top-k off, top-p 1", 0, 1.0),
+    ] {
+        let s = sampling(0.6, top_k, top_p, 1);
+        let reps = 200;
+        let start = std::time::Instant::now();
+        for p in 0..reps {
+            std::hint::black_box(sample(&row, &s, p).unwrap());
+        }
+        let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(reps);
+        println!("{label}: {us:.0} us per row of {n} logits");
+    }
+}
