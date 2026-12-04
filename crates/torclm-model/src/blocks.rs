@@ -10,13 +10,14 @@
 //! `[out][in]` row-major.
 //!
 //! **Decode or prefill is chosen in one place: [`linear`].** One row goes to the decode GEMV
-//! (the reference kernel, about 95% of the streaming ceiling), more rows to the GEMM. The
-//! other blocks do not care how many rows they get.
+//! (the reference kernel, about 95% of the streaming ceiling), more rows to the tensor-core
+//! GEMM; under `LinearRoute::MmaAlways` (the reproducible mode) every row goes to the GEMM.
+//! The other blocks do not care how many rows they get.
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
-use torclm_kernels::registry::Kernels;
+use torclm_kernels::registry::{Kernels, LinearRoute};
 
 use crate::{DeviceBatch, LayerKv, LayerKvMut, MAX_LOGIT_ROWS, ModelError, ModelShape};
 
@@ -141,8 +142,27 @@ pub fn check_linear(
     holds("linear", "y", y_len, product("linear", rows, n)?)
 }
 
-/// `y[r][j] = sum_i x[r][i] * w[j][i]`, rounded once to BF16, for each of `rows` rows. One row
-/// uses the decode GEMV, more use the GEMM: this is where prefill and decode part.
+/// The kernel [`linear`] runs for `rows` rows under `route`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearKernel {
+    /// The decode GEMV (`gemv_reference`).
+    Gemv,
+    /// The tensor-core GEMM (`gemm_mma`), which needs `k` a multiple of 32.
+    Mma,
+}
+
+/// One row under [`LinearRoute::GemvForOneRow`] runs on the decode GEMV; everything else on the
+/// tensor-core GEMM.
+pub fn linear_kernel(rows: usize, route: LinearRoute) -> LinearKernel {
+    match (rows, route) {
+        (1, LinearRoute::GemvForOneRow) => LinearKernel::Gemv,
+        _ => LinearKernel::Mma,
+    }
+}
+
+/// `y[r][j] = sum_i x[r][i] * w[j][i]`, rounded once to BF16, for each of `rows` rows, on the
+/// kernel [`linear_kernel`] picks for `kernels.linear_route`: this is where prefill and decode
+/// part. The tensor-core GEMM refuses a `k` that is not a multiple of 32 (`KernelLaunch`).
 #[allow(clippy::too_many_arguments)]
 pub fn linear(
     gpu: &Gpu,
@@ -155,10 +175,11 @@ pub fn linear(
     y: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
     check_linear(rows, n, k, x.len(), w.len(), y.len())?;
-    if rows == 1 {
-        kernels.gemv.reference(gpu.stream(), x, w, n, k, y)?;
-    } else {
-        kernels.gemm.matmul_t(gpu.stream(), x, w, rows, n, k, y)?;
+    match linear_kernel(rows, kernels.linear_route) {
+        LinearKernel::Gemv => kernels.gemv.reference(gpu.stream(), x, w, n, k, y)?,
+        LinearKernel::Mma => kernels
+            .gemm_mma
+            .matmul_t(gpu.stream(), x, w, rows, n, k, y)?,
     }
     Ok(())
 }

@@ -8,11 +8,11 @@
 //!
 //! A product of that size has a float64 reference that costs `m * n * k` multiply-adds, so when
 //! that is above 2^31 (or the weight alone is above 2^27 values) the check compares sampled
-//! outputs instead: rows 0 and `m - 1` and 30 evenly
-//! spaced rows, columns 0 and `n - 1` and 126 evenly spaced columns (32 x 128 = 4,096 outputs,
-//! every one a full float64 dot product over `k`). Only those rows of `x` and columns of `w`
-//! (rows of `w`, which is `[out, in]`) are kept in float64, so `lm_head` (151,936 x 4,096, 1.2 GB
-//! in BF16) never exists as float64 on the host.
+//! outputs instead: rows 0 and `m - 1` and 30 evenly spaced rows, columns 0 and `n - 1` and 126
+//! evenly spaced columns (32 x 128 = 4,096 outputs, every one a full float64 dot product over
+//! `k`). Only those rows of `x` and columns of `w` (rows of `w`, which is `[out, in]`) are kept
+//! in float64, so `lm_head` (151,936 x 4,096, 1.2 GB in BF16) never exists as float64 on the
+//! host. `kernels_gemm_mma` uses these pieces.
 
 use std::path::Path;
 
@@ -37,15 +37,15 @@ const FULL_REFERENCE_LIMIT: usize = 1 << 31;
 const FULL_WEIGHT_LIMIT: usize = 1 << 27;
 /// Rows and columns sampled besides the first and the last.
 const SAMPLED_ROWS_BETWEEN: usize = 30;
-const SAMPLED_COLUMNS_BETWEEN: usize = 126;
+pub(crate) const SAMPLED_COLUMNS_BETWEEN: usize = 126;
 /// Values generated and converted at a time, so no float64 copy of a big matrix exists.
-const CHUNK_VALUES: usize = 1 << 22;
+pub(crate) const CHUNK_VALUES: usize = 1 << 22;
 
-/// The four projections of a layer of the served model, as `(n, k)`: query/output (4096 x 4096), key and
-/// value (1024 x 4096), gate and up (12288 x 4096), down (4096 x 12288).
-const PROJECTIONS: [(usize, usize); 4] = [(4096, 4096), (1024, 4096), (12288, 4096), (4096, 12288)];
+/// A layer's projections as `(n, k)`: query/output, key and value, gate and up, down.
+pub(crate) const PROJECTIONS: [(usize, usize); 4] =
+    [(4096, 4096), (1024, 4096), (12288, 4096), (4096, 12288)];
 /// `lm_head`: the vocabulary by the hidden size.
-const LM_HEAD: (usize, usize) = (151_936, 4096);
+pub(crate) const LM_HEAD: (usize, usize) = (151_936, 4096);
 
 /// Every check of the GEMM, in the order they run.
 pub fn all() -> Vec<Check> {
@@ -64,7 +64,7 @@ pub fn all() -> Vec<Check> {
 
 /// Values of `0..len` for sampling: 0, `len - 1` and `between` evenly spaced values in
 /// between, ascending, without repeats.
-fn sample(len: usize, between: usize) -> Vec<usize> {
+pub(crate) fn sample(len: usize, between: usize) -> Vec<usize> {
     let mut picks = vec![0, len - 1];
     picks.extend((1..=between).map(|i| i * (len - 1) / (between + 1)));
     picks.sort_unstable();
@@ -73,7 +73,7 @@ fn sample(len: usize, between: usize) -> Vec<usize> {
 }
 
 /// Which rows of a matrix are kept in float64.
-enum Keep {
+pub(crate) enum Keep {
     All,
     Rows(Vec<usize>),
 }
@@ -82,16 +82,16 @@ enum Keep {
 /// its rows (all of them, or the sampled ones) in float64 on the host. `on_chunk` sees each
 /// generated chunk of whole rows before it is dropped, which is how a matrix too big for float64
 /// is still checked in full.
-struct Mat {
-    cols: usize,
-    device: DeviceBuffer<Bf16>,
+pub(crate) struct Mat {
+    pub(crate) cols: usize,
+    pub(crate) device: DeviceBuffer<Bf16>,
     /// The kept rows, ascending, and their values one row after the other.
     kept: Vec<usize>,
-    values: Vec<f64>,
+    pub(crate) values: Vec<f64>,
 }
 
 impl Mat {
-    fn random(
+    pub(crate) fn random(
         gpu: &Gpu,
         seed: u64,
         rows: usize,
@@ -162,14 +162,14 @@ fn run(
 }
 
 /// The rows of `x` and columns of `y` (rows of `w`) a comparison covers.
-struct Plan {
-    full: bool,
-    rows: Vec<usize>,
-    columns: Vec<usize>,
+pub(crate) struct Plan {
+    pub(crate) full: bool,
+    pub(crate) rows: Vec<usize>,
+    pub(crate) columns: Vec<usize>,
 }
 
 impl Plan {
-    fn new(m: usize, n: usize, k: usize) -> Self {
+    pub(crate) fn new(m: usize, n: usize, k: usize) -> Self {
         let full = m * n * k <= FULL_REFERENCE_LIMIT && n * k <= FULL_WEIGHT_LIMIT;
         if full {
             Self {
@@ -186,7 +186,7 @@ impl Plan {
         }
     }
 
-    fn keep_x(&self) -> Keep {
+    pub(crate) fn keep_x(&self) -> Keep {
         if self.full {
             Keep::All
         } else {
@@ -196,17 +196,17 @@ impl Plan {
 }
 
 /// What a comparison needs, for the outputs of a plan in its order (row, then column).
-struct Outputs {
+pub(crate) struct Outputs {
     /// The kernel's outputs.
-    got: Vec<f64>,
+    pub(crate) got: Vec<f64>,
     /// The float64 reference.
-    want: Vec<f64>,
+    pub(crate) want: Vec<f64>,
     /// Each output's sum of the magnitudes of its products.
-    sum_abs: Vec<f64>,
+    pub(crate) sum_abs: Vec<f64>,
 }
 
 /// The float64 reference over the plan and the kernel's outputs at the same places.
-fn gather(
+pub(crate) fn gather(
     gpu: &Gpu,
     plan: &Plan,
     (x, w): (&Mat, &Mat),
@@ -261,7 +261,13 @@ fn check_shape(
 
 /// A weight of `n x k`, kept whole in float64 when any of the `ms` is compared in full, and
 /// otherwise only at the sampled columns.
-fn weight(gpu: &Gpu, seed: u64, n: usize, k: usize, ms: &[usize]) -> Result<Mat, String> {
+pub(crate) fn weight(
+    gpu: &Gpu,
+    seed: u64,
+    n: usize,
+    k: usize,
+    ms: &[usize],
+) -> Result<Mat, String> {
     let any_full = ms.iter().any(|&m| Plan::new(m, n, k).full);
     let keep = if any_full {
         Keep::All

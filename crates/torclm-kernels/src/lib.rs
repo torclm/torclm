@@ -16,6 +16,7 @@ pub mod bandwidth;
 mod bf16;
 pub mod embed;
 pub mod gemm;
+pub mod gemm_mma;
 pub mod gemv;
 pub mod mma_probe;
 pub mod mma_tile;
