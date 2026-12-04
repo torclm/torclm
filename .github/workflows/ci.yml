@@ -70,6 +70,11 @@ jobs:
       - name: CPU tests
         run: toolchain/run.sh cargo test --workspace --exclude torclm-kernels
 
+      # The kernels' host-side launch arithmetic (tile visits, launch sizing, alignment, depth):
+      # plain CPU unit tests, which build without `cargo oxide`.
+      - name: CPU tests of the kernels' host side
+        run: toolchain/run.sh cargo test -p torclm-kernels --lib --locked
+
       - name: Cache the Qwen3-8B tokenizer files
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:

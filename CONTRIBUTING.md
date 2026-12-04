@@ -34,6 +34,7 @@ toolchain/run.sh cargo clippy --workspace --all-targets -- -D warnings
 toolchain/run.sh cargo clippy -p torclm-cli --all-targets --features kernels -- -D warnings
 toolchain/run.sh cargo xtask rules
 toolchain/run.sh cargo test --workspace --exclude torclm-kernels
+toolchain/run.sh cargo test -p torclm-kernels --lib --locked
 toolchain/run.sh cargo deny check
 toolchain/run.sh cargo oxide build --arch sm_121a --materialize-cubin -- --release -p torclm-gpu-checks -p torclm-cli --features kernels
 ```
