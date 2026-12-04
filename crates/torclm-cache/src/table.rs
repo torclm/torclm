@@ -38,7 +38,9 @@ impl BlockTable {
         self.blocks.extend(blocks);
     }
 
-    /// Empties the table and returns its blocks (to release them).
+    /// Empties the table and returns its blocks. To give blocks back to the pool, release
+    /// [`blocks`](BlockTable::blocks) first and take only once the release succeeded, so a
+    /// refused release does not lose the table.
     pub fn take(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.blocks)
     }
