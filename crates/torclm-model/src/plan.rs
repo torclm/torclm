@@ -1,34 +1,49 @@
 //! The memory request of a run: weights, KV cache and workspace, counted before anything is
-//! allocated. [`torclm_gpu::plan`] judges it and refuses with the needed, usable and reserved
+//! allocated. [`torclm_gpu::plan`] (or `plan_with_device`) judges it and refuses with the needed, usable and reserved
 //! bytes.
 
+use torclm_cache::{BLOCK_SIZE, blocks_for};
 use torclm_gpu::MemoryRequest;
 
 use crate::rope::rope_table_bytes;
 use crate::{MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace};
 
-/// What a run of `context` tokens needs beside the `weights` bytes: the state the family
-/// declares for every token of the context, and a workspace of `context` rows (in M2 a prompt
-/// is prefilled in one step; M3's chunked prefill shrinks it) and [`MAX_LOGIT_ROWS`] of logits.
-/// An overflow saturates to `u64::MAX`, which no plan accepts. The KV cache and the workspace
-/// are their own device buffers, not part of the weight arena, but they are counted here all
-/// the same, and so is the RoPE table the family uploads at bind time, for all the model's
-/// `max_positions` whatever the context (10 MiB at 40,960 positions of 128), counted with the
-/// workspace. Not counted, because they live on the host and only while it runs: at bind time,
-/// the RoPE table built on the host before its upload (an `f64` table of `max_positions` x
-/// `head_dim` values, about 42 MB at 40,960 positions of 128, and its 10 MiB BF16 copy, both
-/// freed once the upload is waited for), and at each step the few KB of index buffers (token
-/// ids, positions). The host reserve absorbs them.
+/// What a run of `context` tokens needs beside the `weights` bytes: [`serve_request`] with a
+/// pool of `context` tokens and a workspace of `context` rows (a prompt is prefilled in one
+/// step).
 pub fn run_request(
     weights: u64,
     spec: &StateSpec,
     shape: &ModelShape,
     context: usize,
 ) -> MemoryRequest {
+    serve_request(weights, spec, shape, context, context)
+}
+
+/// What a run needs beside the `weights` bytes: a KV pool of `kv_tokens` token slots, rounded up
+/// to whole blocks of [`BLOCK_SIZE`] (the pool allocates whole blocks, so the plan counts what is
+/// allocated), and a workspace of `step_rows` rows and [`MAX_LOGIT_ROWS`] of logits per step.
+/// An overflow saturates to `u64::MAX`, which no plan accepts. The KV cache and the workspace
+/// are their own device buffers, not part of the weight arena, but they are counted here all
+/// the same, and so is the RoPE table the family uploads at bind time, for all the model's
+/// `max_positions` whatever the pool (10 MiB at 40,960 positions of 128), counted with the
+/// workspace. Not counted, because they live on the host and only while it runs: at bind time,
+/// the RoPE table built on the host before its upload (an `f64` table of `max_positions` x
+/// `head_dim` values, about 42 MB at 40,960 positions of 128, and its 10 MiB BF16 copy, both
+/// freed once the upload is waited for), and at each step the few KB of index buffers (token
+/// ids, positions, block tables). The host reserve absorbs them.
+pub fn serve_request(
+    weights: u64,
+    spec: &StateSpec,
+    shape: &ModelShape,
+    kv_tokens: usize,
+    step_rows: usize,
+) -> MemoryRequest {
+    let pool_tokens = blocks_for(kv_tokens).saturating_mul(BLOCK_SIZE);
     MemoryRequest {
         weights,
-        state: spec.bytes_per_token().saturating_mul(context as u64),
-        workspace: Workspace::bytes(shape, context, MAX_LOGIT_ROWS)
+        state: spec.bytes_per_token().saturating_mul(pool_tokens as u64),
+        workspace: Workspace::bytes(shape, step_rows, MAX_LOGIT_ROWS)
             .saturating_add(rope_table_bytes(shape.head_dim, shape.max_positions)),
     }
 }

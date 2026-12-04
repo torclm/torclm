@@ -37,10 +37,12 @@ pub struct MemoryPlan {
     pub available: u64,
     /// Memory kept for the system.
     pub reserve: u64,
-    /// `available - reserve` (zero if the reserve is larger).
+    /// `available - reserve` (zero if the reserve is larger), or the device figure when lower.
     pub usable: u64,
     /// The request that fits.
     pub request: MemoryRequest,
+    /// The device figure the plan was limited by (`plan_with_device`), when there was one.
+    pub device: Option<u64>,
 }
 
 /// The request does not fit.
@@ -48,8 +50,9 @@ pub struct MemoryPlan {
 pub enum PlanError {
     /// More is needed than is usable.
     #[error(
-        "needs {:.1} GiB but only {:.1} GiB usable ({:.1} GiB kept for the system)",
-        *.needed as f64 / GIB, *.usable as f64 / GIB, *.reserve as f64 / GIB
+        "needs {:.1} GiB but only {:.1} GiB usable ({:.1} GiB kept for the system{})",
+        *.needed as f64 / GIB, *.usable as f64 / GIB, *.reserve as f64 / GIB,
+        device_note(*.device)
     )]
     DoesNotFit {
         /// Bytes the request needs.
@@ -58,18 +61,49 @@ pub enum PlanError {
         usable: u64,
         /// Bytes kept for the system.
         reserve: u64,
+        /// The device figure that limited the plan, when there was one.
+        device: Option<u64>,
     },
+}
+
+fn device_note(device: Option<u64>) -> String {
+    device.map_or_else(String::new, |d| {
+        format!("; the device reports {:.1} GiB", d as f64 / GIB)
+    })
 }
 
 /// Accepts `request` if it fits in `available - reserve`, otherwise refuses with the numbers.
 pub fn plan(available: u64, reserve: u64, request: MemoryRequest) -> Result<MemoryPlan, PlanError> {
-    let usable = available.saturating_sub(reserve);
+    judge(available, reserve, None, request)
+}
+
+/// Like [`plan`], also limited by `device`, the memory the CUDA device reports it can use:
+/// usable is `min(available - reserve, device)`. On a unified-memory machine `MemAvailable`
+/// leads and the device figure only lowers the limit, never raises it.
+pub fn plan_with_device(
+    available: u64,
+    reserve: u64,
+    device: u64,
+    request: MemoryRequest,
+) -> Result<MemoryPlan, PlanError> {
+    judge(available, reserve, Some(device), request)
+}
+
+fn judge(
+    available: u64,
+    reserve: u64,
+    device: Option<u64>,
+    request: MemoryRequest,
+) -> Result<MemoryPlan, PlanError> {
+    let from_host = available.saturating_sub(reserve);
+    let usable = device.map_or(from_host, |d| from_host.min(d));
     let needed = request.total();
     if needed > usable {
         return Err(PlanError::DoesNotFit {
             needed,
             usable,
             reserve,
+            device,
         });
     }
     Ok(MemoryPlan {
@@ -77,6 +111,7 @@ pub fn plan(available: u64, reserve: u64, request: MemoryRequest) -> Result<Memo
         reserve,
         usable,
         request,
+        device,
     })
 }
 

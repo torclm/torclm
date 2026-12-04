@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/torclm-kernels",
+    "crates/torclm-cache",
     "crates/torclm-gpu",
     "crates/torclm-gpu-checks",
     "crates/torclm-reference",

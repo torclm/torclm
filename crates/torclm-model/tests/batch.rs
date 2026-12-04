@@ -1,6 +1,8 @@
 //! The step batch refuses what a step must not compute, on the CPU, before any launch.
 
-use torclm_model::{BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, StepBatch};
+use torclm_model::{
+    BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, SeqBlocks, StepBatch, Tables,
+};
 
 fn row(request: u64, position: u32, token: u32) -> Row {
     Row {
@@ -111,4 +113,133 @@ fn logit_row_twice_is_refused() {
         Err(BatchError::DuplicateLogitRow { row: 2 })
     );
     assert!(StepBatch::new(prompt(&[5, 6, 7]), vec![2, 0, 1]).is_ok());
+}
+
+fn kind(request: u64, position: u32, kind: RowKind) -> Row {
+    Row {
+        kind,
+        ..row(request, position, 7)
+    }
+}
+
+fn table(request: u64, blocks: &[u32]) -> SeqBlocks {
+    SeqBlocks {
+        request: RequestId(request),
+        blocks: blocks.to_vec(),
+    }
+}
+
+#[test]
+fn with_tables_validates() {
+    let ok_rows = || vec![row(1, 0, 5), row(1, 1, 6), row(2, 16, 7)];
+    let ok_tables = || vec![table(1, &[3]), table(2, &[0, 1])];
+    let batch = StepBatch::with_tables(ok_rows(), vec![1, 2], ok_tables()).unwrap();
+    assert_eq!(batch.tables(), &Tables::Explicit(ok_tables()));
+    assert_eq!(batch.rows().len(), 3);
+
+    // The checks `new` makes: empty, logit rows.
+    assert_eq!(
+        StepBatch::with_tables(vec![], vec![], vec![]),
+        Err(BatchError::Empty)
+    );
+    assert_eq!(
+        StepBatch::with_tables(ok_rows(), vec![3], ok_tables()),
+        Err(BatchError::LogitRowOutOfRange { row: 3, rows: 3 })
+    );
+    assert_eq!(
+        StepBatch::with_tables(ok_rows(), vec![2, 2], ok_tables()),
+        Err(BatchError::DuplicateLogitRow { row: 2 })
+    );
+    assert_eq!(
+        StepBatch::with_tables(ok_rows(), (0..65).collect(), ok_tables()),
+        Err(BatchError::TooManyLogitRows { found: 65, max: 64 })
+    );
+
+    // A request's rows must be next to each other.
+    let split = vec![row(1, 0, 5), row(2, 0, 6), row(1, 1, 7)];
+    assert_eq!(
+        StepBatch::with_tables(split, vec![], vec![table(1, &[0]), table(2, &[1])]),
+        Err(BatchError::SplitRequest {
+            request: RequestId(1)
+        })
+    );
+    // Consecutive positions, per request.
+    let gap = vec![row(1, 0, 5), row(1, 2, 6)];
+    assert_eq!(
+        StepBatch::with_tables(gap, vec![], vec![table(1, &[0])]),
+        Err(BatchError::PositionGap {
+            row: 1,
+            expected: 1,
+            found: 2
+        })
+    );
+    // A prompt row after a decode row.
+    let backwards = vec![kind(1, 0, RowKind::Decode), kind(1, 1, RowKind::Prompt)];
+    assert_eq!(
+        StepBatch::with_tables(backwards, vec![], vec![table(1, &[0])]),
+        Err(BatchError::PromptAfterDecode { row: 1 })
+    );
+    // One table per request present.
+    assert_eq!(
+        StepBatch::with_tables(ok_rows(), vec![], vec![table(1, &[3])]),
+        Err(BatchError::MissingTable {
+            request: RequestId(2)
+        })
+    );
+    let extra = vec![table(1, &[3]), table(2, &[0, 1]), table(9, &[5])];
+    assert_eq!(
+        StepBatch::with_tables(ok_rows(), vec![], extra),
+        Err(BatchError::ExtraTable {
+            request: RequestId(9)
+        })
+    );
+    let twice = vec![table(1, &[3]), table(1, &[4]), table(2, &[0, 1])];
+    assert_eq!(
+        StepBatch::with_tables(ok_rows(), vec![], twice),
+        Err(BatchError::ExtraTable {
+            request: RequestId(1)
+        })
+    );
+    // No block in two tables.
+    assert_eq!(
+        StepBatch::with_tables(ok_rows(), vec![], vec![table(1, &[1]), table(2, &[0, 1])]),
+        Err(BatchError::SharedBlock { block: 1 })
+    );
+    // A position the table does not cover.
+    assert_eq!(
+        StepBatch::with_tables(ok_rows(), vec![], vec![table(1, &[3]), table(2, &[0])]),
+        Err(BatchError::PastTable {
+            row: 2,
+            position: 16,
+            table_tokens: 16
+        })
+    );
+}
+
+#[test]
+fn resumed_request_is_accepted() {
+    let mut rows: Vec<Row> = (0..3).map(|p| kind(1, p, RowKind::Prompt)).collect();
+    rows.extend((3..5).map(|p| kind(1, p, RowKind::Decode)));
+    assert!(StepBatch::with_tables(rows, vec![4], vec![table(1, &[6])]).is_ok());
+}
+
+#[test]
+fn identity_batch_unchanged() {
+    let batch = StepBatch::new(prompt(&[5, 6, 7]), vec![2]).unwrap();
+    assert_eq!(batch.tables(), &Tables::Identity);
+    assert_eq!(batch.check_fits(16), Ok(()));
+}
+
+#[test]
+fn check_fits_refuses_a_block_outside_the_cache() {
+    let batch =
+        StepBatch::with_tables(vec![row(1, 0, 5)], vec![0], vec![table(1, &[4, 9])]).unwrap();
+    assert_eq!(batch.check_fits(160), Ok(()));
+    assert_eq!(
+        batch.check_fits(144),
+        Err(BatchError::BlockOutOfRange {
+            block: 9,
+            blocks: 9
+        })
+    );
 }

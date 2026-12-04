@@ -1,6 +1,9 @@
 //! The memory plan: what MemAvailable says, and what the plan accepts or refuses.
 
-use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, MemoryRequest, PlanError, parse_mem_available, plan};
+use torclm_gpu::{
+    DEFAULT_HOST_RESERVE_BYTES, MemoryRequest, PlanError, parse_mem_available, plan,
+    plan_with_device,
+};
 
 const GIB: u64 = 1 << 30;
 
@@ -24,7 +27,8 @@ fn plan_refuses_with_numbers() {
         PlanError::DoesNotFit {
             needed: 34 * GIB,
             usable: 32 * GIB,
-            reserve: 8 * GIB
+            reserve: 8 * GIB,
+            device: None
         }
     );
     let message = err.to_string();
@@ -56,7 +60,8 @@ fn plan_across_machine_sizes() {
                 PlanError::DoesNotFit {
                     needed: 16 * GIB,
                     usable,
-                    reserve: DEFAULT_HOST_RESERVE_BYTES
+                    reserve: DEFAULT_HOST_RESERVE_BYTES,
+                    device: None
                 },
                 "{available_gib} GiB available"
             );
@@ -83,7 +88,47 @@ fn available_below_reserve_is_refused_not_wrapped() {
         PlanError::DoesNotFit {
             needed: GIB,
             usable: 0,
-            reserve: 8 * GIB
+            reserve: 8 * GIB,
+            device: None
         }
     );
+}
+
+fn need(gib: u64) -> MemoryRequest {
+    MemoryRequest {
+        weights: gib * GIB - 2 * GIB,
+        state: GIB,
+        workspace: GIB,
+    }
+}
+
+#[test]
+fn device_figure_limits_the_plan() {
+    let err = plan_with_device(100 * GIB, 8 * GIB, 40 * GIB, need(41)).unwrap_err();
+    assert_eq!(
+        err,
+        PlanError::DoesNotFit {
+            needed: 41 * GIB,
+            usable: 40 * GIB,
+            reserve: 8 * GIB,
+            device: Some(40 * GIB)
+        }
+    );
+    let message = err.to_string();
+    assert!(message.contains("needs 41.0 GiB"), "{message}");
+    assert!(message.contains("40.0 GiB usable"), "{message}");
+    assert!(message.contains("8.0 GiB kept for the system"), "{message}");
+    assert!(message.contains("device reports 40.0 GiB"), "{message}");
+}
+
+#[test]
+fn smaller_figure_wins() {
+    let ok = plan_with_device(100 * GIB, 8 * GIB, 40 * GIB, need(39)).unwrap();
+    assert_eq!(ok.device, Some(40 * GIB));
+    assert_eq!(ok.usable, 40 * GIB);
+    // The host side wins when it is the smaller one, and the device figure is still recorded.
+    let host = plan_with_device(30 * GIB, 8 * GIB, 40 * GIB, need(20)).unwrap();
+    assert_eq!(host.usable, 22 * GIB);
+    assert_eq!(host.device, Some(40 * GIB));
+    assert_eq!(plan(100 * GIB, 8 * GIB, need(39)).unwrap().device, None);
 }
