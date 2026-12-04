@@ -70,3 +70,13 @@ shared_bytes = 768
 registers = 44
 local_bytes = 0
 shared_bytes = 0
+
+[gemm_mma_small]
+registers = 54
+local_bytes = 0
+shared_bytes = 12288
+
+[gemm_mma_large]
+registers = 124
+local_bytes = 0
+shared_bytes = 49152

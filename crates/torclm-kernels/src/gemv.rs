@@ -238,8 +238,9 @@ fn launch_config(
     Ok(Some(LaunchConfig1D::new(blocks, BLOCK_THREADS, 0)))
 }
 
-/// True when a device address is not on a 16-byte boundary.
-fn misaligned(address: u64) -> bool {
+/// True when a device address is not on a 16-byte boundary: the GEMV's refusal, and the
+/// tensor-core GEMM's (`gemm_mma`), which copies 16-byte chunks.
+pub(crate) fn misaligned(address: u64) -> bool {
     !address.is_multiple_of(ALIGNMENT)
 }
 
