@@ -112,7 +112,29 @@ fn by_logit(logits: &[f32]) -> impl Fn(&u32, &u32) -> Ordering + '_ {
     }
 }
 
-/// The `k` best ids of `logits` (finite, `0 < k < len`), best first in the greedy order (highest
+/// The `k` best ids of `logits` (finite, `0 < k < len`) in the greedy order (highest logit, ties
+/// to the lowest id): [`best_k`] up to [`BEST_K_MAX`], a selection over all ids above.
+fn top_k_ids(logits: &[f32], k: usize) -> Vec<u32> {
+    if k <= BEST_K_MAX {
+        return best_k(logits, k);
+    }
+    let order = by_logit(logits);
+    let mut all: Vec<u32> = (0..logits.len() as u32).collect();
+    all.select_nth_unstable_by(k - 1, &order);
+    all.truncate(k);
+    all.sort_unstable_by(&order);
+    all
+}
+
+/// The largest `k` [`best_k`] takes. Its cost is one comparison per id plus, for each id that
+/// enters the list, an insertion that moves up to `k` entries: on a row that rises from start to
+/// end every id enters, `len x k` moves, which at a `k` near the vocabulary (an API client may
+/// ask for any `top_k`) would hold the engine thread for seconds. Up to 64 that worst case stays
+/// below 10 million moves (151,936 x 64), a few milliseconds; a larger `k` takes the selection
+/// over all ids, `O(len)` then `O(k log k)` for the order. Checkpoints ship `top_k` 20 to 50.
+const BEST_K_MAX: usize = 64;
+
+/// The `k` best ids of `logits` (finite, `0 < k < len`, `k <=` [`BEST_K_MAX`]), best first in the greedy order (highest
 /// logit, ties to the lowest id). One pass with a sorted list of the best so far: an id enters only
 /// above the list's last logit (ids come in increasing order, so an equal logit ranks below
 /// everything already in), which almost every id of a vocabulary is not. The top-k set of a strict
@@ -156,7 +178,7 @@ pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, Engine
     // is a nucleus cut (top-p 1: the race needs no order).
     let nucleus = s.top_p < 1.0;
     let candidates = if s.top_k > 0 && s.top_k < logits.len() {
-        best_k(logits, s.top_k)
+        top_k_ids(logits, s.top_k)
     } else {
         let mut all: Vec<u32> = (0..vocab).collect();
         if nucleus {
@@ -234,6 +256,25 @@ mod tests {
                 f32::from_bits(v.to_bits() & 0xffff_0000)
             })
             .collect()
+    }
+
+    /// The order `sample` gives its candidates, whichever path it takes: `best_k` up to
+    /// `BEST_K_MAX`, the selection above.
+    /// A `top_k` near the vocabulary on a rising row (every id would enter `best_k`'s list):
+    /// the selection path, the same ids in the same order, and fast (`best_k` at this `k` would
+    /// move 151,936 x 100,000 entries, minutes; a regression shows as a slow test). The bound,
+    /// 64, is at most what `best_k` takes.
+    #[test]
+    fn a_large_top_k_on_a_rising_row_is_the_selection_and_fast() {
+        let rising: Vec<f32> = (0..151_936).map(|i| i as f32 / 1000.0).collect();
+        let start = std::time::Instant::now();
+        let got = top_k_ids(&rising, 100_000);
+        let elapsed = start.elapsed();
+        assert_eq!(got, selected(&rising, 100_000));
+        assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+        for k in [BEST_K_MAX, BEST_K_MAX + 1] {
+            assert_eq!(top_k_ids(&rising, k), selected(&rising, k), "k {k}");
+        }
     }
 
     #[test]
