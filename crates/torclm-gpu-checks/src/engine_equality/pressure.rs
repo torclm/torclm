@@ -13,7 +13,10 @@
 use torclm_engine::{EngineConfig, Event, FinishReason, StepReport};
 use torclm_oracle::OracleFile;
 
-use super::{Bench, Outcome, Reply, Submission, against_solo, indices, no_cancel, verdict};
+use super::{
+    Bench, Outcome, RESUME_ORDER, Reply, Submission, against_solo, indices, no_cancel, verdict,
+    victims,
+};
 
 /// E5's blocks, E4's.
 const E5_BLOCKS: u32 = 128;
@@ -31,60 +34,97 @@ const E6_IDS: usize = 5;
 /// How many times E7 submits each prompt.
 const E7_COPIES: usize = 3;
 
-/// The 8 prompts in file order, `copies` times over, all before the first step.
-fn everyone(b: &Bench<'_, '_>, copies: usize) -> Vec<Submission> {
+/// The prompts `keys` (indices into the oracle files), all before the first step, as free runs
+/// with their top-20.
+fn everyone(b: &Bench<'_, '_>, keys: &[usize]) -> Vec<Submission> {
     let options = b.free_options(super::TOP, false);
-    (0..copies)
-        .flat_map(|_| b.references.iter())
-        .map(|r| Submission::at(r.input_ids.clone(), options.clone(), 0))
+    keys.iter()
+        .map(|&k| Submission::at(b.references[k].input_ids.clone(), options.clone(), 0))
         .collect()
 }
 
-/// Judges every reply of `outcome` whose submission `keep` keeps against its prompt's solo run
-/// (submission `i` is prompt `i % 8`); returns the failures, the near ties and the max |Δ|.
+/// The 8 prompts in file order, `copies` times over.
+fn file_order(b: &Bench<'_, '_>, copies: usize) -> Vec<usize> {
+    (0..copies).flat_map(|_| 0..b.references.len()).collect()
+}
+
+/// What [`judge_all`] found.
+struct Judged {
+    failures: Vec<String>,
+    near_ties: Vec<String>,
+    max_delta: f64,
+    /// Per submission, how far it was compared with its solo run (`None`: not judged, or failed).
+    compared: Vec<Option<usize>>,
+}
+
+/// Judges every reply of `outcome` whose submission `keep` keeps against the solo run of its
+/// prompt (submission `i` is prompt `keys[i]`).
 fn judge_all(
     b: &Bench<'_, '_>,
     solo: &[Reply],
     outcome: &Outcome,
+    keys: &[usize],
     keep: &dyn Fn(usize) -> bool,
-) -> (Vec<String>, Vec<String>, f64) {
-    let (mut failures, mut near_ties, mut max_delta) = (Vec::new(), Vec::new(), 0.0_f64);
-    let n = b.references.len();
+) -> Judged {
+    let mut judged = Judged {
+        failures: Vec::new(),
+        near_ties: Vec::new(),
+        max_delta: 0.0,
+        compared: vec![None; outcome.replies.len()],
+    };
     for (i, reply) in outcome.replies.iter().enumerate().filter(|(i, _)| keep(*i)) {
-        let (r, s): (&OracleFile, &Reply) = (&b.references[i % n], &solo[i % n]);
+        let (r, s): (&OracleFile, &Reply) = (&b.references[keys[i]], &solo[keys[i]]);
         match against_solo(r, s, reply, b.tol.delta) {
             Ok(a) => {
-                max_delta = max_delta.max(a.max_delta);
+                judged.max_delta = judged.max_delta.max(a.max_delta);
+                judged.compared[i] = Some(a.near_tie_at.unwrap_or(reply.ids.len()));
                 if let Some(at) = a.near_tie_at {
-                    near_ties.push(format!("{}#{i}@{at}", r.id));
+                    judged.near_ties.push(format!("{}#{i}@{at}", r.id));
                 }
             }
-            Err(e) => failures.push(format!("{}#{i}: {e}", r.id)),
+            Err(e) => judged.failures.push(format!("{}#{i}: {e}", r.id)),
         }
     }
-    (failures, near_ties, max_delta)
+    judged
 }
 
 /// E5: preempted requests still answer within the rule.
 pub(super) fn e5(b: &mut Bench<'_, '_>) -> Result<(), String> {
     let solo = b.solo_default()?;
-    let submissions = everyone(b, 1);
+    let keys = indices(&b.references, &RESUME_ORDER)?;
+    let submissions = everyone(b, &keys);
     let config = EngineConfig {
         block_limit: Some(E5_BLOCKS),
         ..b.config()
     };
     let outcome = b.run_engine(false, config, &submissions, &mut no_cancel)?;
-    let (mut failures, near_ties, max_delta) = judge_all(b, &solo, &outcome, &|_| true);
+    let judged = judge_all(b, &solo, &outcome, &keys, &|_| true);
+    let mut failures = judged.failures;
     if outcome.preemptions == 0 {
         failures.push(format!("no preemption on {E5_BLOCKS} blocks"));
     }
+    // A resumed request must be compared past the id where it was preempted, or the check says
+    // nothing about the resume.
+    let resumed_judged = outcome
+        .victims
+        .iter()
+        .any(|&(i, ids)| judged.compared[i].is_some_and(|compared| compared > ids));
+    if outcome.preemptions > 0 && !resumed_judged {
+        failures.push(format!(
+            "no preempted request was compared past its preemption ({:?}; compared {:?})",
+            victims(&b.references, &outcome, &keys),
+            judged.compared
+        ));
+    }
     println!(
-        "INFO e5_preemption: {} prompts on {E5_BLOCKS} blocks, default mode: {} preemptions, {} \
-         steps; near ties {near_ties:?}; max |Δ| of the chosen id's log-probability \
-         {max_delta:.4}",
+        "INFO e5_preemption: {} prompts on {E5_BLOCKS} blocks, default mode: {} preemptions \
+         ({:?}), {} steps; near ties {:?}; max |Δ| of the chosen id's log-probability {:.4}",
         submissions.len(),
         outcome.preemptions,
-        outcome.steps
+        victims(&b.references, &outcome, &keys),
+        outcome.steps,
+        judged.near_ties,
+        judged.max_delta
     );
     verdict(failures)
 }
@@ -94,7 +134,8 @@ pub(super) fn e6(b: &mut Bench<'_, '_>) -> Result<(), String> {
     let solo = b.solo_default()?;
     let at = indices(&b.references, &[E6_PREFILL, E6_DECODE])?;
     let (prefill, decode) = (at[0], at[1]);
-    let submissions = everyone(b, 1);
+    let keys = file_order(b, 1);
+    let submissions = everyone(b, &keys);
     let n = submissions.len();
     // The waiting request: the last one, behind 7 others with 2 running.
     let waiting = n - 1;
@@ -124,6 +165,10 @@ pub(super) fn e6(b: &mut Bench<'_, '_>) -> Result<(), String> {
             cancelled_prefill = true;
         }
         if steps == 2 {
+            // `EngineCore` does not expose its queue, so "waiting" is shown by the scheduler's
+            // rule and checked by its sign: with 2 running (`01` decoding, `03` admitted in step
+            // 2 after `02`'s cancel) and 4 requests ahead of it, the last cannot have been
+            // admitted, and an admitted request would have its first id after its first step.
             if !replies[waiting].ids.is_empty() {
                 scenario.push("the last request was not waiting at step 2".to_string());
             }
@@ -165,9 +210,9 @@ pub(super) fn e6(b: &mut Bench<'_, '_>) -> Result<(), String> {
         }
     }
     let cancelled = [prefill, waiting, decode];
-    let (survivors, near_ties, max_delta) =
-        judge_all(b, &solo, &outcome, &|i| !cancelled.contains(&i));
-    failures.extend(survivors);
+    let judged = judge_all(b, &solo, &outcome, &keys, &|i| !cancelled.contains(&i));
+    let (near_ties, max_delta) = (judged.near_ties, judged.max_delta);
+    failures.extend(judged.failures);
     println!(
         "INFO e6_cancellation: {n} prompts, {E6_RUNNING} running: cancelled {} waiting, {} after \
          its first {first_chunk}-row chunk, {} after {E6_IDS} ids; {} of {} blocks free once \
@@ -186,14 +231,17 @@ pub(super) fn e6(b: &mut Bench<'_, '_>) -> Result<(), String> {
 /// E7: three times the running limit at once: all wait their turn and answer as alone.
 pub(super) fn e7(b: &mut Bench<'_, '_>) -> Result<(), String> {
     let solo = b.solo_default()?;
-    let submissions = everyone(b, E7_COPIES);
+    let keys = file_order(b, E7_COPIES);
+    let submissions = everyone(b, &keys);
     let outcome = b.run_engine(false, b.config(), &submissions, &mut no_cancel)?;
     let refused = outcome
         .replies
         .iter()
         .filter(|r| r.refused.is_some())
         .count();
-    let (mut failures, near_ties, max_delta) = judge_all(b, &solo, &outcome, &|_| true);
+    let judged = judge_all(b, &solo, &outcome, &keys, &|_| true);
+    let (mut failures, near_ties, max_delta) =
+        (judged.failures, judged.near_ties, judged.max_delta);
     let passed = submissions.len() - failures.len();
     if refused > 0 {
         failures.insert(0, format!("{refused} refused"));

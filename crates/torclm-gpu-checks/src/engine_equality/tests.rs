@@ -86,6 +86,11 @@ fn preempted_requests_are_counted_and_answer_as_alone() {
         .collect();
     let together = drive(&mut core(8, 4), &submissions, &mut no_cancel).unwrap();
     assert!(together.preemptions > 0);
+    // Every preemption is recorded with the ids its victim had then, which it later exceeds.
+    assert_eq!(together.victims.len(), together.preemptions);
+    for &(i, ids) in &together.victims {
+        assert!(i < submissions.len() && ids < together.replies[i].ids.len());
+    }
     for (k, s) in submissions.iter().enumerate() {
         let alone = drive(&mut core(8, 4), std::slice::from_ref(s), &mut no_cancel).unwrap();
         assert_eq!(bitwise(&alone.replies[0], &together.replies[k]), Ok(()));

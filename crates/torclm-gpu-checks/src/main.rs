@@ -228,25 +228,23 @@ fn any_check_matches(prefix: &str) -> bool {
         .iter()
         .map(|(name, _)| format!("{FAMILY_PREFIX}{name}"))
         .collect();
-    let mut names: Vec<&str> = checks::all()
+    let names: Vec<&str> = checks::all()
         .iter()
         .map(|(name, _)| *name)
         .chain(family.iter().map(String::as_str))
         .collect();
-    for name in engine_equality::names() {
-        names.push(name);
-    }
     names_match(prefix, &names)
 }
 
 /// True when one of `names`, or a check that needs inputs (load, oracle match, engine smoke,
-/// hidden-state report), starts with `prefix`.
+/// the engine equality checks, hidden-state report), starts with `prefix`.
 fn names_match(prefix: &str, names: &[&str]) -> bool {
     names
         .iter()
         .copied()
         .chain([LOAD_CHECK, ORACLE_MATCH, ENGINE_SMOKE, HIDDEN_REPORT])
         .any(|name| name.starts_with(prefix))
+        || engine_equality::names().any(|name| name.starts_with(prefix))
 }
 
 /// Where checks put temporary files: `--scratch-dir <dir>`, else the system temporary directory.
@@ -290,15 +288,20 @@ mod tests {
         assert!(names_match("oracle", &names), "the oracle match counts");
         assert!(names_match("engine_", &names), "the engine smoke counts");
         assert!(
-            engine_equality::names().all(|name| name.starts_with('e')),
-            "--only e selects every equality check"
-        );
-        assert!(
             names_match("hidden", &names),
             "the hidden-state report counts"
         );
         assert!(names_match("resources_match_pins", &names));
         assert!(!names_match("no_such_check", &names));
         assert!(!names_match("arena_viewx", &names));
+    }
+
+    #[test]
+    fn only_knows_the_equality_checks() {
+        assert!(names_match("e1_", &[]), "--only e1_ selects E1");
+        for name in engine_equality::names() {
+            assert!(names_match(name, &[]), "{name} is selectable");
+            assert!(name.starts_with('e'), "--only e selects {name}");
+        }
     }
 }

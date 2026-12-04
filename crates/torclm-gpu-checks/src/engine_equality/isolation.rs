@@ -17,7 +17,9 @@
 use torclm_engine::{EngineConfig, RequestOptions};
 use torclm_kernels::paged::BLOCK_SIZE;
 
-use super::{Bench, Submission, bitwise, finished, indices, no_cancel, verdict};
+use super::{
+    Bench, RESUME_ORDER, Submission, bitwise, finished, indices, no_cancel, verdict, victims,
+};
 
 /// The request E3 watches.
 const WATCHED: &str = "01-one-line";
@@ -48,6 +50,12 @@ pub(super) fn e3(b: &mut Bench<'_, '_>) -> Result<(), String> {
         ..RequestOptions::default()
     };
     let reversed = |ids: &[u32]| -> Vec<u32> { ids.iter().rev().copied().collect() };
+    // Before any run: the second companions must hold other tokens than the first.
+    for r in [&first, &second] {
+        if reversed(&r.input_ids) == r.input_ids {
+            return Err(format!("{}'s prompt reads the same reversed", r.id));
+        }
+    }
 
     let mut runs = Vec::new();
     for permuted in [false, true] {
@@ -76,11 +84,6 @@ pub(super) fn e3(b: &mut Bench<'_, '_>) -> Result<(), String> {
         }
         runs.push(outcome);
     }
-    for r in [&first, &second] {
-        if reversed(&r.input_ids) == r.input_ids {
-            return Err(format!("{}'s prompt reads the same reversed", r.id));
-        }
-    }
     let (a, c) = (&runs[0].replies[1], &runs[1].replies[1]);
     let result = bitwise(a, c);
     println!(
@@ -108,10 +111,10 @@ pub(super) fn e3(b: &mut Bench<'_, '_>) -> Result<(), String> {
 pub(super) fn e4(b: &mut Bench<'_, '_>) -> Result<(), String> {
     let options = b.free_options(super::TOP, true);
     let solo = b.solo(true, &options)?;
-    let references = b.references.clone();
-    let submissions: Vec<Submission> = references
+    let keys = indices(&b.references, &RESUME_ORDER)?;
+    let submissions: Vec<Submission> = keys
         .iter()
-        .map(|r| Submission::at(r.input_ids.clone(), options.clone(), 0))
+        .map(|&k| Submission::at(b.references[k].input_ids.clone(), options.clone(), 0))
         .collect();
     let config = EngineConfig {
         block_limit: Some(E4_BLOCKS),
@@ -124,8 +127,14 @@ pub(super) fn e4(b: &mut Bench<'_, '_>) -> Result<(), String> {
             "no preemption on {E4_BLOCKS} blocks: nothing was resumed"
         ));
     }
+    // A victim with no id yet only recomputes its prompt; the resume of generated ids is what
+    // this check is for.
+    if together.preemptions > 0 && together.victims.iter().all(|&(_, ids)| ids == 0) {
+        failures.push("every preempted request had no generated id yet".to_string());
+    }
     let (mut rows, mut identical) = (0, 0);
-    for ((r, s), reply) in references.iter().zip(&solo).zip(&together.replies) {
+    for (&k, reply) in keys.iter().zip(&together.replies) {
+        let (r, s) = (&b.references[k], &solo[k]);
         match finished(reply).and_then(|_| bitwise(s, reply)) {
             Ok(()) => {
                 rows += reply.logits.len();
@@ -136,14 +145,14 @@ pub(super) fn e4(b: &mut Bench<'_, '_>) -> Result<(), String> {
     }
     println!(
         "INFO e4_reproducible_resume: {} prompts on {E4_BLOCKS} blocks ({} tokens), reproducible \
-         mode: {} preemptions, {} steps; {} of {} bit-identical to their solo runs ({rows} rows \
-         of logits)",
-        references.len(),
+         mode: {} preemptions ({:?}), {} steps; {identical} of {} bit-identical to their solo \
+         runs ({rows} rows of logits)",
+        keys.len(),
         E4_BLOCKS as usize * BLOCK_SIZE,
         together.preemptions,
+        victims(&b.references, &together, &keys),
         together.steps,
-        identical,
-        references.len()
+        keys.len()
     );
     verdict(failures)
 }

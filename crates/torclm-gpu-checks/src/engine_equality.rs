@@ -17,10 +17,12 @@
 //! [`pressure`] (E5 preemption, E6 cancellation, E7 more requests than run at once).
 
 mod isolation;
+mod judge;
 mod oracle;
 mod pressure;
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -28,11 +30,11 @@ use torclm_engine::{
     EngineConfig, EngineCore, EngineError, Event, FinishReason, RequestOptions, Session,
     SessionOptions, Step, StepReport,
 };
-use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu};
+use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu, mem_available_bytes};
 use torclm_model::{RequestId, StepBatch};
-use torclm_oracle::{
-    FreeRun, Manifest, OracleFile, Tolerances, free_run, read_dir, read_tolerances_for,
-};
+use torclm_oracle::{Manifest, OracleFile, Tolerances, read_dir, read_tolerances_for};
+
+use judge::{against_solo, bitwise};
 
 /// The context cap of a request (the checks' usual 4,096).
 const CONTEXT: usize = 4096;
@@ -49,6 +51,21 @@ const TOP: usize = 20;
 /// Steps after which a run that is still busy is a livelock, not a slow run (the longest run,
 /// E7's 24 requests, takes a few hundred).
 const MAX_STEPS: usize = 20_000;
+
+/// E4's and E5's submission order: the last admitted request is the first preempted, so the
+/// last places hold prompts whose runs have no near tie against their solo runs (`02-long-text`
+/// and `08-code-emoji-literal` have one, at ids 45 and 5), so that a resumed request is judged
+/// past the id where it was preempted.
+const RESUME_ORDER: [&str; 8] = [
+    "01-one-line",
+    "02-long-text",
+    "08-code-emoji-literal",
+    "03-three-turns",
+    "04-tools",
+    "06-thinking-off",
+    "07-french-chinese",
+    "05-thinking-on",
+];
 
 /// The checks, in the order they run.
 const CHECKS: [(&str, Check); 8] = [
@@ -96,15 +113,7 @@ pub fn run(
         let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
         let tol =
             read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
-        let family = torclm_families::open(model_dir).map_err(text)?;
-        let options = SessionOptions {
-            context: CONTEXT,
-            kv_tokens: KV_TOKENS,
-            step_rows: STEP_ROWS,
-            reserve: DEFAULT_HOST_RESERVE_BYTES,
-            reproducible: false,
-        };
-        let session = Session::open(gpu, model_dir, family, &options).map_err(text)?;
+        let session = open_session(gpu, model_dir)?;
         Ok::<_, String>((manifest, references, tol, session))
     })();
     let (manifest, references, tol, mut session) = match loaded {
@@ -131,6 +140,55 @@ pub fn run(
     };
     for (name, check) in wanted {
         report(name, check(&mut bench));
+    }
+}
+
+/// How long the load waits for memory an earlier check freed to come back.
+const MEMORY_WAIT: Duration = Duration::from_secs(120);
+
+/// Opens the checks' session. An earlier check's session (`oracle_match`, `engine_smoke`) has
+/// just been dropped, and cuda-core frees device buffers with `cuMemFreeAsync`: `MemAvailable`
+/// rises only once the frees have run. So the context and the stream are synchronized first, and
+/// a plan refused for memory is retried, re-reading `/proc/meminfo`, for up to [`MEMORY_WAIT`].
+fn open_session<'g>(gpu: &'g Gpu, model_dir: &Path) -> Result<Session<'g>, String> {
+    gpu.context().synchronize().map_err(text)?;
+    gpu.stream().synchronize().map_err(text)?;
+    let options = SessionOptions {
+        context: CONTEXT,
+        kv_tokens: KV_TOKENS,
+        step_rows: STEP_ROWS,
+        reserve: DEFAULT_HOST_RESERVE_BYTES,
+        reproducible: false,
+    };
+    let started = Instant::now();
+    loop {
+        let family = torclm_families::open(model_dir).map_err(text)?;
+        match Session::open(gpu, model_dir, family, &options) {
+            Ok(session) => {
+                if started.elapsed() > Duration::from_secs(1) {
+                    println!(
+                        "INFO engine_equality: the load waited {:.0} s for freed memory",
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                return Ok(session);
+            }
+            Err(EngineError::Plan(e)) if started.elapsed() < MEMORY_WAIT => {
+                let available = mem_available_bytes().map_or(0, |b| b >> 20);
+                println!(
+                    "INFO engine_equality: waiting for memory ({e}; MemAvailable {available} MiB)"
+                );
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "after {:.0} s (memory freed by earlier checks had up to {} s to come back): \
+                     {e}",
+                    started.elapsed().as_secs_f64(),
+                    MEMORY_WAIT.as_secs()
+                ));
+            }
+        }
     }
 }
 
@@ -285,6 +343,8 @@ pub(crate) struct Outcome {
     steps: usize,
     /// Preemptions, all steps together.
     preemptions: usize,
+    /// Each preemption: the submission preempted and the ids it had then (it resumes from them).
+    victims: Vec<(usize, usize)>,
     free_blocks: usize,
     total_blocks: usize,
 }
@@ -317,6 +377,7 @@ pub(crate) fn drive<S: Step>(
     let mut receivers: Vec<Option<UnboundedReceiver<Event>>> = (0..n).map(|_| None).collect();
     let mut submitted = vec![false; n];
     let (mut clock, mut steps, mut preemptions) = (0, 0, 0);
+    let mut victims = Vec::new();
     loop {
         for (i, s) in submissions.iter().enumerate() {
             if !submitted[i] && s.at_step <= clock {
@@ -342,6 +403,11 @@ pub(crate) fn drive<S: Step>(
         }
         preemptions += report.preempted.len();
         drain(&mut receivers, &mut replies);
+        // A request preempted this step computed no row in it: its ids are those it had.
+        for id in &report.preempted {
+            let i = id.0 as usize;
+            victims.push((i, replies.get(i).map_or(0, |r| r.ids.len())));
+        }
         for i in on_step(&report, &replies, clock) {
             core.cancel(request(i));
         }
@@ -350,6 +416,7 @@ pub(crate) fn drive<S: Step>(
         replies,
         steps,
         preemptions,
+        victims,
         free_blocks: core.free_blocks(),
         total_blocks: core.total_blocks(),
     })
@@ -397,106 +464,14 @@ fn finished(reply: &Reply) -> Result<FinishReason, String> {
     }
 }
 
-/// `solo` (the request alone) as an oracle file: its ids as `greedy_ids`, its top pairs as
-/// `top_logprobs`, so the oracle rule can judge another run of the same prompt against it.
-fn as_oracle(reference: &OracleFile, solo: &Reply) -> OracleFile {
-    OracleFile {
-        id: reference.id.clone(),
-        input_ids: reference.input_ids.clone(),
-        greedy_ids: solo.ids.clone(),
-        top_logprobs: solo.top.clone(),
-        teacher_forced: None,
-    }
-}
-
-/// How a run agreed with its solo run.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Agreement {
-    /// Where a near tie stopped the comparison.
-    near_tie_at: Option<usize>,
-    /// The largest |Δ| of the chosen id's log-probability over the ids both chose alike.
-    max_delta: f64,
-}
-
-/// E2's rule: `candidate` finished and passes the free-run clause under `delta` against `solo`
-/// (both ran with their top pairs).
-fn against_solo(
-    reference: &OracleFile,
-    solo: &Reply,
-    candidate: &Reply,
-    delta: f64,
-) -> Result<Agreement, String> {
-    finished(candidate)?;
-    if solo.top.len() != solo.ids.len() || solo.top.iter().any(|t| t.len() < 2) {
-        return Err("the solo run has no top pairs to judge against".to_string());
-    }
-    let near_tie_at = match free_run(&as_oracle(reference, solo), &candidate.ids, delta) {
-        FreeRun::Pass { near_tie_at, .. } => near_tie_at,
-        FreeRun::Fail {
-            position,
-            expected,
-            got,
-        } => {
-            return Err(format!(
-                "id {position}: {got}, the solo run's {expected} (solo gap {:.4})",
-                solo.top[position][0].1 - solo.top[position][1].1
-            ));
-        }
-        FreeRun::LengthMismatch { expected, got } => {
-            return Err(format!("{got} ids, the solo run has {expected}"));
-        }
-    };
-    let alike = near_tie_at.unwrap_or(solo.ids.len());
-    let max_delta = solo
-        .top
+/// The preemptions of `outcome` in words: each victim (its prompt's id, submission `i` being
+/// prompt `keys[i]`) and the ids it had then.
+fn victims(references: &[OracleFile], outcome: &Outcome, keys: &[usize]) -> Vec<String> {
+    outcome
+        .victims
         .iter()
-        .zip(&candidate.top)
-        .take(alike)
-        .filter_map(|(s, c)| Some((s.first()?.1 - c.first()?.1).abs()))
-        .fold(0.0, f64::max);
-    Ok(Agreement {
-        near_tie_at,
-        max_delta,
-    })
-}
-
-/// Whether `a` and `b` chose the same ids from bit-identical rows of logits; the first
-/// difference otherwise (with its largest |Δ|).
-fn bitwise(a: &Reply, b: &Reply) -> Result<(), String> {
-    if a.logits.len() != a.ids.len() || b.logits.len() != b.ids.len() {
-        return Err("a run did not capture its logits".to_string());
-    }
-    for (i, (x, y)) in a.logits.iter().zip(&b.logits).enumerate() {
-        if x.len() != y.len() {
-            return Err(format!("row {i}: {} logits against {}", x.len(), y.len()));
-        }
-        let differ = x
-            .iter()
-            .zip(y)
-            .filter(|(p, q)| p.to_bits() != q.to_bits())
-            .count();
-        if differ > 0 {
-            let max = x
-                .iter()
-                .zip(y)
-                .map(|(p, q)| f64::from((p - q).abs()))
-                .fold(0.0, f64::max);
-            return Err(format!(
-                "row {i}: {differ} logits differ in their bits (max |Δ| {max:.3e})"
-            ));
-        }
-        if a.ids.get(i) != b.ids.get(i) {
-            return Err(format!(
-                "id {i}: {:?} against {:?} from identical logits",
-                a.ids.get(i),
-                b.ids.get(i)
-            ));
-        }
-    }
-    if a.ids.len() != b.ids.len() {
-        return Err(format!("{} ids against {}", a.ids.len(), b.ids.len()));
-    }
-    Ok(())
+        .map(|&(i, ids)| format!("{} after {ids} ids", references[keys[i]].id))
+        .collect()
 }
 
 /// The prompts of the oracle files whose ids are `wanted`, in that order, by index.
