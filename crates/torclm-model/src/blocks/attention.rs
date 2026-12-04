@@ -160,6 +160,13 @@ pub fn check_attention(
 /// Causal grouped-query attention of each row against its request's positions up to its own,
 /// read through its block table, with the softmax scale `1 / sqrt(head_dim)`. The rows' keys
 /// and values must be stored already (`rope_and_store`).
+///
+/// **The kernel is chosen by row kind, never by row count.** Decode rows go to the split-K decode
+/// attention (`attention_decode`), prompt rows to the tiled prefill attention
+/// (`attention_prefill`): two launches over disjoint rows of `out`. Each kernel's arithmetic for a
+/// row depends only on the row's position and keys (tiles and splits are aligned to absolute
+/// positions), so a row gets the same bits whatever chunk or batch it came in. The reference
+/// kernel (`attention_reference`) is off the serving path.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     gpu: &Gpu,
@@ -192,17 +199,48 @@ pub fn attention(
         capacity,
     )?;
     let scale = (1.0 / (shape.head_dim as f64).sqrt()) as f32;
-    Ok(kernels.attention.attention(
-        gpu.stream(),
-        q,
-        k_cache,
-        v_cache,
-        paged,
-        rows,
-        shape.heads,
-        shape.kv_heads,
-        shape.head_dim,
-        scale,
-        out,
-    )?)
+    let (decode, prompt) = (batch.decode_rows()?, batch.prompt_rows()?);
+    if decode.len() + prompt.len() != rows {
+        return Err(shape_error(
+            "attention",
+            format!(
+                "{} decode and {} prompt rows uploaded for a step of {rows} rows",
+                decode.len(),
+                prompt.len()
+            ),
+        ));
+    }
+    if !decode.is_empty() {
+        let mut scratch = batch.decode_scratch()?;
+        kernels.attention_decode.attention(
+            gpu.stream(),
+            q,
+            k_cache,
+            v_cache,
+            paged,
+            decode,
+            shape.heads,
+            shape.kv_heads,
+            shape.head_dim,
+            scale,
+            &mut scratch,
+            out,
+        )?;
+    }
+    if !prompt.is_empty() {
+        kernels.attention_prefill.attention(
+            gpu.stream(),
+            q,
+            k_cache,
+            v_cache,
+            paged,
+            prompt,
+            shape.heads,
+            shape.kv_heads,
+            shape.head_dim,
+            scale,
+            out,
+        )?;
+    }
+    Ok(())
 }

@@ -1,7 +1,9 @@
 //! Paged addressing on the CPU: one block size, the checks of the paged kernel inputs, and where
 //! a batch's rows live in the pool.
 
-use torclm_kernels::paged::{BLOCK_SIZE, NO_BLOCK, check_paged_rows};
+use torclm_kernels::attention_decode::{self, DECODE_GROUP, SPLIT, scratch_len};
+use torclm_kernels::attention_prefill::{self, KEY_TILE, ROW_TILE, plan_tiles};
+use torclm_kernels::paged::{BLOCK_SIZE, NO_BLOCK, check_paged_rows, check_row_set};
 use torclm_kernels::rope::check_rope_rows;
 use torclm_model::{BatchLayout, PromptRun, RequestId, Row, RowKind, SeqBlocks, StepBatch};
 
@@ -186,4 +188,61 @@ fn two_requests_of_prompt_rows_are_two_runs() {
     let layout = BatchLayout::of(&batch, 128).unwrap();
     assert_eq!(layout.prompt_runs.len(), 2, "a run never crosses requests");
     assert_eq!(layout.slots, vec![48, 49, 64, 65]);
+}
+
+#[test]
+fn row_sets_are_distinct_rows_of_the_launch() {
+    assert!(check_row_set(&[3, 0, 2], 4).is_ok());
+    assert!(check_row_set(&[], 0).is_ok());
+    let message = check_row_set(&[1, 4], 4).unwrap_err();
+    assert!(
+        message.contains("entry 1 of the row set is row 4"),
+        "{message}"
+    );
+    let message = check_row_set(&[2, 0, 2], 4).unwrap_err();
+    assert!(
+        message.contains("entry 2 of the row set repeats row 2"),
+        "{message}"
+    );
+}
+
+#[test]
+fn prefill_tiles_never_cross_requests_and_hold_at_most_64_rows() {
+    assert_eq!(ROW_TILE, 64);
+    // Launch rows 0..3 are sequence 0, 3..200 sequence 1, 200..203 sequence 0 again.
+    let seq: Vec<u32> = (0..203).map(|r| u32::from((3..200).contains(&r))).collect();
+    // The prompt rows: 1, 2, then 3..200, then 200 and 202 (a gap inside one sequence).
+    let rows: Vec<u32> = [1, 2].into_iter().chain(3..200).chain([200, 202]).collect();
+    assert_eq!(
+        plan_tiles(&rows, &seq),
+        vec![0, 2, 2, 64, 66, 64, 130, 64, 194, 5, 199, 2],
+        "197 rows of sequence 1 are 64 + 64 + 64 + 5"
+    );
+    assert!(plan_tiles(&[], &seq).is_empty());
+}
+
+#[test]
+fn the_decode_scratch_and_the_rescales() {
+    // 16 rows x 32 heads x 80 splits (40,960 / 512) x 130 values x 4 bytes = 21,299,200 bytes.
+    assert_eq!(DECODE_GROUP, 16);
+    assert_eq!(SPLIT, 512);
+    assert_eq!(scratch_len(32, 128, 40_960), Some(16 * 32 * 80 * 130));
+    assert_eq!(
+        scratch_len(32, 128, 40_960).map(|n| n * 4),
+        Some(21_299_200)
+    );
+    // A context that is not a multiple of 512 still has its last split.
+    assert_eq!(scratch_len(4, 128, 513), Some(16 * 4 * 2 * 130));
+    assert_eq!(scratch_len(usize::MAX, 128, 40_960), None);
+    // Prefill: a weight can be rescaled by every later key tile; decode: once, past one split.
+    assert_eq!(KEY_TILE, 64);
+    for (context, prefill, decode) in [(1, 0, 0), (64, 0, 0), (65, 1, 0), (512, 7, 0), (513, 8, 1)]
+    {
+        assert_eq!(attention_prefill::rescales(context), prefill, "{context}");
+        assert_eq!(attention_decode::rescales(context), decode, "{context}");
+    }
+    // The depths: 128 serial FMAs and the scale; 4 products of a lane, 5 butterfly levels, the
+    // scale.
+    assert_eq!(attention_prefill::SCORE_DEPTH, 129);
+    assert_eq!(attention_decode::SCORE_DEPTH, 10);
 }

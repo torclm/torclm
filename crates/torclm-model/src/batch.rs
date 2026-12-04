@@ -286,7 +286,7 @@ pub(crate) fn check_distinct_logit_rows(logit_rows: &[usize]) -> Result<(), Batc
 }
 
 /// The M2 rule: one request, consecutive positions. Consecutive positions are also distinct,
-/// which the RoPE launch needs (`RopePositions` refuses duplicates again, at upload).
+/// which the RoPE launch needs (`RopeRows` refuses a slot twice, at upload).
 fn check_batch(rows: &[Row]) -> Result<(), BatchError> {
     if rows.iter().any(|r| r.request != rows[0].request) {
         return Err(BatchError::MixedRequests);

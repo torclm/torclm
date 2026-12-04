@@ -12,6 +12,8 @@ use torclm_gpu::{GpuError, KernelResources};
 
 use crate::add::{self, AddKernels};
 use crate::attention::{self, AttentionKernels};
+use crate::attention_decode::{self, AttentionDecodeKernels};
+use crate::attention_prefill::{self, AttentionPrefillKernels};
 use crate::embed::{self, EmbedKernels};
 use crate::gemm::{self, GemmKernels};
 use crate::gemm_mma::{self, GemmMmaKernels};
@@ -42,6 +44,8 @@ pub const MODULES: &[ModuleInfo] = &[
     rmsnorm::INFO,
     rope::INFO,
     attention::INFO,
+    attention_prefill::INFO,
+    attention_decode::INFO,
     gemm::INFO,
     gemv::INFO,
     mma_probe::INFO,
@@ -64,8 +68,12 @@ pub struct Kernels {
     pub rmsnorm: RmsnormKernels,
     /// RoPE with the KV-cache write.
     pub rope: RopeKernels,
-    /// The reference attention.
+    /// The reference attention (readable, checked; not on the serving path).
     pub attention: AttentionKernels,
+    /// The tiled prefill attention: every prompt row.
+    pub attention_prefill: AttentionPrefillKernels,
+    /// The split-K decode attention: every decode row.
+    pub attention_decode: AttentionDecodeKernels,
     /// The reference GEMM (readable, checked; not on the serving path).
     pub gemm: GemmKernels,
     /// The decode GEMV.
@@ -107,6 +115,8 @@ impl Kernels {
             rmsnorm: RmsnormKernels::load(ctx)?,
             rope: RopeKernels::load(ctx)?,
             attention: AttentionKernels::load(ctx)?,
+            attention_prefill: AttentionPrefillKernels::load(ctx)?,
+            attention_decode: AttentionDecodeKernels::load(ctx)?,
             gemm: GemmKernels::load(ctx)?,
             gemv: GemvKernels::load(ctx)?,
             mma_probe: MmaProbeKernels::load(ctx)?,
@@ -125,6 +135,8 @@ impl Kernels {
         all.extend(self.rmsnorm.resources()?);
         all.extend(self.rope.resources()?);
         all.extend(self.attention.resources()?);
+        all.extend(self.attention_prefill.resources()?);
+        all.extend(self.attention_decode.resources()?);
         all.extend(self.gemm.resources()?);
         all.extend(self.gemv.resources()?);
         all.extend(self.mma_probe.resources()?);

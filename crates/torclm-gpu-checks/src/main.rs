@@ -7,6 +7,7 @@ mod gate;
 mod gemm_inputs;
 mod hidden;
 mod kernels_attention;
+mod kernels_attention_fast;
 mod kernels_gemm;
 mod kernels_gemm_mma;
 mod kernels_gemv;

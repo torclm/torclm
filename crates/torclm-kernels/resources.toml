@@ -80,3 +80,18 @@ shared_bytes = 12288
 registers = 124
 local_bytes = 0
 shared_bytes = 49152
+
+[attention_prefill_tiled]
+registers = 122
+local_bytes = 0
+shared_bytes = 49152
+
+[attention_decode_split]
+registers = 48
+local_bytes = 0
+shared_bytes = 16420
+
+[attention_decode_merge]
+registers = 40
+local_bytes = 0
+shared_bytes = 0

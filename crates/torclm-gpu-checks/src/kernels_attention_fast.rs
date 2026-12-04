@@ -1,0 +1,381 @@
+//! Checks of the fast attention kernels: the tiled prefill (`attention_prefill_tiled`) and the
+//! split-K decode (`attention_decode_split`, `attention_decode_merge`).
+//!
+//! Every request's keys and values are scattered over a pool of random keys through its own
+//! block table, and every output is held, through the kit's comparator, to
+//! `bounds::attention_rescaled` with the kernel's stated score depth and rescales, against the
+//! float64 reference over the request's keys in order. Planted faults must fail the same
+//! comparator at the planted place. Two checks hold the kernels' reason to exist bit for bit: a
+//! prompt row gets the same output whatever chunk of the prompt it came in, and a decode row the
+//! same alone or in a batch.
+
+mod bench;
+mod decode;
+mod edges;
+mod prefill;
+
+use torclm_gpu::Gpu;
+use torclm_kernels::attention_decode::{self, AttentionDecodeKernels};
+use torclm_kernels::attention_prefill::{self, AttentionPrefillKernels, PrefillRows};
+use torclm_kernels::paged::{BLOCK_SIZE, PagedRows, RowSet};
+use torclm_reference::compare::bounds;
+use torclm_reference::ops::{self, Attention};
+
+use crate::checks::Check;
+use crate::kernels_attention::{HEAD_DIM, HEADS, KV_HEADS, SLOT, scale};
+use crate::kernels_rows::{text, zeroed};
+use crate::kit::{download, random_bf16, splitmix, upload};
+
+/// Every check of the fast attention kernels, in the order they run.
+pub fn all() -> Vec<Check> {
+    vec![
+        (
+            "attention_prefill_matches_cpu",
+            prefill::attention_prefill_matches_cpu,
+        ),
+        (
+            "attention_prefill_chunk_start_invariance",
+            prefill::attention_prefill_chunk_start_invariance,
+        ),
+        (
+            "attention_decode_matches_cpu",
+            decode::attention_decode_matches_cpu,
+        ),
+        (
+            "attention_decode_batch_invariance",
+            decode::attention_decode_batch_invariance,
+        ),
+        ("attention_fast_small", edges::attention_fast_small),
+        (
+            "attention_fast_exact_inputs",
+            edges::attention_fast_exact_inputs,
+        ),
+        (
+            "attention_fast_survives_a_huge_score",
+            edges::attention_fast_survives_a_huge_score,
+        ),
+        (
+            "attention_fast_refuses_bad_launches",
+            edges::attention_fast_refuses_bad_launches,
+        ),
+        (
+            "attention_fast_ignores_bad_tables",
+            edges::attention_fast_ignores_bad_tables,
+        ),
+        (
+            "attention_fast_vs_reference",
+            bench::attention_fast_vs_reference,
+        ),
+        ("attention_fast_bench", bench::attention_fast_bench),
+    ]
+}
+
+/// Which fast kernel a launch runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Prefill,
+    Decode,
+}
+
+impl Kind {
+    /// The bound of an output of a row at a context of `context` keys: `bounds::attention_rescaled`
+    /// with the reference's two numbers for its (row, head) and the kernel's depth and rescales.
+    fn bound(self, want: f64, max_abs_v: f64, terms: f64, context: usize) -> f64 {
+        let (depth, rescales) = match self {
+            Kind::Prefill => (
+                attention_prefill::SCORE_DEPTH,
+                attention_prefill::rescales(context),
+            ),
+            Kind::Decode => (
+                attention_decode::SCORE_DEPTH,
+                attention_decode::rescales(context),
+            ),
+        };
+        bounds::attention_rescaled(want, max_abs_v, terms, depth, context, rescales)
+    }
+}
+
+/// A pool of `blocks` blocks of random keys in [-1, 1] and values in [-2, 2], on the host (for
+/// the reference) and on the device.
+pub(crate) struct Pool {
+    pub(crate) blocks: usize,
+    pub(crate) k: Vec<f64>,
+    pub(crate) v: Vec<f64>,
+    pub(crate) k_device: cuda_core::DeviceBuffer<torclm_kernels::Bf16>,
+    pub(crate) v_device: cuda_core::DeviceBuffer<torclm_kernels::Bf16>,
+}
+
+impl Pool {
+    pub(crate) fn random(gpu: &Gpu, seed: u64, blocks: usize) -> Result<Pool, String> {
+        let values = blocks * BLOCK_SIZE * SLOT;
+        Pool::new(
+            gpu,
+            blocks,
+            random_bf16(seed, values, 1.0),
+            random_bf16(seed + 1, values, 2.0),
+        )
+    }
+
+    pub(crate) fn new(gpu: &Gpu, blocks: usize, k: Vec<f64>, v: Vec<f64>) -> Result<Pool, String> {
+        Ok(Pool {
+            blocks,
+            k_device: upload(gpu, &k)?,
+            v_device: upload(gpu, &v)?,
+            k,
+            v,
+        })
+    }
+
+    /// The keys and values of positions `0..held` of a request with `table`, in order.
+    pub(crate) fn gather(&self, table: &[u32], held: usize) -> (Vec<f64>, Vec<f64>) {
+        let (mut k, mut v) = (
+            Vec::with_capacity(held * SLOT),
+            Vec::with_capacity(held * SLOT),
+        );
+        for p in 0..held {
+            let slot = (table[p / BLOCK_SIZE] as usize * BLOCK_SIZE + p % BLOCK_SIZE) * SLOT;
+            k.extend_from_slice(&self.k[slot..][..SLOT]);
+            v.extend_from_slice(&self.v[slot..][..SLOT]);
+        }
+        (k, v)
+    }
+}
+
+/// A table of `held.div_ceil(16)` distinct blocks of a pool of `blocks`, in a random order made
+/// from `seed`, never the pool's last block (kept free for planted faults). Tables of different
+/// requests may share blocks: the kernels only read the pool.
+pub(crate) fn random_table(seed: u64, held: usize, blocks: usize) -> Vec<u32> {
+    let mut all: Vec<u32> = (0..blocks as u32 - 1).collect();
+    let mut state = seed;
+    let want = held.div_ceil(BLOCK_SIZE);
+    // A partial Fisher-Yates: the first `want` places.
+    for i in 0..want {
+        let j = i + (splitmix(&mut state) % (all.len() - i) as u64) as usize;
+        all.swap(i, j);
+    }
+    all.truncate(want);
+    all
+}
+
+/// One request of a launch: rows at positions `first..first + rows` (or the listed positions),
+/// its table over the pool, and its queries.
+pub(crate) struct Request {
+    pub(crate) positions: Vec<u32>,
+    pub(crate) table: Vec<u32>,
+    pub(crate) q: Vec<f64>,
+}
+
+impl Request {
+    /// Rows at `first..first + rows` with a random table and queries in [-1, 1].
+    pub(crate) fn new(seed: u64, first: usize, rows: usize, blocks: usize) -> Request {
+        Request::at(
+            seed,
+            (first..first + rows).map(|p| p as u32).collect(),
+            blocks,
+        )
+    }
+
+    /// Rows at `positions` (any order, any gaps) with a random table and queries in [-1, 1].
+    pub(crate) fn at(seed: u64, positions: Vec<u32>, blocks: usize) -> Request {
+        let held = positions.iter().map(|&p| p as usize + 1).max().unwrap_or(0);
+        Request {
+            table: random_table(seed, held, blocks),
+            q: random_bf16(seed + 1, positions.len() * HEADS * HEAD_DIM, 1.0),
+            positions,
+        }
+    }
+
+    /// One past the furthest position.
+    fn held(&self) -> usize {
+        self.positions
+            .iter()
+            .map(|&p| p as usize + 1)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// The float64 reference of a request's rows and the bound of every output, for `kind`.
+pub(crate) fn reference(pool: &Pool, r: &Request, kind: Kind) -> (Vec<f64>, Vec<f64>) {
+    let (k, v) = pool.gather(&r.table, r.held());
+    let width = HEADS * HEAD_DIM;
+    let (mut want, mut bound) = (Vec::new(), Vec::new());
+    // `ops::attention` takes consecutive rows; one call per row keeps any position list.
+    for (i, &p) in r.positions.iter().enumerate() {
+        let p = p as usize;
+        let seen = (p + 1) * SLOT;
+        let one: Attention = ops::attention(
+            &r.q[i * width..][..width],
+            &k[..seen],
+            &v[..seen],
+            HEADS,
+            KV_HEADS,
+            HEAD_DIM,
+            p,
+            f64::from(scale()),
+        );
+        for (j, &w) in one.out.iter().enumerate() {
+            let th = j / HEAD_DIM;
+            bound.push(kind.bound(w, one.max_abs_v[th], one.max_abs_score_terms[th], p + 1));
+        }
+        want.extend(one.out);
+    }
+    (want, bound)
+}
+
+/// A launch of requests, rows in request order: what the kernels take, and the row set of the
+/// rows of `kind` (by default all of them).
+pub(crate) struct Launch {
+    pub(crate) q: Vec<f64>,
+    pub(crate) positions: Vec<u32>,
+    pub(crate) seq: Vec<u32>,
+    pub(crate) tables: Vec<Vec<u32>>,
+}
+
+impl Launch {
+    pub(crate) fn of(requests: &[Request]) -> Launch {
+        let mut launch = Launch {
+            q: Vec::new(),
+            positions: Vec::new(),
+            seq: Vec::new(),
+            tables: Vec::new(),
+        };
+        for (s, r) in requests.iter().enumerate() {
+            launch.q.extend_from_slice(&r.q);
+            launch.positions.extend_from_slice(&r.positions);
+            launch
+                .seq
+                .extend(std::iter::repeat_n(s as u32, r.positions.len()));
+            launch.tables.push(r.table.clone());
+        }
+        launch
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.positions.len()
+    }
+}
+
+/// Runs `kind`'s kernel over `rows` of `launch` (every row when `None`), its tables as given,
+/// over `pool`, into an output that starts as `marker` (zeros when `None`); returns the output.
+pub(crate) fn run(
+    gpu: &Gpu,
+    kind: Kind,
+    pool: &Pool,
+    launch: &Launch,
+    rows: Option<&[u32]>,
+    marker: Option<&[f64]>,
+) -> Result<Vec<f64>, String> {
+    let (matrix, width) = crate::kernels_attention::table_matrix(&launch.tables);
+    let paged = PagedRows::new(
+        gpu.stream(),
+        &launch.positions,
+        &launch.seq,
+        &matrix,
+        width,
+        pool.blocks,
+    )
+    .map_err(text)?;
+    run_paged(gpu, kind, pool, launch, &paged, rows, marker)
+}
+
+/// [`run`] with the paged rows given (for faults the CPU check would refuse).
+pub(crate) fn run_paged(
+    gpu: &Gpu,
+    kind: Kind,
+    pool: &Pool,
+    launch: &Launch,
+    paged: &PagedRows,
+    rows: Option<&[u32]>,
+    marker: Option<&[f64]>,
+) -> Result<Vec<f64>, String> {
+    let all: Vec<u32> = (0..launch.rows() as u32).collect();
+    let rows = rows.unwrap_or(&all);
+    let mut out = match marker {
+        Some(m) => upload(gpu, m)?,
+        None => zeroed(gpu, launch.q.len())?,
+    };
+    let q = upload(gpu, &launch.q)?;
+    let (k, v) = (&pool.k_device, &pool.v_device);
+    let s = gpu.stream();
+    match kind {
+        Kind::Prefill => {
+            let kernels = AttentionPrefillKernels::load(gpu.context()).map_err(text)?;
+            let set = PrefillRows::new(s, rows, &launch.seq).map_err(text)?;
+            kernels
+                .attention(
+                    s,
+                    &q,
+                    k,
+                    v,
+                    paged,
+                    &set,
+                    HEADS,
+                    KV_HEADS,
+                    HEAD_DIM,
+                    scale(),
+                    &mut out,
+                )
+                .map_err(text)?;
+        }
+        Kind::Decode => {
+            let kernels = AttentionDecodeKernels::load(gpu.context()).map_err(text)?;
+            let set = RowSet::new(s, rows, launch.rows()).map_err(text)?;
+            let mut scratch = decode_scratch(gpu, paged.positions_end())?;
+            kernels
+                .attention(
+                    s,
+                    &q,
+                    k,
+                    v,
+                    paged,
+                    &set,
+                    HEADS,
+                    KV_HEADS,
+                    HEAD_DIM,
+                    scale(),
+                    &mut scratch,
+                    &mut out,
+                )
+                .map_err(text)?;
+        }
+    }
+    download(gpu, &out)
+}
+
+/// A decode scratch for contexts up to `positions`.
+pub(crate) fn decode_scratch(
+    gpu: &Gpu,
+    positions: usize,
+) -> Result<cuda_core::DeviceBuffer<f32>, String> {
+    let len = attention_decode::scratch_len(HEADS, HEAD_DIM, positions.max(1))
+        .ok_or("the scratch size overflows")?;
+    cuda_core::DeviceBuffer::<f32>::zeroed(gpu.stream(), len).map_err(text)
+}
+
+/// The reference and bounds of every row of `requests`, in launch order.
+pub(crate) fn want_of(pool: &Pool, requests: &[Request], kind: Kind) -> (Vec<f64>, Vec<f64>) {
+    let (mut want, mut bound) = (Vec::new(), Vec::new());
+    for r in requests {
+        let (w, b) = reference(pool, r, kind);
+        want.extend(w);
+        bound.extend(b);
+    }
+    (want, bound)
+}
+
+/// The first value whose bits differ between two outputs, as text naming its row.
+pub(crate) fn first_difference(a: &[f64], b: &[f64]) -> Option<String> {
+    a.iter()
+        .zip(b)
+        .position(|(x, y)| x.to_bits() != y.to_bits())
+        .map(|i| {
+            format!(
+                "value {i} (row {}, head {}) is {} then {}",
+                i / (HEADS * HEAD_DIM),
+                i / HEAD_DIM % HEADS,
+                a[i],
+                b[i]
+            )
+        })
+}

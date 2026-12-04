@@ -103,6 +103,11 @@ fn bounds_follow_their_formulas() {
     let d = bounds::dot(10, 3.0);
     let want = 1.0 / 128.0 + 4.0 * (d + 2.0 * u * (3.0 + d) + 4.0 * u + 12.0 * u);
     assert_eq!(a, want);
+    // No rescale is the plain bound; each rescale adds one more `s - max` and one more `expf`.
+    assert_eq!(bounds::attention_rescaled(1.0, 2.0, 3.0, 10, 10, 0), a);
+    let three = bounds::attention_rescaled(1.0, 2.0, 3.0, 10, 10, 3);
+    let extra = 4.0 * 3.0 * (2.0 * u * (3.0 + d) + 4.0 * u);
+    assert!((three - a - extra).abs() < 1e-15, "{three} {a} {extra}");
 }
 
 #[test]

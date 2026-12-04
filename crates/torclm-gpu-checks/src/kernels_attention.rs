@@ -14,6 +14,8 @@ mod rope;
 mod rope_refusals;
 mod rope_slots;
 
+pub(crate) use attn::{report_fp32_part, scale};
+
 use torclm_gpu::Gpu;
 use torclm_kernels::paged::{BLOCK_SIZE, NO_BLOCK, PagedRows};
 use torclm_reference::ops;

@@ -15,6 +15,7 @@ use cuda_core::DeviceBuffer;
 use torclm_gpu::copy::buffer_prefix_to_host;
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::Bf16;
+use torclm_kernels::attention_decode::scratch_len;
 
 /// The buffers of a step. The activation buffers are `rows` rows long (more than a step uses is
 /// fine: kernels take the row count of the step); the uploaded [`batch`](Workspace::batch) is
@@ -64,9 +65,11 @@ impl Workspace {
     /// The bytes the workspace takes for `rows` rows and `logit_rows` rows of logits: what
     /// [`Workspace::new`] allocates, and what the memory plan counts, with the batch's index
     /// buffers, replaced at every step with exactly the rows of the batch: [`INDEX_WORDS_PER_ROW`]
-    /// 32-bit words a row. Not counted: the step's block-table matrix (one word per table entry,
-    /// a few KB to a few tens of KB), which the host reserve absorbs. An overflow gives
-    /// `u64::MAX`, which no plan accepts.
+    /// 32-bit words a row; and the decode attention's scratch, FP32, sized for the model's longest
+    /// context (`attention_decode::scratch_len(heads, head_dim, max_positions)`, whatever `rows`).
+    /// Not counted: the step's block-table matrix (one word per table entry, a few KB to a few
+    /// tens of KB) and the prefill tiles (two words per tile of at most 64 rows of one request),
+    /// which the host reserve absorbs. An overflow gives `u64::MAX`, which no plan accepts.
     pub fn bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> u64 {
         Self::checked_bytes(shape, rows, logit_rows).unwrap_or(u64::MAX)
     }
@@ -81,9 +84,11 @@ impl Workspace {
             .checked_add(sizes.inter.checked_mul(3)?)?
             .checked_add(sizes.logit_in)?
             .checked_add(sizes.logits)?;
+        let scratch = scratch_len(shape.heads, shape.head_dim, shape.max_positions)? as u64;
         bf16_values
             .checked_mul(2)?
-            .checked_add((rows as u64).checked_mul(4 * INDEX_WORDS_PER_ROW)?)
+            .checked_add((rows as u64).checked_mul(4 * INDEX_WORDS_PER_ROW)?)?
+            .checked_add(scratch.checked_mul(4)?)
     }
 
     /// Allocates the workspace for steps of up to `rows` rows. Refused when `rows` is zero or
@@ -95,6 +100,16 @@ impl Workspace {
             .ok_or_else(|| ModelError::Shape {
                 block: "workspace",
                 detail: format!("{rows} rows do not make a workspace"),
+            })?;
+        let scratch =
+            scratch_len(shape.heads, shape.head_dim, shape.max_positions).ok_or_else(|| {
+                ModelError::Shape {
+                    block: "workspace",
+                    detail: format!(
+                        "a decode scratch for {} heads over {} positions overflows",
+                        shape.heads, shape.max_positions
+                    ),
+                }
             })?;
         let bf16 = |len: u64| {
             // A count that does not fit the address space cannot be allocated: refused.
@@ -121,7 +136,7 @@ impl Workspace {
             act: bf16(sizes.inter)?,
             logit_in: bf16(sizes.logit_in)?,
             logits: bf16(sizes.logits)?,
-            batch: DeviceBatch::empty(gpu)?,
+            batch: DeviceBatch::empty(gpu, scratch)?,
             shape: *shape,
             rows,
         })
@@ -156,9 +171,9 @@ impl Workspace {
             });
         }
         // Everything is built first and assigned together: an error leaves the previous batch
-        // whole.
-        self.batch = DeviceBatch::upload(gpu, batch, capacity, self.shape.max_positions)?;
-        Ok(())
+        // whole (and the decode scratch is kept, never reallocated).
+        self.batch
+            .replace(gpu, batch, capacity, self.shape.max_positions)
     }
 
     /// The residual stream as it is now.
