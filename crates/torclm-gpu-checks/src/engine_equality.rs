@@ -161,19 +161,22 @@ fn open_session<'g>(gpu: &'g Gpu, model_dir: &Path) -> Result<Session<'g>, Strin
         reproducible: false,
     };
     let started = Instant::now();
+    let mut waits = 0;
     loop {
         let family = torclm_families::open(model_dir).map_err(text)?;
         match Session::open(gpu, model_dir, family, &options) {
             Ok(session) => {
-                if started.elapsed() > Duration::from_secs(1) {
+                if waits > 0 {
                     println!(
-                        "INFO engine_equality: the load waited {:.0} s for freed memory",
+                        "INFO engine_equality: loaded after {waits} waits for freed memory ({:.0} \
+                         s in all)",
                         started.elapsed().as_secs_f64()
                     );
                 }
                 return Ok(session);
             }
             Err(EngineError::Plan(e)) if started.elapsed() < MEMORY_WAIT => {
+                waits += 1;
                 let available = mem_available_bytes().map_or(0, |b| b >> 20);
                 println!(
                     "INFO engine_equality: waiting for memory ({e}; MemAvailable {available} MiB)"
