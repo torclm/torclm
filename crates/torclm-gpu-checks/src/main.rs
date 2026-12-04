@@ -19,6 +19,7 @@ mod load_check;
 mod model_state;
 mod oracle_match;
 mod probe;
+mod speed;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -179,6 +180,30 @@ fn main() -> ExitCode {
             }
         }
     }
+    // The speed receipts (decision 4): minutes long, so only when `--only` names them.
+    let explicitly = |name: &str| speed_selected(only.as_deref(), name);
+    if speed::names().any(explicitly) {
+        match (&model_dir, &oracle_dir) {
+            (Some(model), Some(oracles)) => speed::run(
+                &gpu,
+                Path::new(model),
+                Path::new(oracles),
+                &explicitly,
+                &mut |name, result| match result {
+                    Ok(()) => println!("PASS {name}"),
+                    Err(detail) => {
+                        failed = true;
+                        println!("FAIL {name}: {detail}");
+                    }
+                },
+            ),
+            _ => {
+                for name in speed::names().filter(|name| explicitly(name)) {
+                    println!("INFO {name} skipped: needs --model-dir and --oracle-dir");
+                }
+            }
+        }
+    }
     // Information for finding a divergence, only when a transformers dump is given.
     let hidden_reference = arg_value("--hidden-reference");
     if selected(HIDDEN_REPORT) {
@@ -222,6 +247,12 @@ const HIDDEN_REPORT: &str = "hidden_states_report";
 /// What the model families' checks are named with, before their own names.
 const FAMILY_PREFIX: &str = "family_";
 
+/// Whether the speed check `name` runs: only when `--only` gives a prefix of its name (a full
+/// run stays short).
+fn speed_selected(only: Option<&str>, name: &str) -> bool {
+    only.is_some_and(|prefix| name.starts_with(prefix))
+}
+
 /// True when some check's name starts with `prefix` (so `--only` selects something).
 fn any_check_matches(prefix: &str) -> bool {
     let family: Vec<String> = torclm_families::self_checks()
@@ -237,7 +268,7 @@ fn any_check_matches(prefix: &str) -> bool {
 }
 
 /// True when one of `names`, or a check that needs inputs (load, oracle match, engine smoke,
-/// the engine equality checks, hidden-state report), starts with `prefix`.
+/// the engine equality checks, the speed checks, hidden-state report), starts with `prefix`.
 fn names_match(prefix: &str, names: &[&str]) -> bool {
     names
         .iter()
@@ -245,6 +276,7 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
         .chain([LOAD_CHECK, ORACLE_MATCH, ENGINE_SMOKE, HIDDEN_REPORT])
         .any(|name| name.starts_with(prefix))
         || engine_equality::names().any(|name| name.starts_with(prefix))
+        || speed::names().any(|name| name.starts_with(prefix))
 }
 
 /// Where checks put temporary files: `--scratch-dir <dir>`, else the system temporary directory.
@@ -294,6 +326,18 @@ mod tests {
         assert!(names_match("resources_match_pins", &names));
         assert!(!names_match("no_such_check", &names));
         assert!(!names_match("arena_viewx", &names));
+    }
+
+    #[test]
+    fn speed_checks_run_only_when_named() {
+        assert!(names_match("speed", &[]), "--only speed selects them");
+        for name in speed::names() {
+            assert!(name.starts_with("speed_"), "{name}");
+            assert!(speed_selected(Some("speed"), name));
+            assert!(!speed_selected(None, name), "a full run leaves {name} out");
+        }
+        assert!(speed_selected(Some("speed_decode"), "speed_decode_batch1"));
+        assert!(!speed_selected(Some("speed_decode"), "speed_ttft_http"));
     }
 
     #[test]

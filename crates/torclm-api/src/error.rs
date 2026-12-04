@@ -41,4 +41,7 @@ pub enum ApiError {
     /// The template does not compile, or failed while rendering.
     #[error("chat template: {0}")]
     Template(String),
+    /// A prompt of the asked length could not be made ([`sized_prompt`](crate::sized_prompt)).
+    #[error("sized prompt: {0}")]
+    PromptLength(String),
 }

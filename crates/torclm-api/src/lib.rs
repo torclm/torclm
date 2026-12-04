@@ -6,6 +6,7 @@
 //!
 //! - [`validate`] and the OpenAI types: a Chat Completions request to a checked [`ValidRequest`],
 //!   and the response shapes.
+//! - [`sized_prompt`]: a prompt of a chosen number of tokens, for measurements.
 //! - [`TextStream`] and [`StopMatcher`]: generated ids to text that never shows a half character
 //!   or a piece of a stop string.
 //!
@@ -14,6 +15,7 @@
 
 mod error;
 mod openai;
+mod sized_prompt;
 mod stop;
 mod template;
 mod text_stream;
@@ -25,6 +27,7 @@ pub use openai::{
     ChunkChoice, Delta, FinishReason, ResponseMessage, SamplingFields, Usage, ValidRequest,
     chat_completion_id, parse_request, validate,
 };
+pub use sized_prompt::{SizedPrompt, sized_prompt};
 pub use stop::{StopMatcher, StopOutcome};
 pub use template::{ChatTemplate, Message, RenderOptions};
 pub use text_stream::TextStream;
