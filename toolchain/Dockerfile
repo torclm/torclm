@@ -1,12 +1,12 @@
 # TorcLM toolchain: CUDA 13.5, Rust 1.99.1, LLVM 21.1.8, cargo-oxide, pinned.
 #
 #   docker build --target ci   -t torclm-toolchain:ci   toolchain/   # fmt, clippy, tests, deny, kernel compile
-#   docker build --target full -t torclm-toolchain:full toolchain/   # ci + Nsight Systems, compute-sanitizer (GPU machine)
+#   docker build --target full -t torclm-toolchain:full toolchain/   # ci + Nsight Systems, compute-sanitizer, cargo-about (GPU machine, releases)
 #
 # Downloads outside apt are pinned and checked by SHA-256; apt packages come from signed repositories,
 # the CUDA ones at pinned versions. Nothing unchecked is piped to a shell.
 # Every RUN stops at the first failure (pipefail, errexit).
-# The image is linux/arm64 only (the LLVM, rustup and cargo-deny downloads are aarch64 builds).
+# The image is linux/arm64 only (the LLVM, rustup, cargo-deny and cargo-about downloads are aarch64 builds).
 # Base: ubuntu:24.04 (multi-arch index, pinned by digest) plus the few CUDA 13.5 packages the
 # compile needs, from NVIDIA's apt repository (its signing keyring is pinned and checked below).
 ARG BASE=ubuntu@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
@@ -86,10 +86,23 @@ ENV CUDA_TOOLKIT_PATH=/usr/local/cuda \
 WORKDIR /work
 
 # The GPU machine adds the timeline profiler, compute-sanitizer (memcheck, racecheck, synccheck
-# of kernels with shared memory or cp.async) and rust-analyzer; CI does not need them.
+# of kernels with shared memory or cp.async), rust-analyzer, and cargo-about for
+# a release's third-party licence notices; CI does not need them.
 FROM ci AS full
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cuda-nsight-systems-13-5=13.5.0-1 \
          cuda-sanitizer-13-5=13.5.25-1 \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add rust-analyzer --toolchain 1.99.1
+
+# cargo-about 0.9.3: official release binary (aarch64 musl), checked. It writes
+# THIRD-PARTY-LICENSES.html for a release archive (about.toml, about.hbs).
+ARG ABOUT_VERSION=0.9.3
+ARG ABOUT_SHA256=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e
+RUN curl -fsSL --retry 3 -o /tmp/about.tar.gz \
+         "https://github.com/EmbarkStudios/cargo-about/releases/download/${ABOUT_VERSION}/cargo-about-${ABOUT_VERSION}-aarch64-unknown-linux-musl.tar.gz" \
+    && echo "${ABOUT_SHA256}  /tmp/about.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/about.tar.gz -C /tmp \
+    && install -m 0755 "/tmp/cargo-about-${ABOUT_VERSION}-aarch64-unknown-linux-musl/cargo-about" /opt/cargo/bin/cargo-about \
+    && rm -rf /tmp/about.tar.gz "/tmp/cargo-about-${ABOUT_VERSION}-aarch64-unknown-linux-musl" \
+    && cargo-about --version

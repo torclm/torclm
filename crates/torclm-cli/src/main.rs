@@ -80,7 +80,7 @@ fn allowed_host_arg(text: &str) -> Result<String, String> {
 /// Tokens On Rust and CUDA, for language models.
 // No `Debug`: the command line can hold an API key, which must never be printed.
 #[derive(Parser)]
-#[command(name = "torclm", version, about)]
+#[command(name = "torclm", version = config::version(), about)]
 struct Cli {
     /// How much to log to standard error (the environment variable `RUST_LOG`, in the
     /// `tracing` filter syntax, wins over this when it is set).
