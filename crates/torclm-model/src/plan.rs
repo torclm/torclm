@@ -13,9 +13,12 @@ use crate::{MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace};
 /// An overflow saturates to `u64::MAX`, which no plan accepts. The KV cache and the workspace
 /// are their own device buffers, not part of the weight arena, but they are counted here all
 /// the same, and so is the RoPE table the family uploads at bind time, for all the model's
-/// `max_positions` whatever the context (10 MiB at 40,960 positions of 128), counted with the workspace. Not
-/// counted: the few KB of per-step temporary index buffers (token ids, positions), which the
-/// host reserve absorbs.
+/// `max_positions` whatever the context (10 MiB at 40,960 positions of 128), counted with the
+/// workspace. Not counted, because they live on the host and only while it runs: at bind time,
+/// the RoPE table built on the host before its upload (an `f64` table of `max_positions` x
+/// `head_dim` values, about 42 MB at 40,960 positions of 128, and its 10 MiB BF16 copy, both
+/// freed once the upload is waited for), and at each step the few KB of index buffers (token
+/// ids, positions). The host reserve absorbs them.
 pub fn run_request(
     weights: u64,
     spec: &StateSpec,

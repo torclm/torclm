@@ -99,3 +99,16 @@ fn positions_at_the_end_of_the_range_do_not_wrap() {
         })
     );
 }
+
+#[test]
+fn logit_row_twice_is_refused() {
+    assert_eq!(
+        StepBatch::new(prompt(&[5, 6, 7]), vec![1, 1]),
+        Err(BatchError::DuplicateLogitRow { row: 1 })
+    );
+    assert_eq!(
+        StepBatch::new(prompt(&[5, 6, 7]), vec![2, 0, 2]),
+        Err(BatchError::DuplicateLogitRow { row: 2 })
+    );
+    assert!(StepBatch::new(prompt(&[5, 6, 7]), vec![2, 0, 1]).is_ok());
+}

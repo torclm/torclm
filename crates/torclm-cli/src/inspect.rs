@@ -52,7 +52,7 @@ impl RunSizing {
         context: usize,
     ) -> Result<RunSizing, CliError> {
         check_context(shape, context).map_err(|_| {
-            CliError::failed(format!(
+            CliError::Usage(format!(
                 "--context {context}: the model supports 1 to {} tokens",
                 shape.max_positions
             ))
@@ -287,7 +287,7 @@ mod tests {
         let (weights, spec, shape) = synthetic();
         for bad in [0, 40_961] {
             let error = RunSizing::new(weights, &spec, &shape, bad).unwrap_err();
-            assert_eq!(error.exit_code(), 1, "{bad}");
+            assert_eq!(error.exit_code(), 64, "{bad}");
             assert!(error.message().contains("40960"), "{}", error.message());
         }
     }

@@ -10,6 +10,9 @@ use torclm_engine::EngineError;
 use torclm_gpu::{GpuError, PlanError};
 use torclm_model::{LoadError, ModelError};
 
+/// Exit code for a wrong command line (`EX_USAGE`); 2 is taken by "does not fit".
+pub const EXIT_USAGE: u8 = 64;
+
 /// A failed command: the message for the user and the exit code that goes with it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CliError {
@@ -17,6 +20,9 @@ pub enum CliError {
     Unsupported(String),
     /// The model does not fit in the memory the plan allows (exit 2).
     DoesNotFit(String),
+    /// A value on the command line is out of range (exit 64, like the rest of a wrong command
+    /// line).
+    Usage(String),
     /// Anything else (exit 1).
     Failed(String),
 }
@@ -28,13 +34,17 @@ impl CliError {
             CliError::Failed(_) => 1,
             CliError::DoesNotFit(_) => 2,
             CliError::Unsupported(_) => 3,
+            CliError::Usage(_) => EXIT_USAGE,
         }
     }
 
     /// The message, without the `error:` prefix.
     pub fn message(&self) -> &str {
         match self {
-            CliError::Unsupported(m) | CliError::DoesNotFit(m) | CliError::Failed(m) => m,
+            CliError::Unsupported(m)
+            | CliError::DoesNotFit(m)
+            | CliError::Usage(m)
+            | CliError::Failed(m) => m,
         }
     }
 
@@ -126,5 +136,6 @@ mod tests {
             2
         );
         assert_eq!(CliError::failed("x").exit_code(), 1);
+        assert_eq!(CliError::Usage("x".to_string()).exit_code(), 64);
     }
 }

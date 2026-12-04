@@ -130,7 +130,8 @@ mod tests {
                     }
                 }
                 None if !kernels.is_empty() || *has_module => problems.push(format!(
-                    "`{module}` holds kernels {kernels:?} or a `#[cuda_module]` but is not in MODULES"
+                    "`{module}` holds kernels {kernels:?} or a `#[cuda_module]` but is not in \
+                     MODULES"
                 )),
                 None => {}
             }

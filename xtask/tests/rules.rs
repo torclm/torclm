@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use xtask::rules::{Rule, check};
+use xtask::rules::{Rule, check, kernel_functions};
 
 /// A temporary directory, removed on drop.
 struct Tree(PathBuf);
@@ -262,6 +262,44 @@ fn kernel_prefix_sees_every_form() {
             assert_eq!(t.rules(), [], "{attribute} / {signature}");
         }
     }
+}
+
+#[test]
+fn kernel_functions_sees_the_one_line_form() {
+    let text = "#[kernel] pub fn gemv_x(a: u32) {}\n#[kernel(grid = 1)] fn gemv_y() {}\n\
+                #[kernel] #[launch_bounds(256)] pub(crate) fn gemv_z() {}\n";
+    assert_eq!(
+        kernel_functions(text),
+        [
+            (1, "gemv_x".to_string()),
+            (2, "gemv_y".to_string()),
+            (3, "gemv_z".to_string())
+        ]
+    );
+    // And the prefix rule applies to it.
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-kernels/src/gemv.rs",
+        "#[kernel] pub fn bf16(x: u32) {}\n",
+    );
+    assert_eq!(t.rules(), [Rule::KernelPrefix]);
+}
+
+#[test]
+fn kernel_functions_sees_a_renamed_import() {
+    let text = "use cuda_device::kernel as k;\n\n#[k]\npub fn gemv_a() {}\n\
+                #[k] pub fn gemv_b() {}\n#[other]\nfn not_a_kernel() {}\n";
+    assert_eq!(
+        kernel_functions(text),
+        [(4, "gemv_a".to_string()), (5, "gemv_b".to_string())]
+    );
+    let braced = "use cuda_device::{kernel as kern, thread};\n#[kern(grid = 1)]\nfn gemv_c() {}\n";
+    assert_eq!(kernel_functions(braced), [(3, "gemv_c".to_string())]);
+    let spread =
+        "use cuda_device::{\n    kernel as kern,\n    thread,\n};\n#[kern]\nfn gemv_e() {}\n";
+    assert_eq!(kernel_functions(spread), [(6, "gemv_e".to_string())]);
+    // Without the import, `#[k]` is some other attribute.
+    assert_eq!(kernel_functions("#[k]\nfn gemv_d() {}\n"), []);
 }
 
 #[test]
