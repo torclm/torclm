@@ -32,6 +32,14 @@ pub enum EngineError {
     /// The arguments or a step's result do not have the expected shape (named).
     #[error("{0}")]
     Shape(String),
+    /// A sampling setting outside its range.
+    #[error("sampling `{field}` = {value} is out of range")]
+    Sampling {
+        /// The setting's name (`temperature`, `top_p`, `top_k`).
+        field: &'static str,
+        /// The refused value.
+        value: String,
+    },
     /// A batch refused before any launch (a token id outside the vocabulary, a position past the
     /// context).
     #[error(transparent)]
