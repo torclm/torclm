@@ -15,6 +15,7 @@
 mod batch;
 pub mod blocks;
 mod checkpoint;
+mod device_batch;
 mod error;
 mod family;
 pub mod generation;
@@ -28,9 +29,10 @@ mod workspace;
 pub use batch::{
     BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, SeqBlocks, StepBatch, Tables,
 };
+pub use device_batch::DeviceBatch;
 pub use family::{Family, FamilyEntry, Forward, ModelShape, Run, forward, read_config};
 pub use state::{KvCache, LayerKv, LayerKvMut, LayerState, StateSpec};
-pub use workspace::{DeviceBatch, Workspace};
+pub use workspace::Workspace;
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};
 pub use error::{LoadError, ModelError};

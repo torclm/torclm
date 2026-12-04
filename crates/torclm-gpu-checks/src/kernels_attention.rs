@@ -9,6 +9,7 @@
 
 mod attn;
 mod rope;
+mod rope_refusals;
 
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
@@ -35,10 +36,13 @@ pub fn all() -> Vec<Check> {
             "rope_refuses_past_capacity",
             rope::rope_refuses_past_capacity,
         ),
-        ("rope_refuses_bad_launches", rope::rope_refuses_bad_launches),
+        (
+            "rope_refuses_bad_launches",
+            rope_refusals::rope_refuses_bad_launches,
+        ),
         (
             "rope_positions_refuse_duplicates_and_out_of_range",
-            rope::rope_positions_refuse_duplicates_and_out_of_range,
+            rope_refusals::rope_positions_refuse_duplicates_and_out_of_range,
         ),
         ("rope_bench", rope::rope_bench),
         ("attention_matches_cpu", attn::attention_matches_cpu),
