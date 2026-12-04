@@ -1,137 +1,17 @@
-//! The engine core and the engine thread against the paged fake (`testing::PagedFake`): requests
-//! together equal requests alone, preemption resumes identically, cancels and gone receivers free
-//! their blocks within one step, refusals carry their numbers, a burst waits, a device error and
-//! a shutdown end every stream.
+//! The engine core against the paged fake (`testing::PagedFake`): requests together equal
+//! requests alone, preemption resumes identically, cancels and gone receivers free their blocks
+//! within one step, refusals carry their numbers, the stops are exact.
 
-use std::time::Duration;
+mod common;
 
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use common::*;
+use tokio::sync::mpsc;
 use torclm_engine::testing::PagedFake;
 use torclm_engine::{
-    ConfigError, EngineConfig, EngineCore, EngineError, Event, FinishReason, Health,
-    RequestOptions, Sampling, StepReport, SubmitError, spawn,
+    ConfigError, EngineConfig, EngineCore, EngineError, Event, FinishReason, RequestOptions,
+    SubmitError,
 };
 use torclm_model::RequestId;
-
-const VOCAB: usize = 32;
-
-fn config(max_running: usize, step_rows: usize, prefill_cap: usize) -> EngineConfig {
-    EngineConfig {
-        max_running,
-        step_rows,
-        prefill_cap,
-        control_capacity: 64,
-        block_limit: None,
-    }
-}
-
-fn core(cfg: EngineConfig, capacity: usize, pool_blocks: usize) -> EngineCore<PagedFake> {
-    let fake = PagedFake::new(VOCAB, capacity, pool_blocks, cfg.step_rows);
-    EngineCore::new(fake, cfg).expect("a valid engine")
-}
-
-fn greedy(max_tokens: Option<usize>) -> RequestOptions {
-    RequestOptions {
-        max_tokens,
-        ..RequestOptions::default()
-    }
-}
-
-fn sampled(max_tokens: Option<usize>, seed: u64) -> RequestOptions {
-    RequestOptions {
-        max_tokens,
-        sampling: Sampling {
-            temperature: 0.6,
-            top_k: 0,
-            top_p: 1.0,
-            seed,
-        },
-        ..RequestOptions::default()
-    }
-}
-
-/// A prompt of `len` ids, different for each `salt`.
-fn prompt(len: usize, salt: u32) -> Vec<u32> {
-    (0..len as u32)
-        .map(|i| (i * 7 + salt * 5 + 3) % VOCAB as u32)
-        .collect()
-}
-
-/// What a request received: its ids, and how it ended (`None`: not yet).
-#[derive(Debug, Default, Clone, PartialEq)]
-struct Reply {
-    ids: Vec<u32>,
-    end: Option<Event>,
-}
-
-/// Every event `rx` holds now, added to `reply`.
-fn drain(rx: &mut UnboundedReceiver<Event>, reply: &mut Reply) {
-    while let Ok(event) = rx.try_recv() {
-        assert!(reply.end.is_none(), "an event after the last: {event:?}");
-        match event {
-            Event::Token { id, .. } => reply.ids.push(id),
-            end => reply.end = Some(end),
-        }
-    }
-}
-
-/// Steps until idle; the reports.
-fn run_to_idle(core: &mut EngineCore<PagedFake>) -> Vec<StepReport> {
-    let mut reports = Vec::new();
-    while !core.is_idle() {
-        reports.push(core.step().expect("a step"));
-        assert!(reports.len() < 10_000, "the engine does not finish");
-    }
-    reports
-}
-
-/// Submits each `(prompt, options)` as request `i`, runs to idle; the replies.
-fn run(
-    core: &mut EngineCore<PagedFake>,
-    requests: &[(Vec<u32>, RequestOptions)],
-) -> (Vec<Reply>, Vec<StepReport>) {
-    let mut rxs = Vec::new();
-    for (i, (p, o)) in requests.iter().enumerate() {
-        let (tx, rx) = mpsc::unbounded_channel();
-        core.submit(RequestId(i as u64), p.clone(), o.clone(), tx)
-            .expect("accepted");
-        rxs.push(rx);
-    }
-    let reports = run_to_idle(core);
-    let replies = rxs
-        .iter_mut()
-        .map(|rx| {
-            let mut reply = Reply::default();
-            drain(rx, &mut reply);
-            reply
-        })
-        .collect();
-    (replies, reports)
-}
-
-/// Each request alone, on a fresh engine of the same shape.
-fn solo(
-    cfg: EngineConfig,
-    capacity: usize,
-    pool: usize,
-    requests: &[(Vec<u32>, RequestOptions)],
-) -> Vec<Reply> {
-    requests
-        .iter()
-        .map(|r| {
-            let mut c = core(cfg, capacity, pool);
-            run(&mut c, std::slice::from_ref(r)).0.remove(0)
-        })
-        .collect()
-}
-
-fn finished(reason: FinishReason, prompt_tokens: usize, completion_tokens: usize) -> Option<Event> {
-    Some(Event::Finished {
-        reason,
-        prompt_tokens,
-        completion_tokens,
-    })
-}
 
 #[test]
 fn concurrent_equals_solo_on_fake() {
@@ -434,15 +314,23 @@ fn stops_at_eos_max_tokens_and_context() {
     assert_eq!(reply.ids, expected[..2]);
     assert_eq!(reply.end, finished(FinishReason::MaxTokens, 1, 2));
 
-    // Context 8, prompt 5: ids at positions 5, 6, 7 and 8; the last is never fed.
+    // Context 8, prompt 5: prompt + reply = 8, ids at positions 5, 6 and 7. Unlimited or more
+    // than the context leaves: `ContextFull`; exactly what it leaves: `MaxTokens`.
+    let reply = one(8, cfg, prompt(5, 1), greedy(None));
+    assert_eq!(reply.end, finished(FinishReason::ContextFull, 5, 3));
     let reply = one(8, cfg, prompt(5, 1), greedy(Some(1000)));
-    assert_eq!(reply.end, finished(FinishReason::ContextFull, 5, 4));
+    assert_eq!(reply.end, finished(FinishReason::ContextFull, 5, 3));
+    let reply = one(8, cfg, prompt(5, 1), greedy(Some(3)));
+    assert_eq!(reply.end, finished(FinishReason::MaxTokens, 5, 3));
+    // A prompt of context − 1 tokens still gets one id.
+    let reply = one(8, cfg, prompt(7, 1), greedy(None));
+    assert_eq!(reply.end, finished(FinishReason::ContextFull, 7, 1));
 
     // A pool of one block under a context of 64: the bound is 16.
     let mut small = cfg;
     small.block_limit = Some(1);
     let reply = one(64, small, prompt(5, 1), greedy(Some(1000)));
-    assert_eq!(reply.end, finished(FinishReason::ContextFull, 5, 12));
+    assert_eq!(reply.end, finished(FinishReason::ContextFull, 5, 11));
 }
 
 #[test]
@@ -462,139 +350,4 @@ fn sampled_draws_ignore_companions() {
     assert_eq!(together[1], alone);
     let greedy_reply = solo(cfg, 64, 64, &[(target.0.clone(), greedy(Some(16)))]).remove(0);
     assert_ne!(alone.ids, greedy_reply.ids, "the draws are sampled");
-}
-
-/// Reads `rx` to its end: every event, the stream closed.
-async fn read_all(mut rx: UnboundedReceiver<Event>) -> Reply {
-    let mut reply = Reply::default();
-    while let Some(event) = rx.recv().await {
-        assert!(reply.end.is_none(), "an event after the last: {event:?}");
-        match event {
-            Event::Token { id, .. } => reply.ids.push(id),
-            end => reply.end = Some(end),
-        }
-    }
-    reply
-}
-
-const PATIENCE: Duration = Duration::from_secs(60);
-
-#[tokio::test]
-async fn burst_waits_never_refused() {
-    let cfg = config(8, 8, 4);
-    let fake = PagedFake::new(VOCAB, 64, 256, 8).with_delay(Duration::from_millis(1));
-    let handle = spawn(cfg, move |inbox| inbox.run(fake)).unwrap();
-    assert_eq!(handle.limits().pool_tokens, 256 * 16);
-    let tasks: Vec<_> = (0..100)
-        .map(|i| {
-            let handle = handle.clone();
-            tokio::spawn(async move {
-                let (_, rx) = handle
-                    .submit(prompt(4, i), greedy(Some(3)))
-                    .await
-                    .expect("a burst waits, never refused");
-                read_all(rx).await
-            })
-        })
-        .collect();
-    for task in tasks {
-        let reply = tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap();
-        assert_eq!(reply.end, finished(FinishReason::MaxTokens, 4, 3));
-    }
-    handle.shutdown();
-    handle.join().unwrap();
-    let stats = handle.stats();
-    assert_eq!(stats.free_blocks, stats.total_blocks);
-    assert!(stats.steps > 0);
-}
-
-#[tokio::test]
-async fn device_error_fails_everything() {
-    let cfg = config(8, 8, 4);
-    let fake = PagedFake::new(VOCAB, 64, 64, 8)
-        .failing_at(3)
-        .with_delay(Duration::from_millis(20));
-    let handle = spawn(cfg, move |inbox| inbox.run(fake)).unwrap();
-    let (a, b, c) = tokio::join!(
-        handle.submit(prompt(5, 1), greedy(None)),
-        handle.submit(prompt(5, 2), greedy(None)),
-        handle.submit(prompt(5, 3), greedy(None)),
-    );
-    for submitted in [a, b, c] {
-        let (_, rx) = submitted.expect("submitted before the failure");
-        let reply = tokio::time::timeout(PATIENCE, read_all(rx)).await.unwrap();
-        assert!(
-            matches!(&reply.end, Some(Event::Error(m)) if m.contains("planted")),
-            "{reply:?}"
-        );
-    }
-    assert_eq!(handle.health(), Health::Failed);
-    assert!(handle.join().is_err(), "run returns the error");
-    assert_eq!(
-        handle.submit(prompt(5, 4), greedy(None)).await.err(),
-        Some(SubmitError::Failed)
-    );
-}
-
-#[tokio::test]
-async fn shutdown_closes_streams() {
-    let cfg = config(8, 8, 4);
-    let fake = PagedFake::new(VOCAB, 64, 64, 8).with_delay(Duration::from_millis(5));
-    let handle = spawn(cfg, move |inbox| inbox.run(fake)).unwrap();
-    let mut rxs = Vec::new();
-    for i in 0..3 {
-        let (_, mut rx) = handle.submit(prompt(5, i), greedy(None)).await.unwrap();
-        // Wait for its first token: it runs.
-        let first = tokio::time::timeout(PATIENCE, rx.recv()).await.unwrap();
-        assert!(matches!(first, Some(Event::Token { .. })), "{first:?}");
-        rxs.push(rx);
-    }
-    handle.shutdown();
-    for rx in rxs {
-        let reply = tokio::time::timeout(PATIENCE, read_all(rx)).await.unwrap();
-        assert_eq!(reply.end, Some(Event::Error("shutting down".to_string())));
-    }
-    handle.join().unwrap();
-    assert_eq!(handle.health(), Health::Ready);
-    assert_eq!(
-        handle.submit(prompt(5, 4), greedy(None)).await.err(),
-        Some(SubmitError::ShuttingDown)
-    );
-}
-
-#[tokio::test]
-async fn handle_refuses_from_the_limits() {
-    let fake = PagedFake::new(VOCAB, 32, 64, 8);
-    let handle = spawn(config(8, 8, 4), move |inbox| inbox.run(fake)).unwrap();
-    assert_eq!(
-        handle.submit(Vec::new(), greedy(None)).await.err(),
-        Some(SubmitError::EmptyPrompt)
-    );
-    assert_eq!(
-        handle.submit(prompt(32, 1), greedy(None)).await.err(),
-        Some(SubmitError::TooLong {
-            tokens: 32,
-            context: 32
-        })
-    );
-    // Checked by the engine: an id outside the vocabulary.
-    let bad = handle.submit(vec![VOCAB as u32], greedy(None)).await.err();
-    assert!(matches!(bad, Some(SubmitError::Invalid(_))), "{bad:?}");
-    handle.shutdown();
-    handle.join().unwrap();
-}
-
-#[test]
-fn a_body_that_fails_is_returned_by_spawn() {
-    let refused = spawn(config(8, 8, 4), |_| {
-        Err(EngineError::Options("no device".to_string()))
-    });
-    assert!(matches!(refused, Err(EngineError::Options(m)) if m == "no device"));
-    // `run` refuses a model whose step differs from the budget: spawn returns that.
-    let fake = PagedFake::new(VOCAB, 64, 64, 16);
-    let refused = spawn(config(8, 8, 4), move |inbox| inbox.run(fake));
-    assert!(matches!(
-        refused,
-        Err(EngineError::Config(ConfigError::StepRowsDiffer { .. }))
-    ));
 }

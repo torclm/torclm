@@ -8,8 +8,9 @@
 //!
 //! Two channels reach it: the bounded control channel ([`EngineConfig::control_capacity`]), whose
 //! senders wait when it is full (a burst waits, never refused), and an unbounded one that a
-//! cancel or a shutdown falls back to when the control channel is full. A full control channel
-//! means the thread is not blocked on it, so it reads the fallback before blocking again. Each
+//! cancel or a shutdown falls back to when the control channel is full. Before it blocks, the
+//! thread reads the fallback again and checks the shutdown flag, which [`EngineHandle::shutdown`]
+//! sets before it sends anything: a shutdown is never lost, whichever channel carried it. Each
 //! request's events go out on its own unbounded channel: a send never blocks a step.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -65,7 +66,11 @@ struct Shared {
     fallback: UnboundedSender<Control>,
     health: Arc<HealthCell>,
     stats: Arc<Mutex<EngineStats>>,
-    closing: AtomicBool,
+    closing: Arc<AtomicBool>,
+    /// Submissions that found the control channel full and waited.
+    control_waits: AtomicU64,
+    /// Cancels and shutdowns sent on the fallback (the control channel was full).
+    fallbacks: AtomicU64,
     next_id: AtomicU64,
     limits: Limits,
     thread: Mutex<Option<JoinHandle<Result<(), EngineError>>>>,
@@ -86,6 +91,7 @@ pub struct EngineInbox {
     ready: std_mpsc::SyncSender<Limits>,
     health: Arc<HealthCell>,
     stats: Arc<Mutex<EngineStats>>,
+    closing: Arc<AtomicBool>,
 }
 
 /// Starts the engine thread with `config`. `body` runs on it: it opens the device and the model
@@ -101,6 +107,7 @@ where
     let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
     let health = Arc::new(HealthCell::default());
     let stats = Arc::new(Mutex::new(EngineStats::default()));
+    let closing = Arc::new(AtomicBool::new(false));
     let inbox = EngineInbox {
         config,
         control: control_rx,
@@ -108,6 +115,7 @@ where
         ready: ready_tx,
         health: Arc::clone(&health),
         stats: Arc::clone(&stats),
+        closing: Arc::clone(&closing),
     };
     let thread = std::thread::Builder::new()
         .name("torclm-engine".to_string())
@@ -131,7 +139,9 @@ where
             fallback: fallback_tx,
             health,
             stats,
-            closing: AtomicBool::new(false),
+            closing,
+            control_waits: AtomicU64::new(0),
+            fallbacks: AtomicU64::new(0),
             next_id: AtomicU64::new(0),
             limits,
             thread: Mutex::new(Some(thread)),
@@ -165,11 +175,18 @@ impl EngineHandle {
         options: RequestOptions,
     ) -> Result<(RequestId, UnboundedReceiver<Event>), SubmitError> {
         let (id, control, reply, events) = self.prepare(prompt, options)?;
-        self.shared
-            .control
-            .send(control)
-            .await
-            .map_err(|_| self.closed())?;
+        match self.shared.control.try_send(control) {
+            Ok(()) => {}
+            Err(TrySendError::Full(control)) => {
+                self.shared.control_waits.fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .control
+                    .send(control)
+                    .await
+                    .map_err(|_| self.closed())?;
+            }
+            Err(TrySendError::Closed(_)) => return Err(self.closed()),
+        }
         reply.await.map_err(|_| self.closed())??;
         Ok((id, events))
     }
@@ -248,7 +265,8 @@ impl EngineHandle {
     /// Sends `message` on the control channel, or on the fallback when it is full.
     fn urgent(&self, message: Control) {
         if let Err(TrySendError::Full(message)) = self.shared.control.try_send(message) {
-            // The thread is not blocked on a full channel: it reads the fallback before blocking.
+            // The thread reads the fallback at every turn of its loop and before it blocks.
+            self.shared.fallbacks.fetch_add(1, Ordering::Relaxed);
             let _ = self.shared.fallback.send(message);
         }
     }
@@ -263,13 +281,17 @@ impl EngineHandle {
         self.shared.limits
     }
 
-    /// The engine thread's counts, as of its last step.
+    /// The engine thread's counts, as of its last step, and the handles' (control waits,
+    /// fallbacks).
     pub fn stats(&self) -> EngineStats {
-        *self
+        let mut stats = *self
             .shared
             .stats
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        stats.control_waits = self.shared.control_waits.load(Ordering::Relaxed);
+        stats.fallbacks = self.shared.fallbacks.load(Ordering::Relaxed);
+        stats
     }
 
     /// Waits for the engine thread to end and returns what [`EngineInbox::run`] returned (an
@@ -336,6 +358,22 @@ impl EngineInbox {
             if core.is_idle() {
                 if !open {
                     return Ok(());
+                }
+                // A cancel or a shutdown may have gone to the fallback while the control channel
+                // was being drained. `shutdown` sets the flag before it sends: either the flag is
+                // seen here, or its message reaches the control channel (it had room) or the
+                // control channel holds messages, and `blocking_recv` returns at once.
+                while let Ok(message) = self.fallback.try_recv() {
+                    if apply(&mut core, message) {
+                        return Ok(());
+                    }
+                }
+                if self.closing.load(Ordering::SeqCst) {
+                    core.shutdown();
+                    return Ok(());
+                }
+                if !core.is_idle() {
+                    continue;
                 }
                 match self.control.blocking_recv() {
                     Some(message) => {

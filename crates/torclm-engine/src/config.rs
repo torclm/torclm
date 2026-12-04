@@ -75,8 +75,7 @@ pub enum ConfigError {
         /// The rows the model's step holds.
         model_rows: usize,
     },
-    /// A prefill chunk cap above the step budget ([`EngineCore::new`](crate::EngineCore::new)
-    /// refuses it).
+    /// A prefill chunk cap above the step budget: a chunk never gets more than the budget.
     #[error("prefill_cap ({prefill_cap}) is above step_rows ({step_rows})")]
     PrefillCapAboveBudget {
         /// The chunk cap.
@@ -88,7 +87,8 @@ pub enum ConfigError {
 
 impl EngineConfig {
     /// Refuses limits the scheduler cannot make progress with: a zero, more running requests than
-    /// [`MAX_LOGIT_ROWS`], or a step budget below the running limit (so the first admitted
+    /// [`MAX_LOGIT_ROWS`], a prefill cap above the step budget, or a step budget below the running
+    /// limit (so the first admitted
     /// request always gets a row, which is what keeps the queue moving).
     ///
     /// The engine calls it before the first [`schedule`](crate::schedule): the scheduler's
@@ -111,6 +111,12 @@ impl EngineConfig {
             return Err(ConfigError::TooManyRunning {
                 max_running: self.max_running,
                 max: MAX_LOGIT_ROWS,
+            });
+        }
+        if self.prefill_cap > self.step_rows {
+            return Err(ConfigError::PrefillCapAboveBudget {
+                prefill_cap: self.prefill_cap,
+                step_rows: self.step_rows,
             });
         }
         if self.step_rows < self.max_running {

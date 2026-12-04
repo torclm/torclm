@@ -5,9 +5,9 @@
 //! One [`EngineCore::step`]: requests whose receiver is gone are cancelled, [`schedule`] plans the
 //! rows, [`build_batch`] turns the plan into a step batch, the model runs it, and each logits row
 //! gives its request the next id (forced, or sampled keyed by the id's position, so companions
-//! and preemption change nothing). Then the stops: a stop id, `max_tokens`, or the next position
-//! at the request's bound, `min(context cap, allocator blocks × 16)`. A request that ends gives
-//! its blocks back at once.
+//! and preemption change nothing). Then the stops: a stop id, `max_tokens`, or prompt + reply
+//! filling the request's bound, `min(context cap, allocator blocks × 16)` tokens (the usual
+//! `max_model_len` convention). A request that ends gives its blocks back at once.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -73,20 +73,13 @@ impl<S: Step> EngineCore<S> {
     /// An engine over `model` with the limits of `config` ([`EngineConfig::check`]), its
     /// allocator over `min(model.pool_blocks(), block_limit)` blocks. Refuses a step budget that
     /// differs from the model's ([`ConfigError::StepRowsDiffer`]: the model's workspace holds that
-    /// many rows, one source for both) and a prefill cap above the budget.
+    /// many rows, one source for both).
     pub fn new(model: S, config: EngineConfig) -> Result<EngineCore<S>, EngineError> {
         config.check()?;
         if config.step_rows != model.max_rows() {
             return Err(ConfigError::StepRowsDiffer {
                 step_rows: config.step_rows,
                 model_rows: model.max_rows(),
-            }
-            .into());
-        }
-        if config.prefill_cap > config.step_rows {
-            return Err(ConfigError::PrefillCapAboveBudget {
-                prefill_cap: config.prefill_cap,
-                step_rows: config.step_rows,
             }
             .into());
         }
@@ -161,7 +154,8 @@ impl<S: Step> EngineCore<S> {
                 s.top_p
             )));
         }
-        // No reply is longer than the bound: past it, the context stops the request first.
+        // A number, not a size: nothing is allocated from it. Past the bound, the context stops
+        // the request first (and says so: `ContextFull`, not `MaxTokens`).
         options.max_tokens = options.max_tokens.map(|m| m.min(self.limits.bound()));
         let prompt_len = prompt.len();
         if options.max_tokens == Some(0) {
@@ -228,13 +222,20 @@ impl<S: Step> EngineCore<S> {
             }
             report.finished.push(id);
         }
-        debug_assert!(
-            !plan.entries.is_empty() || self.queue.is_empty(),
-            "requests wait but nothing can run: {:?}",
-            self.queue.waiting.iter().map(|s| s.id).collect::<Vec<_>>()
-        );
         if plan.entries.is_empty() {
-            return Ok(report);
+            if self.queue.is_empty() {
+                return Ok(report);
+            }
+            // The scheduler's contract makes this impossible; never spin on it.
+            let waiting: Vec<u64> = self.queue.waiting.iter().map(|s| s.id.0).collect();
+            debug_assert!(false, "requests wait but nothing can run: {waiting:?}");
+            let e = EngineError::Stopped(format!(
+                "requests {waiting:?} wait but the scheduler planned nothing ({} of {} blocks \
+                 free)",
+                self.alloc.free_blocks(),
+                self.alloc.total_blocks()
+            ));
+            return Err(self.fail(e));
         }
 
         let batch = match build_batch(&self.queue, &plan) {
@@ -396,8 +397,8 @@ fn next_id(seq: &mut Seq, request: &mut Request, row: Vec<f32>, bound: usize) ->
         Some(Ending::Finished(FinishReason::Eos))
     } else if options.max_tokens == Some(request.generated) {
         Some(Ending::Finished(FinishReason::MaxTokens))
-    } else if position >= bound {
-        // Feeding the id would need a row at `position`; the request has no position there.
+    } else if seq.tokens.len() >= bound {
+        // Prompt + reply fill the bound: there is no position for another id.
         Some(Ending::Finished(FinishReason::ContextFull))
     } else {
         None

@@ -23,7 +23,10 @@ pub struct RequestOptions {
 }
 
 impl Default for RequestOptions {
-    /// Greedy, no limit but the context, no stop id, nothing extra sent.
+    /// Greedy (temperature 0, seed 0), no limit but the context, no stop id, nothing extra sent:
+    /// for checks and tests. A request from a client resolves its sampling with
+    /// [`Sampling::resolve`] and the checkpoint's defaults; it never takes this `sampling`
+    /// through `..Default::default()`.
     fn default() -> RequestOptions {
         RequestOptions {
             max_tokens: None,
@@ -48,14 +51,19 @@ pub enum FinishReason {
     Eos,
     /// `max_tokens` ids were generated.
     MaxTokens,
-    /// The next id would need a position at the request's bound: the context cap, or the KV
-    /// pool when it is smaller ([`Limits::bound`]).
+    /// The prompt and the reply fill the request's bound ([`Limits::bound`]: the context cap, or
+    /// the KV pool when it is smaller): prompt + completion tokens = bound. Also the reason when
+    /// `max_tokens` was absent or larger than what the bound leaves.
     ContextFull,
     /// The request was cancelled (by its client, or its receiver was dropped).
     Cancelled,
 }
 
-/// What the engine sends a request, in order: tokens, then one `Finished` or one `Error`.
+/// What the engine sends a request, in order: tokens, then one `Finished` or one `Error`, after
+/// which the channel closes.
+///
+/// A stream that closes without a `Finished` or an `Error` means the engine thread ended
+/// abnormally (a panic): the caller treats it as an error, never as a complete reply.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// The next id of the reply.
@@ -139,8 +147,8 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The positions a request may use: `min(context, pool_tokens)`. A reply stops when its next
-    /// id would need this position, so a request alone always fits the pool.
+    /// The tokens a request may hold, prompt and reply together: `min(context, pool_tokens)` (the
+    /// usual `max_model_len` convention). A request alone always fits the pool.
     pub fn bound(&self) -> usize {
         self.context.min(self.pool_tokens)
     }
@@ -182,4 +190,8 @@ pub struct EngineStats {
     pub free_blocks: usize,
     /// Blocks the engine allocates from.
     pub total_blocks: usize,
+    /// Submissions that found the control channel full and waited for room.
+    pub control_waits: u64,
+    /// Cancels and shutdowns that found the control channel full and took the fallback.
+    pub fallbacks: u64,
 }
