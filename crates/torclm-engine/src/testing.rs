@@ -1,0 +1,180 @@
+//! A paged fake model for the engine's tests (and the server's, through the `testing` feature).
+//!
+//! [`PagedFake`] keeps a pool of token slots as the device keeps K and V: each row's token is
+//! written to the slot its request's table gives (`table[p / 16] × 16 + p % 16`), every row of
+//! the step before any is read, as RoPE-and-store runs before attention. A logits row at
+//! position `p` reads the request's tokens at positions `0..=p` back through its table and
+//! favours `(1 + Σ tokens) mod vocab`. So the answers depend on every token the request holds,
+//! through its own blocks: a wrong slot, a wrong table or a block shared between requests changes
+//! them, and [`PagedFake::misreads`] counts every read of a slot another request or position
+//! wrote last.
+
+use std::time::Duration;
+
+use torclm_cache::BLOCK_SIZE;
+use torclm_model::{RequestId, StepBatch, Tables};
+
+use crate::{EngineError, Step};
+
+/// The favoured id's logit; every other id has 0. At temperature 0.6 over 32 ids the favoured
+/// one has a probability of about 0.15, so sampled draws really depend on their keys.
+const FAVOURED: f32 = 1.0;
+
+/// A fake model over a paged pool (see the module documentation).
+#[derive(Debug, Clone)]
+pub struct PagedFake {
+    vocab: usize,
+    capacity: usize,
+    max_rows: usize,
+    /// Per slot: the request, position and token that wrote it last.
+    slots: Vec<Option<(RequestId, u32, u32)>>,
+    fail_at: Option<u64>,
+    delay: Duration,
+    steps: u64,
+    misreads: u64,
+}
+
+impl PagedFake {
+    /// A model with a vocabulary of `vocab`, a context cap of `capacity`, a pool of
+    /// `pool_blocks` blocks and steps of at most `max_rows` rows.
+    pub fn new(vocab: usize, capacity: usize, pool_blocks: usize, max_rows: usize) -> PagedFake {
+        PagedFake {
+            vocab,
+            capacity,
+            max_rows,
+            slots: vec![None; pool_blocks * BLOCK_SIZE],
+            fail_at: None,
+            delay: Duration::ZERO,
+            steps: 0,
+            misreads: 0,
+        }
+    }
+
+    /// Fails step `step` (1-based) as a device would, and every step after it.
+    pub fn failing_at(mut self, step: u64) -> PagedFake {
+        self.fail_at = Some(step);
+        self
+    }
+
+    /// Sleeps `delay` in every step (so a burst of submissions outruns the engine).
+    pub fn with_delay(mut self, delay: Duration) -> PagedFake {
+        self.delay = delay;
+        self
+    }
+
+    /// Steps run (failed ones included).
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// Reads of a slot that another request, or another position, wrote last.
+    pub fn misreads(&self) -> u64 {
+        self.misreads
+    }
+
+    /// The id the fake favours after `tokens` (a request's tokens up to the logits row): what a
+    /// greedy run chooses.
+    pub fn favoured(&self, tokens: &[u32]) -> u32 {
+        let sum: u64 = tokens.iter().map(|&t| u64::from(t)).sum();
+        ((1 + sum) % self.vocab as u64) as u32
+    }
+
+    fn slot(tables: &Tables, request: RequestId, position: u32) -> Result<usize, EngineError> {
+        let Tables::Explicit(tables) = tables else {
+            return Err(EngineError::Shape(
+                "the paged fake needs explicit block tables".to_string(),
+            ));
+        };
+        let table = tables
+            .iter()
+            .find(|t| t.request == request)
+            .ok_or_else(|| EngineError::Shape(format!("no table for request {}", request.0)))?;
+        let p = position as usize;
+        let block = table.blocks.get(p / BLOCK_SIZE).ok_or_else(|| {
+            EngineError::Shape(format!(
+                "position {p} of request {} is past its table",
+                request.0
+            ))
+        })?;
+        Ok(*block as usize * BLOCK_SIZE + p % BLOCK_SIZE)
+    }
+}
+
+impl Step for PagedFake {
+    fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.steps += 1;
+        if self.fail_at.is_some_and(|at| self.steps >= at) {
+            return Err(EngineError::Shape(format!(
+                "the fake's planted device failure at step {}",
+                self.steps
+            )));
+        }
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        if batch.rows().len() > self.max_rows {
+            return Err(EngineError::Shape(format!(
+                "a step of {} rows; the model holds {}",
+                batch.rows().len(),
+                self.max_rows
+            )));
+        }
+        batch.check_tokens(self.vocab)?;
+        if let Some(row) = batch
+            .rows()
+            .iter()
+            .find(|r| r.position as usize >= self.capacity)
+        {
+            return Err(EngineError::Shape(format!(
+                "position {} is past the context of {}",
+                row.position, self.capacity
+            )));
+        }
+        // Every row's K and V first, as RoPE-and-store does before attention.
+        for row in batch.rows() {
+            let slot = Self::slot(batch.tables(), row.request, row.position)?;
+            let cell = self
+                .slots
+                .get_mut(slot)
+                .ok_or_else(|| EngineError::Shape(format!("slot {slot} is outside the pool")))?;
+            *cell = Some((row.request, row.position, row.token));
+        }
+        let mut out = Vec::with_capacity(batch.logit_rows().len());
+        for &r in batch.logit_rows() {
+            let row = batch.rows()[r];
+            let mut sum: u64 = 0;
+            for p in 0..=row.position {
+                let slot = Self::slot(batch.tables(), row.request, p)?;
+                match self.slots[slot] {
+                    Some((request, position, token)) => {
+                        if request != row.request || position != p {
+                            self.misreads += 1;
+                        }
+                        sum += u64::from(token);
+                    }
+                    None => self.misreads += 1,
+                }
+            }
+            let mut logits = vec![0.0_f32; self.vocab];
+            logits[((1 + sum) % self.vocab as u64) as usize] = FAVOURED;
+            out.push(logits);
+        }
+        Ok(out)
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
+    fn pool_blocks(&self) -> usize {
+        self.slots.len() / BLOCK_SIZE
+    }
+
+    fn vocab(&self) -> usize {
+        self.vocab
+    }
+}

@@ -2,6 +2,7 @@
 //! exits 1 if any fails. Run through `cargo xtask gpu-checks`.
 
 mod checks;
+mod engine_smoke;
 mod gate;
 mod gemm_inputs;
 mod hidden;
@@ -131,6 +132,21 @@ fn main() -> ExitCode {
             (.., why) => println!("INFO {ORACLE_MATCH} skipped: {}", why.unwrap_or_default()),
         }
     }
+    // The engine thread on the real model: the oracle prompts at once.
+    if selected(ENGINE_SMOKE) {
+        match (&model_dir, &oracle_dir) {
+            (Some(model), Some(oracles)) => {
+                match engine_smoke::check(Path::new(model), Path::new(oracles)) {
+                    Ok(()) => println!("PASS {ENGINE_SMOKE}"),
+                    Err(detail) => {
+                        failed = true;
+                        println!("FAIL {ENGINE_SMOKE}: {detail}");
+                    }
+                }
+            }
+            _ => println!("INFO {ENGINE_SMOKE} skipped: needs --model-dir and --oracle-dir"),
+        }
+    }
     // Information for finding a divergence, only when a transformers dump is given.
     let hidden_reference = arg_value("--hidden-reference");
     if selected(HIDDEN_REPORT) {
@@ -165,6 +181,9 @@ const LOAD_CHECK: &str = "load_checkpoint_round_trip";
 /// The comparison with the transformers references (`--model-dir`, `--oracle-dir`, `--tolerances`).
 const ORACLE_MATCH: &str = "oracle_match";
 
+/// The engine thread on the real model (`--model-dir`, `--oracle-dir`).
+const ENGINE_SMOKE: &str = "engine_smoke";
+
 /// The layer-by-layer report against a transformers dump (`--hidden-reference`).
 const HIDDEN_REPORT: &str = "hidden_states_report";
 
@@ -185,13 +204,13 @@ fn any_check_matches(prefix: &str) -> bool {
     names_match(prefix, &names)
 }
 
-/// True when one of `names`, or a check that needs inputs (load, oracle match, hidden-state
-/// report), starts with `prefix`.
+/// True when one of `names`, or a check that needs inputs (load, oracle match, engine smoke,
+/// hidden-state report), starts with `prefix`.
 fn names_match(prefix: &str, names: &[&str]) -> bool {
     names
         .iter()
         .copied()
-        .chain([LOAD_CHECK, ORACLE_MATCH, HIDDEN_REPORT])
+        .chain([LOAD_CHECK, ORACLE_MATCH, ENGINE_SMOKE, HIDDEN_REPORT])
         .any(|name| name.starts_with(prefix))
 }
 
@@ -234,6 +253,7 @@ mod tests {
         assert!(names_match("arena_", &names));
         assert!(names_match("load_", &names), "the load check counts");
         assert!(names_match("oracle", &names), "the oracle match counts");
+        assert!(names_match("engine_", &names), "the engine smoke counts");
         assert!(
             names_match("hidden", &names),
             "the hidden-state report counts"

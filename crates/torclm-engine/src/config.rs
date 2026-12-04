@@ -66,6 +66,24 @@ pub enum ConfigError {
         /// The running limit.
         max_running: usize,
     },
+    /// A step budget other than the model's: the model's workspace holds `model_rows` rows, and
+    /// one number sizes both ([`EngineCore::new`](crate::EngineCore::new) refuses it).
+    #[error("step_rows ({step_rows}) differs from the model's step of {model_rows} rows")]
+    StepRowsDiffer {
+        /// The engine's step budget.
+        step_rows: usize,
+        /// The rows the model's step holds.
+        model_rows: usize,
+    },
+    /// A prefill chunk cap above the step budget ([`EngineCore::new`](crate::EngineCore::new)
+    /// refuses it).
+    #[error("prefill_cap ({prefill_cap}) is above step_rows ({step_rows})")]
+    PrefillCapAboveBudget {
+        /// The chunk cap.
+        prefill_cap: usize,
+        /// The step budget.
+        step_rows: usize,
+    },
 }
 
 impl EngineConfig {

@@ -1,0 +1,391 @@
+//! The engine thread, the sole owner of the GPU, and the handle the async side holds (design
+//! §3.1, §3.6).
+//!
+//! [`spawn`] starts an OS thread that runs the caller's body: it opens the device and the model
+//! there, so nothing CUDA crosses a thread, and hands the model to [`EngineInbox::run`]. The loop
+//! takes messages between steps (`try_recv`) and blocks on the control channel only when no
+//! request waits or runs, so it never spins.
+//!
+//! Two channels reach it: the bounded control channel ([`EngineConfig::control_capacity`]), whose
+//! senders wait when it is full (a burst waits, never refused), and an unbounded one that a
+//! cancel or a shutdown falls back to when the control channel is full. A full control channel
+//! means the thread is not blocked on it, so it reads the fallback before blocking again. Each
+//! request's events go out on its own unbounded channel: a send never blocks a step.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
+use std::thread::JoinHandle;
+
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
+use torclm_model::RequestId;
+
+use crate::core::{EngineCore, StepReport};
+use crate::events::{EngineStats, Event, Health, Limits, RequestOptions, SubmitError};
+use crate::{EngineConfig, EngineError, Step};
+
+/// The engine's health, shared by the thread and the handles.
+#[derive(Debug, Default)]
+pub(crate) struct HealthCell(AtomicU8);
+
+impl HealthCell {
+    pub(crate) fn set(&self, health: Health) {
+        let value = match health {
+            Health::Ready => 0,
+            Health::Failed => 1,
+        };
+        self.0.store(value, Ordering::SeqCst);
+    }
+
+    pub(crate) fn get(&self) -> Health {
+        match self.0.load(Ordering::SeqCst) {
+            0 => Health::Ready,
+            _ => Health::Failed,
+        }
+    }
+}
+
+/// A message to the engine thread.
+enum Control {
+    Submit {
+        id: RequestId,
+        prompt: Vec<u32>,
+        options: RequestOptions,
+        events: UnboundedSender<Event>,
+        reply: oneshot::Sender<Result<(), SubmitError>>,
+    },
+    Cancel(RequestId),
+    Shutdown,
+}
+
+/// What the handles and the thread share.
+struct Shared {
+    control: mpsc::Sender<Control>,
+    fallback: UnboundedSender<Control>,
+    health: Arc<HealthCell>,
+    stats: Arc<Mutex<EngineStats>>,
+    closing: AtomicBool,
+    next_id: AtomicU64,
+    limits: Limits,
+    thread: Mutex<Option<JoinHandle<Result<(), EngineError>>>>,
+}
+
+/// The engine as the async side sees it: submit, cancel, shut down, ask its health.
+#[derive(Clone)]
+pub struct EngineHandle {
+    shared: Arc<Shared>,
+}
+
+/// The engine thread's end of the channels, given to the body of [`spawn`], which runs it with
+/// the model it creates.
+pub struct EngineInbox {
+    config: EngineConfig,
+    control: mpsc::Receiver<Control>,
+    fallback: UnboundedReceiver<Control>,
+    ready: std_mpsc::SyncSender<Limits>,
+    health: Arc<HealthCell>,
+    stats: Arc<Mutex<EngineStats>>,
+}
+
+/// Starts the engine thread with `config`. `body` runs on it: it opens the device and the model
+/// and calls [`EngineInbox::run`]. Returns once the engine is ready (the handle carries its
+/// [`Limits`]), or the error that stopped the body before.
+pub fn spawn<F>(config: EngineConfig, body: F) -> Result<EngineHandle, EngineError>
+where
+    F: FnOnce(EngineInbox) -> Result<(), EngineError> + Send + 'static,
+{
+    config.check()?;
+    let (control_tx, control_rx) = mpsc::channel(config.control_capacity);
+    let (fallback_tx, fallback_rx) = mpsc::unbounded_channel();
+    let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
+    let health = Arc::new(HealthCell::default());
+    let stats = Arc::new(Mutex::new(EngineStats::default()));
+    let inbox = EngineInbox {
+        config,
+        control: control_rx,
+        fallback: fallback_rx,
+        ready: ready_tx,
+        health: Arc::clone(&health),
+        stats: Arc::clone(&stats),
+    };
+    let thread = std::thread::Builder::new()
+        .name("torclm-engine".to_string())
+        .spawn(move || body(inbox))
+        .map_err(|e| EngineError::Stopped(format!("starting the engine thread: {e}")))?;
+    let limits = match ready_rx.recv() {
+        Ok(limits) => limits,
+        // The body ended (or `run` refused) before the engine was ready.
+        Err(_) => {
+            return Err(match join(thread) {
+                Ok(()) => EngineError::Stopped(
+                    "the engine body returned without running the engine".to_string(),
+                ),
+                Err(e) => e,
+            });
+        }
+    };
+    Ok(EngineHandle {
+        shared: Arc::new(Shared {
+            control: control_tx,
+            fallback: fallback_tx,
+            health,
+            stats,
+            closing: AtomicBool::new(false),
+            next_id: AtomicU64::new(0),
+            limits,
+            thread: Mutex::new(Some(thread)),
+        }),
+    })
+}
+
+/// The thread's result; a panic is an error naming it.
+fn join(thread: JoinHandle<Result<(), EngineError>>) -> Result<(), EngineError> {
+    thread.join().unwrap_or_else(|panic| {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_string());
+        Err(EngineError::Stopped(format!(
+            "the engine thread panicked: {what}"
+        )))
+    })
+}
+
+impl EngineHandle {
+    /// Submits a request; its events arrive on the returned receiver. Waits while the control
+    /// channel is full (a burst waits, never refused), then until the engine accepted or refused
+    /// it (at most one step). The prompt is checked against [`limits`](EngineHandle::limits)
+    /// first; the engine checks it again with the vocabulary and the sampling settings. Dropping
+    /// the receiver cancels the request.
+    pub async fn submit(
+        &self,
+        prompt: Vec<u32>,
+        options: RequestOptions,
+    ) -> Result<(RequestId, UnboundedReceiver<Event>), SubmitError> {
+        let (id, control, reply, events) = self.prepare(prompt, options)?;
+        self.shared
+            .control
+            .send(control)
+            .await
+            .map_err(|_| self.closed())?;
+        reply.await.map_err(|_| self.closed())??;
+        Ok((id, events))
+    }
+
+    /// [`submit`](EngineHandle::submit) for a caller outside an async runtime (a check, a CLI):
+    /// blocks the calling thread instead. Never call it from inside a runtime.
+    pub fn blocking_submit(
+        &self,
+        prompt: Vec<u32>,
+        options: RequestOptions,
+    ) -> Result<(RequestId, UnboundedReceiver<Event>), SubmitError> {
+        let (id, control, reply, events) = self.prepare(prompt, options)?;
+        self.shared
+            .control
+            .blocking_send(control)
+            .map_err(|_| self.closed())?;
+        reply.blocking_recv().map_err(|_| self.closed())??;
+        Ok((id, events))
+    }
+
+    /// The checks before sending, a fresh id, and the channels of one submission.
+    #[allow(clippy::type_complexity)]
+    fn prepare(
+        &self,
+        prompt: Vec<u32>,
+        options: RequestOptions,
+    ) -> Result<
+        (
+            RequestId,
+            Control,
+            oneshot::Receiver<Result<(), SubmitError>>,
+            UnboundedReceiver<Event>,
+        ),
+        SubmitError,
+    > {
+        if self.health() == Health::Failed {
+            return Err(SubmitError::Failed);
+        }
+        if self.shared.closing.load(Ordering::SeqCst) {
+            return Err(SubmitError::ShuttingDown);
+        }
+        self.shared.limits.check_prompt(prompt.len())?;
+        let id = RequestId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let control = Control::Submit {
+            id,
+            prompt,
+            options,
+            events: events_tx,
+            reply: reply_tx,
+        };
+        Ok((id, control, reply_rx, events_rx))
+    }
+
+    /// Why a submission found the engine gone.
+    fn closed(&self) -> SubmitError {
+        match self.health() {
+            Health::Failed => SubmitError::Failed,
+            Health::Ready => SubmitError::ShuttingDown,
+        }
+    }
+
+    /// Cancels request `id` at the next step boundary; never waits.
+    pub fn cancel(&self, id: RequestId) {
+        self.urgent(Control::Cancel(id));
+    }
+
+    /// Stops the engine: no new request; every open request gets `Error("shutting down")` at the
+    /// next step boundary, and the thread ends. Never waits.
+    pub fn shutdown(&self) {
+        self.shared.closing.store(true, Ordering::SeqCst);
+        self.urgent(Control::Shutdown);
+    }
+
+    /// Sends `message` on the control channel, or on the fallback when it is full.
+    fn urgent(&self, message: Control) {
+        if let Err(TrySendError::Full(message)) = self.shared.control.try_send(message) {
+            // The thread is not blocked on a full channel: it reads the fallback before blocking.
+            let _ = self.shared.fallback.send(message);
+        }
+    }
+
+    /// Whether the engine can take requests.
+    pub fn health(&self) -> Health {
+        self.shared.health.get()
+    }
+
+    /// The engine's limits.
+    pub fn limits(&self) -> Limits {
+        self.shared.limits
+    }
+
+    /// The engine thread's counts, as of its last step.
+    pub fn stats(&self) -> EngineStats {
+        *self
+            .shared
+            .stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for the engine thread to end and returns what [`EngineInbox::run`] returned (an
+    /// error after a device failure, `Ok` after a shutdown). Blocks; only the first call gets the
+    /// result, later ones an error.
+    pub fn join(&self) -> Result<(), EngineError> {
+        let thread = self
+            .shared
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match thread {
+            Some(thread) => join(thread),
+            None => Err(EngineError::Stopped(
+                "the engine thread was already joined".to_string(),
+            )),
+        }
+    }
+}
+
+/// Health Failed if the thread unwinds (a panic) before `run` returns.
+struct PanicGuard<'a>(&'a HealthCell);
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.set(Health::Failed);
+        }
+    }
+}
+
+impl EngineInbox {
+    /// Runs the engine over `model` until a shutdown (`Ok`), every handle dropped with nothing
+    /// left to run (`Ok`), or a device failure (every request told, health Failed, the error
+    /// returned). Reports ready to [`spawn`] once [`EngineCore::new`] accepted the model.
+    pub fn run<S: Step>(mut self, model: S) -> Result<(), EngineError> {
+        let _guard = PanicGuard(&self.health);
+        let mut core = EngineCore::new(model, self.config)?;
+        core.health = Some(Arc::clone(&self.health));
+        self.publish(&core, None);
+        // `spawn` waits for this; if it is gone, nobody holds a handle and nothing will come.
+        if self.ready.send(core.limits()).is_err() {
+            return Ok(());
+        }
+        let mut open = true;
+        loop {
+            while let Ok(message) = self.fallback.try_recv() {
+                if apply(&mut core, message) {
+                    return Ok(());
+                }
+            }
+            while open {
+                match self.control.try_recv() {
+                    Ok(message) => {
+                        if apply(&mut core, message) {
+                            return Ok(());
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => open = false,
+                }
+            }
+            if core.is_idle() {
+                if !open {
+                    return Ok(());
+                }
+                match self.control.blocking_recv() {
+                    Some(message) => {
+                        if apply(&mut core, message) {
+                            return Ok(());
+                        }
+                    }
+                    None => open = false,
+                }
+                continue;
+            }
+            let report = core.step()?;
+            self.publish(&core, Some(&report));
+        }
+    }
+
+    /// Updates the shared counts after a step (`None`: at start-up).
+    fn publish<S: Step>(&self, core: &EngineCore<S>, report: Option<&StepReport>) {
+        let mut stats = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(report) = report {
+            stats.steps += 1;
+            stats.rows += report.rows as u64;
+            stats.peak_rows = stats.peak_rows.max(report.rows);
+            stats.preemptions += report.preempted.len() as u64;
+        }
+        stats.free_blocks = core.free_blocks();
+        stats.total_blocks = core.total_blocks();
+    }
+}
+
+/// Applies one message; `true` when it was a shutdown (every request told).
+fn apply<S: Step>(core: &mut EngineCore<S>, message: Control) -> bool {
+    match message {
+        Control::Submit {
+            id,
+            prompt,
+            options,
+            events,
+            reply,
+        } => {
+            let _ = reply.send(core.submit(id, prompt, options, events));
+            false
+        }
+        Control::Cancel(id) => {
+            core.cancel(id);
+            false
+        }
+        Control::Shutdown => {
+            core.shutdown();
+            true
+        }
+    }
+}

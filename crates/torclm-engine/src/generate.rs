@@ -285,12 +285,35 @@ pub fn score<S: Step>(
             )?;
             one_row(model, &step)?
         };
-        check_finite(&logits).map_err(at_position(i))?;
-        let logprobs = log_softmax(&logits);
-        scores.push(PositionScores {
-            top: top_k(&logprobs, SCORED_TOP),
-            of_reference_top: wanted.iter().map(|&id| logprobs[id as usize]).collect(),
-        });
+        scores.push(position_scores(&logits, wanted).map_err(at_position(i))?);
     }
     Ok(scores)
+}
+
+/// The scores of one position from its row of logits: the candidate's own top-[`SCORED_TOP`]
+/// (log-probability descending, ties to the lower id) and its log-probabilities of the ids
+/// `reference_top`, in that order. [`score`]'s arithmetic, for a caller that has the logits
+/// (the engine's captured rows). Refused when a logit is not finite or an id is outside the row.
+pub fn position_scores(
+    logits: &[f32],
+    reference_top: &[u32],
+) -> Result<PositionScores, EngineError> {
+    check_finite(logits)?;
+    if let Some(id) = reference_top
+        .iter()
+        .find(|&&id| id as usize >= logits.len())
+    {
+        return Err(EngineError::Shape(format!(
+            "id {id} to score is outside a row of {} logits",
+            logits.len()
+        )));
+    }
+    let logprobs = log_softmax(logits);
+    Ok(PositionScores {
+        top: top_k(&logprobs, SCORED_TOP),
+        of_reference_top: reference_top
+            .iter()
+            .map(|&id| logprobs[id as usize])
+            .collect(),
+    })
 }

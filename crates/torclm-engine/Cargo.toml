@@ -15,6 +15,15 @@ torclm-gpu = { path = "../torclm-gpu" }
 torclm-kernels = { path = "../torclm-kernels" }
 torclm-model = { path = "../torclm-model" }
 torclm-oracle = { path = "../torclm-oracle" }
+tokio = { workspace = true, features = ["sync"] }
+
+[features]
+# `testing::PagedFake`, a paged fake model, for this crate's tests and the server's.
+testing = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
+torclm-engine = { path = ".", features = ["testing"] }
 
 [lints]
 workspace = true
