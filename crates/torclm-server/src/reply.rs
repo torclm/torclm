@@ -61,13 +61,17 @@ pub enum Outcome {
         /// Tokens generated (up to the one that completed a stop string).
         completion_tokens: usize,
     },
-    /// The reply failed: the engine's error, or its events ended without an end (the engine
-    /// thread is gone: `engine_gone` is set).
+    /// The reply failed: the engine's error, its events ended without an end (the engine
+    /// thread is gone: `engine_gone` is set), or the text side failed (the reply could not be
+    /// decoded) while the request still runs in the engine.
     Failed {
         /// What happened (the engine's words; never the client's text).
         message: String,
         /// The events stopped without a `Finished` or an `Error`.
         engine_gone: bool,
+        /// The engine has ended the request (an `Error`, a cancel, or no engine any more):
+        /// nothing to cancel. `false` for a failure of the text side: the caller cancels.
+        engine_ended: bool,
     },
 }
 
@@ -107,14 +111,14 @@ impl Reply {
     /// than [`Outcome::Text`], the reply is over and every later call fails.
     pub fn on_event(&mut self, event: Option<Event>) -> Outcome {
         if self.ended {
-            return self.fail("the reply already ended".to_string(), false);
+            return self.fail("the reply already ended".to_string(), false, true);
         }
         match event {
             Some(Event::Token { id, .. }) => {
                 self.completion_tokens += 1;
                 let piece = match self.text.push(id) {
                     Ok(piece) => piece,
-                    Err(e) => return self.fail(format!("decoding the reply: {e}"), false),
+                    Err(e) => return self.fail(format!("decoding the reply: {e}"), false, false),
                 };
                 match self.stops.push(&piece) {
                     StopOutcome::Emit(text) => Outcome::Text(text),
@@ -124,7 +128,7 @@ impl Reply {
             Some(Event::Finished {
                 reason: FinishReason::Cancelled,
                 ..
-            }) => self.fail("the request was cancelled".to_string(), false),
+            }) => self.fail("the request was cancelled".to_string(), false, true),
             Some(Event::Finished {
                 reason,
                 prompt_tokens,
@@ -135,9 +139,10 @@ impl Reply {
                 let tail = self.stops.finish();
                 self.done(tail, Ending::Engine(reason))
             }
-            Some(Event::Error(message)) => self.fail(message, false),
+            Some(Event::Error(message)) => self.fail(message, false, true),
             None => self.fail(
                 "the engine stopped without ending the reply".to_string(),
+                true,
                 true,
             ),
         }
@@ -153,11 +158,12 @@ impl Reply {
         }
     }
 
-    fn fail(&mut self, message: String, engine_gone: bool) -> Outcome {
+    fn fail(&mut self, message: String, engine_gone: bool, engine_ended: bool) -> Outcome {
         self.ended = true;
         Outcome::Failed {
             message,
             engine_gone,
+            engine_ended,
         }
     }
 }

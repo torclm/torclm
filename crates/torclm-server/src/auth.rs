@@ -2,10 +2,10 @@
 //! optional API key, `Authorization: Bearer <key>` (RFC 6750 §2.1), on every `/v1/` route.
 //!
 //! The key is compared through SHA-256 digests: the server keeps the digest of its key, hashes
-//! what the client sent, and compares the two digests. How long the comparison takes then
-//! depends on where two digests first differ, which says nothing usable about the key (finding a
-//! text whose digest starts a certain way is the preimage problem), so the comparison leaks no
-//! timing about the key itself. Neither the key nor what a client sent is ever logged.
+//! what the client sent, and compares the two digests in constant time (every byte, no early
+//! exit). Hashing first means that even a timing difference could reveal at most something about
+//! the digest, not the key; use a long random key all the same. Neither the key nor what a
+//! client sent is ever logged.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -41,8 +41,18 @@ impl KeyDigest {
         }
         let token = authorization[SCHEME.len()..].trim_ascii_start();
         let sent: [u8; 32] = Sha256::digest(token).into();
-        sent == self.0
+        same_bytes(&sent, &self.0)
     }
+}
+
+/// Whether two digests are equal, looking at every byte whatever the first difference (no
+/// short-circuit; `black_box` keeps the compiler from turning the fold into an early exit).
+fn same_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let diff = a
+        .iter()
+        .zip(b)
+        .fold(0u8, |acc, (x, y)| acc | std::hint::black_box(x ^ y));
+    std::hint::black_box(diff) == 0
 }
 
 /// Lets a request through only with the key; 401 `invalid_api_key` otherwise.
@@ -77,7 +87,7 @@ impl AllowedHosts {
     pub fn new(host: IpAddr, names: &[String]) -> AllowedHosts {
         AllowedHosts {
             host,
-            names: Arc::new(names.iter().map(|n| n.to_ascii_lowercase()).collect()),
+            names: Arc::new(names.iter().map(|n| normalize_host(n)).collect()),
         }
     }
 
@@ -90,6 +100,8 @@ impl AllowedHosts {
             return false;
         };
         let name = name.to_ascii_lowercase();
+        // A fully qualified name may end in one dot (`localhost.`): the same host.
+        let name = name.strip_suffix('.').unwrap_or(&name).to_string();
         if name == "localhost" || self.names.contains(&name) {
             return true;
         }
@@ -98,6 +110,12 @@ impl AllowedHosts {
             Err(_) => false,
         }
     }
+}
+
+/// A host name as compared: lowercase, without one trailing dot.
+pub fn normalize_host(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix('.').unwrap_or(&name).to_string()
 }
 
 /// The host part of a `Host` value, without the port: `None` when it is malformed.
@@ -160,6 +178,8 @@ mod tests {
             "[::1]",
             "[::1]:8000",
             "box.lan:8000",
+            "box.lan.",
+            "localhost.:8000",
         ] {
             assert!(local.admits(ok), "{ok}");
         }
@@ -168,7 +188,7 @@ mod tests {
             "evil.example",
             "evil.example:8000",
             "localhost.evil.example",
-            "10.0.0.5:8000",
+            "198.51.100.5:8000",
             "127.0.0.1:x",
             "[::1",
             "::1",
@@ -176,12 +196,24 @@ mod tests {
         ] {
             assert!(!local.admits(bad), "{bad}");
         }
-        let lan = AllowedHosts::new("192.168.0.9".parse().unwrap(), &[]);
-        assert!(lan.admits("192.168.0.9:8000"));
-        assert!(!lan.admits("10.0.0.5:8000"));
+        let lan = AllowedHosts::new("192.0.2.9".parse().unwrap(), &[]);
+        assert!(lan.admits("192.0.2.9:8000"));
+        assert!(!lan.admits("198.51.100.5:8000"));
         let all = AllowedHosts::new("0.0.0.0".parse().unwrap(), &[]);
-        assert!(all.admits("10.0.0.5:8000"));
+        assert!(all.admits("198.51.100.5:8000"));
         assert!(!all.admits("evil.example"));
+    }
+
+    #[test]
+    fn digests_compare_on_every_byte() {
+        let a = [7u8; 32];
+        let mut b = a;
+        assert!(same_bytes(&a, &b));
+        b[31] ^= 1;
+        assert!(!same_bytes(&a, &b));
+        b = a;
+        b[0] ^= 0x80;
+        assert!(!same_bytes(&a, &b));
     }
 
     #[test]

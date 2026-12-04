@@ -49,8 +49,14 @@ impl CancelOnDrop {
         self.armed = false;
     }
 
-    /// The engine already ended the request (an error): nothing to cancel.
+    /// The engine already ended the request (an error, a cancel, no engine): nothing to cancel.
     pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Cancels the request now (it still runs in the engine), and never again on drop.
+    pub fn cancel(&mut self) {
+        self.engine.cancel(self.id);
         self.armed = false;
     }
 }
@@ -157,11 +163,17 @@ impl ReplyStream {
             Outcome::Failed {
                 message,
                 engine_gone,
+                engine_ended,
             } => {
                 if engine_gone {
                     self.broken.store(true, Ordering::SeqCst);
                 }
-                self.guard.disarm();
+                if engine_ended {
+                    self.guard.disarm();
+                } else {
+                    // The text side failed while the request still runs: cancel it now.
+                    self.guard.cancel();
+                }
                 self.push(&ApiErrorBody::server_error(message));
                 let (prompt, completion) =
                     (self.reply.prompt_tokens(), self.reply.completion_tokens());

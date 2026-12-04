@@ -465,7 +465,7 @@ async fn a_foreign_host_is_refused_on_every_route() {
         None,
         Some("evil.example"),
         Some("evil.example:8000"),
-        Some("10.1.2.3"),
+        Some("198.51.100.3"),
     ] {
         let (status, reply) = call_json(&app, health_at(host)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{host:?}");
@@ -493,13 +493,13 @@ async fn a_foreign_host_is_refused_on_every_route() {
 #[tokio::test]
 async fn the_configured_host_and_allowed_names_are_accepted() {
     let app = router(state(engine(fake(256), 64), |c| {
-        c.host = "192.168.7.7".parse().unwrap();
+        c.host = "192.0.2.7".parse().unwrap();
         c.allowed_hosts = vec!["gpu-box.lan".to_string()];
     }));
     for host in [
-        "192.168.7.7:8000",
+        "192.0.2.7:8000",
         "gpu-box.lan:8000",
-        "GPU-BOX.lan",
+        "GPU-BOX.lan.",
         "localhost",
     ] {
         assert_eq!(
@@ -509,7 +509,7 @@ async fn the_configured_host_and_allowed_names_are_accepted() {
         );
     }
     assert_eq!(
-        call(&app, health_at(Some("192.168.7.8"))).await.0,
+        call(&app, health_at(Some("192.0.2.8"))).await.0,
         StatusCode::FORBIDDEN
     );
 }

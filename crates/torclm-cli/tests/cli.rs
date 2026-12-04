@@ -201,6 +201,15 @@ fn serve_and_chat_refuse_bad_numbers_with_64() {
         vec!["chat", "--model-dir", dir, "--temperature", "2.5"],
         vec!["chat", "--model-dir", dir, "--temperature", "-1"],
         vec!["chat", "--model-dir", dir, "--seed", "-3"],
+        vec![
+            "serve",
+            "--model-dir",
+            dir,
+            "--allowed-host",
+            "box.lan:8000",
+        ],
+        vec!["serve", "--model-dir", dir, "--allowed-host", "[::1]"],
+        vec!["serve", "--model-dir", dir, "--allowed-host", ""],
     ] {
         let output = torclm(&args);
         assert_eq!(

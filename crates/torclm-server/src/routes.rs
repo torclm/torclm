@@ -224,11 +224,17 @@ async fn whole(
             Outcome::Failed {
                 message,
                 engine_gone,
+                engine_ended,
             } => {
                 if engine_gone {
                     state.broken.store(true, Ordering::SeqCst);
                 }
-                guard.disarm();
+                if engine_ended {
+                    guard.disarm();
+                } else {
+                    // The text side failed while the request still runs: cancel it now.
+                    guard.cancel();
+                }
                 log.ended("error", reply.prompt_tokens(), reply.completion_tokens());
                 return HttpError::server(message).into_response();
             }

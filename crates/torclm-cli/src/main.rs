@@ -58,15 +58,29 @@ fn positive_arg(text: &str) -> Result<usize, String> {
     }
 }
 
+/// An `--allowed-host` value: a host name, without a port or brackets, normalized as the server
+/// compares it (lowercase, one trailing dot dropped).
+fn allowed_host_arg(text: &str) -> Result<String, String> {
+    let name = torclm_server::normalize_host(text.trim());
+    if name.is_empty() || name.contains([':', '[', ']', '/']) || name.contains(char::is_whitespace)
+    {
+        return Err(format!(
+            "`{text}` is not a host name: give the name alone, without a port, brackets or a path"
+        ));
+    }
+    Ok(name)
+}
+
 /// Tokens On Rust and CUDA, for language models.
-#[derive(Debug, Parser)]
+// No `Debug`: the command line can hold an API key, which must never be printed.
+#[derive(Parser)]
 #[command(name = "torclm", version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 enum Command {
     /// Check this machine: device, driver, memory, and the streaming read ceiling.
     Check,
@@ -135,7 +149,7 @@ enum Command {
         /// A host name clients reach the server by (repeatable). Requests whose `Host` header
         /// is not a loopback name or address, the `--host` address, or one of these, are refused
         /// (a defence against DNS rebinding).
-        #[arg(long = "allowed-host", value_name = "NAME")]
+        #[arg(long = "allowed-host", value_name = "NAME", value_parser = allowed_host_arg)]
         allowed_hosts: Vec<String>,
         /// The model's name in the API (default: the model folder's name).
         #[arg(long)]

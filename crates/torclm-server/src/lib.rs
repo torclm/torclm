@@ -44,6 +44,7 @@ use torclm_api::{ApiError, ChatTemplate, Message, RenderOptions, Tokenizer};
 use torclm_engine::EngineHandle;
 use torclm_model::generation::SamplingDefaults;
 
+pub use auth::normalize_host;
 pub use reply::{Ending, Outcome, Reply};
 
 /// The default body limit: 8 MiB.
