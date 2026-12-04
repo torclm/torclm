@@ -1457,6 +1457,7 @@ dependencies = [
  "cuda-device",
  "safetensors",
  "serde",
+ "tokio",
  "toml",
  "torclm-engine",
  "torclm-families",

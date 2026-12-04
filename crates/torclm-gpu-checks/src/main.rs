@@ -2,6 +2,7 @@
 //! exits 1 if any fails. Run through `cargo xtask gpu-checks`.
 
 mod checks;
+mod engine_equality;
 mod engine_smoke;
 mod gate;
 mod gemm_inputs;
@@ -148,6 +149,36 @@ fn main() -> ExitCode {
             _ => println!("INFO {ENGINE_SMOKE} skipped: needs --model-dir and --oracle-dir"),
         }
     }
+    // The engine equality checks E1-E8: batching, chunking, preemption and cancellation do not
+    // change answers (one load, both modes).
+    if engine_equality::names().any(&selected) {
+        let missing = oracle_match::missing_inputs(
+            model_dir.as_deref(),
+            oracle_dir.as_deref(),
+            tolerances.as_deref(),
+        );
+        match (&model_dir, &oracle_dir, &tolerances, missing) {
+            (Some(model), Some(oracles), Some(tol), None) => engine_equality::run(
+                &gpu,
+                Path::new(model),
+                Path::new(oracles),
+                Path::new(tol),
+                &selected,
+                &mut |name, result| match result {
+                    Ok(()) => println!("PASS {name}"),
+                    Err(detail) => {
+                        failed = true;
+                        println!("FAIL {name}: {detail}");
+                    }
+                },
+            ),
+            (.., why) => {
+                for name in engine_equality::names().filter(|name| selected(name)) {
+                    println!("INFO {name} skipped: {}", why.clone().unwrap_or_default());
+                }
+            }
+        }
+    }
     // Information for finding a divergence, only when a transformers dump is given.
     let hidden_reference = arg_value("--hidden-reference");
     if selected(HIDDEN_REPORT) {
@@ -197,11 +228,14 @@ fn any_check_matches(prefix: &str) -> bool {
         .iter()
         .map(|(name, _)| format!("{FAMILY_PREFIX}{name}"))
         .collect();
-    let names: Vec<&str> = checks::all()
+    let mut names: Vec<&str> = checks::all()
         .iter()
         .map(|(name, _)| *name)
         .chain(family.iter().map(String::as_str))
         .collect();
+    for name in engine_equality::names() {
+        names.push(name);
+    }
     names_match(prefix, &names)
 }
 
@@ -255,6 +289,10 @@ mod tests {
         assert!(names_match("load_", &names), "the load check counts");
         assert!(names_match("oracle", &names), "the oracle match counts");
         assert!(names_match("engine_", &names), "the engine smoke counts");
+        assert!(
+            engine_equality::names().all(|name| name.starts_with('e')),
+            "--only e selects every equality check"
+        );
         assert!(
             names_match("hidden", &names),
             "the hidden-state report counts"

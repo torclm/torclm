@@ -1,0 +1,184 @@
+//! E3, E4 and E8: the bitwise checks. Each compares ids and every logit by its bits, and is
+//! bitwise for a reason, never by luck:
+//!
+//! - **E3** (`e3_companion_invariance`), default mode: `01-one-line` between two companions,
+//!   then between two other companions of the same lengths (the same prompts and forced ids, in
+//!   reverse), arriving at the same steps, every request forced to the same number of ids. Both
+//!   runs have the same step shapes, so every kernel gets the same rows in the same places, and
+//!   `01`'s rows are computed from its own tokens only: its logits must be bit-identical.
+//! - **E4** (`e4_reproducible_resume`), reproducible mode: the 8 prompts together on 128 blocks
+//!   (2,048 tokens: each fits alone, all do not), so requests are preempted and recomputed, then
+//!   resumed; every id and logit must equal the solo runs' bit for bit. That is what the
+//!   reproducible mode promises: every projection on the tensor-core GEMM (a row's bits do not
+//!   depend on its neighbours), attention invariant to the chunk start and the batch position.
+//! - **E8** (`e8_determinism`), default mode: E2's concurrent submission twice; the same inputs
+//!   in the same steps must give the same bits (no race, no stale state between runs).
+
+use torclm_engine::{EngineConfig, RequestOptions};
+use torclm_kernels::paged::BLOCK_SIZE;
+
+use super::{Bench, Submission, bitwise, finished, indices, no_cancel, verdict};
+
+/// The request E3 watches.
+const WATCHED: &str = "01-one-line";
+
+/// E3's companions; the first arrives with the watched request, the second two steps later.
+const COMPANIONS: [&str; 2] = ["03-three-turns", "08-code-emoji-literal"];
+
+/// The step at which E3's second companion arrives.
+const LATE: usize = 2;
+
+/// E4's blocks: 2,048 tokens, under the 142 blocks the 8 prompts need together at the end.
+const E4_BLOCKS: u32 = 128;
+
+/// E3: the watched request's logits do not depend on what its companions hold.
+pub(super) fn e3(b: &mut Bench<'_, '_>) -> Result<(), String> {
+    let at = indices(&b.references, &[WATCHED, COMPANIONS[0], COMPANIONS[1]])?;
+    let (watched, first, second) = (
+        b.references[at[0]].clone(),
+        b.references[at[1]].clone(),
+        b.references[at[2]].clone(),
+    );
+    let n = watched.greedy_ids.len();
+    let forced = |ids: &[u32]| -> Vec<u32> { ids.iter().copied().cycle().take(n).collect() };
+    let options = |forced: Vec<u32>| RequestOptions {
+        max_tokens: Some(n),
+        forced,
+        capture_logits: true,
+        ..RequestOptions::default()
+    };
+    let reversed = |ids: &[u32]| -> Vec<u32> { ids.iter().rev().copied().collect() };
+
+    let mut runs = Vec::new();
+    for permuted in [false, true] {
+        let companion = |r: &torclm_oracle::OracleFile, at: usize| {
+            let (prompt, ids) = if permuted {
+                (reversed(&r.input_ids), reversed(&forced(&r.greedy_ids)))
+            } else {
+                (r.input_ids.clone(), forced(&r.greedy_ids))
+            };
+            Submission::at(prompt, options(ids), at)
+        };
+        // The first companion is submitted before the watched request, so the watched rows are
+        // not at the top of the batch.
+        let submissions = [
+            companion(&first, 0),
+            Submission::at(
+                watched.input_ids.clone(),
+                options(watched.greedy_ids.clone()),
+                0,
+            ),
+            companion(&second, LATE),
+        ];
+        let outcome = b.run_engine(false, b.config(), &submissions, &mut no_cancel)?;
+        for reply in &outcome.replies {
+            finished(reply)?;
+        }
+        runs.push(outcome);
+    }
+    for r in [&first, &second] {
+        if reversed(&r.input_ids) == r.input_ids {
+            return Err(format!("{}'s prompt reads the same reversed", r.id));
+        }
+    }
+    let (a, c) = (&runs[0].replies[1], &runs[1].replies[1]);
+    let result = bitwise(a, c);
+    println!(
+        "INFO e3_companion_invariance: {WATCHED} ({} ids forced) with {} and {} (arriving at steps \
+         0 and {LATE}), then with both reversed: {}; steps {} and {}",
+        n,
+        first.id,
+        second.id,
+        match &result {
+            Ok(()) => format!(
+                "{} rows of {} logits bit-identical",
+                a.logits.len(),
+                a.logits.first().map_or(0, Vec::len)
+            ),
+            Err(e) => format!("DIFFERENT: {e}"),
+        },
+        runs[0].steps,
+        runs[1].steps
+    );
+    result
+}
+
+/// E4: in the reproducible mode, preempted and resumed requests answer as they do alone, bit
+/// for bit.
+pub(super) fn e4(b: &mut Bench<'_, '_>) -> Result<(), String> {
+    let options = b.free_options(super::TOP, true);
+    let solo = b.solo(true, &options)?;
+    let references = b.references.clone();
+    let submissions: Vec<Submission> = references
+        .iter()
+        .map(|r| Submission::at(r.input_ids.clone(), options.clone(), 0))
+        .collect();
+    let config = EngineConfig {
+        block_limit: Some(E4_BLOCKS),
+        ..b.config()
+    };
+    let together = b.run_engine(true, config, &submissions, &mut no_cancel)?;
+    let mut failures = Vec::new();
+    if together.preemptions == 0 {
+        failures.push(format!(
+            "no preemption on {E4_BLOCKS} blocks: nothing was resumed"
+        ));
+    }
+    let (mut rows, mut identical) = (0, 0);
+    for ((r, s), reply) in references.iter().zip(&solo).zip(&together.replies) {
+        match finished(reply).and_then(|_| bitwise(s, reply)) {
+            Ok(()) => {
+                rows += reply.logits.len();
+                identical += 1;
+            }
+            Err(e) => failures.push(format!("{}: {e}", r.id)),
+        }
+    }
+    println!(
+        "INFO e4_reproducible_resume: {} prompts on {E4_BLOCKS} blocks ({} tokens), reproducible \
+         mode: {} preemptions, {} steps; {} of {} bit-identical to their solo runs ({rows} rows \
+         of logits)",
+        references.len(),
+        E4_BLOCKS as usize * BLOCK_SIZE,
+        together.preemptions,
+        together.steps,
+        identical,
+        references.len()
+    );
+    verdict(failures)
+}
+
+/// E8: the same concurrent submission twice gives the same bits.
+pub(super) fn e8(b: &mut Bench<'_, '_>) -> Result<(), String> {
+    let references = b.references.clone();
+    let options = b.free_options(super::TOP, true);
+    let submissions: Vec<Submission> = references
+        .iter()
+        .map(|r| Submission::at(r.input_ids.clone(), options.clone(), 0))
+        .collect();
+    let first = b.run_engine(false, b.config(), &submissions, &mut no_cancel)?;
+    let second = b.run_engine(false, b.config(), &submissions, &mut no_cancel)?;
+    let mut failures = Vec::new();
+    let mut rows = 0;
+    for ((r, x), y) in references.iter().zip(&first.replies).zip(&second.replies) {
+        match finished(x)
+            .and_then(|_| finished(y))
+            .and_then(|_| bitwise(x, y))
+        {
+            Ok(()) => rows += x.logits.len(),
+            Err(e) => failures.push(format!("{}: {e}", r.id)),
+        }
+    }
+    println!(
+        "INFO e8_determinism: {} prompts together, twice: {} of {} bit-identical ({rows} rows of \
+         logits); steps {} and {}, preemptions {} and {}",
+        references.len(),
+        references.len() - failures.len(),
+        references.len(),
+        first.steps,
+        second.steps,
+        first.preemptions,
+        second.preemptions
+    );
+    verdict(failures)
+}

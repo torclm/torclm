@@ -147,6 +147,18 @@ impl<'g> Session<'g> {
         })
     }
 
+    /// Turns the reproducible mode on or off ([`SessionOptions::reproducible`]) between steps:
+    /// on, every projection goes to the tensor-core GEMM (`LinearRoute::MmaAlways`); off, a lone
+    /// row goes back to the decode GEMV (the default route). Only the route changes, so one load
+    /// serves both modes (the engine's equality checks run both on one session).
+    pub fn set_reproducible(&mut self, on: bool) {
+        self.kernels.linear_route = if on {
+            LinearRoute::MmaAlways
+        } else {
+            LinearRoute::default()
+        };
+    }
+
     /// The memory plan the session was admitted with.
     pub fn plan(&self) -> &MemoryPlan {
         &self.plan
