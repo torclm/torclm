@@ -13,6 +13,12 @@ use crate::tokenizer::Tokenizer;
 /// id, as M2's chat did, is quadratic). A character split over several ids (an emoji, a
 /// Chinese character) is held back until it is complete: no piece ever contains U+FFFD.
 ///
+/// A reply that is cut in the middle of a character (at `max_tokens`, say) never shows it: the
+/// incomplete trailing bytes are dropped, so the text ends at the last whole character. While the
+/// text so far ends in U+FFFD, each `push` decodes the held ids again; that window only grows
+/// until the character completes, and a reply is at most `max_tokens` ids, so the work is bounded
+/// by it.
+///
 /// `DecodeStream` itself borrows the tokenizer; this type holds an `Arc` instead, so a server's
 /// `'static` response stream can own it.
 pub struct TextStream {

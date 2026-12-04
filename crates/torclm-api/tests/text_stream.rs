@@ -79,3 +79,43 @@ fn eos_text_is_not_emitted() {
     }
     assert_eq!(stream.push(IM_END).unwrap(), "");
 }
+
+/// The GPT-2 byte-to-character map of byte-level BPE vocabularies.
+fn byte_char(byte: u8) -> char {
+    let printable =
+        |b: u32| (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+    if printable(byte.into()) {
+        return char::from(byte);
+    }
+    let rank = (0..byte as u32).filter(|&b| !printable(b)).count() as u32;
+    char::from_u32(256 + rank).unwrap()
+}
+
+#[test]
+fn a_split_emoji_is_held_until_its_last_byte() {
+    let Some(dir) = std::env::var_os("TORCLM_TEST_MODEL_DIR") else {
+        eprintln!("skipped: TORCLM_TEST_MODEL_DIR is not set");
+        return;
+    };
+    let raw = tokenizers::Tokenizer::from_file(PathBuf::from(&dir).join("tokenizer.json")).unwrap();
+    let ids: Vec<u32> = "😀"
+        .bytes()
+        .map(|b| {
+            raw.token_to_id(&byte_char(b).to_string())
+                .expect("byte-level token")
+        })
+        .collect();
+    assert_eq!(ids.len(), 4);
+    let tok = tokenizer().unwrap();
+    let mut stream = tok.text_stream(true);
+    for &id in &ids[..3] {
+        assert_eq!(stream.push(id).unwrap(), "");
+    }
+    assert_eq!(stream.push(ids[3]).unwrap(), "😀");
+
+    // Cut after two bytes: nothing is ever shown for the incomplete character.
+    let mut cut = tok.text_stream(true);
+    for &id in &ids[..2] {
+        assert_eq!(cut.push(id).unwrap(), "");
+    }
+}

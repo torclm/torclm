@@ -17,102 +17,73 @@ pub use validate::{SamplingFields, ValidRequest, validate};
 
 /// A Chat Completions request, as sent. Parse it with [`parse_request`], check it with
 /// [`validate`].
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
     /// The model name; echoed in responses (the server serves one model).
-    #[serde(default)]
     pub model: Option<String>,
     /// The conversation: `role` and `content` (a string, or an array of `text` parts).
-    #[serde(default)]
     pub messages: Vec<RequestMessage>,
     /// Upper bound on generated tokens (older name).
-    #[serde(default)]
     pub max_tokens: Option<i64>,
     /// Upper bound on generated tokens; wins over `max_tokens`.
-    #[serde(default)]
     pub max_completion_tokens: Option<i64>,
     /// A string, or up to four.
-    #[serde(default)]
     pub stop: Option<StopField>,
     /// Stream the reply as server-sent events.
-    #[serde(default)]
     pub stream: Option<bool>,
     /// Options of a streamed reply.
-    #[serde(default)]
     pub stream_options: Option<StreamOptions>,
     /// The key of the draws.
-    #[serde(default)]
     pub seed: Option<i64>,
     /// Softmax temperature.
-    #[serde(default)]
     pub temperature: Option<f32>,
     /// Nucleus mass.
-    #[serde(default)]
     pub top_p: Option<f32>,
     /// Keep the best `k` logits (a vLLM extension).
-    #[serde(default)]
     pub top_k: Option<i64>,
     /// Function definitions, passed to the chat template.
-    #[serde(default)]
     pub tools: Option<Value>,
     /// `auto` and `none` only.
-    #[serde(default)]
     pub tool_choice: Option<Value>,
     /// Template variables; only `enable_thinking` is understood.
-    #[serde(default)]
     pub chat_template_kwargs: Option<BTreeMap<String, Value>>,
     /// Accepted at 1 only.
-    #[serde(default)]
     pub n: Option<i64>,
     /// Accepted at `false` only.
-    #[serde(default)]
     pub logprobs: Option<bool>,
     /// Accepted absent or 0.
-    #[serde(default)]
     pub top_logprobs: Option<i64>,
     /// Accepted at `{"type": "text"}` only.
-    #[serde(default)]
     pub response_format: Option<Value>,
     /// Accepted empty only.
-    #[serde(default)]
     pub logit_bias: Option<BTreeMap<String, Value>>,
     /// Accepted at 0 only.
-    #[serde(default)]
     pub presence_penalty: Option<f64>,
     /// Accepted at 0 only.
-    #[serde(default)]
     pub frequency_penalty: Option<f64>,
     /// Accepted and ignored.
-    #[serde(default)]
     pub user: Option<Value>,
     /// Accepted and ignored.
-    #[serde(default)]
     pub metadata: Option<Value>,
     /// Accepted and ignored.
-    #[serde(default)]
     pub store: Option<Value>,
     /// Accepted and ignored.
-    #[serde(default)]
     pub parallel_tool_calls: Option<Value>,
     /// Every other field: refused by [`validate`], naming the first.
-    #[serde(flatten)]
     pub unknown: BTreeMap<String, Value>,
 }
 
 /// One message of a request.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RequestMessage {
     /// `system`, `user`, `assistant` or `tool`.
     pub role: String,
     /// A string, an array of `{"type": "text", "text"}` parts, or null (an assistant turn that
     /// only calls functions).
-    #[serde(default)]
     pub content: Option<Value>,
     /// The model's reasoning of an assistant turn.
-    #[serde(default)]
     pub reasoning_content: Option<String>,
     /// The function calls of an assistant turn.
-    #[serde(default)]
     pub tool_calls: Option<Value>,
 }
 
@@ -134,10 +105,101 @@ pub struct StreamOptions {
     pub include_usage: Option<bool>,
 }
 
-/// Parses a request body; a body that is not the right JSON is a 400 error body.
+/// Parses a request body. A body that is not a JSON object, or a field of the wrong type, is a
+/// 400 error body naming the field in `param` (`messages[2].role` for a nested one). Fields this
+/// server does not know are kept in [`ChatRequest::unknown`] for [`validate`] to refuse.
 pub fn parse_request(body: &[u8]) -> Result<ChatRequest, ApiErrorBody> {
-    serde_json::from_slice(body)
-        .map_err(|e| ApiErrorBody::invalid_request(format!("invalid request body: {e}"), None))
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| ApiErrorBody::invalid_request(format!("invalid request body: {e}"), None))?;
+    let Value::Object(mut map) = value else {
+        return Err(ApiErrorBody::invalid_request(
+            "invalid request body: expected a JSON object",
+            None,
+        ));
+    };
+    let mut req = ChatRequest {
+        model: take(&mut map, "model")?,
+        max_tokens: take(&mut map, "max_tokens")?,
+        max_completion_tokens: take(&mut map, "max_completion_tokens")?,
+        stop: take(&mut map, "stop")?,
+        stream: take(&mut map, "stream")?,
+        stream_options: take(&mut map, "stream_options")?,
+        seed: take(&mut map, "seed")?,
+        temperature: take(&mut map, "temperature")?,
+        top_p: take(&mut map, "top_p")?,
+        top_k: take(&mut map, "top_k")?,
+        tools: take(&mut map, "tools")?,
+        tool_choice: take(&mut map, "tool_choice")?,
+        chat_template_kwargs: take(&mut map, "chat_template_kwargs")?,
+        n: take(&mut map, "n")?,
+        logprobs: take(&mut map, "logprobs")?,
+        top_logprobs: take(&mut map, "top_logprobs")?,
+        response_format: take(&mut map, "response_format")?,
+        logit_bias: take(&mut map, "logit_bias")?,
+        presence_penalty: take(&mut map, "presence_penalty")?,
+        frequency_penalty: take(&mut map, "frequency_penalty")?,
+        user: take(&mut map, "user")?,
+        metadata: take(&mut map, "metadata")?,
+        store: take(&mut map, "store")?,
+        parallel_tool_calls: take(&mut map, "parallel_tool_calls")?,
+        ..ChatRequest::default()
+    };
+    if let Some(messages) = take::<Vec<Value>>(&mut map, "messages")? {
+        for (i, message) in messages.into_iter().enumerate() {
+            req.messages.push(request_message(i, message)?);
+        }
+    }
+    req.unknown = map.into_iter().collect();
+    Ok(req)
+}
+
+/// Takes `key` out of `map` as a `T`; absent and null are `None`; a wrong type names `param`.
+fn take<T: serde::de::DeserializeOwned>(
+    map: &mut serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<T>, ApiErrorBody> {
+    field(map.remove(key), key)
+}
+
+fn field<T: serde::de::DeserializeOwned>(
+    value: Option<Value>,
+    param: &str,
+) -> Result<Option<T>, ApiErrorBody> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v).map(Some).map_err(|e| {
+            ApiErrorBody::invalid_request(
+                format!("`{param}` has the wrong type: {}", validate::show(e)),
+                Some(param),
+            )
+        }),
+    }
+}
+
+fn request_message(index: usize, value: Value) -> Result<RequestMessage, ApiErrorBody> {
+    let at = format!("messages[{index}]");
+    let Value::Object(mut map) = value else {
+        return Err(ApiErrorBody::invalid_request(
+            format!("`{at}` must be an object"),
+            Some(&at),
+        ));
+    };
+    let role_param = format!("{at}.role");
+    let Some(role) = field::<String>(map.remove("role"), &role_param)? else {
+        return Err(ApiErrorBody::invalid_request(
+            format!("`{role_param}` is required"),
+            Some(&role_param),
+        ));
+    };
+    Ok(RequestMessage {
+        role,
+        content: map.remove("content"),
+        reasoning_content: field(
+            map.remove("reasoning_content"),
+            &format!("{at}.reasoning_content"),
+        )?,
+        tool_calls: map.remove("tool_calls"),
+    })
 }
 
 /// The error body of every non-2xx response, in OpenAI's shape.

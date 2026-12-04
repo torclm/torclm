@@ -47,6 +47,26 @@ const MAX_STOPS: usize = 4;
 /// The longest stop string accepted, in bytes: the matcher holds back up to this much text.
 const MAX_STOP_BYTES: usize = 256;
 
+/// A client value as shown in an error message: at most 100 characters.
+pub(super) fn show(value: impl std::fmt::Display) -> String {
+    let text = value.to_string();
+    match text.char_indices().nth(100) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
 fn bad<T>(message: impl Into<String>, param: &str) -> Result<T, ApiErrorBody> {
     Err(ApiErrorBody::invalid_request(message, Some(param)))
 }
@@ -55,8 +75,11 @@ fn bad<T>(message: impl Into<String>, param: &str) -> Result<T, ApiErrorBody> {
 pub fn validate(req: ChatRequest) -> Result<ValidRequest, ApiErrorBody> {
     if let Some(name) = req.unknown.keys().next() {
         return bad(
-            format!("unknown field `{name}`: this server does not support it"),
-            name,
+            format!(
+                "unknown field `{}`: this server does not support it",
+                show(name)
+            ),
+            &show(name),
         );
     }
 
@@ -103,7 +126,8 @@ pub fn validate(req: ChatRequest) -> Result<ValidRequest, ApiErrorBody> {
     {
         return bad(
             format!(
-                "`response_format` {format} is not supported: only {{\"type\": \"text\"}} is accepted"
+                "`response_format` {} is not supported: only {{\"type\": \"text\"}} is accepted",
+                show(format)
             ),
             "response_format",
         );
@@ -212,7 +236,7 @@ pub fn validate(req: ChatRequest) -> Result<ValidRequest, ApiErrorBody> {
             return bad(
                 format!(
                     "`tool_choice` {} is not supported: only \"auto\" and \"none\" are accepted",
-                    req.tool_choice.as_ref().unwrap()
+                    show(req.tool_choice.as_ref().unwrap())
                 ),
                 "tool_choice",
             );
@@ -226,7 +250,8 @@ pub fn validate(req: ChatRequest) -> Result<ValidRequest, ApiErrorBody> {
             ("enable_thinking", None) => {
                 return bad(
                     format!(
-                        "`chat_template_kwargs.enable_thinking` must be a boolean, got {value}"
+                        "`chat_template_kwargs.enable_thinking` must be a boolean, got {}",
+                        show(value)
                     ),
                     "chat_template_kwargs.enable_thinking",
                 );
@@ -234,9 +259,10 @@ pub fn validate(req: ChatRequest) -> Result<ValidRequest, ApiErrorBody> {
             _ => {
                 return bad(
                     format!(
-                        "`chat_template_kwargs.{key}` is not supported: only `enable_thinking` is"
+                        "`chat_template_kwargs.{}` is not supported: only `enable_thinking` is",
+                        show(key)
                     ),
-                    &format!("chat_template_kwargs.{key}"),
+                    &format!("chat_template_kwargs.{}", show(key)),
                 );
             }
         }
@@ -267,7 +293,10 @@ fn neutral(
 ) -> Result<(), ApiErrorBody> {
     match (ok, got) {
         (Some(false), Some(got)) => bad(
-            format!("`{name}` is not supported: only {neutral} is accepted, got {got}"),
+            format!(
+                "`{name}` is not supported: only {neutral} is accepted, got {}",
+                show(got)
+            ),
             name,
         ),
         _ => Ok(()),
@@ -279,8 +308,8 @@ fn message(index: usize, m: &RequestMessage) -> Result<Message, ApiErrorBody> {
     if !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool") {
         return bad(
             format!(
-                "`{at}.role` must be system, user, assistant or tool, got {:?}",
-                m.role
+                "`{at}.role` must be system, user, assistant or tool, got {}",
+                show(format!("{:?}", m.role))
             ),
             &format!("{at}.role"),
         );
@@ -307,7 +336,7 @@ fn message(index: usize, m: &RequestMessage) -> Result<Message, ApiErrorBody> {
                         return bad(
                             format!(
                                 "`{param}.type` {} is not supported: only \"text\" parts are accepted",
-                                kind.map_or("is missing".to_string(), |k| format!("{k:?}"))
+                                kind.map_or("is missing".to_string(), |k| show(format!("{k:?}")))
                             ),
                             &format!("{param}.type"),
                         );
@@ -318,7 +347,10 @@ fn message(index: usize, m: &RequestMessage) -> Result<Message, ApiErrorBody> {
         }
         Some(other) => {
             return bad(
-                format!("`{at}.content` must be a string or an array of text parts, got {other}"),
+                format!(
+                    "`{at}.content` must be a string or an array of text parts, got {}",
+                    json_type(other)
+                ),
                 &format!("{at}.content"),
             );
         }

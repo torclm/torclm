@@ -338,3 +338,48 @@ fn enable_thinking_reaches_the_template() {
         "other",
     );
 }
+
+fn parse_err(body: &str) -> ApiErrorBody {
+    parse_request(body.as_bytes()).unwrap_err()
+}
+
+#[test]
+fn type_errors_name_the_field() {
+    let err = parse_err(r#"{"messages": [{"role": "user", "content": "x"}], "n": "two"}"#);
+    assert_eq!((err.status(), err.error.param.as_deref()), (400, Some("n")));
+    assert!(err.error.message.contains("`n`"));
+
+    let err = parse_err(r#"{"messages": [{"role": "user", "content": "x"}], "stop": 5}"#);
+    assert_eq!(err.error.param.as_deref(), Some("stop"));
+
+    let err = parse_err(r#"{"messages": [{"role": "user", "content": "x"}, {"content": "y"}]}"#);
+    assert_eq!(err.error.param.as_deref(), Some("messages[1].role"));
+    let err = parse_err(r#"{"messages": [{"role": 3}]}"#);
+    assert_eq!(err.error.param.as_deref(), Some("messages[0].role"));
+    let err = parse_err(r#"{"messages": "hi"}"#);
+    assert_eq!(err.error.param.as_deref(), Some("messages"));
+}
+
+#[test]
+fn echoed_values_are_short_and_content_is_never_echoed() {
+    let long = "x".repeat(5000);
+    let err = request(json!({"messages": [{"role": long}]})).unwrap_err();
+    assert!(
+        err.error.message.chars().count() < 300,
+        "{}",
+        err.error.message
+    );
+    let err =
+        request(json!({"messages": [{"role": "user", "content": {"secret": long}}]})).unwrap_err();
+    assert!(!err.error.message.contains("secret"));
+    assert!(err.error.message.contains("an object"));
+    let err = request(with(json!({long.clone(): 1}))).unwrap_err();
+    assert!(
+        err.error.message.chars().count() < 300,
+        "{}",
+        err.error.message
+    );
+    assert!(err.error.param.unwrap().chars().count() < 300);
+    let err = request(with(json!({"response_format": {"type": long}}))).unwrap_err();
+    assert!(err.error.message.chars().count() < 300);
+}
