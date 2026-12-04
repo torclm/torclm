@@ -8,19 +8,19 @@
 
 ## Status
 
-Pre-alpha. Milestone M3, serving, is done, and 0.1.0 is its release ([changelog](CHANGELOG.md)). `torclm serve` loads Qwen3-8B once and answers OpenAI's Chat Completions API, streamed or not, for one person and a few agents at once: requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, a client that goes away stops costing anything within one step, and requests beyond capacity wait instead of being refused. Answers are held to the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, alone and batched, and a `--reproducible` mode makes a reply bit-identical whatever runs beside it ([checks](docs/checks.md), [serving](docs/serving.md)). Release 0.1.0 is one archive for the DGX Spark (aarch64 Linux, `sm_121a`): the `torclm` binary with its kernels compiled in, `LICENSE`, `NOTICE`, the changelog and the third-party licences, with its `SHA256SUMS`, on the [releases page](https://github.com/torclm/torclm/releases); or build it from source.
+Pre-alpha. Milestone M3, serving, is done; its release is 0.1.0 ([changelog](CHANGELOG.md)). `torclm serve` loads Qwen3-8B once and answers OpenAI's Chat Completions API, streamed or not, for one person and a few agents at once: requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, a client that goes away stops costing anything within one step, and requests beyond capacity wait instead of being refused. Answers are held to the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, alone and batched, and a `--reproducible` mode makes a reply bit-identical whatever runs beside it ([checks](docs/checks.md), [serving](docs/serving.md)). Release 0.1.0 is one archive for the DGX Spark (aarch64 Linux, `sm_121a`): the `torclm` binary with its kernels compiled in, `LICENSE`, `NOTICE`, the changelog and the third-party licences, with its `SHA256SUMS`, on the [releases page](https://github.com/torclm/torclm/releases); or build it from source.
 
-Speed, measured on a DGX Spark with receipts (`torclm serve`'s defaults, median of 5 runs; decode is measured on the engine core, an upper bound for `torclm serve`, and the first token also over HTTP):
+Speed, measured on a DGX Spark with receipts (0.1.0's release checks, `torclm serve`'s defaults, median of 5 runs, two passes; decode is measured on the engine core, an upper bound for `torclm serve`, and the first token also over HTTP):
 
 | What | Measured | Target |
 | --- | --- | --- |
-| First token of a 4,000-token prompt (engine / over HTTP) | 1.54 / 1.55 s | ≤ 3 s |
-| Decode, one request, short prompt | 14.3 tokens/s | ≥ 14 |
-| Decode, one request, at 4K context | 14.0 tokens/s | ≥ 12 |
-| Decode, 4 requests at 1K context, in total | 55 tokens/s | ≥ 45 |
-| Decode, 8 requests at 1K context, in total (information) | 101 tokens/s | |
+| First token of a 4,000-token prompt (engine / over HTTP) | 1.56 / 1.56 s, 1.55 / 1.55 s | ≤ 3 s |
+| Decode, one request, short prompt | 14.3, 14.3 tokens/s | ≥ 14 |
+| Decode, one request, at 4K context | 13.9, 13.7 tokens/s | ≥ 12 |
+| Decode, 4 requests at 1K context, in total | 54.8, 54.8 tokens/s | ≥ 45 |
+| Decode, 8 requests at 1K context, in total (information) | 102, 103 tokens/s | |
 
-One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 20 to 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 19 to 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
 The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means). Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.3 measured above with a receipt.
 

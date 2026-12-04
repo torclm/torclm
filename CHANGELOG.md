@@ -2,9 +2,11 @@
 
 Every release of TorcLM, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change the command line and the API.
 
+## [Unreleased]
+
 ## [0.1.0] - 2026-12-05
 
-The first release: `torclm serve` answers OpenAI's Chat Completions with Qwen3-8B on a DGX Spark, for one person and a few agents at once, with every kernel written in Rust. Pre-alpha: it works, it is checked, and it is young.
+The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points for the book, not releases): `torclm serve` answers OpenAI's Chat Completions with Qwen3-8B on a DGX Spark, for one person and a few agents at once, with every kernel written in Rust. Pre-alpha: it works, it is checked, and it is young.
 
 ### Runs on
 
@@ -28,7 +30,7 @@ The first release: `torclm serve` answers OpenAI's Chat Completions with Qwen3-8
 
 ### Checked
 
-Measured on a DGX Spark with `torclm serve`'s defaults, median of 5 runs, on the release commit (receipts in the release pull request):
+Measured on a DGX Spark with `torclm serve`'s defaults, median of 5 runs, on the release's engine code (commit 4191bcc; the later commits of the release change only this changelog, the licence notices, documentation, and how `torclm --version` treats an empty `TORCLM_COMMIT`); receipts in the release pull request:
 
 | What | Measured (two passes) | Target |
 | --- | --- | --- |
@@ -57,4 +59,5 @@ Honest limits of 0.1.0:
 - **No per-connection timeouts**: beyond a trusted network, put it behind a reverse proxy with timeouts and TLS.
 - **No packages**: one archive for aarch64 Linux, `sm_121a`; other machines build from source.
 
+[Unreleased]: https://github.com/torclm/torclm/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/torclm/torclm/releases/tag/v0.1.0
