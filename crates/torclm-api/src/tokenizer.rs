@@ -1,8 +1,10 @@
 //! The tokenizer: text to token ids and back, from a model folder's `tokenizer.json`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::ApiError;
+use crate::text_stream::TextStream;
 
 /// A byte-level BPE tokenizer loaded from the `tokenizer.json` of a model folder.
 ///
@@ -14,7 +16,7 @@ use crate::error::ApiError;
 /// anywhere in the text, user-supplied text included: `<|im_start|>` typed by a user becomes the
 /// control token, exactly as in the reference implementation.
 pub struct Tokenizer {
-    inner: tokenizers::Tokenizer,
+    pub(crate) inner: tokenizers::Tokenizer,
 }
 
 impl Tokenizer {
@@ -45,5 +47,11 @@ impl Tokenizer {
         self.inner
             .decode(ids, skip_special_tokens)
             .map_err(|e| ApiError::Tokenizer(e.to_string()))
+    }
+
+    /// An incremental decoder for one reply, linear in its length: feed it the generated ids one
+    /// at a time. It owns a handle on the tokenizer, so it can live in a `'static` stream.
+    pub fn text_stream(self: &Arc<Self>, skip_special_tokens: bool) -> TextStream {
+        TextStream::new(Arc::clone(self), skip_special_tokens)
     }
 }
