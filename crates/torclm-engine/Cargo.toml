@@ -1,6 +1,6 @@
 [package]
 name = "torclm-engine"
-description = "TorcLM: the single-request loop (prefill, greedy decode, stop) and teacher-forced scoring."
+description = "TorcLM: the engine core: the request loop, teacher-forced scoring, and the scheduler over the paged KV pool."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

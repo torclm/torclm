@@ -56,12 +56,18 @@ impl BlockAllocator {
 
     /// Gives `blocks` back. Every block is checked first (allocated, listed once): on the first
     /// that is not, [`CacheError::NotAllocated`] is returned and nothing is freed.
+    ///
+    /// Release a request's blocks from its own table, and empty the table only once this
+    /// succeeded (borrow, release, then clear), so a refusal loses nothing. A refusal means a
+    /// table and the allocator disagree: a bug, not a call to retry.
     pub fn release(&mut self, blocks: &[u32]) -> Result<(), CacheError> {
-        for (i, &block) in blocks.iter().enumerate() {
+        let mut listed = vec![false; self.allocated.len()];
+        for &block in blocks {
             let held = self.allocated.get(block as usize).copied().unwrap_or(false);
-            if !held || blocks[..i].contains(&block) {
+            if !held || listed[block as usize] {
                 return Err(CacheError::NotAllocated { block });
             }
+            listed[block as usize] = true;
         }
         for &block in blocks {
             self.allocated[block as usize] = false;

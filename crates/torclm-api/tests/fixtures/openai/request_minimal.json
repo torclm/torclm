@@ -1,0 +1,7 @@
+{
+  "model": "qwen3-8b",
+  "messages": [
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "user", "content": "Hello!"}
+  ]
+}
