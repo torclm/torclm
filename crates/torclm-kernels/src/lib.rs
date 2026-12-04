@@ -12,6 +12,8 @@
 
 pub mod add;
 pub mod attention;
+pub mod attention_decode;
+pub mod attention_prefill;
 pub mod bandwidth;
 mod bf16;
 pub mod embed;

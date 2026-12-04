@@ -13,9 +13,13 @@
 //! matrix, `[sequence][table_width]`, the shorter tables padded with `u32::MAX` (never a block).
 //!
 //! [`PagedRows`] holds, for each row of a step, its position and its sequence, and the tables:
-//! checked on the CPU, uploaded, then read by the attention kernel. It is the only way the tables
+//! checked on the CPU, uploaded, then read by the attention kernels. It is the only way the tables
 //! reach a kernel, and every block a row can read is checked to be in the pool. The kernels check
 //! the indices again (a launch contract cannot see device memory).
+//!
+//! [`RowSet`] is a set of rows of a launch (the decode rows, or the prompt rows): distinct row
+//! indices, checked on the CPU. The fast attention kernels each take one, so two launches over
+//! disjoint sets write disjoint rows of the output.
 
 use cuda_core::{CudaStream, DeviceBuffer};
 use torclm_gpu::GpuError;
@@ -113,6 +117,7 @@ pub struct PagedRows {
     tables: DeviceBuffer<u32>,
     table_width: usize,
     pool_blocks: usize,
+    positions_end: usize,
 }
 
 impl PagedRows {
@@ -163,6 +168,7 @@ impl PagedRows {
             tables: up(tables)?,
             table_width,
             pool_blocks,
+            positions_end: positions.iter().map(|&p| p as usize + 1).max().unwrap_or(0),
         };
         // The copies must finish before a kernel reads (GB10 copy rule).
         stream
@@ -191,6 +197,12 @@ impl PagedRows {
         self.pool_blocks
     }
 
+    /// One past the largest position of any row (0 with no rows): the longest context a row of
+    /// the launch can see, known on the host.
+    pub fn positions_end(&self) -> usize {
+        self.positions_end
+    }
+
     /// Each row's position, on the device.
     pub fn positions(&self) -> &DeviceBuffer<u32> {
         &self.positions
@@ -207,9 +219,73 @@ impl PagedRows {
     }
 }
 
+/// The first problem with a set of rows of a launch of `batch_rows` rows, if any: an index
+/// that is not a row of the launch, or a row twice.
+#[doc(hidden)] // the pure check behind `RowSet::new`, public so the CPU tests can run it
+pub fn check_row_set(rows: &[u32], batch_rows: usize) -> Result<(), String> {
+    let mut seen = vec![false; batch_rows];
+    for (i, &row) in rows.iter().enumerate() {
+        match seen.get_mut(row as usize) {
+            None => {
+                return Err(format!(
+                    "entry {i} of the row set is row {row}, not a row of a launch of {batch_rows}"
+                ));
+            }
+            Some(true) => return Err(format!("entry {i} of the row set repeats row {row}")),
+            Some(slot) => *slot = true,
+        }
+    }
+    Ok(())
+}
+
+/// Some rows of a launch of `batch_rows` rows, in order: distinct indices, each below
+/// `batch_rows`, checked on the CPU and uploaded. A kernel that writes the output rows of a set
+/// writes each at most once, and two kernels given disjoint sets write disjoint rows.
+pub struct RowSet {
+    rows: DeviceBuffer<u32>,
+    batch_rows: usize,
+}
+
+impl RowSet {
+    /// Checks the rows ([`check_row_set`]) and uploads them, waiting for the copy (the GB10 copy
+    /// rule). Refused with [`GpuError::KernelLaunch`] naming the entry.
+    pub fn new(stream: &CudaStream, rows: &[u32], batch_rows: usize) -> Result<Self, GpuError> {
+        check_row_set(rows, batch_rows).map_err(refusal)?;
+        let set = Self {
+            rows: DeviceBuffer::from_host(stream, rows)
+                .map_err(GpuError::driver("uploading a row set"))?,
+            batch_rows,
+        };
+        stream
+            .synchronize()
+            .map_err(GpuError::driver("waiting for a row set"))?;
+        Ok(set)
+    }
+
+    /// The number of rows in the set.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// True when the set is empty.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The rows of the launch the set was checked against.
+    pub fn batch_rows(&self) -> usize {
+        self.batch_rows
+    }
+
+    /// The row indices, on the device.
+    pub fn rows(&self) -> &DeviceBuffer<u32> {
+        &self.rows
+    }
+}
+
 fn refusal(detail: String) -> GpuError {
     GpuError::KernelLaunch {
-        kernel: "attention_reference",
+        kernel: "paged attention",
         detail,
     }
 }

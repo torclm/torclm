@@ -74,7 +74,7 @@ for tool in memcheck racecheck synccheck; do
 done
 ```
 
-Each run must end with `ERROR SUMMARY: 0 errors` (`RACECHECK SUMMARY: 0 hazards displayed` for `racecheck`); the summary lines go in the pull request. `--only` picks the reduced checks of the kernel (the resource gate always runs as well). Under the sanitizer a kernel runs tens of times slower, so a benchmark check is never selected. The kernels so far and their runs: `--only mma_fragment` (the tensor-core probe), `--only gemm_mma_exact` (the tensor-core GEMM, both configurations: 7 rows on `gemm_mma_small`, 17 and 1,143 on `gemm_mma_large`).
+Each run must end with `ERROR SUMMARY: 0 errors` (`RACECHECK SUMMARY: 0 hazards displayed` for `racecheck`); the summary lines go in the pull request. `--only` picks the reduced checks of the kernel (the resource gate always runs as well). Under the sanitizer a kernel runs tens of times slower, so a benchmark check is never selected. The kernels so far and their runs: `--only mma_fragment` (the tensor-core probe), `--only gemm_mma_exact` (the tensor-core GEMM, both configurations: 7 rows on `gemm_mma_small`, 17 and 1,143 on `gemm_mma_large`), `--only attention_fast_small` (the fast attention kernels: a 3-request prefill on `attention_prefill_tiled`, decode rows at 1, 17, 600 and 1,100 keys on `attention_decode_split` and `attention_decode_merge`).
 
 ## Where the code is
 

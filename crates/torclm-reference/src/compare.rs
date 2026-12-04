@@ -237,12 +237,45 @@ pub mod bounds {
         score_depth: usize,
         context: usize,
     ) -> f64 {
+        attention_rescaled(
+            want,
+            max_abs_v,
+            max_abs_score_terms,
+            score_depth,
+            context,
+            0,
+        )
+    }
+
+    /// [`attention`] for an online softmax (the tiled prefill and the split-K decode kernels),
+    /// whose weights are computed against a running or partial maximum and later multiplied by
+    /// `expf(fl(m_old - m_new))`, up to `rescales` times each (the kernel states it).
+    ///
+    /// Such a factor multiplies the weights of one key tile (or split) and their weighted values
+    /// alike, but not those of the other tiles, so its error does not cancel in the division: each
+    /// rescale adds to a weight's relative error what the weight's own `exp` costs, the rounding
+    /// of a difference of two scores, `2 u (t + d)`, and the `expf` error, `2 u EXPF_MAX_ULP`.
+    /// The multiplications by the factor are roundings of the sums; each kernel's sums, these
+    /// included, stay within the `(context + 2) u` of [`attention`] (the kernel's docs count
+    /// them), so that term is unchanged. With `rescales` zero this is [`attention`].
+    pub fn attention_rescaled(
+        want: f64,
+        max_abs_v: f64,
+        max_abs_score_terms: f64,
+        score_depth: usize,
+        context: usize,
+        rescales: usize,
+    ) -> f64 {
         let score = dot(score_depth, max_abs_score_terms);
         let subtraction = 2.0 * UNIT_ROUNDOFF * (max_abs_score_terms + score);
         let expf = 2.0 * UNIT_ROUNDOFF * EXPF_MAX_ULP;
         ulp(want)
             + 2.0
                 * max_abs_v
-                * (score + subtraction + expf + (context as f64 + 2.0) * UNIT_ROUNDOFF)
+                * (score
+                    + subtraction
+                    + expf
+                    + rescales as f64 * (subtraction + expf)
+                    + (context as f64 + 2.0) * UNIT_ROUNDOFF)
     }
 }
