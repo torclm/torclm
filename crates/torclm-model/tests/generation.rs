@@ -117,4 +117,18 @@ fn damaged_sampling_fields_are_refused_naming_the_file() {
     )
     .unwrap();
     assert!(sampling_defaults(dir.path()).is_err());
+    for bad in [
+        r#""temperature": 3.0"#,
+        r#""temperature": -1"#,
+        r#""top_p": 0"#,
+        r#""top_p": 1.5"#,
+    ] {
+        fs::write(
+            dir.path().join("generation_config.json"),
+            format!(r#"{{"do_sample": true, {bad}}}"#),
+        )
+        .unwrap();
+        let error = sampling_defaults(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("generation_config.json"), "{error}");
+    }
 }

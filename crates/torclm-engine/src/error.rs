@@ -33,10 +33,12 @@ pub enum EngineError {
     #[error("{0}")]
     Shape(String),
     /// A sampling setting outside its range.
-    #[error("sampling `{field}` = {value} is out of range")]
+    #[error("sampling `{field}` = {value} is out of range (allowed: {allowed})")]
     Sampling {
         /// The setting's name (`temperature`, `top_p`, `top_k`).
         field: &'static str,
+        /// The allowed range, as text.
+        allowed: &'static str,
         /// The refused value.
         value: String,
     },

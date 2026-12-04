@@ -45,9 +45,10 @@ pub struct Sampling {
     pub seed: u64,
 }
 
-fn refuse(field: &'static str, value: impl ToString) -> EngineError {
+fn refuse(field: &'static str, allowed: &'static str, value: impl ToString) -> EngineError {
     EngineError::Sampling {
         field,
+        allowed,
         value: value.to_string(),
     }
 }
@@ -65,16 +66,16 @@ impl Sampling {
             .or(defaults.map(|d| d.temperature))
             .unwrap_or(0.0);
         if !(0.0..=2.0).contains(&temperature) {
-            return Err(refuse("temperature", temperature));
+            return Err(refuse("temperature", "[0, 2]", temperature));
         }
         let top_p = req.top_p.or(defaults.map(|d| d.top_p)).unwrap_or(1.0);
         if !(top_p > 0.0 && top_p <= 1.0) {
-            return Err(refuse("top_p", top_p));
+            return Err(refuse("top_p", "(0, 1]", top_p));
         }
         let top_k = match req.top_k {
-            Some(k) if k < -1 => return Err(refuse("top_k", k)),
+            Some(k) if k < -1 => return Err(refuse("top_k", "-1 or >= 0", k)),
             Some(-1) => 0,
-            Some(k) => usize::try_from(k).map_err(|_| refuse("top_k", k))?,
+            Some(k) => usize::try_from(k).map_err(|_| refuse("top_k", "-1 or >= 0", k))?,
             None => defaults.map_or(0, |d| d.top_k),
         };
         Ok(Sampling {
@@ -103,8 +104,10 @@ pub fn fallback_seed() -> u64 {
 /// Highest logit first, ties to the lowest id (the greedy order).
 fn by_logit(logits: &[f32]) -> impl Fn(&u32, &u32) -> Ordering + '_ {
     move |&a, &b| {
+        // The logits are finite here; -0.0 and +0.0 are equal, as in the greedy choice.
         logits[b as usize]
-            .total_cmp(&logits[a as usize])
+            .partial_cmp(&logits[a as usize])
+            .unwrap_or(Ordering::Equal)
             .then(a.cmp(&b))
     }
 }
@@ -113,6 +116,10 @@ fn by_logit(logits: &[f32]) -> impl Fn(&u32, &u32) -> Ordering + '_ {
 /// in the reply). Temperature 0 is [`argmax_lowest_id`]; otherwise top-k, then the temperature
 /// softmax in `f64`, then top-p, then the exponential race. Non-finite logits are refused.
 pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, EngineError> {
+    debug_assert!(
+        s.temperature.is_finite() && s.temperature >= 0.0 && s.top_p > 0.0 && s.top_p <= 1.0,
+        "unresolved sampling settings: {s:?}"
+    );
     if s.temperature == 0.0 {
         return argmax_lowest_id(logits);
     }
@@ -129,11 +136,18 @@ pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, Engine
         candidates.select_nth_unstable_by(s.top_k - 1, &order);
         candidates.truncate(s.top_k);
     }
-    // Sorted by probability (logit) descending, ties to the lowest id, so the nucleus is a prefix.
-    candidates.sort_unstable_by(&order);
+    // The nucleus is a prefix of the candidates by probability (logit) descending, ties to the
+    // lowest id. Without a nucleus cut (top-p 1) the race needs no order: skip the sort.
+    let nucleus = s.top_p < 1.0;
+    if nucleus {
+        candidates.sort_unstable_by(&order);
+    }
 
     let t = f64::from(s.temperature);
-    let max = f64::from(logits[candidates[0] as usize]);
+    let max = candidates
+        .iter()
+        .map(|&i| f64::from(logits[i as usize]))
+        .fold(f64::NEG_INFINITY, f64::max);
     let mut probs: Vec<f64> = candidates
         .iter()
         .map(|&i| ((f64::from(logits[i as usize]) - max) / t).exp())
@@ -143,10 +157,12 @@ pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, Engine
     let mut kept = probs.len();
     for (n, p) in probs.iter_mut().enumerate() {
         *p /= total;
-        cumulative += *p;
-        if cumulative >= f64::from(s.top_p) {
-            kept = n + 1;
-            break;
+        if nucleus {
+            cumulative += *p;
+            if cumulative >= f64::from(s.top_p) {
+                kept = n + 1;
+                break;
+            }
         }
     }
 
@@ -165,6 +181,7 @@ pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, Engine
             best = Some((time, id));
         }
     }
-    // The first candidate has the largest probability, never 0.
-    Ok(best.map_or(candidates[0], |(_, id)| id))
+    // The most probable candidate has a probability that does not underflow, so a winner exists.
+    best.map(|(_, id)| id)
+        .ok_or_else(|| EngineError::Shape("no candidate in the sampling race".to_string()))
 }

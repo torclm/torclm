@@ -2,7 +2,7 @@
 
 use torclm_engine::EngineError;
 use torclm_engine::greedy::argmax_lowest_id;
-use torclm_engine::philox::{philox4x32_10, uniform};
+use torclm_engine::philox::{philox4x32_10, uniform, unit_from_bits};
 use torclm_engine::sample::{Sampling, SamplingRequest, sample};
 use torclm_model::generation::SamplingDefaults;
 
@@ -41,8 +41,9 @@ fn uniform_is_in_zero_exclusive_one_inclusive() {
         let u = uniform(3, p, 17);
         assert!(u > 0.0 && u <= 1.0, "{u}");
     }
-    // The extremes of the formula: all-zero output bits give 2^-53, all-one give 1.
-    assert_eq!(uniform(0, 0, 0), uniform(0, 0, 0));
+    // The extremes of the mapping: all-zero bits give 2^-53, all-one bits give exactly 1.
+    assert_eq!(unit_from_bits(0), (-53_f64).exp2());
+    assert_eq!(unit_from_bits((1 << 53) - 1), 1.0);
     assert_ne!(uniform(0, 0, 0), uniform(0, 1, 0));
     assert_ne!(uniform(0, 0, 0), uniform(1, 0, 0));
     assert_ne!(uniform(0, 0, 0), uniform(0, 0, 1));
@@ -70,6 +71,24 @@ fn top_k_one_is_greedy() {
             sample(&row, &sampling(1.5, 1, 1.0, 4), position).unwrap(),
             1
         );
+    }
+}
+
+#[test]
+fn signed_zeros_are_ties() {
+    // -0.0 and +0.0 are equal logits: the lowest id wins, as in the greedy choice.
+    for row in [[-0.0_f32, 0.0], [0.0, -0.0]] {
+        assert_eq!(argmax_lowest_id(&row).unwrap(), 0);
+        for position in 0..50 {
+            assert_eq!(
+                sample(&row, &sampling(1.5, 1, 1.0, 4), position).unwrap(),
+                0
+            );
+            assert_eq!(
+                sample(&row, &sampling(1.5, 1, 0.5, 4), position).unwrap(),
+                0
+            );
+        }
     }
 }
 
@@ -191,6 +210,12 @@ fn resolve_prefers_request_then_checkpoint() {
 fn resolve_refuses_out_of_range() {
     let bad = |req: SamplingRequest| Sampling::resolve(&req, None, 0).unwrap_err();
     let r = SamplingRequest::default();
+    let message = bad(SamplingRequest {
+        top_p: Some(0.0),
+        ..r
+    })
+    .to_string();
+    assert!(message.contains("(0, 1]"), "{message}");
     assert!(matches!(
         bad(SamplingRequest {
             temperature: Some(2.5),
@@ -260,8 +285,12 @@ fn measure_row_cost() {
     let row: Vec<f32> = (0..n)
         .map(|i| ((i as u64).wrapping_mul(2_654_435_761) % 1000) as f32 / 50.0)
         .collect();
-    for (label, top_k) in [("top-k 20", 20), ("top-k off", 0)] {
-        let s = sampling(0.6, top_k, 0.95, 1);
+    for (label, top_k, top_p) in [
+        ("top-k 20, top-p 0.95", 20, 0.95),
+        ("top-k off, top-p 0.95", 0, 0.95),
+        ("top-k off, top-p 1", 0, 1.0),
+    ] {
+        let s = sampling(0.6, top_k, top_p, 1);
         let reps = 200;
         let start = std::time::Instant::now();
         for p in 0..reps {

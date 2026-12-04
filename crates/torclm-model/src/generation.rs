@@ -68,7 +68,8 @@ pub struct SamplingDefaults {
 /// The checkpoint's sampling defaults from `generation_config.json`: `None` when the file is
 /// missing or `do_sample` is false or absent (the checkpoint recommends no sampling); a missing
 /// field takes its neutral value (temperature 1.0, top-k 0 = off, top-p 1.0). A field of the
-/// wrong type or range is refused, naming the file.
+/// wrong type, or a temperature outside [0, 2] or top-p outside (0, 1], is refused, naming the
+/// file.
 pub fn sampling_defaults(dir: &Path) -> Result<Option<SamplingDefaults>, ModelError> {
     let path = dir.join("generation_config.json");
     let text = match std::fs::read_to_string(&path) {
@@ -102,7 +103,13 @@ pub fn sampling_defaults(dir: &Path) -> Result<Option<SamplingDefaults>, ModelEr
         }
     };
     let temperature = number("temperature", 1.0)?;
+    if !(0.0..=2.0).contains(&temperature) {
+        return Err(fail(format!("temperature {temperature} is outside [0, 2]")));
+    }
     let top_p = number("top_p", 1.0)?;
+    if !(top_p > 0.0 && top_p <= 1.0) {
+        return Err(fail(format!("top_p {top_p} is outside (0, 1]")));
+    }
     let top_k = match json.get("top_k") {
         None | Some(serde_json::Value::Null) => 0,
         Some(v) => v
