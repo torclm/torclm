@@ -404,10 +404,12 @@ impl Rng {
 fn random_setup(seed: u64) -> (EngineConfig, BlockAllocator, Queue, Vec<usize>) {
     let mut rng = Rng(seed);
     let max_running = rng.range(1, 10);
+    let step_rows = rng.range(max_running, 300);
     let config = EngineConfig {
         max_running,
-        step_rows: rng.range(max_running, 300),
-        prefill_cap: rng.range(1, 200),
+        step_rows,
+        // A cap above the budget is refused by `EngineConfig::check`; the same draws, clamped.
+        prefill_cap: rng.range(1, 200).min(step_rows),
         ..EngineConfig::default()
     };
     let blocks = rng.range(1, 40);
