@@ -44,6 +44,7 @@ sha2 = "0.10"
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 minijinja = { version = "3.1.0", features = ["preserve_order", "serde", "loop_controls"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
+tokio = { version = "1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

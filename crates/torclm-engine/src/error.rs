@@ -3,6 +3,8 @@
 use torclm_gpu::{GpuError, PlanError};
 use torclm_model::{BatchError, ModelError};
 
+use crate::ConfigError;
+
 /// What can go wrong running a request.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -58,4 +60,10 @@ pub enum EngineError {
     /// The run does not fit in memory: refused before any allocation.
     #[error(transparent)]
     Plan(#[from] PlanError),
+    /// Engine limits it cannot run with.
+    #[error("engine limits: {0}")]
+    Config(#[from] ConfigError),
+    /// The engine stopped, or its thread could not start or ended badly (named).
+    #[error("{0}")]
+    Stopped(String),
 }
