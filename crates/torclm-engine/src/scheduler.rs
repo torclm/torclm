@@ -1,0 +1,255 @@
+//! The scheduler: which rows of which requests the next step computes (design §3.3).
+//!
+//! One budget of [`EngineConfig::step_rows`] rows per step, no prefill and decode phases: each
+//! request has `computed` tokens in the cache and receives its next rows from what is left of
+//! the budget. Running requests come first, in admission order: every decoding request its one
+//! row, then every prefilling request its next chunk (prompt rows, or a resumed request's
+//! recomputed tokens). Then waiting requests are admitted, first come first served, while fewer
+//! than [`EngineConfig::max_running`] run. A chunk is capped at [`EngineConfig::prefill_cap`]
+//! rows while any other request runs, so a long prompt does not hold back the others' tokens;
+//! alone, it takes the whole budget.
+//!
+//! Blocks are allocated on demand, for exactly the rows a step computes. When a running request
+//! cannot get a block, the last admitted request is preempted by recompute: its blocks go back to
+//! the pool, its `computed` to 0, and it goes back to the front of the waiting queue with its
+//! generated tokens, which it recomputes with its prompt once readmitted. A waiting request is
+//! admitted only when its first chunk's blocks are free: admission never preempts.
+//!
+//! Why the queue always moves: the first admitted request is preempted only when it is alone
+//! (it is then the last admitted too), and alone it fits, since the engine refuses a request
+//! whose tokens cannot fit the pool and stops one at the context cap. Every step gives it a row
+//! (the budget is at least the running limit, [`EngineConfig::check`]), so it finishes, and the
+//! next one becomes the first. A step that preempted admits nobody, so the request just preempted
+//! is not readmitted at once to be preempted again.
+//!
+//! The scheduler is a pure function of the queue and the allocator: the same state gives the
+//! same plan. It does not advance `computed` or append tokens; the engine does once the step ran.
+
+use torclm_cache::{BlockAllocator, blocks_for};
+use torclm_model::{BatchError, RequestId, Row, SeqBlocks, StepBatch};
+
+use crate::config::EngineConfig;
+use crate::request::{Queue, Seq};
+
+/// The rows one request computes in a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanEntry {
+    /// The request.
+    pub id: RequestId,
+    /// The position of its first row (its `computed` when planned).
+    pub start: usize,
+    /// Rows computed, at positions `start .. start + rows`; at least 1.
+    pub rows: usize,
+    /// Whether the last row's logits are wanted: it is the request's last token
+    /// (`start + rows == tokens.len()`), so the step chooses the next one.
+    pub wants_logits: bool,
+}
+
+/// What one step computes, and who was preempted to make room.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// The entries, in row order: decoding requests, then chunks, then admitted requests.
+    pub entries: Vec<PlanEntry>,
+    /// Requests preempted this step, in the order they were preempted (they are now at the front
+    /// of the waiting queue, first preempted last).
+    pub preempted: Vec<RequestId>,
+}
+
+/// Plans the next step: moves admitted requests from `waiting` to `running`, preempted ones back
+/// to the front of `waiting`, and allocates from `alloc` the blocks the planned rows need. An
+/// empty plan means nothing can run now (no request, or the first waiting one waits for blocks).
+///
+/// # Panics
+///
+/// When the allocator refuses a preempted request's blocks: a table holding a block the allocator
+/// does not count as allocated is a bug, not a state to recover from.
+pub fn schedule(queue: &mut Queue, alloc: &mut BlockAllocator, config: &EngineConfig) -> Plan {
+    let mut plan = Plan::default();
+    let mut budget = config.step_rows;
+    let order: Vec<RequestId> = queue.running.iter().map(|s| s.id).collect();
+    // Decoding requests first, then the chunks, each pass in admission order.
+    for decode_pass in [true, false] {
+        for &id in &order {
+            if budget == 0 {
+                break;
+            }
+            // A request preempted earlier in this step is no longer running.
+            let Some(seq) = queue.running.iter().find(|s| s.id == id) else {
+                continue;
+            };
+            if seq.remaining() == 0 || is_decoding(seq) != decode_pass {
+                continue;
+            }
+            let cap = if queue.running.len() > 1 {
+                config.prefill_cap
+            } else {
+                usize::MAX
+            };
+            let planned = entry(seq, seq.remaining().min(budget).min(cap));
+            if reserve(queue, id, planned.rows, alloc, &mut plan, &mut budget) {
+                plan.entries.push(planned);
+                budget -= planned.rows;
+            }
+        }
+    }
+    if plan.preempted.is_empty() {
+        admit(queue, alloc, config, &mut plan, budget);
+    }
+    plan
+}
+
+/// A request whose only row to compute is a generated token: it decodes. A request recomputing
+/// after a preemption is a chunk until it reaches its last token.
+fn is_decoding(seq: &Seq) -> bool {
+    seq.computed >= seq.prompt_len && seq.remaining() == 1
+}
+
+/// The blocks `seq` lacks to compute `rows` more rows.
+fn blocks_lacking(seq: &Seq, rows: usize) -> u32 {
+    let lacking = blocks_for(seq.computed + rows).saturating_sub(seq.table.blocks().len());
+    // More than `u32::MAX` blocks is more than any pool: the allocation is refused.
+    u32::try_from(lacking).unwrap_or(u32::MAX)
+}
+
+/// The next `rows` rows of `seq`.
+fn entry(seq: &Seq, rows: usize) -> PlanEntry {
+    PlanEntry {
+        id: seq.id,
+        start: seq.computed,
+        rows,
+        wants_logits: seq.computed + rows == seq.tokens.len(),
+    }
+}
+
+/// Gives the running request `id` the blocks for `rows` more rows, preempting the last admitted
+/// request until they are free or `id` itself was preempted (then `false`).
+fn reserve(
+    queue: &mut Queue,
+    id: RequestId,
+    rows: usize,
+    alloc: &mut BlockAllocator,
+    plan: &mut Plan,
+    budget: &mut usize,
+) -> bool {
+    loop {
+        let Some(seq) = queue.running.iter_mut().find(|s| s.id == id) else {
+            return false;
+        };
+        if let Ok(blocks) = alloc.allocate(blocks_lacking(seq, rows)) {
+            seq.table.extend(blocks);
+            return true;
+        }
+        // `id` is running, so there is a last admitted request.
+        let Some(victim) = queue.running.pop() else {
+            return false;
+        };
+        let preempted_self = victim.id == id;
+        preempt(victim, queue, alloc, plan, budget);
+        if preempted_self {
+            return false;
+        }
+    }
+}
+
+/// Preempts `victim` by recompute: its blocks back to the pool, nothing computed, its tokens
+/// kept, at the front of the waiting queue; its rows planned this step, if any, are taken back.
+fn preempt(
+    mut victim: Seq,
+    queue: &mut Queue,
+    alloc: &mut BlockAllocator,
+    plan: &mut Plan,
+    budget: &mut usize,
+) {
+    if let Err(err) = victim.release(alloc) {
+        panic!(
+            "request {}'s table holds a block the allocator refuses: {err}",
+            victim.id.0
+        );
+    }
+    victim.computed = 0;
+    if let Some(at) = plan.entries.iter().position(|e| e.id == victim.id) {
+        *budget += plan.entries.remove(at).rows;
+    }
+    plan.preempted.push(victim.id);
+    queue.waiting.push_front(victim);
+}
+
+/// Admits waiting requests in order while the running limit, the budget and the free blocks
+/// allow; the first one that does not fit stops admission (nobody overtakes it).
+fn admit(
+    queue: &mut Queue,
+    alloc: &mut BlockAllocator,
+    config: &EngineConfig,
+    plan: &mut Plan,
+    mut budget: usize,
+) {
+    while queue.running.len() < config.max_running && budget > 0 {
+        let Some(seq) = queue.waiting.front() else {
+            return;
+        };
+        let cap = if queue.running.is_empty() {
+            usize::MAX
+        } else {
+            config.prefill_cap
+        };
+        let rows = seq.remaining().min(budget).min(cap);
+        if rows == 0 {
+            return;
+        }
+        let Ok(blocks) = alloc.allocate(blocks_lacking(seq, rows)) else {
+            return;
+        };
+        let Some(mut seq) = queue.waiting.pop_front() else {
+            return;
+        };
+        seq.table.extend(blocks);
+        plan.entries.push(entry(&seq, rows));
+        queue.running.push(seq);
+        budget -= rows;
+    }
+}
+
+/// The step batch of `plan`: each entry's rows in plan order (positions `start .. start + rows`,
+/// [`RowKind::Prompt`](torclm_model::RowKind::Prompt) before the request's `prompt_len`,
+/// [`RowKind::Decode`](torclm_model::RowKind::Decode) after, also when recomputed), its table,
+/// and the logit rows of the entries that want logits, in plan order.
+///
+/// An entry for a request no longer running (cancelled after the plan) is refused as
+/// [`BatchError::MissingTable`].
+///
+/// # Panics
+///
+/// When an entry's rows go past its request's tokens: the plan must come from [`schedule`] on
+/// this queue, with only removals in between.
+pub fn build_batch(queue: &Queue, plan: &Plan) -> Result<StepBatch, BatchError> {
+    let total: usize = plan.entries.iter().map(|e| e.rows).sum();
+    let mut rows = Vec::with_capacity(total);
+    let mut logit_rows = Vec::new();
+    let mut tables = Vec::with_capacity(plan.entries.len());
+    for entry in &plan.entries {
+        let seq = queue
+            .running
+            .iter()
+            .find(|s| s.id == entry.id)
+            .ok_or(BatchError::MissingTable { request: entry.id })?;
+        let tokens = &seq.tokens[entry.start..entry.start + entry.rows];
+        for (i, &token) in tokens.iter().enumerate() {
+            let position = entry.start + i;
+            rows.push(Row {
+                request: seq.id,
+                // A position past `u32` is past any table: refused below as `PastTable`.
+                position: u32::try_from(position).unwrap_or(u32::MAX),
+                token,
+                kind: seq.kind(position),
+            });
+        }
+        if entry.wants_logits && entry.rows > 0 {
+            logit_rows.push(rows.len() - 1);
+        }
+        tables.push(SeqBlocks {
+            request: seq.id,
+            blocks: seq.table.blocks().to_vec(),
+        });
+    }
+    StepBatch::with_tables(rows, logit_rows, tables)
+}

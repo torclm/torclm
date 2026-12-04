@@ -1,0 +1,97 @@
+//! The engine's limits: how many requests run, how many rows a step computes, how long a prompt
+//! chunk may be while others run.
+
+use torclm_model::MAX_LOGIT_ROWS;
+
+/// The engine's limits. The defaults are the approved ones (design §3.3); they are printed at
+/// start-up and measured, not knobs to multiply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// Requests running at once (admitted, holding blocks); the others wait.
+    pub max_running: usize,
+    /// Rows one step computes at most, prompt and decode rows together.
+    pub step_rows: usize,
+    /// Rows of one prompt chunk at most while any other request runs (a request alone takes the
+    /// whole budget).
+    pub prefill_cap: usize,
+    /// Messages the control channel to the engine thread holds before a sender waits.
+    pub control_capacity: usize,
+    /// Blocks the engine uses, when fewer than the pool (a check on a small pool); `None` uses
+    /// the whole pool.
+    pub block_limit: Option<u32>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> EngineConfig {
+        EngineConfig {
+            max_running: 8,
+            step_rows: 2048,
+            prefill_cap: 512,
+            control_capacity: 64,
+            block_limit: None,
+        }
+    }
+}
+
+/// A limit the engine cannot run with.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// A limit that must be at least 1.
+    #[error("{name} must be at least 1")]
+    Zero {
+        /// The limit.
+        name: &'static str,
+    },
+    /// More running requests than a step can return logits for (each may want its row's logits
+    /// in the same step).
+    #[error("max_running is {max_running}; a step returns at most {max} logit rows")]
+    TooManyRunning {
+        /// The limit asked for.
+        max_running: usize,
+        /// [`MAX_LOGIT_ROWS`].
+        max: usize,
+    },
+    /// A step budget smaller than the running requests: a decoding request could wait forever
+    /// behind the others.
+    #[error("step_rows ({step_rows}) must be at least max_running ({max_running})")]
+    BudgetBelowRunning {
+        /// The step budget.
+        step_rows: usize,
+        /// The running limit.
+        max_running: usize,
+    },
+}
+
+impl EngineConfig {
+    /// Refuses limits the scheduler cannot make progress with: a zero, more running requests than
+    /// [`MAX_LOGIT_ROWS`], or a step budget below the running limit (so the first admitted
+    /// request always gets a row, which is what keeps the queue moving).
+    pub fn check(&self) -> Result<(), ConfigError> {
+        let zero = [
+            ("max_running", self.max_running),
+            ("step_rows", self.step_rows),
+            ("prefill_cap", self.prefill_cap),
+            ("control_capacity", self.control_capacity),
+            (
+                "block_limit",
+                self.block_limit.map_or(1, |blocks| blocks as usize),
+            ),
+        ];
+        if let Some(&(name, _)) = zero.iter().find(|(_, value)| *value == 0) {
+            return Err(ConfigError::Zero { name });
+        }
+        if self.max_running > MAX_LOGIT_ROWS {
+            return Err(ConfigError::TooManyRunning {
+                max_running: self.max_running,
+                max: MAX_LOGIT_ROWS,
+            });
+        }
+        if self.step_rows < self.max_running {
+            return Err(ConfigError::BudgetBelowRunning {
+                step_rows: self.step_rows,
+                max_running: self.max_running,
+            });
+        }
+        Ok(())
+    }
+}
