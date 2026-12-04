@@ -255,8 +255,9 @@ mod tests {
     #[test]
     fn chat_refuses_a_context_that_does_not_fit() {
         let (weights, spec, shape) = synthetic();
-        // 24 GiB available, 8 kept for the system: 16 GiB usable.
-        let (available, reserve) = (24 * GIB, 8 * GIB);
+        // 25 GiB available, 8 kept for the system: 17 GiB usable (16 GB of weights, the KV
+        // cache of 4,096 tokens and the workspace fit; the 40,960-token one does not).
+        let (available, reserve) = (25 * GIB, 8 * GIB);
 
         let small = RunSizing::new(weights, &spec, &shape, 4096).unwrap();
         assert_eq!(small.request.state, 147_456 * 4096);
@@ -277,7 +278,7 @@ mod tests {
             message.contains(&format!("needs {needed:.1} GiB")),
             "{message}"
         );
-        assert!(message.contains("only 16.0 GiB usable"), "{message}");
+        assert!(message.contains("only 17.0 GiB usable"), "{message}");
         assert!(message.contains("8.0 GiB kept for the system"), "{message}");
         assert!(message.contains("40960 tokens"), "{message}");
     }

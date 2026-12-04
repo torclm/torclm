@@ -40,9 +40,13 @@ fn run_request_counts_kv_and_workspace() {
     let request = run_request(weights, &spec(), &SHAPE, 4096);
     assert_eq!(request.weights, weights);
     assert_eq!(request.state, 603_979_776);
-    // The workspace (its buffers and 6 index words a row: 4,096 x 24 = 98,304 bytes) plus the
-    // RoPE table (40,960 positions x 128 x 2 bytes = 10 MiB).
-    assert_eq!(request.workspace, 548_454_400 + 98_304 + 10_485_760);
+    // The workspace (its buffers and 6 index words a row: 4,096 x 24 = 98,304 bytes; the decode
+    // attention's scratch, 16 rows x 32 heads x ceil(40,960 / 512) = 80 splits x 130 FP32 values
+    // x 4 bytes = 21,299,200 bytes) plus the RoPE table (40,960 positions x 128 x 2 bytes = 10 MiB).
+    assert_eq!(
+        request.workspace,
+        548_454_400 + 98_304 + 21_299_200 + 10_485_760
+    );
     assert_eq!(
         request.workspace,
         Workspace::bytes(&SHAPE, 4096, MAX_LOGIT_ROWS) + rope_table_bytes(128, 40_960)
@@ -52,7 +56,7 @@ fn run_request_counts_kv_and_workspace() {
     let needed = request.total();
     assert_eq!(
         needed,
-        weights + 603_979_776 + 548_454_400 + 98_304 + 10_485_760
+        weights + 603_979_776 + 548_454_400 + 98_304 + 21_299_200 + 10_485_760
     );
     // Exactly enough fits; one byte short is refused with the three numbers.
     assert!(plan(needed + reserve, reserve, request).is_ok());

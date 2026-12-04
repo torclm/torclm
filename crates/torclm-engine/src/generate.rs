@@ -1,12 +1,13 @@
 //! The single-request loop and teacher-forced scoring, over anything that runs a step.
 //!
 //! Both have the shape of the reference outputs (`transformers` decoding with a KV cache): one
-//! prefill step over the whole prompt, whose last row gives the first token's logits, then one
-//! row per step at the next position. A prompt longer than a step's rows
-//! ([`Step::max_rows`]) is prefilled in chunks of that many rows, the logits on the last. [`generate`] feeds back its own greedy choice;
-//! [`score`] feeds the ids it is given (the reference's), which is the "forced decode" the
-//! oracle rule compares (owner's decision: the same shape as the references, not one pass over
-//! the whole sequence, so the two differ by the implementation and not by the matrix shapes).
+//! prefill step over the whole prompt, whose last row gives the first token's logits, then one row
+//! per step at the next position. A prompt longer than a step's rows ([`Step::max_rows`]) is
+//! prefilled in chunks of that many rows, the logits on the last. [`generate`] feeds back its own
+//! greedy choice; [`score`] feeds the ids it is given (the reference's), which is the "forced
+//! decode" the oracle rule compares (owner's decision: the same shape as the references, not one
+//! pass over the whole sequence, so the two differ by the implementation and not by the matrix
+//! shapes).
 
 use std::time::Instant;
 
@@ -177,12 +178,12 @@ fn check_request<S: Step>(model: &S, prompt: &[u32], tokens: usize) -> Result<()
 }
 
 /// Generates greedily after `prompt`: a prefill over every prompt row (one step, or chunks of
-/// [`Step::max_rows`] rows; the logits of the last row), then one row per step at the next position, each new id streamed to `on_token` as soon
-/// as it is chosen. Stops at an id of `options.eos` (returned), after `options.max_tokens` ids, or
-/// when the next id would need a position at or past the capacity. Refused before any step when
-/// the prompt is empty, longer than the capacity ([`EngineError::PromptTooLong`]) or holds an id
-/// outside the vocabulary; a non-finite logit is an error naming the generated position and the
-/// token index.
+/// [`Step::max_rows`] rows; the logits of the last row), then one row per step at the next
+/// position, each new id streamed to `on_token` as soon as it is chosen. Stops at an id of
+/// `options.eos` (returned), after `options.max_tokens` ids, or when the next id would need a
+/// position at or past the capacity. Refused before any step when the prompt is empty, longer than
+/// the capacity ([`EngineError::PromptTooLong`]) or holds an id outside the vocabulary; a
+/// non-finite logit is an error naming the generated position and the token index.
 pub fn generate<S: Step>(
     model: &mut S,
     prompt: &[u32],
@@ -238,11 +239,11 @@ pub fn generate<S: Step>(
 }
 
 /// Teacher-forced scoring in the references' forced-decode shape: the prefill of `prompt` (one
-/// step, or chunks of [`Step::max_rows`] rows) scores position 0 (its last row), then `continuation[i]` is fed alone at position
-/// `prompt.len() + i` to score position `i + 1`, through the KV cache, for every id but the
-/// last. At each position: the candidate's own top-[`SCORED_TOP`] (log-probability descending,
-/// ties to the lower id, so `top[0]` is the greedy choice) and its log-probabilities of the ids
-/// `reference_top[i]`, in that order.
+/// step, or chunks of [`Step::max_rows`] rows) scores position 0 (its last row), then
+/// `continuation[i]` is fed alone at position `prompt.len() + i` to score position `i + 1`, through
+/// the KV cache, for every id but the last. At each position: the candidate's own
+/// top-[`SCORED_TOP`] (log-probability descending, ties to the lower id, so `top[0]` is the greedy
+/// choice) and its log-probabilities of the ids `reference_top[i]`, in that order.
 ///
 /// Refused before any step when `reference_top` does not have one list per continuation id,
 /// an id is outside the vocabulary, or the prompt and the fed ids need more positions than

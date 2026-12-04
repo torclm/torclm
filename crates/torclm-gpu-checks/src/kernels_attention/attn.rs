@@ -17,7 +17,7 @@ use crate::kernels_rows::{ceiling_gb_s, text, zeroed};
 use crate::kit::{bench, download, expect_pass, random_bf16, small_integers, upload};
 
 /// The served score scale, `1 / sqrt(128)`, as the kernel takes it.
-pub(super) fn scale() -> f32 {
+pub(crate) fn scale() -> f32 {
     (1.0 / (HEAD_DIM as f64).sqrt()) as f32
 }
 
@@ -116,7 +116,7 @@ pub(super) fn bound(want: &Attention, first: usize, i: usize) -> f64 {
 /// above zero as a share of the bound's FP32 terms (`bound - ulp(want)`), and how many values
 /// differ from the float64 one at all (each by one step or less). It is information; the pass
 /// or fail is [`expect_pass`]'s.
-pub(super) fn report_fp32_part(
+pub(crate) fn report_fp32_part(
     what: &str,
     got: &[f64],
     want: &[f64],

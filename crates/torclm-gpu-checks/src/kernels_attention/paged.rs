@@ -159,8 +159,8 @@ const DECODE_CONTEXTS: [usize; 8] = [1, 15, 16, 17, 511, 512, 513, 4096];
 /// 1,000 (a later chunk of a prompt), each within `bounds::attention`. Planted, through the same
 /// comparator: one table entry of the 1,207-row prefill (block 40, positions 640 to 655) points at
 /// the pool's free block, so the rows from position 640 on read other keys and fail, the first
-/// mismatch in the row at 640; and a decode row given one position too many sees a key of the
-/// future.
+/// mismatch in the row at 640; and a decode row, and a prefill row, given one position too many
+/// see a key of the future.
 pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = AttentionKernels::load(gpu.context()).map_err(text)?;
     let mut shapes: Vec<(usize, usize)> = DECODE_CONTEXTS.iter().map(|&c| (c - 1, 1)).collect();
@@ -222,6 +222,24 @@ pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), St
         &launch.want,
         &|i| launch.bounds[i],
         &|i| i < HEADS * HEAD_DIM,
+    )?;
+
+    // The same in a prefill: a request holds 32 keys; of its 31 prompt rows (positions 0 to 30),
+    // row 10 is given position 11, so it also sees the key at 11, from its future; the rows
+    // before it are untouched, so the first mismatch is in row 10.
+    let tables = scattered_tables(15, &[32]);
+    let mut requests = make_requests(4100, &[(0, 32)], tables.clone());
+    let (k, v) = pool(6100, &requests);
+    requests[0].rows = 31;
+    let mut launch = Launch::new(5100, &requests);
+    launch.positions[10] = 11;
+    let got = run(gpu, &kernels, (&k, &v), &launch, &tables)?;
+    expect_planted(
+        "attention planted position in a prefill (row 10)",
+        &got,
+        &launch.want,
+        &|i| launch.bounds[i],
+        &|i| i / (HEADS * HEAD_DIM) == 10,
     )
 }
 

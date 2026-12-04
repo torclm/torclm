@@ -61,12 +61,17 @@ pub fn check(
     let (kv_tokens, step_rows) = session.geometry();
     println!(
         "INFO oracle_match: loaded {:.2} GB in {:.1} s; context {CONTEXT}, KV pool {kv_tokens} \
-         tokens, step rows {step_rows}; planned {:.2} GB of {:.2} GB usable (MemAvailable {:.2} GB \
-         less {:.2} GB kept; the device gave {})",
+         tokens, step rows {step_rows}; planned {:.2} GB; the host gives {:.2} GB usable \
+         (MemAvailable {:.2} GB less {:.2} GB kept); the device probe gave {} (it asks for the \
+         plan's request only, so it is at most that)",
         weight_bytes as f64 / 1e9,
         session.load_stats().seconds,
         session.plan().request.total() as f64 / 1e9,
-        session.plan().usable as f64 / 1e9,
+        session
+            .plan()
+            .available
+            .saturating_sub(session.plan().reserve) as f64
+            / 1e9,
         session.plan().available as f64 / 1e9,
         session.plan().reserve as f64 / 1e9,
         session
