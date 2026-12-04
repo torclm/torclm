@@ -196,7 +196,7 @@ fn open_session<'g>(gpu: &'g Gpu, model_dir: &Path) -> Result<Session<'g>, Strin
 }
 
 /// A borrowed session behind [`Step`], so each run's core can be dropped and the session kept.
-struct Borrowed<'s, 'g>(&'s mut Session<'g>);
+pub(crate) struct Borrowed<'s, 'g>(pub(crate) &'s mut Session<'g>);
 
 impl Step for Borrowed<'_, '_> {
     fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
