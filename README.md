@@ -8,9 +8,21 @@
 
 ## Status
 
-Pre-alpha. Milestone M2 is done (receipts in its pull requests), and M3, serving, is under way. Today Qwen3-8B runs on one request at a time, in BF16, with greedy decoding, and its output matches Hugging Face `transformers` under a comparison rule and tolerances committed before TorcLM's first forward pass ([checks](docs/checks.md), [Qwen3](docs/qwen3.md)). What works is a conversation in the terminal, `torclm chat`. **Nothing serves yet** (no server, no batching), and there is nothing to install: you build it from source.
+Pre-alpha. Milestone M3, serving, is built and awaiting the owner's review; the first release, 0.1, comes after that review. `torclm serve` loads Qwen3-8B once and answers OpenAI's Chat Completions API, streamed or not, for one person and a few agents at once: requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, a client that goes away stops costing anything within one step, and requests beyond capacity wait instead of being refused. Answers are held to the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, alone and batched, and a `--reproducible` mode makes a reply bit-identical whatever runs beside it ([checks](docs/checks.md), [serving](docs/serving.md)). There is nothing to install yet: you build it from source.
 
-Speed, honestly: decode takes about 70 ms a token, about 14 tokens per second for Qwen3-8B, against a floor of about 60 ms at the best streaming rate measured (the 15.1 GB of weights a token reads, at a streaming ceiling of about 250 GB/s measured over 256 MiB; over 1 GiB the machine streams a few percent slower); it runs on readable reference kernels. Prefill also runs on the reference GEMM, on CUDA cores, so a long prompt takes seconds before the first token (about 12 s for 1,143 tokens); a tensor-core kernel for prefill is part of M3. Timings are printed by the commands as information, and a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+Speed, measured on a DGX Spark with receipts (`torclm serve`'s defaults, median of 5 runs):
+
+| What | Measured | Target |
+| --- | --- | --- |
+| First token of a 4,000-token prompt (engine / over HTTP) | 1.54 / 1.55 s | ≤ 3 s |
+| Decode, one request, short prompt | 14.3 tokens/s | ≥ 14 |
+| Decode, one request, at 4K context | 14.0 tokens/s | ≥ 12 |
+| Decode, 4 requests at 1K context, in total | 55 tokens/s | ≥ 45 |
+| Decode, 8 requests at 1K context, in total (information) | 101 tokens/s | |
+
+One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 20 to 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+
+Honest limits of what is built: thinking and tool calls come back as plain text inside the reply until M6 (no `reasoning_content`, no `tool_calls` array); there is no prefix cache yet, so every request prefills its whole conversation; one model family (Qwen3, checked on Qwen3-8B); sampling runs on the CPU, with temperature, top-k, top-p and a seed, and no logprobs or penalties.
 
 ## What it will be
 
@@ -25,11 +37,19 @@ The plan is in [docs/design.md](docs/design.md).
 
 ## The command
 
-`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`) shows how a conversation is tokenized (`torclm tokenize`) and talks with a model (`torclm chat --model-dir <folder>`: one turn a line, the reply streamed, `--no-think`, `--context`, `--max-tokens`). How to build and run it is in [CONTRIBUTING.md](CONTRIBUTING.md#the-torclm-command).
+`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model-dir <folder>`: one turn a line, the reply streamed; `--no-think`, `--context`, `--max-tokens`, `--temperature`, `--seed`) and serves it (`torclm serve --model-dir <folder>`: OpenAI Chat Completions on `http://127.0.0.1:8000/v1`, loopback only unless `--host` says otherwise, an optional key in `TORCLM_API_KEY`). Once `serve` says it is listening:
+
+```sh
+curl -sN http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"stream":true}'
+```
+
+How to build and run it is in [CONTRIBUTING.md](CONTRIBUTING.md#the-torclm-command); how a request travels through the server and the engine, in [docs/serving.md](docs/serving.md).
 
 ## How it is built
 
-AI agents write the code. A human maintainer directs the work and reviews it. "Designed for humans" is a requirement, not a slogan: each subsystem has a short note in plain words ([GPU runtime](docs/gpu-runtime.md), [checkpoints](docs/checkpoints.md), [tokenizer and template](docs/tokenizer-and-template.md), [checks](docs/checks.md), [kernels](docs/kernels.md), [Qwen3](docs/qwen3.md)), each milestone ends with a walkthrough a person can follow, and a slower, readable reference path stays beside every fast kernel.
+AI agents write the code. A human maintainer directs the work and reviews it. "Designed for humans" is a requirement, not a slogan: each subsystem has a short note in plain words ([GPU runtime](docs/gpu-runtime.md), [checkpoints](docs/checkpoints.md), [tokenizer and template](docs/tokenizer-and-template.md), [checks](docs/checks.md), [kernels](docs/kernels.md), [Qwen3](docs/qwen3.md), [serving](docs/serving.md)), each milestone ends with a walkthrough a person can follow, and a slower, readable reference path stays beside every fast kernel.
 
 Agents working in this repository follow [AGENTS.md](AGENTS.md). Contributors, human or not, follow [CONTRIBUTING.md](CONTRIBUTING.md).
 

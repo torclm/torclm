@@ -43,7 +43,7 @@ for each of the 36 layers:
 logits = lm_head(rms_norm(x, norm)), on the rows whose logits are wanted
 ```
 
-The pass is split in three (`embed`, a range of layers, `head`), which is what lets the layer check stop after layer 0 or start at layer 35. `linear` sends one row to the decode GEMV and more rows to the GEMM; nothing else in the family knows whether it is a prefill or a decode. The per-head norm is a plain RMSNorm over rows of 128 values (`rows x heads` of them). The precision is the model's, mirrored at every rounding listed in [kernels](kernels.md#precision): BF16 between kernels, FP32 inside, attention scores and probabilities in FP32.
+The pass is split in three (`embed`, a range of layers, `head`), which is what lets the layer check stop after layer 0 or start at layer 35. `linear` sends one row to `gemv_reference`, 2 to 16 rows to `gemv_rows`, more to the tensor-core GEMM (all of them to the GEMM under `--reproducible`); nothing else in the family knows whether it is a prefill or a decode. The per-head norm is a plain RMSNorm over rows of 128 values (`rows x heads` of them). The precision is the model's, mirrored at every rounding listed in [kernels](kernels.md#precision): BF16 between kernels, FP32 inside, attention scores and probabilities in FP32.
 
 ## The checks
 

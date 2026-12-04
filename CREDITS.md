@@ -7,6 +7,11 @@ Format: `repo@sha:path`, the repository, the commit that was read, and the file.
 | Idea | Where it was read |
 | --- | --- |
 | One token budget per step, no separate prefill and decode phases; preemption by recompute | `vllm-project/vllm@62d4bc3c7e33b1b6c906e233e6af2d3506c482ca:vllm/v1/core/sched/scheduler.py` |
+| Capping one prompt chunk per step so a long prefill cannot starve the others, and lifting the cap when only one request is eligible (`long_prefill_token_threshold`) | `vllm-project/vllm@62d4bc3c7e33b1b6c906e233e6af2d3506c482ca:vllm/v1/core/sched/scheduler.py` (lines 770-786) |
+| A block manager and a two-queue scheduler with preemption by recompute, small enough to read in one sitting | `GeeeekExplorer/nano-vllm@bb823b3e06983d71485a8e1f23715ebd87d98ef8:nanovllm/engine/block_manager.py`, `nanovllm/engine/scheduler.py` |
+| One engine thread that owns the model, fed by a bounded channel from the HTTP runtime | `EricLBuehler/mistral.rs@21da642fdd2210c30ca4028e1eabdd28e9c602fd:mistralrs-core/src/lib.rs` |
+| Matrix tiles whose reduction order depends only on the weight's shape, so a row's result does not depend on its batch companions (BF16 `mma.sync` with `ldmatrix` and `cp.async` stages on GB10) | `ashhart/TensorFold@f38491ee6bc12b856d409917e5fc4a8b2ca1f3a0:zig/kernels/cuda/common/qmm_frag.cuh` |
+| The Philox 4x32-10 counter-based generator, written from its specification and checked against Random123's known-answer vectors | Salmon, Moraes, Dror and Shaw, "Parallel random numbers: as easy as 1, 2, 3", SC 2011 (the Random123 paper) |
 | Hash-chain prefix cache: hash of parent, tokens and extra keys, LRU free queue, full blocks only | `vllm-project/vllm@62d4bc3c7e33b1b6c906e233e6af2d3506c482ca:docs/design/prefix_caching.md` |
 | Prefix-cache snapshots of recurrent state at block-aligned positions, found by a right-to-left scan | `vllm-project/vllm@62d4bc3c7e33b1b6c906e233e6af2d3506c482ca:vllm/v1/core/single_type_kv_cache_manager.py` |
 | Rolling back recurrent state after rejected drafts by choosing a state slot | `vllm-project/vllm@62d4bc3c7e33b1b6c906e233e6af2d3506c482ca:vllm/v1/attention/backends/gdn_attn.py` |
