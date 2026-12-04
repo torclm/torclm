@@ -14,6 +14,7 @@ use std::path::Path;
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{Arena, Gpu, GpuError, Region};
 use torclm_kernels::Bf16;
+use torclm_kernels::bandwidth::{StreamingConfig, measure_streaming};
 use torclm_kernels::gemv::{GemvKernels, accumulation_depth};
 use torclm_reference::bf16;
 use torclm_reference::compare::bounds;
@@ -50,6 +51,10 @@ pub fn all() -> Vec<Check> {
         ("gemv_equals_the_cpu_order", gemv_equals_the_cpu_order),
         ("gemv_planted_weight", gemv_planted_weight),
         ("gemv_refuses_bad_shapes", gemv_refuses_bad_shapes),
+        (
+            "gemv_measurement_refuses_a_small_weight",
+            gemv_measurement_refuses_a_small_weight,
+        ),
         ("gemv_bench", gemv_bench),
     ]
 }
@@ -321,6 +326,32 @@ fn gemv_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The bandwidth measurement's GEMV step needs a weight of at least one row of 4,096 BF16 values
+/// (8,192 bytes): a smaller one is a configuration error, `LaunchConfig`, not a failed launch.
+/// The probe step before it takes any size that divides into 16-byte vectors, so 4,096 bytes
+/// reach the GEMV step.
+fn gemv_measurement_refuses_a_small_weight(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let config = StreamingConfig {
+        bytes: 4096,
+        warmup: 0,
+        runs: 1,
+    };
+    match measure_streaming(gpu, config) {
+        Err(GpuError::LaunchConfig { kernel, detail }) => {
+            if kernel != "gemv_reference" || !detail.contains("8192") {
+                return Err(format!(
+                    "the refusal names the wrong thing: {kernel}: {detail}"
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "a 4,096-byte weight was not refused with LaunchConfig: {:?}",
+            other.map(|runs| runs.len())
+        )),
+    }
+}
+
 /// `Region` has public fields and `Arena::view_as::<Bf16>` checks 2-byte alignment only, so a
 /// hand-built region at offset 2 or 8 gives the launcher a buffer off a 16-byte boundary: for `x`
 /// and for `w`, the launcher must refuse it with `KernelLaunch` and leave the output alone; the
@@ -354,7 +385,8 @@ fn misaligned_views_are_refused(
         ] {
             if !matches!(result, Err(GpuError::KernelLaunch { .. })) {
                 return Err(format!(
-                    "{name}: {what} at offset {offset} was not refused with KernelLaunch: {result:?}"
+                    "{name}: {what} at offset {offset} was not refused with KernelLaunch: \
+                     {result:?}"
                 ));
             }
         }

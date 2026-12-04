@@ -50,7 +50,7 @@ The first loop is plain and readable. Overlapping CPU planning of the next step 
 
 ### 5.2 Workspace
 
-Names are indicative. Today the workspace holds `torclm-kernels`, `torclm-gpu`, `torclm-gpu-checks`, `torclm-model`, `models/qwen3` and the registry `models/families`, `torclm-engine`, `torclm-api`, `torclm-cli` and `xtask`, plus two crates for the checks, `torclm-reference` (float64 references of the kernels and the one comparator) and `torclm-oracle` (the oracle files and the comparison rule); the rest arrives with its milestone. The last column says what is built as of M2.
+Names are indicative. Today the workspace holds `torclm-kernels`, `torclm-gpu`, `torclm-gpu-checks`, `torclm-model`, `models/qwen3` and the registry `models/families`, `torclm-engine`, `torclm-api`, `torclm-cli` and `xtask`. Of these, `torclm-gpu-checks` runs the GPU checks, and two library crates hold what the checks compare against: `torclm-reference` (float64 references of the kernels and the one comparator) and `torclm-oracle` (the oracle files and the comparison rule, read through one tolerances reader that refuses tolerances derived for another reference); the rest arrives with its milestone. The last column says what is built as of M2.
 
 | Crate | Holds | Knows models? | Built (M2) |
 | --- | --- | --- | --- |

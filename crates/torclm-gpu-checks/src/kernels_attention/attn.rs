@@ -109,6 +109,33 @@ fn bound(want: &Attention, first: usize, i: usize) -> f64 {
     )
 }
 
+/// What the check's percentage hides: the bound is one BF16 step at the result plus the FP32
+/// terms, and a flip of a near tie uses the whole step, so the percentage sits near 100 whatever
+/// the FP32 error is. This prints the FP32 part alone: the largest `(|got - want| - ulp(want))`
+/// above zero as a share of the bound's FP32 terms (`bound - ulp(want)`), and how many values
+/// differ from the float64 one at all (each by one step or less). It is information; the pass
+/// or fail is [`expect_pass`]'s.
+fn report_fp32_part(what: &str, got: &[f64], want: &[f64], bound: &dyn Fn(usize) -> f64) {
+    let (mut worst, mut worst_excess, mut differ) = (0.0f64, 0.0f64, 0usize);
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let diff = (g - w).abs();
+        differ += usize::from(diff > 0.0);
+        let step = torclm_reference::bf16::ulp(w);
+        let excess = (diff - step).max(0.0);
+        let terms = bound(i) - step;
+        if terms > 0.0 {
+            worst = worst.max(excess / terms);
+        }
+        worst_excess = worst_excess.max(excess);
+    }
+    println!(
+        "INFO {what}: FP32 part, largest excess over one BF16 step {worst_excess:e}, {:.1}% of \
+         the bound's FP32 terms; {differ} of {} values differ from float64",
+        worst * 100.0,
+        got.len()
+    );
+}
+
 pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = AttentionKernels::load(gpu.context()).map_err(text)?;
     let caches = Caches::random(gpu, 1)?;
@@ -124,6 +151,12 @@ pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), St
             &want.out,
             &|i| bound(&want, first, i),
         )?;
+        report_fp32_part(
+            &format!("attention decode, context {context}"),
+            &got,
+            &want.out,
+            &|i| bound(&want, first, i),
+        );
     }
     // Prefill: 31 and 1,207 rows at positions 0..n; row t sees t + 1 keys.
     for rows in [31usize, 1207] {
@@ -137,6 +170,12 @@ pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), St
             &want.out,
             &|i| bound(&want, 0, i),
         )?;
+        report_fp32_part(
+            &format!("attention prefill, {rows} rows"),
+            &got,
+            &want.out,
+            &|i| bound(&want, 0, i),
+        );
     }
     // A prefill that starts past position 0 (the second chunk of a long prompt).
     let (first, rows) = (1000usize, 40usize);
@@ -150,6 +189,12 @@ pub(super) fn attention_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), St
         &want.out,
         &|i| bound(&want, first, i),
     )?;
+    report_fp32_part(
+        "attention prefill from position 1000",
+        &got,
+        &want.out,
+        &|i| bound(&want, first, i),
+    );
 
     // The planted faults: the device is given a position one too high for one row, so the
     // mask lets it see a key from the future. That row's output differs, no other row's does.

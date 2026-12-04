@@ -205,14 +205,31 @@ pub mod bounds {
         0.0
     }
 
-    /// An attention output over `context` keys: one step at the result plus the weighted error of
-    /// the scores (through the softmax, which can double it) and of the probability sum, times
-    /// the largest `|v|`. A score is a `head_dim`-long dot product whose longest chain of
-    /// rounded operations the kernel states as `score_depth` (the multiply, the tree of the
-    /// reduction, the scale), not a serial worst case; `max_abs_score_terms` is the sum of the
-    /// magnitudes of the scaled score products (scale included, as [`crate::ops::Attention`]
-    /// reports it). The probabilities and the weighted values are summed serially over the
-    /// context, whence `(context + 2)` roundings.
+    /// The most ulps the kernel's FP32 `expf` is assumed to be off the correctly rounded value
+    /// (the CUDA math library documents 2 ulp for `expf`; the claim is the library's, not
+    /// measured here).
+    pub const EXPF_MAX_ULP: f64 = 2.0;
+
+    /// An attention output over `context` keys: one BF16 step at the result plus the error of the
+    /// FP32 weights and sums, times the largest `|v|`.
+    ///
+    /// A weight is `w_p = expf(fl(s_p - max))` over the computed scores. Its relative error,
+    /// beyond the common factor the maximum contributes (which cancels in the division by the
+    /// sum), is at most `eps = d + 2 u (t + d) + 2 u EXPF_MAX_ULP`, where `u = 2^-24`:
+    /// - `d = dot(score_depth, t)`, the error of the score `s_p`, `t = max_abs_score_terms` (the
+    ///   magnitudes of the scaled score products, scale included, as [`crate::ops::Attention`]
+    ///   reports it); the score depth is the kernel's longest chain of rounded operations (the
+    ///   multiply, the tree of the reduction, the scale), not a serial worst case. The weight
+    ///   follows `exp`, whose relative sensitivity to its argument is the argument's absolute
+    ///   error.
+    /// - `2 u (t + d)`: the subtraction `s_p - max` is rounded once, to relative `u` of a value
+    ///   of at most `|s_p| + |max| <= 2 (t + d)`.
+    /// - `2 u EXPF_MAX_ULP`: an `n`-ulp `expf` is off by at most `n 2^-23 = 2 n u` relative.
+    ///
+    /// The output is `sum w_p v_p / sum w_p`, which moves by at most `eps` times the spread of
+    /// the values, `|v_p - out| <= 2 max|v|`, so `2 max_abs_v eps`. The probabilities and the
+    /// weighted values are also summed serially over the context, whence `(context + 2)`
+    /// roundings, `(context + 2) u`, in the same bracket.
     pub fn attention(
         want: f64,
         max_abs_v: f64,
@@ -220,9 +237,12 @@ pub mod bounds {
         score_depth: usize,
         context: usize,
     ) -> f64 {
+        let score = dot(score_depth, max_abs_score_terms);
+        let subtraction = 2.0 * UNIT_ROUNDOFF * (max_abs_score_terms + score);
+        let expf = 2.0 * UNIT_ROUNDOFF * EXPF_MAX_ULP;
         ulp(want)
             + 2.0
                 * max_abs_v
-                * (dot(score_depth, max_abs_score_terms) + (context as f64 + 2.0) * UNIT_ROUNDOFF)
+                * (score + subtraction + expf + (context as f64 + 2.0) * UNIT_ROUNDOFF)
     }
 }

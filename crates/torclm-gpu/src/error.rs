@@ -63,6 +63,16 @@ pub enum GpuError {
         detail: String,
     },
 
+    /// A kernel was configured with values it cannot work with (a setup error, not a launch
+    /// that failed).
+    #[error("kernel `{kernel}` cannot be configured: {detail}")]
+    LaunchConfig {
+        /// The kernel.
+        kernel: &'static str,
+        /// What is wrong with the configuration.
+        detail: String,
+    },
+
     /// A kernel ran but its result is wrong (a check of the result failed, not the launch).
     #[error("kernel `{kernel}` gave a wrong result: {detail}")]
     ResultMismatch {
@@ -113,6 +123,15 @@ pub enum GpuError {
         bytes: u64,
         /// The arena's capacity.
         capacity: u64,
+    },
+
+    /// A copy of the first `len` elements of a buffer that holds fewer.
+    #[error("cannot copy the first {len} elements of a buffer that holds {available}")]
+    CopyRange {
+        /// The number of elements asked for.
+        len: usize,
+        /// The number of elements the buffer holds.
+        available: usize,
     },
 
     /// `/proc/meminfo` could not be read or has no `MemAvailable` line.
@@ -167,7 +186,8 @@ impl GpuError {
     }
 }
 
-/// A CUDA version in the driver's encoding (`major * 1000 + minor * 10`) as text: `13000` as `13.0`.
+/// A CUDA version in the driver's encoding (`major * 1000 + minor * 10`) as text: `13000` as
+/// `13.0`.
 pub fn cuda_version(v: u32) -> String {
     format!("{}.{}", v / 1000, (v % 1000) / 10)
 }

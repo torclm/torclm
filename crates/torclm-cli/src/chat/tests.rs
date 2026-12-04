@@ -303,3 +303,39 @@ fn a_reply_that_extends_the_printed_text_prints_only_the_tail() {
     assert_eq!(out.all(), "c\n");
     assert!(err.is_empty());
 }
+
+#[test]
+fn unclosed_think_is_closed_when_stored() {
+    assert_eq!(
+        close_unfinished_thinking("<think>\nabc"),
+        "<think>\nabc\n</think>\n\n"
+    );
+    assert_eq!(
+        close_unfinished_thinking("<think>a</think>b"),
+        "<think>a</think>b"
+    );
+    assert_eq!(close_unfinished_thinking("plain"), "plain");
+    // A second thinking block left open after a closed one is closed too.
+    assert_eq!(
+        close_unfinished_thinking("<think>a</think>b<think>c"),
+        "<think>a</think>b<think>c\n</think>\n\n"
+    );
+}
+
+#[test]
+fn a_reply_stopped_inside_its_thinking_is_stored_closed() {
+    let mut model = Scripted::new(&["<think>\nabcdef", "ok"], 4096);
+    let limited = Options {
+        max_tokens: Some(9),
+        ..options()
+    };
+    let (out, err) = run_chat(&mut model, limited, "go\nmore\n");
+    // What was streamed is the model's text, unchanged; only what is stored is closed.
+    assert!(out.all().contains("> go\n<think>\na\n"), "{}", out.all());
+    assert!(err.contains("stopped inside its thinking"), "{err}");
+    let second = byte_tokenizer().decode(&model.prompts[1], false).unwrap();
+    assert_eq!(
+        second,
+        "user: go\nassistant: <think>\na\n</think>\n\n\nuser: more\nassistant: "
+    );
+}

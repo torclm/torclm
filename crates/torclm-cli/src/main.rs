@@ -26,10 +26,17 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::config::Config;
-use crate::error::CliError;
+use crate::error::{CliError, EXIT_USAGE};
 
-/// Exit code for a wrong command line (`EX_USAGE`); 2 is taken by "does not fit".
-const EXIT_USAGE: u8 = 64;
+/// A `--context` value: a whole number of tokens, at least 1 (the model's upper limit is
+/// checked once the model is known, and refused the same way).
+fn context_arg(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(0) => Err("a context holds at least 1 token".to_string()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(format!("`{text}` is not a number of tokens: {e}")),
+    }
+}
 
 /// Tokens On Rust and CUDA, for language models.
 #[derive(Debug, Parser)]
@@ -48,7 +55,7 @@ enum Command {
         /// Folder with the model's `.safetensors` files.
         model_dir: PathBuf,
         /// Tokens of context to plan the KV cache and workspace for.
-        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT)]
+        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = context_arg)]
         context: usize,
     },
     /// Load a checkpoint onto the GPU and check three tensors against the files.
@@ -60,7 +67,8 @@ enum Command {
     Tokenize {
         /// Folder with the model's tokenizer and chat template.
         model_dir: PathBuf,
-        /// JSON file: a list of `{"role", "content"}` messages, or an object with a `messages` list.
+        /// JSON file: a list of `{"role", "content"}` messages, or an object with a `messages`
+        /// list.
         #[arg(long)]
         messages: PathBuf,
         /// Do not end the prompt with the start of an assistant turn.
@@ -79,7 +87,7 @@ enum Command {
         #[arg(long)]
         no_think: bool,
         /// Tokens of context: the conversation and the reply must fit (memory is planned for it).
-        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT)]
+        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = context_arg)]
         context: usize,
         /// Stop each reply after this many tokens (default: at its end or the context's).
         #[arg(long)]

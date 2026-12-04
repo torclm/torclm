@@ -68,8 +68,8 @@ const MAX_LINES: usize = 600;
 /// Only `.rs` files are scanned. Skipped everywhere: `target/`, `oracles/`, hidden folders.
 /// A file or folder that cannot be read is a violation (`Unreadable`), not a skip.
 /// `tests/` folders (fixtures included) are exempt from the content and length rules.
-/// `models/` is exempt only at the repository root. `xtask/src/rules.rs` is exempt from the content rules
-/// (see `RULES_FILE`).
+/// `models/` is exempt only at the repository root. `xtask/src/rules.rs` is exempt from the content
+/// rules (see `RULES_FILE`).
 pub fn check(root: &Path) -> Vec<Violation> {
     let mut files = Vec::new();
     let mut out = Vec::new();
@@ -260,23 +260,81 @@ fn check_kernel_prefix(text: &str, module: &str, push: &mut impl FnMut(usize, Ru
     }
 }
 
-/// True for the attribute lines that mark a kernel: `#[kernel]`, `#[kernel(…)]` and the same
-/// behind the `cuda_device::` path.
-fn is_kernel_attribute(trimmed: &str) -> bool {
-    ["#[kernel", "#[cuda_device::kernel"].iter().any(|p| {
-        trimmed
-            .strip_prefix(p)
-            .is_some_and(|rest| rest.starts_with(']') || rest.starts_with('('))
+/// The names a kernel attribute is spelled with: `kernel`, `cuda_device::kernel`, and every
+/// name `kernel` is imported under (`use cuda_device::kernel as k;`, also inside braces).
+fn kernel_names(text: &str) -> Vec<String> {
+    let mut names = vec!["kernel".to_string(), "cuda_device::kernel".to_string()];
+    // Whole `use` items, however many lines they take, up to their `;`.
+    let mut items: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in text.lines().map(str::trim) {
+        let starts_use = line.starts_with("use ")
+            || line.starts_with("pub use ")
+            || (line.starts_with("pub(") && line.contains(") use "));
+        if !open && !starts_use {
+            continue;
+        }
+        if !open {
+            items.push(String::new());
+        }
+        let item = items.last_mut().expect("an item was started");
+        item.push_str(line);
+        item.push(' ');
+        open = !line.contains(';');
+    }
+    for line in &items {
+        for (i, _) in line.match_indices("kernel as ") {
+            let before_ok = !line[..i].chars().next_back().is_some_and(is_ident);
+            let alias: String = line[i + "kernel as ".len()..]
+                .trim_start()
+                .chars()
+                .take_while(|&c| is_ident(c))
+                .collect();
+            if before_ok && !alias.is_empty() && !names.contains(&alias) {
+                names.push(alias);
+            }
+        }
+    }
+    names
+}
+
+/// For a line that starts with a kernel attribute (`#[kernel]`, `#[kernel(…)]`, the same behind
+/// the `cuda_device::` path or an import's alias), what follows the attribute on the line:
+/// empty when the attribute is alone, the signature when it is on the same line.
+fn kernel_attribute_rest<'a>(trimmed: &'a str, names: &[String]) -> Option<&'a str> {
+    let body = trimmed.strip_prefix("#[")?;
+    names.iter().find_map(|name| {
+        let rest = body.strip_prefix(name.as_str())?;
+        let rest = match rest.chars().next()? {
+            ']' => &rest[1..],
+            '(' => &rest[rest.find(")]")? + 2..],
+            _ => return None,
+        };
+        Some(rest.trim())
     })
 }
 
 /// The `#[kernel]` functions of a source text, as `(1-based line of the function, name)`,
-/// whatever their visibility, other attributes (also over several lines) and doc lines.
+/// whatever their visibility, other attributes (also over several lines) and doc lines, and
+/// whether the attribute is on its own line or on the signature's, under its own name or an
+/// imported one (`use cuda_device::kernel as k;`).
 pub fn kernel_functions(text: &str) -> Vec<(usize, String)> {
+    let names = kernel_names(text);
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        if !is_kernel_attribute(line.trim()) {
+        let Some(mut rest) = kernel_attribute_rest(line.trim(), &names) else {
+            continue;
+        };
+        // Other attributes on the same line, then the signature (if it is there).
+        while rest.starts_with("#[") {
+            match rest.find(']') {
+                Some(end) => rest = rest[end + 1..].trim(),
+                None => break,
+            }
+        }
+        if let Some(name) = fn_name(rest) {
+            found.push((i + 1, name.to_string()));
             continue;
         }
         for (j, next) in lines.iter().enumerate().skip(i + 1) {
@@ -284,7 +342,7 @@ pub fn kernel_functions(text: &str) -> Vec<(usize, String)> {
             if next.starts_with("//") {
                 continue;
             }
-            if is_kernel_attribute(next) {
+            if kernel_attribute_rest(next, &names).is_some() {
                 break;
             }
             if let Some(name) = fn_name(next) {

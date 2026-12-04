@@ -110,11 +110,20 @@ fn rows_refuse_wrong_lengths(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         "embed, output too short",
         embed.gather_rows(stream, &eight, 4, 2, &ids, &mut out4),
     )?;
-    let many = upload_ids(gpu, &vec![0; torclm_kernels::embed::MAX_ROWS as usize + 1])?;
+    // The output holds all 65,536 rows of four values, so the only thing short is the grid: the
+    // row count alone is the cause of the refusal, and the largest count is accepted.
+    let max_rows = torclm_kernels::embed::MAX_ROWS as usize;
+    let mut out_max = zeroed(gpu, 4 * (max_rows + 1))?;
+    let too_many = upload_ids(gpu, &vec![0; max_rows + 1])?;
     refused(
         "embed, more rows than a grid holds",
-        embed.gather_rows(stream, &eight, 4, 2, &many, &mut out8),
+        embed.gather_rows(stream, &eight, 4, 2, &too_many, &mut out_max),
     )?;
+    let most = upload_ids(gpu, &vec![0; max_rows])?;
+    embed
+        .gather_rows(stream, &eight, 4, 2, &most, &mut out_max)
+        .map_err(|e| format!("embed, {max_rows} rows (the most a grid holds) was refused: {e}"))?;
+    stream.synchronize().map_err(text)?;
     refused(
         "embed, width zero",
         embed.gather_rows(stream, &eight, 0, 2, &ids, &mut out8),

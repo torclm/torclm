@@ -135,3 +135,26 @@ fn chat_needs_a_model_folder() {
         stderr(&output)
     );
 }
+
+#[test]
+fn context_out_of_range_exits_64() {
+    let dir = fixture("");
+    for command in ["chat", "inspect"] {
+        let mut args = vec![command];
+        if command == "chat" {
+            args.extend(["--model-dir", dir.to_str().unwrap()]);
+        } else {
+            args.push(dir.to_str().unwrap());
+        }
+        args.extend(["--context", "0"]);
+        let output = torclm(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{command}: {}",
+            stderr(&output)
+        );
+        assert!(stderr(&output).contains("--context"), "{}", stderr(&output));
+        assert!(stdout(&output).is_empty());
+    }
+}

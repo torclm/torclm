@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use torclm_oracle::{
     FreeRun, OracleError, OracleFile, PositionScores, Spread, TeacherForced, TeacherForcedFailure,
-    Tolerances, corpus_nll, corpus_nll_diff, free_run, read_dir, read_tolerances,
-    read_tolerances_for, spread, teacher_forced, tolerances,
+    Tolerances, corpus_nll, corpus_nll_diff, free_run, read_dir, read_tolerances_for, spread,
+    teacher_forced, tolerances,
 };
 
 /// A top-20 list: the given head, then ids far below it.
@@ -355,13 +355,19 @@ fn confident_positions_and_the_implausible_tail_do_not_count() {
 #[test]
 fn the_committed_second_reference_and_tolerances_hold_together() {
     let rev = "b968826d9c46dd6066d109eabc6255188de91218";
-    let (_, first) = read_dir(&committed(rev)).unwrap();
+    let (first_manifest, first) = read_dir(&committed(rev)).unwrap();
     let (manifest, second) = read_dir(&committed(&format!("{rev}-sdpa"))).unwrap();
     assert_eq!(manifest.attention, "sdpa");
     let measured = spread(&first, &second).unwrap();
     let derived = tolerances(&measured).unwrap();
     // The committed file is what this data derives: nothing was edited by hand.
-    let written = read_tolerances(&committed("tolerances-b968826d.json")).unwrap();
+    let written = read_tolerances_for(
+        &committed("tolerances-b968826d.json"),
+        &committed(rev),
+        &first_manifest,
+        &first,
+    )
+    .unwrap();
     assert_eq!(written, derived);
     for (r, s) in first.iter().zip(&second) {
         assert!(matches!(
@@ -510,8 +516,7 @@ fn tolerances_are_tied_to_their_oracle_folder() {
     let dir = committed(name);
     let file = committed("tolerances-b968826d.json");
     let (manifest, files) = read_dir(&dir).unwrap();
-    let tol = read_tolerances_for(&file, &dir, &manifest, &files).unwrap();
-    assert_eq!(tol, read_tolerances(&file).unwrap());
+    read_tolerances_for(&file, &dir, &manifest, &files).unwrap();
 
     let refused = |dir: &std::path::Path, m: &torclm_oracle::Manifest, f: &[OracleFile]| {
         match read_tolerances_for(&file, dir, m, f) {
