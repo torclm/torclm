@@ -61,6 +61,11 @@ registers = 36
 local_bytes = 0
 shared_bytes = 0
 
+[gemv_rows]
+registers = 58
+local_bytes = 0
+shared_bytes = 16384
+
 [mma_probe_fragment]
 registers = 54
 local_bytes = 0

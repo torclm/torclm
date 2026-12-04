@@ -27,15 +27,22 @@ fn linear_shape_is_checked() {
 }
 
 #[test]
-fn linear_routes_one_row_to_the_gemv_unless_reproducible() {
-    use LinearKernel::{Gemv, Mma};
-    use LinearRoute::{GemvForOneRow, MmaAlways};
-    assert_eq!(LinearRoute::default(), GemvForOneRow);
-    assert_eq!(linear_kernel(1, GemvForOneRow), Gemv);
-    for rows in [2, 16, 17, 1143] {
-        assert_eq!(linear_kernel(rows, GemvForOneRow), Mma, "{rows} rows");
+fn linear_routes_decode_batches_to_the_gemv_unless_reproducible() {
+    use LinearKernel::{Gemv, GemvRows, Mma};
+    use LinearRoute::{GemvForSmallBatches, MmaAlways};
+    assert_eq!(LinearRoute::default(), GemvForSmallBatches);
+    assert_eq!(linear_kernel(1, GemvForSmallBatches), Gemv);
+    for rows in [2, 3, 8, 16] {
+        assert_eq!(
+            linear_kernel(rows, GemvForSmallBatches),
+            GemvRows,
+            "{rows} rows"
+        );
     }
-    for rows in [1, 2, 17] {
+    for rows in [17, 64, 1143] {
+        assert_eq!(linear_kernel(rows, GemvForSmallBatches), Mma, "{rows} rows");
+    }
+    for rows in [1, 2, 16, 17] {
         assert_eq!(linear_kernel(rows, MmaAlways), Mma, "{rows} rows");
     }
 }
