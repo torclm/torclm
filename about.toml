@@ -1,8 +1,10 @@
 # cargo-about: the third-party licence notices shipped with a release (THIRD-PARTY-LICENSES.html,
 # rendered with about.hbs). The release archive's command, in the `full` toolchain image:
 #
-#   cargo about generate --locked --fail -m crates/torclm-cli/Cargo.toml --features kernels \
+#   cargo about generate --frozen --fail -m crates/torclm-cli/Cargo.toml --features kernels \
 #     -o THIRD-PARTY-LICENSES.html about.hbs
+#
+# after `cargo fetch --locked`, with no network (`--frozen`: only the crates' own files are read).
 #
 # Accepted licences: the same list as deny.toml's (cargo deny check enforces it on every pull
 # request); where a crate offers a choice, the first accepted one here is shown.
@@ -22,3 +24,19 @@ ignore-build-dependencies = true
 ignore-dev-dependencies = true
 # The workspace's own crates are TorcLM (LICENSE, NOTICE), not third parties.
 private = { ignore = true }
+
+# onig_sys declares MIT for its own code, but it compiles the bundled Oniguruma C library into the
+# binary, which is BSD-2-Clause (K.Kosako): a binary must reproduce that notice. Checksums pin the
+# two files of onig_sys 69.9.3, so a new version is looked at again.
+[onig_sys.clarify]
+license = "MIT AND BSD-2-Clause"
+
+[[onig_sys.clarify.files]]
+path = "LICENSE.md"
+license = "MIT"
+checksum = "71f321038b088358004bee991635ac09e4c703bec467d3c30c06992c0595f189"
+
+[[onig_sys.clarify.files]]
+path = "oniguruma/COPYING"
+license = "BSD-2-Clause"
+checksum = "70ba5469ea0bab6e18a32d7009068f996503168d27be57747e08da34337ff26f"

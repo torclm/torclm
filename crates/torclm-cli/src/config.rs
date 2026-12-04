@@ -27,7 +27,7 @@
 //!
 //! One variable is read when the program is built, not when it runs: `TORCLM_COMMIT`, the commit
 //! `torclm --version` names. A release build sets it (`git rev-parse HEAD`); a build without it
-//! says the commit is unknown, and a value that is not a lowercase hexadecimal commit id of 7 to
+//! says the commit is unknown (so does an empty value), and a value that is not a lowercase hexadecimal commit id of 7 to
 //! 40 digits stops the build.
 
 use std::ffi::OsString;
@@ -44,8 +44,12 @@ pub const RESERVE_VARIABLE: &str = "TORCLM_HOST_RESERVE_GIB";
 /// The variable that holds `torclm serve`'s API key.
 pub const API_KEY_VARIABLE: &str = "TORCLM_API_KEY";
 
-/// The commit this program was built from, as the build was given it in `TORCLM_COMMIT`.
-const BUILD_COMMIT: Option<&str> = option_env!("TORCLM_COMMIT");
+/// The commit this program was built from, as the build was given it in `TORCLM_COMMIT`; an
+/// empty value counts as unset.
+const BUILD_COMMIT: Option<&str> = match option_env!("TORCLM_COMMIT") {
+    Some(commit) if commit.is_empty() => None,
+    other => other,
+};
 
 // A malformed `TORCLM_COMMIT` fails the build rather than printing something that is not a commit.
 const _: () = assert!(
@@ -53,7 +57,7 @@ const _: () = assert!(
         Some(commit) => is_commit_id(commit),
         None => true,
     },
-    "TORCLM_COMMIT must be a lowercase hexadecimal commit id of 7 to 40 digits"
+    "TORCLM_COMMIT must be a lowercase hexadecimal commit id of 7 to 40 digits, or unset"
 );
 
 /// Whether `text` is an abbreviated or full commit id: 7 to 40 lowercase hexadecimal digits.
