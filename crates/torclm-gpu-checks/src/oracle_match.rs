@@ -17,8 +17,11 @@ use torclm_oracle::{
     teacher_forced,
 };
 
-/// The context the session is sized for: the engine's default cap.
+/// The context cap of a request (the engine's M2 default).
 const CONTEXT: usize = 4096;
+
+/// The KV pool the checks load the model with: 32,768 token slots (2,048 blocks, 4.83 GB).
+const KV_TOKENS: usize = 32_768;
 
 fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -43,18 +46,36 @@ pub fn check(
         tol.epsilon_nll_corpus
     );
     let family = torclm_families::open(model_dir).map_err(text)?;
+    // One step holds a whole prompt (step rows = the context cap), as in M2, so the steps have
+    // the references' shape; the pool is the checks' 32,768 slots, each request at the identity
+    // table.
     let options = SessionOptions {
         context: CONTEXT,
+        kv_tokens: KV_TOKENS,
+        step_rows: CONTEXT,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
+        reproducible: false,
     };
     let mut session = Session::open(gpu, model_dir, family, &options).map_err(text)?;
     let weight_bytes = session.load_stats().bytes;
+    let (kv_tokens, step_rows) = session.geometry();
     println!(
-        "INFO oracle_match: loaded {:.2} GB in {:.1} s; context {CONTEXT}, planned {:.2} GB of {:.2} GB usable",
+        "INFO oracle_match: loaded {:.2} GB in {:.1} s; context {CONTEXT}, KV pool {kv_tokens} \
+         tokens, step rows {step_rows}; planned {:.2} GB of {:.2} GB usable (MemAvailable {:.2} GB \
+         less {:.2} GB kept; the device gave {})",
         weight_bytes as f64 / 1e9,
         session.load_stats().seconds,
         session.plan().request.total() as f64 / 1e9,
         session.plan().usable as f64 / 1e9,
+        session.plan().available as f64 / 1e9,
+        session.plan().reserve as f64 / 1e9,
+        session
+            .plan()
+            .device
+            .map_or("no figure".to_string(), |d| format!(
+                "{:.2} GB",
+                d as f64 / 1e9
+            )),
     );
 
     let mut failures = Vec::new();

@@ -109,6 +109,12 @@ impl Step for Scripted {
     fn capacity(&self) -> usize {
         self.capacity
     }
+    fn max_rows(&self) -> usize {
+        self.capacity
+    }
+    fn pool_blocks(&self) -> usize {
+        self.capacity.div_ceil(16)
+    }
     fn vocab(&self) -> usize {
         300
     }

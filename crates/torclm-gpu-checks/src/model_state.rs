@@ -1,15 +1,23 @@
-//! `kv_and_workspace_allocate`: the KV cache and the workspace of the served shape, at the
-//! default context cap, allocate; a batch uploads and reads back equal; a batch that does not
-//! fit is refused before any launch; and a context that does not fit in memory is refused by
-//! the plan, before allocating anything.
+//! The state of the served shape on the device, without the weights:
+//!
+//! - `kv_and_workspace_allocate`: the KV cache and the workspace at the default context cap
+//!   allocate; a batch uploads and reads back equal; a batch that does not fit is refused before
+//!   any launch; and a context that does not fit in memory is refused by the plan, before
+//!   allocating anything.
+//! - `kv_pool_allocates`: the checks' pool of 32,768 token slots allocates what the plan
+//!   counts, and a batch of three requests with their block tables uploads its slots and tables.
+//! - `memory_probe`: the CUDA probe the session plans with gives back everything it took.
 
 use std::path::Path;
 
-use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu, mem_available_bytes, plan};
-use torclm_model::plan::run_request;
+use torclm_engine::PROBE_CHUNK_BYTES;
+use torclm_gpu::{
+    DEFAULT_HOST_RESERVE_BYTES, Gpu, mem_available_bytes, plan, probe_allocatable_then,
+};
+use torclm_model::plan::{run_request, serve_request};
 use torclm_model::{
-    Dtype, KvCache, LayerState, ModelShape, RequestId, Row, RowKind, StateSpec, StepBatch,
-    Workspace,
+    BatchError, Dtype, KvCache, LayerState, ModelError, ModelShape, PromptRun, RequestId, Row,
+    RowKind, SeqBlocks, StateSpec, StepBatch, Workspace,
 };
 
 use crate::checks::Check;
@@ -29,9 +37,34 @@ const SHAPE: ModelShape = ModelShape {
 /// The default context cap.
 const CONTEXT: usize = 4096;
 
+/// The checks' KV pool: 32,768 token slots (2,048 blocks, 4.83 GB at the served shape).
+const KV_TOKENS: usize = 32_768;
+
 /// Every check of this module.
 pub fn all() -> Vec<Check> {
-    vec![("kv_and_workspace_allocate", kv_and_workspace_allocate)]
+    vec![
+        ("kv_and_workspace_allocate", kv_and_workspace_allocate),
+        ("kv_pool_allocates", kv_pool_allocates),
+        ("memory_probe", memory_probe),
+    ]
+}
+
+fn text(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// The state the served shape declares: full attention in every layer.
+fn spec() -> StateSpec {
+    StateSpec {
+        layers: vec![
+            LayerState::FullAttentionKv {
+                kv_heads: SHAPE.kv_heads,
+                head_dim: SHAPE.head_dim,
+                dtype: Dtype::BF16,
+            };
+            SHAPE.layers
+        ],
+    }
 }
 
 fn row(position: u32, token: u32) -> Row {
@@ -45,16 +78,7 @@ fn row(position: u32, token: u32) -> Row {
 
 fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
-    let spec = StateSpec {
-        layers: vec![
-            LayerState::FullAttentionKv {
-                kv_heads: SHAPE.kv_heads,
-                head_dim: SHAPE.head_dim,
-                dtype: Dtype::BF16,
-            };
-            SHAPE.layers
-        ],
-    };
+    let spec = spec();
 
     // The plan for the default cap fits (the weights are not allocated here: this
     // check is about the two buffers), and its numbers are the ones the buffers take.
@@ -87,16 +111,28 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         .ids()
         .to_host_vec(gpu.stream())
         .map_err(|e| text(&e))?;
-    let positions = ws
-        .batch
+    let paged = ws.batch.paged_rows().map_err(|e| text(&e))?;
+    let positions = paged
         .positions()
         .to_host_vec(gpu.stream())
         .map_err(|e| text(&e))?;
-    if ids != [9707, 11, 151_935] || positions != [0, 1, 2] {
-        return Err(format!("read back ids {ids:?}, positions {positions:?}"));
+    let rope_rows = ws.batch.rope_rows().map_err(|e| text(&e))?;
+    let slots = rope_rows
+        .slots()
+        .to_host_vec(gpu.stream())
+        .map_err(|e| text(&e))?;
+    // One request at the identity table: position p is slot p.
+    if ids != [9707, 11, 151_935] || positions != [0, 1, 2] || slots != [0, 1, 2] {
+        return Err(format!(
+            "read back ids {ids:?}, positions {positions:?}, slots {slots:?}"
+        ));
     }
-    if ws.batch.rope_positions().map_err(|e| text(&e))?.len() != 3 {
-        return Err("the RoPE positions do not hold 3 rows".to_string());
+    if paged.table_width() != CONTEXT / 16 || paged.pool_blocks() != CONTEXT / 16 {
+        return Err(format!(
+            "the identity table is {} wide over {} blocks",
+            paged.table_width(),
+            paged.pool_blocks()
+        ));
     }
 
     // A batch that does not fit the cache or the vocabulary is refused by the upload.
@@ -136,4 +172,158 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// The rows of a request: `positions` of `kind`, token 1.
+fn rows(request: u64, positions: std::ops::Range<u32>, kind: RowKind) -> Vec<Row> {
+    positions
+        .map(|position| Row {
+            request: RequestId(request),
+            position,
+            token: 1,
+            kind,
+        })
+        .collect()
+}
+
+fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let spec = spec();
+    let request = serve_request(0, &spec, &SHAPE, KV_TOKENS, 64);
+    let kv = KvCache::new(gpu, &spec, KV_TOKENS).map_err(text)?;
+    if kv.allocated_bytes() != request.state || kv.blocks() != 2048 || kv.capacity() != KV_TOKENS {
+        return Err(format!(
+            "a pool of {} blocks, {} slots, {} bytes; the plan counts {} bytes",
+            kv.blocks(),
+            kv.capacity(),
+            kv.allocated_bytes(),
+            request.state
+        ));
+    }
+    println!(
+        "INFO KV pool {KV_TOKENS} tokens: {} blocks, {:.2} GB",
+        kv.blocks(),
+        kv.allocated_bytes() as f64 / 1e9
+    );
+    let mut ws = Workspace::new(gpu, &SHAPE, 64).map_err(text)?;
+
+    // Three requests: a prompt chunk crossing a block boundary, a decode row in its third block,
+    // and the start of a prompt in the pool's last block.
+    let tables = vec![
+        SeqBlocks {
+            request: RequestId(1),
+            blocks: vec![100, 5],
+        },
+        SeqBlocks {
+            request: RequestId(2),
+            blocks: vec![9, 2047, 33],
+        },
+        SeqBlocks {
+            request: RequestId(3),
+            blocks: vec![1500],
+        },
+    ];
+    let mut batch_rows = rows(1, 14..18, RowKind::Prompt);
+    batch_rows.extend(rows(2, 40..41, RowKind::Decode));
+    batch_rows.extend(rows(3, 0..3, RowKind::Prompt));
+    let batch = StepBatch::with_tables(batch_rows, vec![3, 4, 7], tables.clone()).map_err(text)?;
+    ws.upload_batch(gpu, &batch, kv.capacity()).map_err(text)?;
+
+    let read =
+        |buffer: &cuda_core::DeviceBuffer<u32>| buffer.to_host_vec(gpu.stream()).map_err(text);
+    let rope_rows = ws.batch.rope_rows().map_err(text)?;
+    let paged = ws.batch.paged_rows().map_err(text)?;
+    let slots = read(rope_rows.slots())?;
+    let want_slots = [1614, 1615, 80, 81, 536, 24_000, 24_001, 24_002];
+    let (seq, matrix) = (read(paged.seq())?, read(paged.tables())?);
+    let none = u32::MAX;
+    let want_matrix = [100, 5, none, 9, 2047, 33, 1500, none, none];
+    let (decode, prompt) = (read(ws.batch.decode_rows())?, read(ws.batch.prompt_rows())?);
+    let runs = [
+        PromptRun {
+            first_row: 0,
+            rows: 4,
+            seq: 0,
+        },
+        PromptRun {
+            first_row: 5,
+            rows: 3,
+            seq: 2,
+        },
+    ];
+    if slots != want_slots
+        || seq != [0, 0, 0, 0, 1, 2, 2, 2]
+        || matrix != want_matrix
+        || paged.table_width() != 3
+        || paged.pool_blocks() != 2048
+        || decode != [4]
+        || prompt != [0, 1, 2, 3, 5, 6, 7]
+        || ws.batch.prompt_runs() != runs
+    {
+        return Err(format!(
+            "read back slots {slots:?}, sequences {seq:?}, tables {matrix:?}, decode rows \
+             {decode:?}, prompt rows {prompt:?}, runs {:?}",
+            ws.batch.prompt_runs()
+        ));
+    }
+    println!("INFO KV pool: 3 requests, 8 rows uploaded at slots {slots:?}");
+
+    // A block past the pool is refused at upload, and a block in two tables when the batch is
+    // made: before anything reaches the device.
+    let past = vec![SeqBlocks {
+        request: RequestId(1),
+        blocks: vec![2048],
+    }];
+    let batch =
+        StepBatch::with_tables(rows(1, 0..1, RowKind::Prompt), vec![0], past).map_err(text)?;
+    match ws.upload_batch(gpu, &batch, kv.capacity()) {
+        Err(ModelError::Batch(BatchError::BlockOutOfRange { block: 2048, .. })) => {}
+        other => return Err(format!("a block past the pool: {other:?}")),
+    }
+    let mut shared = tables;
+    shared[2].blocks = vec![5];
+    let mut batch_rows = rows(1, 14..18, RowKind::Prompt);
+    batch_rows.extend(rows(3, 0..1, RowKind::Prompt));
+    shared.remove(1);
+    match StepBatch::with_tables(batch_rows, vec![], shared) {
+        Err(BatchError::SharedBlock { block: 5 }) => Ok(()),
+        other => Err(format!("a block in two tables: {other:?}")),
+    }
+}
+
+/// The CUDA probe the session plans with, at `min(36 GB, MemAvailable - 12 GiB)`: it reports the
+/// bytes it obtained and gives every one back before it returns (`MemAvailable` after no more
+/// than 1 GiB below before).
+fn memory_probe(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    const GIB: u64 = 1 << 30;
+    let gib = |b: u64| b as f64 / GIB as f64;
+    let before = mem_available_bytes().map_err(text)?;
+    let wanted = 36_000_000_000u64.min(before.saturating_sub(12 * GIB));
+    let mut during = None;
+    let obtained = probe_allocatable_then(gpu, wanted, PROBE_CHUNK_BYTES, |_| {
+        during = Some(mem_available_bytes());
+    })
+    .map_err(text)?;
+    let during = during
+        .ok_or("the probe never held its memory")?
+        .map_err(text)?;
+    let after = mem_available_bytes().map_err(text)?;
+    println!(
+        "INFO memory probe: asked {:.2} GB, obtained {:.2} GB; MemAvailable before {:.2} GiB, \
+         during {:.2} GiB, after {:.2} GiB",
+        wanted as f64 / 1e9,
+        obtained as f64 / 1e9,
+        gib(before),
+        gib(during),
+        gib(after)
+    );
+    // Memory other checks freed just before can still come back during the probe (cuda-core
+    // retires buffers on a worker thread), so only a loss counts.
+    if after.saturating_add(GIB) < before {
+        return Err(format!(
+            "MemAvailable fell from {:.2} GiB to {:.2} GiB across the probe",
+            gib(before),
+            gib(after)
+        ));
+    }
+    Ok(())
 }

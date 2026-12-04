@@ -2,7 +2,10 @@
 //!
 //! For each token (a row) and each query head, the kernel reads the query vector and every key
 //! and value the token may see: positions `0` to the token's own position, in the KV cache of
-//! the head's key/value group (`heads / kv_heads` query heads share one). It computes
+//! the head's key/value group (`heads / kv_heads` query heads share one). The cache is the paged
+//! pool: position `p` of the row's request is in slot `tables[seq][p / 16] * 16 + p % 16`
+//! ([`crate::paged`]), so the keys are found through the request's block table; the arithmetic
+//! does not depend on where they are. It computes
 //!
 //! ```text
 //! score[p] = (q . k[p]) * scale        for p = 0..=position
@@ -32,6 +35,7 @@ use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contra
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
+use crate::paged::{BLOCK_SIZE, PagedRows};
 use crate::registry::ModuleInfo;
 
 /// Threads in a block, and the head size the kernel supports: one thread per dimension. The
@@ -55,14 +59,19 @@ mod kernels {
     use super::*;
 
     /// Block `b` is query head `b % heads` of row `b / heads`. Row `r` is at position
-    /// `positions[r]` and attends to keys `0..=positions[r]` of key/value head `head / (heads /
-    /// kv_heads)`; the caches are `[position][kv_head][128]`. Writes row `r`, head `h` of `out`
-    /// (`[row][head][128]`), thread `d` writing value `d`, rounded to BF16 once.
+    /// `positions[r]` of sequence `seq[r]` and attends to its keys `0..=positions[r]` of
+    /// key/value head `head / (heads / kv_heads)`, position `p` in slot `tables[seq[r] *
+    /// table_width + p / 16] * 16 + p % 16` of the pool; the caches are `[slot][kv_head][128]`
+    /// for `pool_blocks * 16` slots. Writes row `r`, head `h` of `out` (`[row][head][128]`),
+    /// thread `d` writing value `d`, rounded to BF16 once.
     ///
-    /// A position at or past `capacity` writes nothing (the CPU refuses it first, and a launch
-    /// contract cannot see device memory). So does anything the kernel cannot serve: a head
-    /// size other than 128, or `heads` not a multiple of `kv_heads`. Every thread of a block
-    /// takes the same early exit, so the barriers below are reached by all of them.
+    /// A row whose sequence has no table, whose position is past its table's width, or whose
+    /// table holds an entry it reads that is not a block of the pool writes nothing (the CPU
+    /// refuses them first, and a launch contract cannot see device memory); all of it is checked
+    /// before the two passes. So does anything the kernel cannot
+    /// serve: a head size other than 128, or `heads` not a multiple of `kv_heads`. Every thread
+    /// of a block reads the same indices and takes the same early exit, so the barriers below are
+    /// reached by all of them or by none.
     #[kernel]
     #[allow(clippy::too_many_arguments)]
     #[launch_contract(
@@ -70,8 +79,8 @@ mod kernels {
         block = (128, 1, 1),
         requires = (
             q.len() >= rows * heads * head_dim,
-            k_cache.len() >= capacity * kv_heads * head_dim,
-            v_cache.len() >= capacity * kv_heads * head_dim,
+            k_cache.len() >= pool_blocks * 16 * kv_heads * head_dim,
+            v_cache.len() >= pool_blocks * 16 * kv_heads * head_dim,
             out.len() >= rows * heads * head_dim
         )
     )]
@@ -80,11 +89,14 @@ mod kernels {
         k_cache: &[Bf16],
         v_cache: &[Bf16],
         positions: &[u32],
+        seq: &[u32],
+        tables: &[u32],
         rows: u64,
         heads: u64,
         kv_heads: u64,
         head_dim: u64,
-        capacity: u64,
+        table_width: u64,
+        pool_blocks: u64,
         scale: f32,
         mut out: DisjointSlice<Bf16>,
     ) {
@@ -99,15 +111,36 @@ mod kernels {
         }
         let block = thread::blockIdx_x() as usize;
         let (row, head) = (block / heads, block % heads);
-        if row >= rows || row >= positions.len() {
+        if row >= rows || row >= positions.len() || row >= seq.len() {
             return;
         }
-        // SAFETY: row < positions.len(), checked just above.
-        let position = u64::from(unsafe { *positions.get_unchecked(row) });
-        if position >= capacity {
+        // SAFETY: row < positions.len() and row < seq.len(), checked just above.
+        let (position, sequence) = unsafe {
+            (
+                *positions.get_unchecked(row) as usize,
+                *seq.get_unchecked(row) as usize,
+            )
+        };
+        // The row's table is entries `first..first + width` of the matrix; it reads entries
+        // `first..=first + position / 16`. Checked in this order, nothing can overflow:
+        // sequence < tables.len() / width, so first + width <= tables.len().
+        let width = table_width as usize;
+        if width == 0 || sequence >= tables.len() / width || position / BLOCK_SIZE >= width {
             return;
         }
-        let context = position as usize + 1;
+        let first = sequence * width;
+        // Every entry the row reads is a block of the pool, checked before the loops so their
+        // bodies stay M2's: the same arithmetic in the same order, only the address differs.
+        let mut b = 0usize;
+        while b <= position / BLOCK_SIZE {
+            // SAFETY: b <= position / 16 < width, so first + b < first + width <= tables.len()
+            // (checked above).
+            if u64::from(unsafe { *tables.get_unchecked(first + b) }) >= pool_blocks {
+                return;
+            }
+            b += 1;
+        }
+        let context = position + 1;
         let d = thread::threadIdx_x() as usize;
         let kv = head / (heads / kv_heads);
         // SAFETY: row < rows, head < heads and d < 128, so the index is below rows * heads * 128
@@ -122,9 +155,16 @@ mod kernels {
         while pass < 2 {
             let mut p = 0usize;
             while p < context {
-                // SAFETY: p <= position < capacity and kv < kv_heads, so the index is below
-                // capacity * kv_heads * 128 <= k_cache.len() (launch contract).
-                let key = unsafe { k_cache.get_unchecked((p * kv_heads + kv) * 128 + d) }.to_f32();
+                // SAFETY: p <= position, so p / 16 < width and first + p / 16 < first + width <=
+                // tables.len() (checked above).
+                let entry = unsafe { *tables.get_unchecked(first + p / BLOCK_SIZE) } as usize;
+                let slot = entry * BLOCK_SIZE + p % BLOCK_SIZE;
+                // SAFETY: the entry is below pool_blocks (checked before the passes; no one writes
+                // the tables during a launch), so slot < pool_blocks * 16, and kv < kv_heads: the
+                // index is below pool_blocks * 16 * kv_heads * 128 <= k_cache.len() (launch
+                // contract).
+                let key =
+                    unsafe { k_cache.get_unchecked((slot * kv_heads + kv) * 128 + d) }.to_f32();
                 // The score: one product per thread, a butterfly over the lanes of each warp,
                 // the four warp sums added in order (every thread gets the same value).
                 let warp_sum = warp::reduce_sum_f32(query * key);
@@ -152,7 +192,7 @@ mod kernels {
                     let weight = (score - max).exp();
                     // SAFETY: as for the key above, in `v_cache`.
                     let value =
-                        unsafe { v_cache.get_unchecked((p * kv_heads + kv) * 128 + d) }.to_f32();
+                        unsafe { v_cache.get_unchecked((slot * kv_heads + kv) * 128 + d) }.to_f32();
                     total += weight;
                     acc += weight * value;
                 }
@@ -184,17 +224,19 @@ impl AttentionKernels {
         Ok(Self { module })
     }
 
-    /// Attention for `rows` tokens. `q` and `out` are `[row][heads][128]`; the caches are
-    /// `[position][kv_heads][128]` for `capacity` positions; row `r` is at `positions[r]` and
-    /// sees positions `0..=positions[r]`, which must all be written already. `scale` multiplies
-    /// each score (`1 / sqrt(128)` for the served model). Asynchronous: ordered on `stream`.
+    /// Attention for `rows` tokens. `q` and `out` are `[row][heads][128]`; the caches are the
+    /// pool, `[slot][kv_heads][128]` for `paged.pool_blocks() * 16` slots; row `r` is at
+    /// `paged`'s position `r` of its sequence and sees that sequence's positions `0..=p`, found
+    /// through its block table, which must all be written already. `scale` multiplies each
+    /// score (`1 / sqrt(128)` for the served model). Asynchronous: ordered on `stream`.
     ///
-    /// A position at or past `capacity` leaves its row of `out` unwritten (callers refuse such
-    /// positions first).
+    /// The rows were checked when built ([`PagedRows`]); a row with a table entry outside the
+    /// pool (possible only through the constructor that exists to test this) leaves its row of
+    /// `out` unwritten.
     ///
     /// Refused ([`GpuError::KernelLaunch`]) when `head_dim` is not 128, `heads` is not a
-    /// positive multiple of `kv_heads`, `scale` is not finite, `positions` does not hold `rows`
-    /// values, or a buffer is shorter than the sizes above need.
+    /// positive multiple of `kv_heads`, `scale` is not finite, `paged` does not hold `rows`
+    /// rows, or a buffer is shorter than the sizes above need.
     #[allow(clippy::too_many_arguments)]
     pub fn attention(
         &self,
@@ -202,12 +244,11 @@ impl AttentionKernels {
         q: &DeviceBuffer<Bf16>,
         k_cache: &DeviceBuffer<Bf16>,
         v_cache: &DeviceBuffer<Bf16>,
-        positions: &DeviceBuffer<u32>,
+        paged: &PagedRows,
         rows: usize,
         heads: usize,
         kv_heads: usize,
         head_dim: usize,
-        capacity: usize,
         scale: f32,
         out: &mut DeviceBuffer<Bf16>,
     ) -> Result<(), GpuError> {
@@ -228,10 +269,10 @@ impl AttentionKernels {
         if !scale.is_finite() {
             return Err(launch_error(format!("scale {scale} is not finite")));
         }
-        if positions.len() != rows {
+        if paged.len() != rows {
             return Err(launch_error(format!(
-                "{} positions for {rows} rows",
-                positions.len()
+                "{} paged rows for {rows} rows",
+                paged.len()
             )));
         }
         let size = |a: usize, b: usize| {
@@ -239,8 +280,12 @@ impl AttentionKernels {
                 .and_then(|x| x.checked_mul(head_dim))
                 .ok_or_else(|| launch_error(format!("{a} x {b} x {head_dim} overflows")))
         };
+        let slots = paged
+            .pool_blocks()
+            .checked_mul(BLOCK_SIZE)
+            .ok_or_else(|| launch_error(format!("{} blocks overflow", paged.pool_blocks())))?;
         let need_q = size(rows, heads)?;
-        let need_cache = size(capacity, kv_heads)?;
+        let need_cache = size(slots, kv_heads)?;
         for (what, have, need) in [
             ("q", q.len(), need_q),
             ("out", out.len(), need_q),
@@ -274,12 +319,15 @@ impl AttentionKernels {
                 q,
                 k_cache,
                 v_cache,
-                positions,
+                paged.positions(),
+                paged.seq(),
+                paged.tables(),
                 rows as u64,
                 heads as u64,
                 kv_heads as u64,
                 head_dim as u64,
-                capacity as u64,
+                paged.table_width() as u64,
+                paged.pool_blocks() as u64,
                 scale,
                 out,
             )

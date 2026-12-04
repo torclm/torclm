@@ -26,6 +26,9 @@ pub enum EngineError {
         /// The context capacity.
         context: usize,
     },
+    /// Session options that cannot describe a run (named, with the numbers).
+    #[error("session options: {0}")]
+    Options(String),
     /// No prompt tokens: there is nothing to predict from.
     #[error("the prompt has no tokens")]
     EmptyPrompt,

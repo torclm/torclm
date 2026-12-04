@@ -1,0 +1,42 @@
+//! Session options are checked before anything is opened.
+
+use torclm_engine::{EngineError, SessionOptions};
+
+fn options(context: usize, kv_tokens: usize, step_rows: usize) -> SessionOptions {
+    SessionOptions {
+        context,
+        kv_tokens,
+        step_rows,
+        reserve: 0,
+        reproducible: false,
+    }
+}
+
+#[test]
+fn the_pool_is_whole_blocks_and_holds_a_context() {
+    assert!(options(4096, 32_768, 4096).check().is_ok());
+    assert!(options(4096, 4096, 1).check().is_ok());
+    for (what, bad) in [
+        ("not whole blocks", options(4096, 32_760, 4096)),
+        ("smaller than the context", options(4096, 4080, 4096)),
+        ("a step of no rows", options(4096, 4096, 0)),
+    ] {
+        match bad.check() {
+            Err(EngineError::Options(message)) => {
+                assert!(message.contains("must"), "{what}: {message}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn single_request_is_m2_s_geometry() {
+    // A context that is not whole blocks gets a pool rounded up to whole blocks (M2 accepted
+    // `--context 4001`).
+    let o = SessionOptions::single_request(4001, 7);
+    assert_eq!((o.context, o.kv_tokens, o.step_rows), (4001, 4016, 4001));
+    assert_eq!(o.reserve, 7);
+    assert!(!o.reproducible);
+    assert!(o.check().is_ok());
+}

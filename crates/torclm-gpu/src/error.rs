@@ -134,6 +134,13 @@ pub enum GpuError {
         available: usize,
     },
 
+    /// The device memory probe was asked for something it cannot do.
+    #[error("the device memory probe cannot run: {detail}")]
+    MemoryProbe {
+        /// What is wrong.
+        detail: String,
+    },
+
     /// `/proc/meminfo` could not be read or has no `MemAvailable` line.
     #[error("cannot read MemAvailable from /proc/meminfo: {detail}")]
     MemInfo {

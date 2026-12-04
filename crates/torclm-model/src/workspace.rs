@@ -1,21 +1,20 @@
 //! The activation workspace: every buffer one forward step reads and writes between kernels.
 //!
 //! One set of buffers for the whole model, sized for `R` rows (the most rows a step may hold)
-//! and [`MAX_LOGIT_ROWS`] rows of logits, allocated once and reused by every layer. In M2 a
-//! prompt is prefilled in one step, so `R` is the context; M3's chunked prefill shrinks it.
-//! Activations are BF16 between kernels (design note, section 3); ids and positions are `u32`.
+//! and [`MAX_LOGIT_ROWS`] rows of logits, allocated once and reused by every layer. `R` is the
+//! session's step rows: the context when a prompt is prefilled in one step (M2's geometry),
+//! fewer when a longer prompt is prefilled in chunks. Activations are BF16 between kernels
+//! (design note, section 3); ids, positions, slots and tables are `u32`.
 //!
 //! The residual stream alternates between `stream_a` and `stream_b`: a residual add reads
 //! [`hidden`](Workspace::hidden) and writes the other one, then
 //! [`swap_streams`](Workspace::swap_streams) makes the result the hidden state.
 
+use crate::{DeviceBatch, MAX_LOGIT_ROWS, ModelError, ModelShape, StepBatch};
 use cuda_core::DeviceBuffer;
 use torclm_gpu::copy::buffer_prefix_to_host;
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::Bf16;
-use torclm_kernels::rope::RopePositions;
-
-use crate::{MAX_LOGIT_ROWS, ModelError, ModelShape, StepBatch};
 
 /// The buffers of a step. The activation buffers are `rows` rows long (more than a step uses is
 /// fine: kernels take the row count of the step); the uploaded [`batch`](Workspace::batch) is
@@ -50,53 +49,24 @@ pub struct Workspace {
     pub logit_in: DeviceBuffer<Bf16>,
     /// The logits, `MAX_LOGIT_ROWS x vocab`.
     pub logits: DeviceBuffer<Bf16>,
-    /// The batch on the device. Its own field, so a layer reads the positions while it writes
-    /// the activation buffers. Validated by [`upload_batch`](Workspace::upload_batch).
+    /// The batch on the device. Its own field, so a layer reads the positions and tables while
+    /// it writes the activation buffers. Validated by [`upload_batch`](Workspace::upload_batch).
     pub batch: DeviceBatch,
     shape: ModelShape,
     rows: usize,
 }
 
-/// The step's batch on the device: token ids and positions, one per row, uploaded together.
-/// Validated by [`Workspace::upload_batch`] (the only way to make one), so the ids, the
-/// positions and the validated RoPE positions always describe the same rows.
-pub struct DeviceBatch {
-    ids: DeviceBuffer<u32>,
-    positions: DeviceBuffer<u32>,
-    rope_positions: Option<RopePositions>,
-    rows: usize,
-}
-
-impl DeviceBatch {
-    /// The token ids, one per row.
-    pub fn ids(&self) -> &DeviceBuffer<u32> {
-        &self.ids
-    }
-
-    /// The positions, one per row (the ones `rope_positions` validated).
-    pub fn positions(&self) -> &DeviceBuffer<u32> {
-        &self.positions
-    }
-
-    /// Rows of the uploaded batch (zero before the first upload).
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    /// The validated positions, for the RoPE launch.
-    pub fn rope_positions(&self) -> Result<&RopePositions, ModelError> {
-        self.rope_positions.as_ref().ok_or(ModelError::Shape {
-            block: "workspace",
-            detail: "no batch has been uploaded".to_string(),
-        })
-    }
-}
+/// The 32-bit words the uploaded batch holds per row: the token id, the RoPE rows' position and
+/// slot, the paged rows' position and sequence, and the row's index in its kind's row set.
+pub const INDEX_WORDS_PER_ROW: u64 = 6;
 
 impl Workspace {
     /// The bytes the workspace takes for `rows` rows and `logit_rows` rows of logits: what
-    /// [`Workspace::new`] allocates, and what the memory plan counts. At most, plus a few KB per
-    /// step (the batch's index buffers and `RopePositions` are replaced at every step, with
-    /// exactly the rows of the batch). An overflow gives `u64::MAX`, which no plan accepts.
+    /// [`Workspace::new`] allocates, and what the memory plan counts, with the batch's index
+    /// buffers, replaced at every step with exactly the rows of the batch: [`INDEX_WORDS_PER_ROW`]
+    /// 32-bit words a row. Not counted: the step's block-table matrix (one word per table entry,
+    /// a few KB to a few tens of KB), which the host reserve absorbs. An overflow gives
+    /// `u64::MAX`, which no plan accepts.
     pub fn bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> u64 {
         Self::checked_bytes(shape, rows, logit_rows).unwrap_or(u64::MAX)
     }
@@ -113,7 +83,7 @@ impl Workspace {
             .checked_add(sizes.logits)?;
         bf16_values
             .checked_mul(2)?
-            .checked_add((rows as u64).checked_mul(8)?)
+            .checked_add((rows as u64).checked_mul(4 * INDEX_WORDS_PER_ROW)?)
     }
 
     /// Allocates the workspace for steps of up to `rows` rows. Refused when `rows` is zero or
@@ -136,11 +106,6 @@ impl Workspace {
                 .map_err(GpuError::driver("allocating the workspace"))
                 .map_err(ModelError::from)
         };
-        // Empty until `upload_batch`: a step cannot pass the blocks' row checks without one.
-        let words = || {
-            DeviceBuffer::<u32>::zeroed(gpu.stream(), 0)
-                .map_err(GpuError::driver("allocating the workspace"))
-        };
         Ok(Workspace {
             stream_a: bf16(sizes.hidden)?,
             stream_b: bf16(sizes.hidden)?,
@@ -156,21 +121,21 @@ impl Workspace {
             act: bf16(sizes.inter)?,
             logit_in: bf16(sizes.logit_in)?,
             logits: bf16(sizes.logits)?,
-            batch: DeviceBatch {
-                ids: words()?,
-                positions: words()?,
-                rope_positions: None,
-                rows: 0,
-            },
+            batch: DeviceBatch::empty(gpu)?,
             shape: *shape,
             rows,
         })
     }
 
-    /// Checks `batch` (positions below `capacity`, the KV cache's size; ids below the
-    /// vocabulary; no more rows than the workspace holds) and uploads its ids and positions,
-    /// waiting for the copies (the GB10 copy rule). Nothing is launched before this succeeds,
-    /// so a damaged id or position is an error here, never an out-of-bounds access later.
+    /// Checks `batch` (positions below `capacity`, the slots of the KV pool, and blocks inside
+    /// it; ids below the vocabulary; positions inside the model's RoPE table; no more rows than
+    /// the workspace holds) and uploads it: ids, slots, block tables ([`Tables::Identity`]
+    /// resolved to the whole pool in order, blocks `0..capacity / 16`) and the rows by kind,
+    /// waiting for the copies (the GB10 copy rule). A slot twice is refused. Nothing is launched
+    /// before this succeeds, so a damaged id, position or table is an error here, never an
+    /// out-of-bounds access later.
+    ///
+    /// [`Tables::Identity`]: crate::Tables::Identity
     pub fn upload_batch(
         &mut self,
         gpu: &Gpu,
@@ -190,25 +155,9 @@ impl Workspace {
                 ),
             });
         }
-        let ids: Vec<u32> = rows.iter().map(|r| r.token).collect();
-        let positions: Vec<u32> = rows.iter().map(|r| r.position).collect();
-        let upload = |host: &[u32]| {
-            DeviceBuffer::from_host(gpu.stream(), host)
-                .map_err(GpuError::driver("uploading the batch"))
-        };
         // Everything is built first and assigned together: an error leaves the previous batch
-        // whole. RopePositions refuses a position twice, the last guard before cache writes.
-        let rope_positions = RopePositions::new(gpu.stream(), &positions, capacity)?;
-        let (ids, positions) = (upload(&ids)?, upload(&positions)?);
-        gpu.stream()
-            .synchronize()
-            .map_err(GpuError::driver("waiting for the batch"))?;
-        self.batch = DeviceBatch {
-            ids,
-            positions,
-            rope_positions: Some(rope_positions),
-            rows: rows.len(),
-        };
+        // whole.
+        self.batch = DeviceBatch::upload(gpu, batch, capacity, self.shape.max_positions)?;
         Ok(())
     }
 
