@@ -3,10 +3,10 @@
 //! tile never crosses from one request into another.
 
 use cuda_core::{CudaStream, DeviceBuffer};
-use torclm_gpu::GpuError;
+use torclm_gpu::{GpuError, UploadBuffer};
 
 use super::ROW_TILE;
-use crate::paged::{RowSet, check_row_set};
+use crate::paged::{RowSet, Uploader, check_row_set, fresh};
 
 /// The tiles of `rows` (entries of a row set; `seq[r]` the sequence of launch row `r`), as
 /// `(first entry, entries)` pairs, flattened: a new tile starts at the first entry, at an entry
@@ -44,17 +44,49 @@ impl PrefillRows {
     /// launch), plans its tiles by the rows' sequences `seq`, and uploads both, waiting for the
     /// copies (the GB10 copy rule). Refused with [`GpuError::KernelLaunch`] naming the entry.
     pub fn new(stream: &CudaStream, rows: &[u32], seq: &[u32]) -> Result<Self, GpuError> {
+        Self::check(rows, seq)?;
+        let set = RowSet::new(stream, rows, seq.len())?;
+        let up = &mut |_: usize, host: &[u32]| fresh(stream, host, "uploading prefill tiles");
+        Self::upload(stream, set, rows, seq, up)
+    }
+
+    /// [`new`](Self::new), uploading into `buffers` (the rows, then the tiles) instead of fresh
+    /// allocations. The same checks.
+    pub fn new_in(
+        stream: &CudaStream,
+        buffers: &mut [UploadBuffer<u32>; 2],
+        rows: &[u32],
+        seq: &[u32],
+    ) -> Result<Self, GpuError> {
+        Self::check(rows, seq)?;
+        let [set_buffer, tiles_buffer] = buffers;
+        let set = RowSet::new_in(stream, set_buffer, rows, seq.len())?;
+        Self::upload(stream, set, rows, seq, &mut |_, host| {
+            tiles_buffer.upload(stream, host)
+        })
+    }
+
+    fn check(rows: &[u32], seq: &[u32]) -> Result<(), GpuError> {
         check_row_set(rows, seq.len()).map_err(|detail| GpuError::KernelLaunch {
             kernel: "attention_prefill_tiled",
             detail,
-        })?;
+        })
+    }
+
+    /// Plans the tiles of a checked, uploaded set and uploads them with `up` (a private closure
+    /// of this type's constructors).
+    fn upload(
+        stream: &CudaStream,
+        set: RowSet,
+        rows: &[u32],
+        seq: &[u32],
+        up: Uploader<'_>,
+    ) -> Result<Self, GpuError> {
         let tiles = plan_tiles(rows, seq);
-        let set = RowSet::new(stream, rows, seq.len())?;
         let uploaded = Self {
             set,
             tile_count: tiles.len() / 2,
-            tiles: DeviceBuffer::from_host(stream, &tiles)
-                .map_err(GpuError::driver("uploading prefill tiles"))?,
+            tiles: up(0, &tiles)?,
         };
         stream
             .synchronize()

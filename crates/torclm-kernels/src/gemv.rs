@@ -15,14 +15,27 @@
 //! M2 has no faster GEMV: this one already streams at about 95% of the day's ceiling, and a
 //! variant with four loads in flight per lane measured the same (`docs/kernels.md`).
 //!
-//! Accumulation depth, for the error bound of an output (`bounds::dot_output`): see
-//! [`accumulation_depth`].
+//! A second kernel, [`gemv_rows`](GemvKernels::rows), serves small decode batches (`m` from 1 to
+//! [`MAX_ROWS`] rows of activations, `y` of `m x n`): the same warp per weight row and the same
+//! walk, but each weight word, read once, is applied to the `m` rows of `x`, each row in its own
+//! accumulator. **Per row, the order of additions is the reference's, operation for operation**:
+//! lane `l` adds the eight products of words `l`, `l + 32`, ... in value order into row `r`'s
+//! accumulator (the same `add_word`), then the same butterfly (the same `sum_over_warp`) adds the
+//! 32 lanes, and the sum is rounded to BF16 once. So every row's output has the bits
+//! `gemv_reference` gives that row alone: a decode row's result does not depend on how many rows
+//! share its step (`gemv_rows_equals_gemv`). The weight is the cost and is read once for all the
+//! rows, which is what the tensor-core GEMM's small configuration paid for in streaming speed.
+//! `x` reaches the warps through shared memory, 64 words of each row at a time, so the eight
+//! warps of a block read each `x` word from memory once between them.
+//!
+//! Accumulation depth, for the error bound of an output (`bounds::dot_output`), the same for both
+//! kernels: see [`accumulation_depth`].
 
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::vector::U32x4;
-use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread, warp};
+use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread, warp};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
@@ -44,8 +57,19 @@ pub const ALIGNMENT: u64 = 16;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "gemv",
-    kernels: &["gemv_reference"],
+    kernels: &["gemv_reference", "gemv_rows"],
 };
+
+/// The most rows of activations `gemv_rows` takes: a decode batch the tensor-core GEMM's small
+/// configuration took before it (`gemm_mma::SMALL_MAX_ROWS`). The kernel keeps one accumulator a
+/// row in registers, so this is a constant of the kernel (its loops over rows run to it).
+pub const MAX_ROWS: usize = 16;
+
+/// 16-byte words of each row of `x` a stage of `gemv_rows` holds: two a lane.
+pub const STAGE_WORDS: usize = 64;
+
+/// The stage in 32-bit words: [`MAX_ROWS`] rows of [`STAGE_WORDS`] 16-byte words (16 KiB).
+const STAGE_U32: usize = MAX_ROWS * STAGE_WORDS * 4;
 
 /// The longest chain of rounded FP32 operations from a product to an output, for the bound
 /// `bounds::dot_output`. A lane adds the products of its words one after the other: at most
@@ -131,6 +155,123 @@ mod kernels {
             unsafe { *y.get_unchecked_mut(row) = Bf16::from_f32(sum) };
         }
     }
+
+    /// `y[r][row]` for every row `r < m` of `x` and the weight row of the calling warp: each
+    /// weight word is loaded once and added into the `m` accumulators, each with its row's `x`
+    /// word, in `gemv_reference`'s order for every row.
+    ///
+    /// `x` comes through shared memory, a stage of [`STAGE_WORDS`] words of each row at a time
+    /// (words `base .. base + 64`, `base` a multiple of 64): the block copies the stage in, a
+    /// barrier, each lane adds its two words of it (`base + lane`, then `base + lane + 32`, so its
+    /// words still come in the order `lane`, `lane + 32`, ...), a barrier before the next stage
+    /// overwrites it. The eight warps of a block share each `x` word, read once from memory for
+    /// them all: read by every warp from the cache instead, the rows of a long `k` (the down
+    /// projection's 12,288) no longer fit beside each other and the kernel fell to a third of the
+    /// ceiling at 16 rows (`docs/kernels.md`). A warp's two weight words are loaded before the
+    /// stage is copied, so their latency overlaps it.
+    ///
+    /// The loops over rows run to the constant [`MAX_ROWS`] (so the accumulators stay in
+    /// registers) and skip the rows past `m`; `m` is one value for the whole grid, so no warp
+    /// diverges on it. A warp whose row is past `n` still copies and meets every barrier.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (m <= 16, x.len() >= m * k, w.len() >= n * k, y.len() >= m * n)
+    )]
+    pub fn gemv_rows(x: &[Bf16], w: &[Bf16], m: u64, n: u64, k: u64, mut y: DisjointSlice<Bf16>) {
+        static mut X_STAGE: SharedArray<u32, STAGE_U32, 16> = SharedArray::UNINIT;
+
+        let tid = thread::threadIdx_x() as usize;
+        let row = thread::blockIdx_x() as usize * ROWS_PER_BLOCK + tid / 32;
+        let lane = tid % 32;
+        let (m, n, k) = (m as usize, n as usize, k as usize);
+        // The same for every thread of the grid, so every barrier below is reached by all.
+        if m > MAX_ROWS {
+            return;
+        }
+        let active = row < n;
+        let words = k / WORD_VALUES;
+        let stage = core::ptr::addr_of_mut!(X_STAGE) as *mut U32x4;
+        // SAFETY: the host launcher refuses a buffer off a 16-byte boundary and a `k` that is not
+        // a multiple of 8, so every word read below is aligned. Word `c < words` of row `r < m`
+        // of `x` ends at r * k + 8 (c + 1) <= m * k <= x.len(); for an active row, row * k + k
+        // <= n * k <= w.len() keeps its weight words inside `w` (launch contract); a warp past
+        // `n` points at row 0, inside `w` too (the host launches nothing when `n` is 0), and
+        // never adds what it reads there.
+        let (x_words, w_words) = unsafe {
+            (
+                x.as_ptr().cast::<U32x4>(),
+                w.as_ptr()
+                    .add(if active { row * k } else { 0 })
+                    .cast::<U32x4>(),
+            )
+        };
+        let mut acc = [0.0f32; MAX_ROWS];
+        let mut base = 0usize;
+        while base < words {
+            let (c0, c1) = (base + lane, base + lane + 32);
+            // A lane past the row's end (or a warp past `n`) loads word 0 of its row instead and
+            // never adds it: a load on every path keeps the words in registers (a word chosen
+            // between a load and a constant went through the stack, 16 bytes of local memory).
+            // SAFETY: the index is below `words`, so the read is inside `w`, see above.
+            let w0 = unsafe { *w_words.add(if c0 < words { c0 } else { 0 }) };
+            // SAFETY: as for w0.
+            let w1 = unsafe { *w_words.add(if c1 < words { c1 } else { 0 }) };
+            // Entry r * 64 + j of the stage is word base + j of row r.
+            let mut i = tid;
+            while i < m * STAGE_WORDS {
+                let (r, j) = (i / STAGE_WORDS, i % STAGE_WORDS);
+                if base + j < words {
+                    // SAFETY: i < m * 64 <= 16 * 64 entries of 16 bytes, the stage's size
+                    // (STAGE_U32 words of 4 bytes, 16-byte aligned); r < m and base + j < words
+                    // keep the read inside `x`, see above. Each entry is written by one thread,
+                    // and the barrier at the end of the previous stage ended every read of it.
+                    unsafe { *stage.add(i) = *x_words.add(r * words + base + j) };
+                }
+                i += BLOCK_THREADS as usize;
+            }
+            thread::sync_threads();
+            if active {
+                let mut r = 0usize;
+                while r < MAX_ROWS {
+                    if r < m {
+                        if c0 < words {
+                            // SAFETY: r < m <= 16 and lane < 32, an entry of the stage, written
+                            // (c0 < words) before the barrier above.
+                            let xv = unsafe { *stage.add(r * STAGE_WORDS + lane) };
+                            acc[r] = add_word(acc[r], w0, xv);
+                        }
+                        if c1 < words {
+                            // SAFETY: as above, with lane + 32 < 64.
+                            let xv = unsafe { *stage.add(r * STAGE_WORDS + lane + 32) };
+                            acc[r] = add_word(acc[r], w1, xv);
+                        }
+                    }
+                    r += 1;
+                }
+            }
+            // Every read of this stage ends before the next copy overwrites it.
+            thread::sync_threads();
+            base += STAGE_WORDS;
+        }
+        if !active {
+            return;
+        }
+        let mut r = 0usize;
+        while r < MAX_ROWS {
+            if r < m {
+                let sum = sum_over_warp(acc[r]);
+                if lane == 0 {
+                    // SAFETY: r < m and row < n, so r * n + row < m * n <= y.len() (launch
+                    // contract); lane 0 of this row's warp is the only thread that writes
+                    // column `row`, and it writes each row `r` once.
+                    unsafe { *y.get_unchecked_mut(r * n + row) = Bf16::from_f32(sum) };
+                }
+            }
+            r += 1;
+        }
+    }
 }
 
 /// The GEMV kernels, loaded on a device.
@@ -167,7 +308,7 @@ impl GemvKernels {
         k: usize,
         y: &mut DeviceBuffer<Bf16>,
     ) -> Result<(), GpuError> {
-        let Some(config) = launch_config("gemv_reference", x, w, n, k, y)? else {
+        let Some(config) = launch_config("gemv_reference", (x, 1), w, n, k, y)? else {
             return Ok(());
         };
         let launch_error = |detail: String| GpuError::KernelLaunch {
@@ -183,6 +324,45 @@ impl GemvKernels {
             .map_err(|e| launch_error(e.to_string()))
     }
 
+    /// `y = x . w^T` for `m` rows of activations, `1 <= m <=` [`MAX_ROWS`]: `w` is `n x k`, `x`
+    /// is `m x k` and `y` `m x n`, row-major. Every row's output has the bits
+    /// [`reference`](Self::reference) gives that row alone. Asynchronous: ordered on `stream`.
+    ///
+    /// Refused ([`GpuError::KernelLaunch`]) as [`reference`](Self::reference) is, and when `m` is
+    /// 0 or above [`MAX_ROWS`] or a buffer is shorter than it needs (`x`: `m * k`, `w`: `n * k`,
+    /// `y`: `m * n`). With `n` zero nothing is launched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rows(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        w: &DeviceBuffer<Bf16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        y: &mut DeviceBuffer<Bf16>,
+    ) -> Result<(), GpuError> {
+        let launch_error = |detail: String| GpuError::KernelLaunch {
+            kernel: "gemv_rows",
+            detail,
+        };
+        if m == 0 || m > MAX_ROWS {
+            return Err(launch_error(format!(
+                "m is {m}; it must be between 1 and {MAX_ROWS}"
+            )));
+        }
+        let Some(config) = launch_config("gemv_rows", (x, m), w, n, k, y)? else {
+            return Ok(());
+        };
+        let prepared = self
+            .module
+            .prepare_gemv_rows(config)
+            .map_err(|e| launch_error(e.to_string()))?;
+        self.module
+            .gemv_rows(stream, &prepared, x, w, m as u64, n as u64, k as u64, y)
+            .map_err(|e| launch_error(e.to_string()))
+    }
+
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
         INFO.kernels
@@ -193,11 +373,11 @@ impl GemvKernels {
     }
 }
 
-/// Checks the launch contract and returns the launch configuration, `None`
+/// Checks the launch contract for `m` rows of `x` and returns the launch configuration, `None`
 /// when `n` is zero (nothing to compute).
 fn launch_config(
     kernel: &'static str,
-    x: &DeviceBuffer<Bf16>,
+    (x, m): (&DeviceBuffer<Bf16>, usize),
     w: &DeviceBuffer<Bf16>,
     n: usize,
     k: usize,
@@ -209,13 +389,14 @@ fn launch_config(
             "k is {k}; it must be a non-zero multiple of 8"
         )));
     }
-    let weight_values = n
-        .checked_mul(k)
-        .ok_or_else(|| launch_error(format!("{n} x {k} values overflow")))?;
+    let values = |a: usize, b: usize| {
+        a.checked_mul(b)
+            .ok_or_else(|| launch_error(format!("{a} x {b} values overflow")))
+    };
     for (name, have, need) in [
-        ("x", x.len(), k),
-        ("w", w.len(), weight_values),
-        ("y", y.len(), n),
+        ("x", x.len(), values(m, k)?),
+        ("w", w.len(), values(n, k)?),
+        ("y", y.len(), values(m, n)?),
     ] {
         if have < need {
             return Err(launch_error(format!(
@@ -257,6 +438,12 @@ mod tests {
         assert_eq!(accumulation_depth(4104), 17 * 8 + 5);
         // One word: lane 0 adds 8 products, the butterfly 5 more.
         assert_eq!(accumulation_depth(8), 8 + 5);
+    }
+
+    #[test]
+    fn gemv_rows_takes_the_decode_batches_the_small_gemm_took() {
+        // The route sends 2 to MAX_ROWS rows to `gemv_rows`, what went to `gemm_mma_small`.
+        assert_eq!(MAX_ROWS, crate::gemm_mma::SMALL_MAX_ROWS);
     }
 
     #[test]

@@ -7,12 +7,20 @@
 //! matrix, and the rows by kind. [`DeviceBatch`] is that layout uploaded, as the checked kernel
 //! inputs ([`RopeRows`], [`PagedRows`], the decode rows as a [`RowSet`] and the prompt rows as
 //! [`PrefillRows`]), with the decode attention's scratch.
+//!
+//! **No allocation per step.** The uploads go into two sets of [`UploadBuffer`]s, used in turn:
+//! a step writes the set the batch before last used, whose buffers were dropped when the last
+//! batch replaced it, so the allocations are reused and nothing is freed. (A fresh allocation per
+//! upload cost a `cuMemAlloc`, and the free of the step before's a synchronous `cuMemFree` on
+//! cuda-core's retirement thread, which held back the next step's first launches: about 0.7 ms
+//! of a 71 ms decode step.) The batch in use is never written: an upload that fails leaves it
+//! whole.
 
 use std::cell::{RefCell, RefMut};
 
 use cuda_core::DeviceBuffer;
 use torclm_cache::BLOCK_SIZE;
-use torclm_gpu::{Gpu, GpuError};
+use torclm_gpu::{Gpu, GpuError, UploadBuffer};
 use torclm_kernels::attention_prefill::PrefillRows;
 use torclm_kernels::paged::{NO_BLOCK, PagedRows, RowSet};
 use torclm_kernels::rope::RopeRows;
@@ -153,6 +161,19 @@ pub struct DeviceBatch {
     /// buffers mutably beside it), and that signature is frozen (`models/` is not changed); the
     /// one mutable borrow is inside that call, for the decode launch.
     decode_scratch: RefCell<DeviceBuffer<f32>>,
+    /// The two sets of upload buffers, and the one the next upload writes.
+    uploads: [Uploads; 2],
+    next: usize,
+}
+
+/// The buffers one batch is uploaded into.
+#[derive(Default)]
+struct Uploads {
+    ids: UploadBuffer<u32>,
+    rope: [UploadBuffer<u32>; 2],
+    paged: [UploadBuffer<u32>; 3],
+    decode_rows: UploadBuffer<u32>,
+    prompt_rows: [UploadBuffer<u32>; 2],
 }
 
 /// The uploaded parts of a batch, built together before any is assigned.
@@ -183,6 +204,8 @@ impl DeviceBatch {
                 DeviceBuffer::<f32>::zeroed(gpu.stream(), scratch_len)
                     .map_err(GpuError::driver("allocating the decode scratch"))?,
             ),
+            uploads: Default::default(),
+            next: 0,
         })
     }
 
@@ -190,8 +213,8 @@ impl DeviceBatch {
     /// slots and the vocabulary, for a RoPE table of `table_positions` positions. [`RopeRows`]
     /// refuses a slot twice, the last guard before cache writes; [`PagedRows`] refuses a table
     /// entry outside the pool. Every copy is waited for (the GB10 copy rule). Everything is
-    /// built first and assigned together: an error leaves the previous batch whole. The decode
-    /// scratch is kept.
+    /// built first, in the set of upload buffers the batch in use does not hold, and assigned
+    /// together: an error leaves the previous batch whole. The decode scratch is kept.
     pub(crate) fn replace(
         &mut self,
         gpu: &Gpu,
@@ -199,7 +222,14 @@ impl DeviceBatch {
         capacity: usize,
         table_positions: usize,
     ) -> Result<(), ModelError> {
-        let up = Self::upload(gpu, batch, capacity, table_positions)?;
+        let up = Self::upload(
+            gpu,
+            &mut self.uploads[self.next],
+            batch,
+            capacity,
+            table_positions,
+        )?;
+        self.next = 1 - self.next;
         self.ids = up.ids;
         self.rope = Some(up.rope);
         self.paged = Some(up.paged);
@@ -212,37 +242,45 @@ impl DeviceBatch {
 
     fn upload(
         gpu: &Gpu,
+        into: &mut Uploads,
         batch: &StepBatch,
         capacity: usize,
         table_positions: usize,
     ) -> Result<Uploaded, ModelError> {
         let layout = BatchLayout::of(batch, capacity)?;
         let stream = gpu.stream();
-        let rope = RopeRows::new(
+        let rope = RopeRows::new_in(
             stream,
+            &mut into.rope,
             &layout.positions,
             &layout.slots,
             table_positions,
             capacity,
         )?;
-        let paged = PagedRows::new(
+        let paged = PagedRows::new_in(
             stream,
-            &layout.positions,
-            &layout.seq,
-            &layout.tables,
+            &mut into.paged,
+            (&layout.positions, &layout.seq, &layout.tables),
             layout.table_width,
             capacity / BLOCK_SIZE,
         )?;
-        let upload = |host: &[u32]| {
-            DeviceBuffer::from_host(stream, host).map_err(GpuError::driver("uploading the batch"))
-        };
         let ids: Vec<u32> = batch.rows().iter().map(|r| r.token).collect();
         let batch = Uploaded {
-            ids: upload(&ids)?,
+            ids: into.ids.upload(stream, &ids)?,
             rope,
             paged,
-            decode_rows: RowSet::new(stream, &layout.decode_rows, ids.len())?,
-            prompt_rows: PrefillRows::new(stream, &layout.prompt_rows, &layout.seq)?,
+            decode_rows: RowSet::new_in(
+                stream,
+                &mut into.decode_rows,
+                &layout.decode_rows,
+                ids.len(),
+            )?,
+            prompt_rows: PrefillRows::new_in(
+                stream,
+                &mut into.prompt_rows,
+                &layout.prompt_rows,
+                &layout.seq,
+            )?,
             prompt_runs: layout.prompt_runs,
             rows: ids.len(),
         };

@@ -112,6 +112,49 @@ fn by_logit(logits: &[f32]) -> impl Fn(&u32, &u32) -> Ordering + '_ {
     }
 }
 
+/// The `k` best ids of `logits` (finite, `0 < k < len`) in the greedy order (highest logit, ties
+/// to the lowest id): [`best_k`] up to [`BEST_K_MAX`], a selection over all ids above.
+fn top_k_ids(logits: &[f32], k: usize) -> Vec<u32> {
+    if k <= BEST_K_MAX {
+        return best_k(logits, k);
+    }
+    let order = by_logit(logits);
+    let mut all: Vec<u32> = (0..logits.len() as u32).collect();
+    all.select_nth_unstable_by(k - 1, &order);
+    all.truncate(k);
+    all.sort_unstable_by(&order);
+    all
+}
+
+/// The largest `k` [`best_k`] takes. Its cost is one comparison per id plus, for each id that
+/// enters the list, an insertion that moves up to `k` entries: on a row that rises from start to
+/// end every id enters, `len x k` moves, which at a `k` near the vocabulary (an API client may
+/// ask for any `top_k`) would hold the engine thread for seconds. Up to 64 that worst case stays
+/// below 10 million moves (151,936 x 64), a few milliseconds; a larger `k` takes the selection
+/// over all ids, `O(len)` then `O(k log k)` for the order. Checkpoints ship `top_k` 20 to 50.
+const BEST_K_MAX: usize = 64;
+
+/// The `k` best ids of `logits` (finite, `0 < k < len`, `k <=` [`BEST_K_MAX`]), best first in the greedy order (highest
+/// logit, ties to the lowest id). One pass with a sorted list of the best so far: an id enters only
+/// above the list's last logit (ids come in increasing order, so an equal logit ranks below
+/// everything already in), which almost every id of a vocabulary is not. The top-k set of a strict
+/// total order is unique, so this is the set a selection over all ids picks, about a tenth of the
+/// time over a 151,936-token vocabulary (the sampler runs between two decode steps, the GPU
+/// waiting on it).
+fn best_k(logits: &[f32], k: usize) -> Vec<u32> {
+    let mut best: Vec<u32> = Vec::with_capacity(k + 1);
+    for (id, &x) in logits.iter().enumerate() {
+        if best.len() == k && x <= logits[best[k - 1] as usize] {
+            continue;
+        }
+        // After every id whose logit is at least x: those are better (or equal with a lower id).
+        let at = best.partition_point(|&b| logits[b as usize] >= x);
+        best.insert(at, id as u32);
+        best.truncate(k);
+    }
+    best
+}
+
 /// Chooses a token from `logits` for the generated `position` (the prompt length plus the index
 /// in the reply). Temperature 0 is [`argmax_lowest_id`]; otherwise top-k, then the temperature
 /// softmax in `f64`, then top-p, then the exponential race. Non-finite logits are refused.
@@ -130,18 +173,19 @@ pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, Engine
     let vocab = u32::try_from(logits.len())
         .map_err(|_| EngineError::Shape(format!("{} logits past u32", logits.len())))?;
 
-    let order = by_logit(logits);
-    let mut candidates: Vec<u32> = (0..vocab).collect();
-    if s.top_k > 0 && s.top_k < candidates.len() {
-        candidates.select_nth_unstable_by(s.top_k - 1, &order);
-        candidates.truncate(s.top_k);
-    }
     // The nucleus is a prefix of the candidates by probability (logit) descending, ties to the
-    // lowest id. Without a nucleus cut (top-p 1) the race needs no order: skip the sort.
+    // lowest id. Top-k gives them in that order; without top-k, they are sorted only when there
+    // is a nucleus cut (top-p 1: the race needs no order).
     let nucleus = s.top_p < 1.0;
-    if nucleus {
-        candidates.sort_unstable_by(&order);
-    }
+    let candidates = if s.top_k > 0 && s.top_k < logits.len() {
+        top_k_ids(logits, s.top_k)
+    } else {
+        let mut all: Vec<u32> = (0..vocab).collect();
+        if nucleus {
+            all.sort_unstable_by(by_logit(logits));
+        }
+        all
+    };
 
     let t = f64::from(s.temperature);
     let max = candidates
@@ -184,4 +228,78 @@ pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, Engine
     // The most probable candidate has a probability that does not underflow, so a winner exists.
     best.map(|(_, id)| id)
         .ok_or_else(|| EngineError::Shape("no candidate in the sampling race".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The selection the sampler made before `best_k`: every id, `select_nth`, then sorted.
+    fn selected(logits: &[f32], k: usize) -> Vec<u32> {
+        let order = by_logit(logits);
+        let mut all: Vec<u32> = (0..logits.len() as u32).collect();
+        all.select_nth_unstable_by(k - 1, &order);
+        all.truncate(k);
+        all.sort_unstable_by(&order);
+        all
+    }
+
+    /// BF16-like values (8 significant bits) so ties are frequent.
+    fn coarse(seed: u64, n: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let v = (state >> 40) as f32 / 16_777_216.0 * 20.0 - 10.0;
+                f32::from_bits(v.to_bits() & 0xffff_0000)
+            })
+            .collect()
+    }
+
+    /// The order `sample` gives its candidates, whichever path it takes: `best_k` up to
+    /// `BEST_K_MAX`, the selection above.
+    /// A `top_k` near the vocabulary on a rising row (every id would enter `best_k`'s list):
+    /// the selection path, the same ids in the same order, and fast (`best_k` at this `k` would
+    /// move 151,936 x 100,000 entries, minutes; a regression shows as a slow test). The bound,
+    /// 64, is at most what `best_k` takes.
+    #[test]
+    fn a_large_top_k_on_a_rising_row_is_the_selection_and_fast() {
+        let rising: Vec<f32> = (0..151_936).map(|i| i as f32 / 1000.0).collect();
+        let start = std::time::Instant::now();
+        let got = top_k_ids(&rising, 100_000);
+        let elapsed = start.elapsed();
+        assert_eq!(got, selected(&rising, 100_000));
+        assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+        for k in [BEST_K_MAX, BEST_K_MAX + 1] {
+            assert_eq!(top_k_ids(&rising, k), selected(&rising, k), "k {k}");
+        }
+    }
+
+    #[test]
+    fn best_k_is_the_selection_in_the_greedy_order() {
+        for (seed, n) in [(1, 151_936), (2, 1000), (3, 33)] {
+            let logits = coarse(seed, n);
+            for k in [1, 2, 20, 32] {
+                assert_eq!(
+                    best_k(&logits, k),
+                    selected(&logits, k),
+                    "seed {seed} k {k}"
+                );
+            }
+        }
+        // Rising, falling and flat rows, with signed zeros: every id enters, none does, all tie.
+        let rising: Vec<f32> = (0..500).map(|i| i as f32 / 7.0).collect();
+        let falling: Vec<f32> = rising.iter().rev().copied().collect();
+        let flat = vec![0.5f32; 300];
+        let zeros: Vec<f32> = (0..64)
+            .map(|i| if i % 3 == 0 { -0.0 } else { 0.0 })
+            .collect();
+        for row in [&rising, &falling, &flat, &zeros] {
+            for k in [1, 5, 20] {
+                assert_eq!(best_k(row, k), selected(row, k));
+            }
+        }
+    }
 }

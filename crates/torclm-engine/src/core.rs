@@ -154,6 +154,11 @@ impl<S: Step> EngineCore<S> {
                 s.top_p
             )));
         }
+        // A top-k at or past the vocabulary keeps every id: it is "off" (0), said once here
+        // rather than left to the sampler's range test at every token.
+        if options.sampling.top_k >= vocab {
+            options.sampling.top_k = 0;
+        }
         // A number, not a size: nothing is allocated from it. Past the bound, the context stops
         // the request first (and says so: `ContextFull`, not `MaxTokens`).
         options.max_tokens = options.max_tokens.map(|m| m.min(self.limits.bound()));
