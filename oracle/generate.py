@@ -18,8 +18,8 @@ Everything is run `--reruns` times (default 2); the output is written only if th
 identical, bit for bit.
 
 `--dump-hidden <prompt id> --dump-dir <folder>` writes `hidden-<id>.safetensors` with the
-embeddings and the output of each of the 36 decoder layers over the prompt's tokens (BF16,
-`[tokens, 4096]`), for finding the layer where an implementation departs. The dump is a
+embeddings and the output of each decoder layer over the prompt's tokens (BF16,
+`[tokens, hidden size]`), for finding the layer where an implementation departs. The dump is a
 scratch file: keep it outside the repository and never commit it.
 """
 import argparse, datetime, hashlib, json, os, re, shutil, subprocess, sys
@@ -39,6 +39,16 @@ def driver_version():
     out = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
                          capture_output=True, text=True)
     return out.stdout.strip() or "unknown"
+
+
+def hub_id(model):
+    """The hub id from a Hugging Face cache snapshot path, `.../models--<owner>--<name>/snapshots/<rev>`
+    (`models--<name>` gives `<name>`), as `torclm serve` names such a folder; None for other paths."""
+    parts = Path(model).parts
+    if len(parts) < 3 or parts[-2] != "snapshots" or not parts[-3].startswith("models--"):
+        return None
+    name = parts[-3][len("models--"):].split("--")
+    return "/".join(name) if len(name) <= 2 and all(name) else None
 
 
 def parse_args(argv=None):
@@ -171,6 +181,9 @@ def main():
     revision = Path(args.model).name
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         sys.exit(f"--model must end in the 40-hex revision folder, not '{revision}'")
+    model_id = hub_id(args.model)
+    if model_id is None:
+        sys.exit("--model must be a Hugging Face cache snapshot: .../models--<owner>--<name>/snapshots/<revision>")
     out = Path(args.out)
     tmp = out.with_name(out.name + ".tmp")
     for p in (out, tmp):
@@ -220,7 +233,7 @@ def main():
         blobs = {f.name: os.path.basename(os.path.realpath(f))
                  for f in sorted(model_dir.glob("*.safetensors"))}
         manifest = {
-            "model": "Qwen/Qwen3-8B", "revision": revision, "dtype": "bfloat16",
+            "model": model_id, "revision": revision, "dtype": "bfloat16",
             "attention_implementation": args.attention,
             "decoding": "greedy (do_sample=False), batch 1",
             "new_tokens": NEW_TOKENS, "top_logprobs": TOP_K, "eos_token_ids": sorted(eos),
