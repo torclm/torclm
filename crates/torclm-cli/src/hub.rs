@@ -101,6 +101,38 @@ pub fn is_hub_id(id: &str) -> bool {
         && !id.ends_with(".git")
 }
 
+/// The hub id a model folder stands for when it is a snapshot inside a Hugging Face cache:
+/// `.../models--<owner>--<name>/snapshots/<40 lowercase hex>` gives `<owner>/<name>` (and
+/// `models--<name>` gives `<name>`), so the served name is not the commit hash.
+///
+/// Decided on the path as given (a trailing `/` ignored): no symlink is resolved and no file is
+/// read. The metadata is not a source: `config.json`'s `_name_or_path` is often absent or a
+/// local path. The decoded id must pass [`is_hub_id`] (which forbids `--` inside a part, so
+/// splitting on `--` is unambiguous). This only names the model; it never asks to contact the
+/// hub, which is why it is not [`Model::hub_id`].
+pub fn cache_snapshot_id(dir: &Path) -> Option<String> {
+    let text = dir.to_str()?.trim_end_matches('/');
+    let mut parts = text.rsplit('/');
+    let commit = parts.next()?;
+    let snapshots = parts.next()?;
+    let repository = parts.next()?;
+    let is_commit = commit.len() == 40
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !is_commit || snapshots != "snapshots" {
+        return None;
+    }
+    let encoded = repository.strip_prefix("models--")?;
+    let pieces: Vec<&str> = encoded.split("--").collect();
+    let id = match pieces.as_slice() {
+        [name] => (*name).to_string(),
+        [owner, name] => format!("{owner}/{name}"),
+        _ => return None,
+    };
+    is_hub_id(&id).then_some(id)
+}
+
 /// Whether `revision` is a branch, tag or commit name we accept: `/`-separated parts of ASCII
 /// letters, digits, `-`, `_`, `.`, none empty or starting with `.` (so no `..`).
 pub fn is_revision(revision: &str) -> bool {

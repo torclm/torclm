@@ -196,3 +196,46 @@ fn ids_follow_the_hubs_rule() {
         error.message()
     );
 }
+
+// --- The name of a cache snapshot folder ---
+
+#[test]
+fn a_cache_snapshot_folder_is_named_by_its_hub_id() {
+    let c = COMMIT;
+    let named = |path: String| cache_snapshot_id(Path::new(&path));
+    assert_eq!(
+        named(format!("/data/hf/hub/models--Acme--Tiny-8B/snapshots/{c}")).as_deref(),
+        Some("Acme/Tiny-8B")
+    );
+    assert_eq!(
+        named(format!("/data/hf/hub/models--Acme--Tiny-8B/snapshots/{c}/")).as_deref(),
+        Some("Acme/Tiny-8B")
+    );
+    assert_eq!(
+        named(format!("/data/hf/hub/models--gpt2/snapshots/{c}")).as_deref(),
+        Some("gpt2")
+    );
+}
+
+#[test]
+fn other_folders_keep_their_own_name() {
+    let c = COMMIT;
+    let short = &c[..39];
+    let upper = c.to_uppercase();
+    let not_hex = format!("{}g", &c[..39]);
+    for path in [
+        format!("/data/hf/hub/models--Acme--Tiny-8B/snapshots/{not_hex}"),
+        format!("/data/hf/hub/models--Acme--Tiny-8B/snapshots/{short}"),
+        format!("/data/hf/hub/models--Acme--Tiny-8B/snapshots/{upper}"),
+        format!("/data/hf/hub/models--Acme--Tiny-8B/other/{c}"),
+        format!("/data/hf/hub/Acme--Tiny-8B/snapshots/{c}"),
+        format!("/data/hf/hub/datasets--Acme--Tiny-8B/snapshots/{c}"),
+        format!("/data/hf/hub/models--a----b/snapshots/{c}"),
+        format!("/data/hf/hub/models--..--x/snapshots/{c}"),
+        format!("/data/hf/hub/models--a--b--c/snapshots/{c}"),
+        format!("snapshots/{c}"),
+        "/models/Tiny-8B".to_string(),
+    ] {
+        assert_eq!(cache_snapshot_id(Path::new(&path)), None, "{path}");
+    }
+}
