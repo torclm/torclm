@@ -26,7 +26,7 @@
  "cublas_workspace_config": ":4096:8",
  "image_base": "nvcr.io/nvidia/pytorch@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
  "date": "2026-12-05",
- "generate_py_sha256": "44ef6f072582e8d4b36ed6b4af8d80507e8a12421b98a24ea18a989be9320f4b",
+ "generate_py_sha256": "0c55ec08ba5e024ac1d1bf87a04a58d207173b62cd8a15047b9a3a4b84537075",
  "prompts_json_sha256": "7af99afeb8d3cb3fadf9500254ff6c1a08fd213365c25cfa7407abd38b978d01",
  "reruns": 2,
  "reruns_identical": true,
