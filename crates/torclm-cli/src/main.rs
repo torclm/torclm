@@ -336,13 +336,16 @@ fn run(command: Command) -> Result<(), CliError> {
         } => {
             let config = Config::from_env()?;
             let model = model(&value, &hub, &config.hub)?;
+            let served_model_name = served_model_name
+                .or(model.hub_id)
+                .or_else(|| hub::cache_snapshot_id(&model.dir));
             serve::run(
                 &model.dir,
                 serve::Options {
                     host,
                     port,
                     allowed_hosts,
-                    served_model_name: served_model_name.or(model.hub_id),
+                    served_model_name,
                     api_key,
                     context,
                     kv_tokens,
