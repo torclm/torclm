@@ -138,6 +138,19 @@ impl Stager {
         file: &File,
         segments: &[Segment],
     ) -> Result<CopyStats, GpuError> {
+        self.copy_segments_with(gpu, arena, file, segments, &mut |_| {})
+    }
+
+    /// [`Stager::copy_segments`], telling `progress` after each chunk how many bytes of the
+    /// file range that chunk covered (the chunk's size: at most 256 MiB).
+    pub fn copy_segments_with(
+        &mut self,
+        gpu: &Gpu,
+        arena: &Arena,
+        file: &File,
+        segments: &[Segment],
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<CopyStats, GpuError> {
         if !Arc::ptr_eq(&self.context, gpu.context()) {
             return Err(GpuError::StagerFromAnotherGpu);
         }
@@ -205,6 +218,7 @@ impl Stager {
             copy_time += copy_started.elapsed();
             drop_cached_pages(file, at, n);
             at += n;
+            progress(n);
         }
         Ok(CopyStats {
             bytes: total,

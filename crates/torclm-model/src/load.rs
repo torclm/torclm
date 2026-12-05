@@ -86,6 +86,18 @@ pub fn load(
     gpu: &Gpu,
     arena: &mut Arena,
 ) -> Result<(WeightMap, LoadStats), LoadError> {
+    load_with_progress(ckpt, gpu, arena, &mut |_, _| {})
+}
+
+/// [`load`], calling `progress(done, total)` after each chunk copied (at most 256 MiB), with the
+/// bytes copied so far and the checkpoint's total, so a caller can show how far a long load is.
+/// `done` never exceeds `total` and reaches it when the load ends.
+pub fn load_with_progress(
+    ckpt: &Checkpoint,
+    gpu: &Gpu,
+    arena: &mut Arena,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(WeightMap, LoadStats), LoadError> {
     let started = Instant::now();
     let (entries, jobs) = place(ckpt, |name, bytes| arena.alloc(name, bytes))?;
     let mut stats = LoadStats {
@@ -96,13 +108,23 @@ pub fn load(
     };
     if !jobs.is_empty() {
         // One staging buffer for the whole load, as large as the largest chunk it will need.
-        let mut stager = Stager::new(gpu, ckpt.total_bytes())?;
+        let total = ckpt.total_bytes();
+        let mut stager = Stager::new(gpu, total)?;
+        let mut done = 0u64;
         for job in &jobs {
             let file = open_regular(&job.file)?;
-            let copied = stager.copy_segments(gpu, arena, &file, &job.segments)?;
+            let copied =
+                stager.copy_segments_with(gpu, arena, &file, &job.segments, &mut |chunk| {
+                    done = done.saturating_add(chunk).min(total);
+                    progress(done, total);
+                })?;
             stats.bytes += copied.bytes;
             stats.read_seconds += copied.read_seconds;
             stats.copy_seconds += copied.copy_seconds;
+        }
+        if done < total {
+            // Bytes between tensors are read but not copied: the last report is the whole.
+            progress(total, total);
         }
     }
     stats.seconds = started.elapsed().as_secs_f64();
