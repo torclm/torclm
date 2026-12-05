@@ -1,19 +1,29 @@
 # Qwen3
 
-The first model family TorcLM runs, in `models/qwen3`, checked on `Qwen/Qwen3-8B` at revision `b968826d9c46dd6066d109eabc6255188de91218`. A Qwen3 model is a dense decoder: grouped-query attention, RoPE, SwiGLU, RMSNorm, and one detail that makes it its own family rather than a Llama-style layer with other numbers: a per-head RMSNorm of the queries and the keys (`q_norm`, `k_norm`) before RoPE. The family writes its own forward pass, a page of calls into the shared blocks of `torclm-model`.
+The first model family TorcLM runs, in `models/qwen3`, checked on `Qwen/Qwen3-8B` at revision `b968826d9c46dd6066d109eabc6255188de91218` and `Qwen/Qwen3-4B` at revision `1cfa9a7208912126459214e8b04321603b3df60c`. A Qwen3 model is a dense decoder: grouped-query attention, RoPE, SwiGLU, RMSNorm, and one detail that makes it its own family rather than a Llama-style layer with other numbers: a per-head RMSNorm of the queries and the keys (`q_norm`, `k_norm`) before RoPE. The family writes its own forward pass, a page of calls into the shared blocks of `torclm-model`.
 
 ## The checkpoints it runs
 
-The family reads the sizes from `config.json`, so every dense Qwen3 checkpoint that has BF16 weights, heads of 128 and the options below runs. Qwen3-8B is the model the engine is tuned and checked on; the others are the same code on other numbers, with two differences between them, the head and the context: the 0.6B, 1.7B and 4B checkpoints tie it to the embedding table (see below), and the 2507 variants declare a context of 262,144 positions, of which the engine serves 40,960.
+The family reads the sizes from `config.json`, so every dense Qwen3 checkpoint that has BF16 weights, heads of 128 and the options below runs. Qwen3-8B is the model the engine is tuned on; 8B and 4B are checked against `transformers`; the others are the same code on other numbers, with two differences between them, the head and the context: the 0.6B, 1.7B and 4B checkpoints tie it to the embedding table (see below), and the 2507 variants declare a context of 262,144 positions, of which the engine serves 40,960.
 
-| Checkpoint | Embeddings | Level of checking |
-| --- | --- | --- |
-| `Qwen/Qwen3-0.6B` | tied | to be measured |
-| `Qwen/Qwen3-1.7B` | tied | to be measured |
-| `Qwen/Qwen3-4B`, `Qwen/Qwen3-4B-Instruct-2507`, `Qwen/Qwen3-4B-Thinking-2507` | tied | to be measured |
-| `Qwen/Qwen3-8B` | untied | checked against transformers |
-| `Qwen/Qwen3-14B` | untied | to be measured |
-| `Qwen/Qwen3-32B` | untied | to be measured |
+| Checkpoint | Revision run | Embeddings | Level of checking | Weights | Decode, one request (information) |
+| --- | --- | --- | --- | --- | --- |
+| `Qwen/Qwen3-0.6B` | `c1899de2` | tied | runs: loads, answers, calls tools | 1.19 GB | 119 tokens/s |
+| `Qwen/Qwen3-1.7B` | `70d244cc` | tied | runs: loads, answers, calls tools | 3.44 GB | 54 tokens/s |
+| `Qwen/Qwen3-4B` | `1cfa9a72` | tied | **checked against transformers**: the oracle comparison passes (corpus NLL difference 0.003521, tolerance 0.0066792) and so do the engine equality tests E1-E8, under its own, looser tolerances (below) | 8.04 GB | 25 tokens/s |
+| `Qwen/Qwen3-4B-Instruct-2507` | `cdbee75f` | tied | runs: loads (40,960 of its 262,144 positions), answers, calls tools | 8.04 GB | 25 tokens/s |
+| `Qwen/Qwen3-4B-Thinking-2507` | | tied | not run yet | | |
+| `Qwen/Qwen3-8B` | `b968826d` | untied | **checked against transformers**: the oracle comparison passes (corpus NLL difference 0.000910, tolerance 0.0043854), alone and batched (E1-E8); the model the engine is tuned on | 16.38 GB | 13.8 tokens/s |
+| `Qwen/Qwen3-14B` | `40c06982` | untied | runs: loads, answers, calls tools | 29.54 GB | 7.8 tokens/s |
+| `Qwen/Qwen3-32B` | `9216db57` | untied | runs: loads, answers, calls tools | 65.52 GB | 3.4 tokens/s |
+
+What the levels mean:
+
+- **Checked against transformers**: the checkpoint has its own pair of references and tolerances, committed before TorcLM ran it, and the engine's output passes the comparison of [checks](checks.md#the-oracle-comparison-rule) on all eight oracle prompts, alone and batched with the others (E1-E8). Qwen3-4B was checked at commit `b240176`.
+- **Runs**: `torclm serve` built from commit `b240176` loaded the checkpoint from the Hugging Face cache, listed it in `/v1/models`, answered a plain and a streamed chat sensibly, and answered a request carrying a `get_weather(city)` tool with a parsed `tool_calls` entry and `finish_reason: "tool_calls"` (with `reasoning_content` when thinking is on; Qwen3-4B-Instruct-2507 is a model without a thinking mode). Its output is not compared with a reference: a subtle error in the numbers could still pass.
+- **Qwen3-4B's tolerances are looser than 8B's.** Each tolerance is twice the largest difference between the model's two `transformers` references, and 4B's two references differ more (top-1 log-probability 0.311 against 8B's 0.135), so 4B is held to ε 0.62229 where 8B is held to 0.26997, and its near-tie threshold δ is 1.25 instead of 1.0. A pass says the engine is as close to `transformers` as `transformers`' own two attention paths are to each other on that model, which for 4B is a wider band. Three of its eight free runs reached a near tie (after 1, 7 and 45 ids), where the free-run comparison stops as the rule allows; the teacher-forced comparison covers every position.
+- **Decode** is information, not a measured claim: the `tok_s` of the request log for one request alone, a 200-token reply with thinking off, `torclm serve` built from commit `b240176` with `--kv-tokens 32768`, once per model, on a DGX Spark that was running other work. From 4B up, each figure is about what reading every weight once per token allows at 200 to 230 GB/s; the smaller models spend relatively more of a token outside the weights. Only Qwen3-8B is tuned and has speed targets: its figure in the [README](../README.md), 14.3 tokens/s, is the engine core's median of five runs, with a receipt.
+- **Memory**: the weights, plus the KV pool (`--kv-tokens`, 131,072 by default: 15 GB for 0.6B and 1.7B, 19.3 GB for 4B and 8B, 21.5 GB for 14B, 34.4 GB for 32B), plus a workspace under 1 GB. With the defaults Qwen3-32B needs about 100 GB; `--kv-tokens 32768` brings it to 74.7 GB.
 
 The core of the engine names no model. The registry in `models/families` reads `architectures` from `config.json` and hands back the family (`Qwen3ForCausalLM` here), or a refusal that lists the architectures it supports.
 
