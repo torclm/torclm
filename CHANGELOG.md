@@ -47,17 +47,17 @@ The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points f
 
 ### Checked
 
-Measured on a DGX Spark with Qwen3-8B and `torclm serve`'s defaults, median of 5 runs, on the release's code (commit ec26eac; the one later commit of the release changes only these figures in this changelog, the README and the roadmap); receipts in the release pull request:
+Measured on a DGX Spark with Qwen3-8B and `torclm serve`'s defaults, median of 5 runs, on the release's code (commit 781c11b; the one later commit of the release changes only these figures in this changelog, the README, the roadmap and the Qwen3 note); receipts in the release pull request:
 
 | What | Measured (two passes) | Target |
 | --- | --- | --- |
-| First token of a 4,000-token prompt, in the engine / over HTTP | 1.54 / 1.55 s, 1.55 / 1.55 s | ≤ 3 s |
-| Decode, one request, short prompt | 14.18, 14.15 tokens/s | ≥ 14 |
-| Decode, one request, at 4K context | 13.86, 13.84 tokens/s | ≥ 12 |
-| Decode, 4 requests at 1K context, in total | 54.64, 54.50 tokens/s | ≥ 45 |
-| Decode, 8 requests at 1K context, in total (information) | 102.5, 102.3 tokens/s | |
+| First token of a 4,000-token prompt, in the engine / over HTTP | 1.55 / 1.55 s, 1.54 / 1.54 s | ≤ 3 s |
+| Decode, one request, short prompt | 14.21, 14.21 tokens/s | ≥ 14 |
+| Decode, one request, at 4K context | 13.88, 13.90 tokens/s | ≥ 12 |
+| Decode, 4 requests at 1K context, in total | 54.76, 54.87 tokens/s | ≥ 45 |
+| Decode, 8 requests at 1K context, in total (information) | 102.7, 102.6 tokens/s | |
 
-Decode is measured on the engine core, an upper bound for `torclm serve`; the first token also over HTTP. `--reproducible` costs 18 to 19 % of decode speed.
+Decode is measured on the engine core, an upper bound for `torclm serve`; the first token also over HTTP. `--reproducible` costs 20 to 21 % of decode speed.
 
 - Qwen3-8B, the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, unchanged and never loosened: all 8 prompts pass, alone; corpus NLL difference 0.000910 against a tolerance of 0.004385.
 - The eight engine equality tests pass (batched against solo, companions, preemption and resume, cancellation, pressure, determinism; E1 in both modes, E4 in the reproducible mode, the others in the default mode).
