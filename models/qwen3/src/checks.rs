@@ -4,6 +4,8 @@
 //!   compute in float64 in a moment, written as a real checkpoint and loaded the way a real one
 //!   is; seven prompt rows, then two decode steps (so both the GEMM and the GEMV paths run);
 //!   the logits against [`logits_f64`].
+//! - [`tiny_forward_tied_matches_cpu`]: the same with tied embeddings (`tie_word_embeddings`
+//!   true, no `lm_head.weight`): the head reads the embedding table, loaded once.
 //! - [`layer_matches_cpu`]: the real weights, the 19 tokens of the oracle prompt `01-one-line`;
 //!   layers 0 and 35 on the GPU against [`layer_f64`] from the same inputs.
 //!
@@ -85,7 +87,7 @@ impl Loaded {
         let family =
             Qwen3::new(Qwen3Config::parse(&read_config(dir).map_err(text)?).map_err(text)?);
         let ckpt = Checkpoint::open(dir).map_err(text)?;
-        family.check_weights(&ckpt).map_err(text)?;
+        let ckpt = family.loadable(&ckpt).map_err(text)?;
         let spec = family.state_spec();
         let request = run_request(ckpt.device_bytes(), &spec, family.shape(), context);
         let available = mem_available_bytes().map_err(text)?;
@@ -240,7 +242,7 @@ impl Stream {
 
 /// The served model's `config.json` with small numbers: two layers of 512, four query heads
 /// and two key/value heads of 128 (the served head size), a vocabulary of 1024.
-fn tiny_config() -> serde_json::Value {
+fn tiny_config(tied: bool) -> serde_json::Value {
     json!({
         "architectures": ["Qwen3ForCausalLM"],
         "attention_bias": false,
@@ -255,7 +257,7 @@ fn tiny_config() -> serde_json::Value {
         "rms_norm_eps": 1e-6,
         "rope_scaling": null,
         "rope_theta": 1_000_000,
-        "tie_word_embeddings": false,
+        "tie_word_embeddings": tied,
         "torch_dtype": "bfloat16",
         "use_sliding_window": false,
         "vocab_size": 1024
@@ -307,7 +309,16 @@ fn read_model_f64(c: &Qwen3Config, ckpt: &Checkpoint) -> Result<ModelWeightsF64,
             .map(|layer| read_layer_f64(ckpt, layer))
             .collect::<Result<_, _>>()?,
         final_norm: read_f64(ckpt, FINAL_NORM).map_err(text)?,
-        lm_head: read_f64(ckpt, LM_HEAD).map_err(text)?,
+        // Tied embeddings: the head is the embedding table.
+        lm_head: read_f64(
+            ckpt,
+            if c.tie_word_embeddings {
+                EMBED
+            } else {
+                LM_HEAD
+            },
+        )
+        .map_err(text)?,
     })
 }
 
@@ -319,13 +330,36 @@ fn read_layer_f64(ckpt: &Checkpoint, layer: usize) -> Result<LayerWeightsF64, St
 /// GEMM path), then two decode steps (the GEMV path), each step's logits against the float64
 /// forward of the whole sequence. Planted: the reference with every position + 1 must fail.
 pub fn tiny_forward_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
+    tiny_forward(gpu, scratch, false)
+}
+
+/// [`tiny_forward_matches_cpu`] with tied embeddings: the checkpoint has no `lm_head.weight`, the
+/// head reads the embedding table, and the reference's head is that table too. Planted: the
+/// reference with every position + 1 must fail, and so must the reference with the head read
+/// from the table's rows in reverse order (a head that is not the table).
+pub fn tiny_forward_tied_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
+    tiny_forward(gpu, scratch, true)
+}
+
+fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
     const CONTEXT: usize = 16;
+    let label = if tied {
+        "tiny model (tied)"
+    } else {
+        "tiny model"
+    };
     let dir = tempfile::Builder::new()
         .prefix("tiny-model-")
         .tempdir_in(scratch)
         .map_err(text)?;
-    write_tiny_model(dir.path(), &tiny_config())?;
+    write_tiny_model(dir.path(), &tiny_config(tied))?;
     let mut loaded = Loaded::open(gpu, dir.path(), CONTEXT)?;
+    if loaded.ckpt.tensors.contains_key(LM_HEAD) == tied {
+        return Err(format!(
+            "the tiny checkpoint {} lm_head.weight",
+            if tied { "has" } else { "lacks" }
+        ));
+    }
     let c = loaded.family.config().clone();
 
     let mut stream = Stream(19);
@@ -338,11 +372,29 @@ pub fn tiny_forward_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), String>
 
     let weights = read_model_f64(&c, &loaded.ckpt)?;
     let table = rope_table(c.head_dim, c.rope_theta, &(0..=10).collect::<Vec<_>>());
-    let reference = |first: u32| {
+    let reference = |weights: &ModelWeightsF64, first: u32| {
         let positions: Vec<u32> = (first..first + 9).collect();
-        logits_f64(&c, &weights, &tokens, &positions, &table, &[6, 7, 8])
+        logits_f64(&c, weights, &tokens, &positions, &table, &[6, 7, 8])
     };
-    let (want, planted) = (reference(0), reference(1));
+    let want = reference(&weights, 0);
+    // The planted faults, each a reference that must not match the GPU.
+    let mut faults = vec![("positions + 1", reference(&weights, 1))];
+    if tied {
+        // A head that is not the table: its rows in reverse order.
+        let hidden = c.hidden_size;
+        let reversed: Vec<f64> = weights
+            .lm_head
+            .chunks(hidden)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        let other = ModelWeightsF64 {
+            lm_head: reversed,
+            ..weights.clone()
+        };
+        faults.push(("head rows reversed", reference(&other, 0)));
+    }
 
     for (step, (got, want)) in got.iter().zip(&want).enumerate() {
         let report = compare_rows(got, want, c.vocab_size, Bound::Logits);
@@ -350,7 +402,7 @@ pub fn tiny_forward_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), String>
             return Err(format!("logits of step {step}, {}", describe(at)));
         }
         println!(
-            "INFO tiny model, step {step} ({} rows): max |diff| / bound {:.4}; of {} logits, \
+            "INFO {label}, step {step} ({} rows): max |diff| / bound {:.4}; of {} logits, \
              {} differ, {} by more than one BF16 step",
             if step == 0 { 7 } else { 1 },
             report.worst.0,
@@ -359,26 +411,28 @@ pub fn tiny_forward_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), String>
             report.beyond_ulp,
         );
     }
-    let caught = got
-        .iter()
-        .zip(&planted)
-        .enumerate()
-        .find_map(|(step, (got, bad))| {
-            compare_rows(got, bad, c.vocab_size, Bound::Logits)
-                .verdict
-                .err()
-                .map(|at| (step, at))
-        });
-    match caught {
-        Some((step, at)) => {
-            println!(
-                "INFO tiny model, planted fault (positions + 1) caught at step {step}, {}",
+    for (fault, planted) in &faults {
+        let caught = got
+            .iter()
+            .zip(planted)
+            .enumerate()
+            .find_map(|(step, (got, bad))| {
+                compare_rows(got, bad, c.vocab_size, Bound::Logits)
+                    .verdict
+                    .err()
+                    .map(|at| (step, at))
+            });
+        match caught {
+            Some((step, at)) => println!(
+                "INFO {label}, planted fault ({fault}) caught at step {step}, {}",
                 describe(&at)
-            );
-            Ok(())
+            ),
+            None => {
+                return Err(format!("the planted fault ({fault}) passed the comparison"));
+            }
         }
-        None => Err("the planted fault (positions + 1) passed the comparison".to_string()),
     }
+    Ok(())
 }
 
 // ---- one layer of the real weights -----------------------------------------------------------

@@ -84,6 +84,18 @@ impl Family for Qwen3 {
         check_weights(&self.config, ckpt)
     }
 
+    fn tied_embeddings(&self) -> bool {
+        self.config.tie_word_embeddings
+    }
+
+    fn skipped_tensors(&self) -> Vec<String> {
+        if self.config.tie_word_embeddings {
+            vec![LM_HEAD.to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn bind(&self, gpu: &Gpu, weights: &WeightMap) -> Result<Box<dyn Forward>, ModelError> {
         Ok(Box::new(Qwen3Forward::bind(&self.config, gpu, weights)?))
     }

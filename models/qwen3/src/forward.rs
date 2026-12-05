@@ -61,7 +61,12 @@ impl Qwen3Forward {
             embed: region(&EMBED.to_string())?,
             layers,
             final_norm: region(&FINAL_NORM.to_string())?,
-            lm_head: region(&LM_HEAD.to_string())?,
+            // Tied embeddings: the head is the embedding table's own region, loaded once.
+            lm_head: if c.tie_word_embeddings {
+                region(&EMBED.to_string())?
+            } else {
+                region(&LM_HEAD.to_string())?
+            },
             rope_table: upload_rope_table(
                 gpu,
                 c.rope_theta,

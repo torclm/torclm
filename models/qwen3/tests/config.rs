@@ -43,6 +43,7 @@ fn parses_the_checkpoint_config() {
     assert_eq!(config.rms_norm_eps, 1e-6);
     assert_eq!(config.rope_theta, 1_000_000.0);
     assert_eq!(config.max_position_embeddings, 40_960);
+    assert!(!config.tie_word_embeddings);
 
     let shape = config.shape();
     assert_eq!(
@@ -83,7 +84,7 @@ fn config_refuses_unimplemented_options() {
             "layer_types",
         ),
         (
-            with("tie_word_embeddings", json!(true)),
+            with("tie_word_embeddings", json!("yes")),
             "tie_word_embeddings",
         ),
         (with("attention_bias", json!(true)), "attention_bias"),
@@ -119,6 +120,23 @@ fn config_accepts_what_changes_nothing() {
     config["rope_parameters"] = json!({"rope_type": "default", "rope_theta": 1_000_000.0});
     config["dtype"] = json!("bfloat16");
     assert!(Qwen3Config::parse(&config.to_string()).is_ok());
+}
+
+#[test]
+fn config_reads_tied_embeddings() {
+    // Absent means untied (the Qwen3 default); `true` ties the head to the embedding table.
+    let mut config = fixture();
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("tie_word_embeddings");
+    assert!(
+        !Qwen3Config::parse(&config.to_string())
+            .unwrap()
+            .tie_word_embeddings
+    );
+    let tied = Qwen3Config::parse(&with("tie_word_embeddings", json!(true))).unwrap();
+    assert!(tied.tie_word_embeddings);
 }
 
 #[test]

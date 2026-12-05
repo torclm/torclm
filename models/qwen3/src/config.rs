@@ -2,8 +2,8 @@
 //! does not implement.
 //!
 //! A refusal names the field and the value found, and happens before anything is loaded: a
-//! model that would run with a silently ignored option (a scaled RoPE, a sliding window, tied
-//! embeddings, biases) gives plausible but wrong text, the worst kind of failure.
+//! model that would run with a silently ignored option (a scaled RoPE, a sliding window,
+//! biases) gives plausible but wrong text, the worst kind of failure.
 
 use serde_json::{Map, Value};
 use torclm_model::{ModelError, ModelShape};
@@ -31,6 +31,9 @@ pub struct Qwen3Config {
     pub rope_theta: f64,
     /// The longest context the model supports.
     pub max_position_embeddings: usize,
+    /// The output head is the embedding table (`tie_word_embeddings`; Qwen3-0.6B, 1.7B and 4B):
+    /// the checkpoint has no `lm_head.weight` and the head reads `model.embed_tokens.weight`.
+    pub tie_word_embeddings: bool,
 }
 
 /// The one head size the attention kernel serves.
@@ -51,8 +54,8 @@ fn refuse(field: &str, detail: impl Into<String>) -> ModelError {
 
 impl Qwen3Config {
     /// Reads `config.json` and refuses anything the forward pass in this crate would not compute
-    /// exactly: a RoPE scaling, a sliding window, a layer that is not full attention, tied
-    /// embeddings, attention biases, a dtype other than BF16, an activation other than SiLU,
+    /// exactly: a RoPE scaling, a sliding window, a layer that is not full attention,
+    /// attention biases, a dtype other than BF16, an activation other than SiLU,
     /// query heads that do not divide into the key/value heads, a head size other than 128.
     pub fn parse(json: &str) -> Result<Qwen3Config, ModelError> {
         let value: Value = serde_json::from_str(json)
@@ -73,12 +76,12 @@ impl Qwen3Config {
             rms_norm_eps: c.positive("rms_norm_eps")?,
             rope_theta: rope_theta(&c)?,
             max_position_embeddings: c.count("max_position_embeddings")?,
+            tie_word_embeddings: c.flag("tie_word_embeddings")?,
         };
 
         // Options with one implemented value. Absent means the Qwen3 default, which is that value.
         c.null_or_absent("rope_scaling")?;
         c.flag_false("use_sliding_window")?;
-        c.flag_false("tie_word_embeddings")?;
         c.flag_false("attention_bias")?;
         c.string_is("hidden_act", "silu")?;
         c.string_is("torch_dtype", "bfloat16")?;
@@ -251,6 +254,18 @@ impl Fields<'_> {
             Some(value) => Err(refuse(
                 field,
                 format!("{value}; this engine implements only `null`"),
+            )),
+        }
+    }
+
+    /// Absent or `false` is `false`, `true` is `true`; anything else is refused.
+    fn flag(&self, field: &str) -> Result<bool, ModelError> {
+        match self.get(field) {
+            None | Some(Value::Bool(false)) => Ok(false),
+            Some(Value::Bool(true)) => Ok(true),
+            Some(value) => Err(refuse(
+                field,
+                format!("{value}; this engine implements `true` and `false`"),
             )),
         }
     }

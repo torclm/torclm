@@ -15,7 +15,9 @@ use crate::Qwen3Config;
 pub const EMBED: &str = "model.embed_tokens.weight";
 /// The final norm, `[hidden]`.
 pub const FINAL_NORM: &str = "model.norm.weight";
-/// The output projection, `[vocab][hidden]` (its own tensor: tied embeddings are refused).
+/// The output projection, `[vocab][hidden]`. Its own tensor, unless the configuration ties the
+/// embeddings (`tie_word_embeddings`): then the head reads [`EMBED`] and a checkpoint that ships
+/// this tensor anyway has it ignored, as `transformers` does.
 pub const LM_HEAD: &str = "lm_head.weight";
 
 /// Something for each of the 11 tensors of one decoder layer: their names, shapes, device
@@ -146,7 +148,7 @@ impl<T> LayerTensors<T> {
 }
 
 /// Every tensor the configuration expects, with its shape: the embedding, 11 per layer, the
-/// final norm and `lm_head` (399 for Qwen3-8B).
+/// final norm and `lm_head` (399 for Qwen3-8B; without `lm_head` when the embeddings are tied).
 pub fn expected_tensors(c: &Qwen3Config) -> Vec<(String, Vec<u64>)> {
     let (hidden, vocab) = (c.hidden_size as u64, c.vocab_size as u64);
     let shapes = LayerTensors::shapes(c).into_array();
@@ -156,12 +158,16 @@ pub fn expected_tensors(c: &Qwen3Config) -> Vec<(String, Vec<u64>)> {
         all.extend(names.into_iter().zip(shapes.iter().cloned()));
     }
     all.push((FINAL_NORM.to_string(), vec![hidden]));
-    all.push((LM_HEAD.to_string(), vec![vocab, hidden]));
+    if !c.tie_word_embeddings {
+        all.push((LM_HEAD.to_string(), vec![vocab, hidden]));
+    }
     all
 }
 
 /// Refuses a checkpoint that is not exactly the expected tensors: the first missing one (in
 /// model order), then one of the wrong shape or dtype, then the first extra one (in name order).
+/// An untied checkpoint without `lm_head.weight` is refused as missing it. With tied embeddings
+/// a stray `lm_head.weight` is accepted whatever it holds: it is not loaded.
 /// Headers only: nothing is read from the weights and nothing is allocated.
 pub fn check_weights(c: &Qwen3Config, ckpt: &Checkpoint) -> Result<(), ModelError> {
     let expected = expected_tensors(c);
@@ -184,7 +190,10 @@ pub fn check_weights(c: &Qwen3Config, ckpt: &Checkpoint) -> Result<(), ModelErro
             });
         }
     }
-    let known: BTreeSet<&str> = expected.iter().map(|(n, _)| n.as_str()).collect();
+    let mut known: BTreeSet<&str> = expected.iter().map(|(n, _)| n.as_str()).collect();
+    if c.tie_word_embeddings {
+        known.insert(LM_HEAD);
+    }
     match ckpt.tensors.keys().find(|n| !known.contains(n.as_str())) {
         Some(name) => Err(ModelError::UnexpectedTensor { name: name.clone() }),
         None => Ok(()),

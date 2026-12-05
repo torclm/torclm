@@ -399,5 +399,10 @@ fn bytes_per_token_counts_one_embedding_row() {
     };
     let weights = 16_381_470_720;
     let table = 151_936 * 4096 * 2;
-    assert_eq!(bytes_per_token(weights, &shape), weights - table + 8192);
+    assert_eq!(
+        bytes_per_token(weights, &shape, false),
+        weights - table + 8192
+    );
+    // Tied embeddings: the table is also the head, so a token reads all of it.
+    assert_eq!(bytes_per_token(weights, &shape, true), weights + 8192);
 }
