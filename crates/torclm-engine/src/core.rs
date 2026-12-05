@@ -352,14 +352,14 @@ impl<S: Step> EngineCore<S> {
     /// between cores, each made with its mode's root.
     pub fn clear_prefix_cache(&mut self) -> Result<(), EngineError> {
         if !self.queue.is_empty() {
-            return Err(EngineError::Stopped(format!(
-                "the prefix cache cannot be cleared while {} requests wait or run",
+            return Err(EngineError::CacheBusy(format!(
+                "{} requests wait or run",
                 self.queue.waiting.len() + self.queue.running.len()
             )));
         }
         self.alloc
             .clear_prefix_cache()
-            .map_err(|e| EngineError::Stopped(e.to_string()))
+            .map_err(|e| EngineError::CacheBusy(e.to_string()))
     }
 
     /// Blocks cached and unreferenced (prefix cache on): findable by a later request, evictable.

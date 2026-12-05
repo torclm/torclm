@@ -529,5 +529,23 @@ fn cache_salt_is_a_short_non_empty_string_never_echoed() {
         !err.error.message.contains(&long[..20]),
         "the salt is echoed"
     );
-    refused(with(json!({"cache_salt": 7})), "cache_salt", "wrong type");
+    for other in [
+        json!(7123),
+        json!(true),
+        json!(2.5),
+        json!(["s3cr3t"]),
+        json!({"k": "s3cr3t"}),
+    ] {
+        refused(
+            with(json!({"cache_salt": other})),
+            "cache_salt",
+            "non-empty string",
+        );
+        let err = request(with(json!({"cache_salt": other}))).unwrap_err();
+        let body = serde_json::to_string(&err).unwrap();
+        assert!(
+            !body.contains("7123") && !body.contains("s3cr3t") && !body.contains("2.5"),
+            "{body}"
+        );
+    }
 }

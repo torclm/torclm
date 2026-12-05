@@ -28,6 +28,10 @@ pub enum EngineError {
         /// The context capacity.
         context: usize,
     },
+    /// The prefix cache cannot be cleared now: requests wait or run, or hold blocks (named, with
+    /// the numbers). Nothing was changed; clear once the engine is idle.
+    #[error("the prefix cache cannot be cleared: {0}")]
+    CacheBusy(String),
     /// Session options that cannot describe a run (named, with the numbers).
     #[error("session options: {0}")]
     Options(String),

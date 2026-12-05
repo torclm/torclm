@@ -241,6 +241,9 @@ fn warm_against_cold(b: &mut Bench<'_, '_>, reproducible: bool) -> Result<(), St
         // Each distinct prompt's cold run, made once.
         let mut cold: Vec<(Vec<u32>, Reply)> = Vec::new();
         let (mut compared, mut agreed) = (0, 0);
+        // E10's measures, as E2 prints them: where a near tie stopped a comparison
+        // (`run.request@id`), and the largest |Δ| of the chosen id's log-probability.
+        let (mut near_ties, mut max_delta) = (Vec::new(), 0.0_f64);
         for (r, (run, outcome)) in scenario.runs.iter().zip(&warm).enumerate() {
             for (i, (submission, reply)) in run.submissions.iter().zip(&outcome.replies).enumerate()
             {
@@ -265,7 +268,12 @@ fn warm_against_cold(b: &mut Bench<'_, '_>, reproducible: bool) -> Result<(), St
                     finished(reply).and_then(|_| bitwise(&solo, reply))
                 } else {
                     let reference = named(scenario.name, &submission.prompt);
-                    against_solo(&reference, &solo, reply, b.tol.delta).map(|_| ())
+                    against_solo(&reference, &solo, reply, b.tol.delta).map(|a| {
+                        if let Some(at) = a.near_tie_at {
+                            near_ties.push(format!("{r}.{i}@{at}"));
+                        }
+                        max_delta = max_delta.max(a.max_delta);
+                    })
                 };
                 compared += 1;
                 match judged {
@@ -276,9 +284,14 @@ fn warm_against_cold(b: &mut Bench<'_, '_>, reproducible: bool) -> Result<(), St
         }
         failures.extend(requirements(&scenario, &warm));
         let hits: Vec<usize> = warm.iter().map(Outcome::hit_tokens).collect();
+        let measures = if reproducible {
+            String::new()
+        } else {
+            format!("; near ties {near_ties:?}; max |Δ| {max_delta:.4}")
+        };
         println!(
             "INFO {check}: {}: prompt tokens from the cache per run {hits:?}; {} preemptions, {} \
-             evictions; {agreed} of {compared} requests {how} their cold runs",
+             evictions; {agreed} of {compared} requests {how} their cold runs{measures}",
             scenario.name,
             warm.iter().map(|o| o.preemptions).sum::<usize>(),
             warm.iter().map(|o| o.evictions).sum::<u64>(),

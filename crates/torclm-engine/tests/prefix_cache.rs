@@ -456,7 +456,10 @@ fn the_first_token_and_the_end_say_what_the_cache_held() {
     let (tx, _rx) = mpsc::unbounded_channel();
     c.submit(RequestId(4), p.clone(), greedy(Some(3)), tx)
         .unwrap();
-    assert!(c.clear_prefix_cache().is_err());
+    assert!(matches!(
+        c.clear_prefix_cache(),
+        Err(torclm_engine::EngineError::CacheBusy(_))
+    ));
     run_to_idle(&mut c);
     c.clear_prefix_cache().unwrap();
     assert_eq!(c.free_blocks(), c.total_blocks());

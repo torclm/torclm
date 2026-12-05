@@ -154,10 +154,20 @@ pub fn parse_request(body: &[u8]) -> Result<ChatRequest, ApiErrorBody> {
         ..ChatRequest::default()
     };
     // Checked here, so the salt's text lives only in a type that never prints it.
-    if let Some(salt) = take::<String>(&mut map, "cache_salt")? {
-        let salt = CacheSalt::new(salt)
-            .map_err(|message| ApiErrorBody::invalid_request(message, Some("cache_salt")))?;
-        req.cache_salt = Some(salt);
+    // A value of another type is refused without quoting it (serde's message would).
+    match map.remove("cache_salt") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(salt)) => {
+            let salt = CacheSalt::new(salt)
+                .map_err(|message| ApiErrorBody::invalid_request(message, Some("cache_salt")))?;
+            req.cache_salt = Some(salt);
+        }
+        Some(_) => {
+            return Err(ApiErrorBody::invalid_request(
+                "`cache_salt` must be a non-empty string",
+                Some("cache_salt"),
+            ));
+        }
     }
     if let Some(messages) = take::<Vec<Value>>(&mut map, "messages")? {
         for (i, message) in messages.into_iter().enumerate() {
