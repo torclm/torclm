@@ -1,11 +1,14 @@
 //! The `torclm` command.
 //!
 //! - `torclm check`: does this machine run TorcLM, and how fast does it stream memory.
-//! - `torclm inspect <model-dir>`: what a checkpoint holds and whether it fits in memory.
-//! - `torclm load <model-dir>`: load the weights onto the GPU and check them against the files.
-//! - `torclm tokenize <model-dir> --messages <file>`: the prompt and token ids of a conversation.
-//! - `torclm chat --model-dir <dir>`: a conversation with the model, one turn a line.
-//! - `torclm serve --model-dir <dir>`: an OpenAI-compatible Chat Completions endpoint.
+//! - `torclm inspect <model>`: what a checkpoint holds and whether it fits in memory.
+//! - `torclm load <model>`: load the weights onto the GPU and check them against the files.
+//! - `torclm tokenize <model> --messages <file>`: the prompt and token ids of a conversation.
+//! - `torclm chat --model <model>`: a conversation with the model, one turn a line.
+//! - `torclm serve --model <model>`: an OpenAI-compatible Chat Completions endpoint.
+//!
+//! A model is a folder or a Hugging Face hub id ([`hub`]), made a folder before anything else
+//! runs.
 //!
 //! Output is plain text, one fact a line. Errors go to standard error. Exit codes: 0 done,
 //! 1 failed, 2 the model does not fit in memory, 3 unsupported hardware or driver, 64 wrong
@@ -16,6 +19,7 @@ mod check;
 mod config;
 mod error;
 mod fmt;
+mod hub;
 mod inspect;
 mod load;
 mod logging;
@@ -26,9 +30,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::config::Config;
+use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
 
@@ -86,27 +90,62 @@ struct Cli {
     command: Command,
 }
 
+/// How a model given by hub id is fetched.
+#[derive(Args)]
+struct HubArgs {
+    /// The revision of a model given by hub id: a branch, a tag or a commit.
+    #[arg(long, value_name = "REV", default_value = hub::DEFAULT_REVISION)]
+    revision: String,
+    /// Use the Hugging Face cache only, never download (also `HF_HUB_OFFLINE=1`).
+    #[arg(long)]
+    offline: bool,
+}
+
+impl HubArgs {
+    fn fetch(&self) -> hub::Fetch {
+        hub::Fetch {
+            revision: self.revision.clone(),
+            offline: self.offline,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Check this machine: device, driver, memory, and the streaming read ceiling.
     Check,
     /// Show what a checkpoint holds and whether it fits in memory.
     Inspect {
-        /// Folder with the model's `.safetensors` files.
-        model_dir: PathBuf,
+        /// The model: a folder, or a Hugging Face hub id (`owner/name`) looked up in the
+        /// Hugging Face cache and downloaded when missing. An existing folder is a folder; a
+        /// value starting with `/`, `./`, `../` or `~` is always one.
+        #[arg(value_name = "FOLDER|ID")]
+        model: String,
+        #[command(flatten)]
+        hub: HubArgs,
         /// Tokens of context to plan the KV cache and workspace for.
         #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = context_arg)]
         context: usize,
     },
     /// Load a checkpoint onto the GPU and check three tensors against the files.
     Load {
-        /// Folder with the model's `.safetensors` files.
-        model_dir: PathBuf,
+        /// The model: a folder, or a Hugging Face hub id (`owner/name`) looked up in the
+        /// Hugging Face cache and downloaded when missing. An existing folder is a folder; a
+        /// value starting with `/`, `./`, `../` or `~` is always one.
+        #[arg(value_name = "FOLDER|ID")]
+        model: String,
+        #[command(flatten)]
+        hub: HubArgs,
     },
     /// Show the prompt a conversation becomes and its token ids.
     Tokenize {
-        /// Folder with the model's tokenizer and chat template.
-        model_dir: PathBuf,
+        /// The model: a folder, or a Hugging Face hub id (`owner/name`) looked up in the
+        /// Hugging Face cache and downloaded when missing. An existing folder is a folder; a
+        /// value starting with `/`, `./`, `../` or `~` is always one.
+        #[arg(value_name = "FOLDER|ID")]
+        model: String,
+        #[command(flatten)]
+        hub: HubArgs,
         /// JSON file: a list of `{"role", "content"}` messages, or an object with a `messages`
         /// list.
         #[arg(long)]
@@ -120,9 +159,13 @@ enum Command {
     },
     /// Talk with a model: one turn a line on standard input, the reply streamed.
     Chat {
-        /// Folder with the model's weights, tokenizer and chat template.
-        #[arg(long)]
-        model_dir: PathBuf,
+        /// The model: a folder, or a Hugging Face hub id (`owner/name`) looked up in the
+        /// Hugging Face cache and downloaded when missing. An existing folder is a folder; a
+        /// value starting with `/`, `./`, `../` or `~` is always one.
+        #[arg(long, visible_alias = "model-dir", value_name = "FOLDER|ID")]
+        model: String,
+        #[command(flatten)]
+        hub: HubArgs,
         /// Ask the chat template not to think.
         #[arg(long)]
         no_think: bool,
@@ -142,9 +185,13 @@ enum Command {
     /// Serve the model over HTTP: OpenAI's Chat Completions (`/v1/chat/completions`), with
     /// `/v1/models` and `/health`.
     Serve {
-        /// Folder with the model's weights, tokenizer and chat template.
-        #[arg(long)]
-        model_dir: PathBuf,
+        /// The model: a folder, or a Hugging Face hub id (`owner/name`) looked up in the
+        /// Hugging Face cache and downloaded when missing. An existing folder is a folder; a
+        /// value starting with `/`, `./`, `../` or `~` is always one.
+        #[arg(long, visible_alias = "model-dir", value_name = "FOLDER|ID")]
+        model: String,
+        #[command(flatten)]
+        hub: HubArgs,
         /// The address to listen on. Anything but a loopback address exposes the model to the
         /// network: set a key.
         #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
@@ -157,7 +204,7 @@ enum Command {
         /// (a defence against DNS rebinding).
         #[arg(long = "allowed-host", value_name = "NAME", value_parser = allowed_host_arg)]
         allowed_hosts: Vec<String>,
-        /// The model's name in the API (default: the model folder's name).
+        /// The model's name in the API (default: the hub id, or the model folder's name).
         #[arg(long)]
         served_model_name: Option<String>,
         /// Require `Authorization: Bearer <key>`. Prefer the TORCLM_API_KEY variable: a flag
@@ -210,46 +257,71 @@ fn main() -> ExitCode {
     }
 }
 
+/// The folder of `model`, resolved with the hub settings of the environment.
+fn model(model: &str, hub: &HubArgs, config: &HubConfig) -> Result<hub::Model, CliError> {
+    hub::resolve(model, &hub.fetch(), config)
+}
+
 fn run(command: Command) -> Result<(), CliError> {
     match command {
         Command::Check => check::run(),
-        Command::Inspect { model_dir, context } => {
-            inspect::run(&model_dir, context, &Config::from_env()?)
+        Command::Inspect {
+            model: value,
+            hub,
+            context,
+        } => {
+            let config = Config::from_env()?;
+            let model = model(&value, &hub, &config.hub)?;
+            inspect::run(&model.dir, context, &config)
         }
-        Command::Load { model_dir } => load::run(&model_dir, &Config::from_env()?),
+        Command::Load { model: value, hub } => {
+            let config = Config::from_env()?;
+            let model = model(&value, &hub, &config.hub)?;
+            load::run(&model.dir, &config)
+        }
         Command::Tokenize {
-            model_dir,
+            model: value,
+            hub,
             messages,
             no_generation_prompt,
             thinking,
-        } => tokenize::run(
-            &model_dir,
-            &messages,
-            tokenize::Options {
-                generation_prompt: !no_generation_prompt,
-                thinking: thinking.map(|s| matches!(s, Switch::On)),
-            },
-        ),
+        } => {
+            let model = model(&value, &hub, &HubConfig::from_env()?)?;
+            tokenize::run(
+                &model.dir,
+                &messages,
+                tokenize::Options {
+                    generation_prompt: !no_generation_prompt,
+                    thinking: thinking.map(|s| matches!(s, Switch::On)),
+                },
+            )
+        }
         Command::Chat {
-            model_dir,
+            model: value,
+            hub,
             no_think,
             context,
             max_tokens,
             temperature,
             seed,
-        } => chat::run(
-            &model_dir,
-            chat::Options {
-                no_think,
-                context,
-                max_tokens,
-                temperature,
-                seed,
-            },
-            &Config::from_env()?,
-        ),
+        } => {
+            let config = Config::from_env()?;
+            let model = model(&value, &hub, &config.hub)?;
+            chat::run(
+                &model.dir,
+                chat::Options {
+                    no_think,
+                    context,
+                    max_tokens,
+                    temperature,
+                    seed,
+                },
+                &config,
+            )
+        }
         Command::Serve {
-            model_dir,
+            model: value,
+            hub,
             host,
             port,
             allowed_hosts,
@@ -261,22 +333,26 @@ fn run(command: Command) -> Result<(), CliError> {
             step_rows,
             prefill_cap,
             reproducible,
-        } => serve::run(
-            &model_dir,
-            serve::Options {
-                host,
-                port,
-                allowed_hosts,
-                served_model_name,
-                api_key,
-                context,
-                kv_tokens,
-                max_running,
-                step_rows,
-                prefill_cap,
-                reproducible,
-            },
-            &Config::from_env()?,
-        ),
+        } => {
+            let config = Config::from_env()?;
+            let model = model(&value, &hub, &config.hub)?;
+            serve::run(
+                &model.dir,
+                serve::Options {
+                    host,
+                    port,
+                    allowed_hosts,
+                    served_model_name: served_model_name.or(model.hub_id),
+                    api_key,
+                    context,
+                    kv_tokens,
+                    max_running,
+                    step_rows,
+                    prefill_cap,
+                    reproducible,
+                },
+                &config,
+            )
+        }
     }
 }

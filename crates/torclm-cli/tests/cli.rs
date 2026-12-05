@@ -130,11 +130,94 @@ fn chat_without_kernels_exits_3() {
 fn chat_needs_a_model_folder() {
     let output = torclm(&["chat"]);
     assert_eq!(output.status.code(), Some(64));
+    assert!(stderr(&output).contains("--model"), "{}", stderr(&output));
+}
+
+/// `torclm` with the hub settings pointed at `cache` and an address nothing listens on.
+fn torclm_hub(args: &[&str], cache: &std::path::Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_torclm"))
+        .args(args)
+        .env_remove("TORCLM_HOST_RESERVE_GIB")
+        .env_remove("TORCLM_API_KEY")
+        .env_remove("HF_TOKEN")
+        .env_remove("HF_HUB_OFFLINE")
+        .env("HF_HUB_CACHE", cache)
+        .env("HF_HOME", cache)
+        .env("HF_ENDPOINT", "http://127.0.0.1:9")
+        .output()
+        .expect("the torclm binary runs")
+}
+
+#[test]
+fn a_value_neither_folder_nor_id_exits_64_naming_both_forms() {
+    let cache = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["inspect", "not/a/model"],
+        vec!["inspect", "a/../b"],
+        vec!["chat", "--model", "bad id"],
+        vec!["serve", "--model", "org/name", "--revision", "../x"],
+    ] {
+        let output = torclm_hub(&args, cache.path());
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty());
+    }
+    let output = torclm_hub(&["inspect", "a/b/c"], cache.path());
     assert!(
-        stderr(&output).contains("--model-dir"),
+        stderr(&output).contains("owner/name"),
         "{}",
         stderr(&output)
     );
+    assert!(stderr(&output).contains("folder"), "{}", stderr(&output));
+}
+
+#[test]
+fn a_hub_id_offline_and_not_cached_says_what_to_do() {
+    let cache = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["inspect", "org/tiny-model", "--offline"],
+        vec![
+            "tokenize",
+            "org/tiny-model",
+            "--messages",
+            "m.json",
+            "--offline",
+        ],
+    ] {
+        let output = torclm_hub(&args, cache.path());
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let text = stderr(&output);
+        assert!(text.contains("org/tiny-model at revision main"), "{text}");
+        assert!(text.contains("hf download org/tiny-model"), "{text}");
+        assert!(stdout(&output).is_empty());
+    }
+    // HF_HUB_OFFLINE does the same.
+    let output = Command::new(env!("CARGO_BIN_EXE_torclm"))
+        .args(["inspect", "org/tiny-model"])
+        .env("HF_HUB_CACHE", cache.path())
+        .env("HF_ENDPOINT", "http://127.0.0.1:9")
+        .env("HF_HUB_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("--offline"), "{}", stderr(&output));
+}
+
+#[test]
+fn model_help_states_the_rule_and_the_alias() {
+    for command in ["serve", "chat"] {
+        let help = torclm(&[command, "--help"]);
+        let text = stdout(&help);
+        assert!(text.contains("--model <FOLDER|ID>"), "{text}");
+        assert!(text.contains("model-dir"), "{text}");
+        assert!(text.contains("--revision"), "{text}");
+        assert!(text.contains("--offline"), "{text}");
+        assert!(text.contains("`./`"), "{text}");
+    }
 }
 
 #[test]

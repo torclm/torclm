@@ -5,6 +5,18 @@
 //! - `TORCLM_API_KEY` (optional): the key `torclm serve` requires of every `/v1/` request. Better
 //!   than `--api-key`, which other users of the machine can read in the process list. Never
 //!   printed.
+//!
+//! The Hugging Face hub, in the order the Hugging Face CLI reads them:
+//!
+//! - The cache: `HF_HUB_CACHE`, else `HF_HOME/hub`, else `$XDG_CACHE_HOME/huggingface/hub`, else
+//!   `~/.cache/huggingface/hub` (`HOME`).
+//! - The endpoint: `HF_ENDPOINT`, else `https://huggingface.co`.
+//! - The token: `HF_TOKEN`, else the file the CLI's login saves (`HF_HOME/token`, by default
+//!   `~/.cache/huggingface/token`), else none. Never printed.
+//! - `HF_HUB_OFFLINE` set to `1` or `true`: no download, the cache only (as `--offline`).
+
+use std::ffi::OsString;
+use std::path::PathBuf;
 
 use torclm_gpu::DEFAULT_HOST_RESERVE_BYTES;
 
@@ -20,6 +32,9 @@ pub const API_KEY_VARIABLE: &str = "TORCLM_API_KEY";
 /// number is a typo (bytes given for GiB, for instance).
 const MAX_RESERVE_GIB: u64 = 1024;
 
+/// The hub's address when `HF_ENDPOINT` is not set.
+pub const DEFAULT_ENDPOINT: &str = "https://huggingface.co";
+
 /// What the commands need to know about their environment.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
@@ -27,6 +42,8 @@ pub struct Config {
     pub host_reserve_bytes: u64,
     /// The API key from `TORCLM_API_KEY`, if set.
     pub api_key: Option<String>,
+    /// Where and how models are fetched from the Hugging Face hub.
+    pub hub: HubConfig,
 }
 
 /// Never shows the key, only whether there is one.
@@ -35,7 +52,101 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("host_reserve_bytes", &self.host_reserve_bytes)
             .field("api_key", &self.api_key.as_ref().map(|_| "<set>"))
+            .field("hub", &self.hub)
             .finish()
+    }
+}
+
+/// The Hugging Face hub settings.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HubConfig {
+    /// The cache folder (`None`: no variable names one and `HOME` is not set).
+    pub cache: Option<PathBuf>,
+    /// The hub's address, as given (checked when it is used).
+    pub endpoint: String,
+    /// The token, from `HF_TOKEN` or the login's token file.
+    pub token: Option<String>,
+    /// `HF_HUB_OFFLINE` asks for the cache only.
+    pub offline: bool,
+}
+
+/// Never shows the token, only whether there is one.
+impl std::fmt::Debug for HubConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubConfig")
+            .field("cache", &self.cache)
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "<set>"))
+            .field("offline", &self.offline)
+            .finish()
+    }
+}
+
+impl Default for HubConfig {
+    /// No cache, the public hub, no token, online.
+    fn default() -> Self {
+        HubConfig {
+            cache: None,
+            endpoint: DEFAULT_ENDPOINT.to_string(),
+            token: None,
+            offline: false,
+        }
+    }
+}
+
+impl HubConfig {
+    /// Reads the environment (the hub's variables only).
+    pub fn from_env() -> Result<HubConfig, CliError> {
+        HubConfig::from_vars(|name| std::env::var_os(name))
+    }
+
+    /// The settings from the variables `var` gives (`None`: not set; an empty value counts as
+    /// not set, as in the Hugging Face CLI). Reads the token file when `HF_TOKEN` is not set.
+    pub fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<HubConfig, CliError> {
+        let path = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let text = |name: &str| -> Result<Option<String>, CliError> {
+            match var(name).filter(|v| !v.is_empty()) {
+                None => Ok(None),
+                Some(value) => value
+                    .into_string()
+                    .map(Some)
+                    .map_err(|_| CliError::failed(format!("{name} is not valid text"))),
+            }
+        };
+        let home = path("HOME");
+        let hf_home = path("HF_HOME").or_else(|| {
+            path("XDG_CACHE_HOME")
+                .or_else(|| home.as_ref().map(|h| h.join(".cache")))
+                .map(|cache| cache.join("huggingface"))
+        });
+        let cache = path("HF_HUB_CACHE").or_else(|| hf_home.as_ref().map(|h| h.join("hub")));
+        let endpoint = text("HF_ENDPOINT")?.unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
+        let token = match text("HF_TOKEN")? {
+            Some(token) => Some(token),
+            None => hf_home.and_then(|h| read_token_file(&h.join("token"))),
+        };
+        let offline = text("HF_HUB_OFFLINE")?
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+        Ok(HubConfig {
+            cache,
+            endpoint,
+            token: token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+            offline,
+        })
+    }
+}
+
+/// The token the Hugging Face CLI's login saved, if the file is there and readable.
+fn read_token_file(path: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(token) => Some(token),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::warn!(file = %path.display(), "the hub token file cannot be read ({e}); going on without a token");
+            None
+        }
     }
 }
 
@@ -60,7 +171,11 @@ impl Config {
                 )));
             }
         };
-        Config::from_reserve_gib(value.as_deref())?.with_api_key(api_key)
+        let hub = HubConfig::from_env()?;
+        Ok(Config {
+            hub,
+            ..Config::from_reserve_gib(value.as_deref())?.with_api_key(api_key)?
+        })
     }
 
     /// The configuration with an API key (`None`: `TORCLM_API_KEY` not set). An empty key is
@@ -101,6 +216,7 @@ impl Config {
         Ok(Config {
             host_reserve_bytes,
             api_key: None,
+            hub: HubConfig::default(),
         })
     }
 }
@@ -141,6 +257,92 @@ mod tests {
         let keyed = config.with_api_key(Some("key-text".to_string())).unwrap();
         assert_eq!(keyed.api_key.as_deref(), Some("key-text"));
         assert!(!format!("{keyed:?}").contains("key-text"));
+    }
+
+    /// The hub settings for the variables in `pairs`.
+    fn hub(pairs: &[(&str, &str)]) -> HubConfig {
+        let map: std::collections::HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), OsString::from(v)))
+            .collect();
+        HubConfig::from_vars(|name| map.get(name).cloned()).unwrap()
+    }
+
+    #[test]
+    fn the_hub_cache_is_found_in_the_cli_order() {
+        let cache = |pairs: &[(&str, &str)]| hub(pairs).cache;
+        let all = [
+            ("HF_HUB_CACHE", "/a/hub-cache"),
+            ("HF_HOME", "/b/hf-home"),
+            ("XDG_CACHE_HOME", "/c/xdg"),
+            ("HOME", "/d/home"),
+        ];
+        assert_eq!(cache(&all), Some(PathBuf::from("/a/hub-cache")));
+        assert_eq!(cache(&all[1..]), Some(PathBuf::from("/b/hf-home/hub")));
+        assert_eq!(
+            cache(&all[2..]),
+            Some(PathBuf::from("/c/xdg/huggingface/hub"))
+        );
+        assert_eq!(
+            cache(&all[3..]),
+            Some(PathBuf::from("/d/home/.cache/huggingface/hub"))
+        );
+        assert_eq!(cache(&[]), None);
+        // Empty is not set.
+        assert_eq!(
+            cache(&[("HF_HUB_CACHE", ""), ("HOME", "/d/home")]),
+            Some(PathBuf::from("/d/home/.cache/huggingface/hub"))
+        );
+    }
+
+    #[test]
+    fn endpoint_offline_and_token_from_the_environment() {
+        let none = hub(&[]);
+        assert_eq!(none.endpoint, DEFAULT_ENDPOINT);
+        assert!(!none.offline);
+        assert_eq!(none.token, None);
+        let set = hub(&[
+            ("HF_ENDPOINT", "http://127.0.0.1:9"),
+            ("HF_HUB_OFFLINE", "1"),
+            ("HF_TOKEN", " token-text \n"),
+        ]);
+        assert_eq!(set.endpoint, "http://127.0.0.1:9");
+        assert!(set.offline);
+        assert_eq!(set.token.as_deref(), Some("token-text"));
+        assert!(hub(&[("HF_HUB_OFFLINE", "TRUE")]).offline);
+        assert!(!hub(&[("HF_HUB_OFFLINE", "0")]).offline);
+        assert!(!format!("{set:?}").contains("token-text"));
+        assert!(format!("{set:?}").contains("<set>"));
+    }
+
+    #[test]
+    fn the_token_file_is_read_when_hf_token_is_not_set() {
+        let home = tempfile::tempdir().unwrap();
+        let hf_home = home.path().join(".cache/huggingface");
+        std::fs::create_dir_all(&hf_home).unwrap();
+        std::fs::write(hf_home.join("token"), "file-token\n").unwrap();
+        let home_text = home.path().to_str().unwrap();
+        assert_eq!(
+            hub(&[("HOME", home_text)]).token.as_deref(),
+            Some("file-token")
+        );
+        assert_eq!(
+            hub(&[("HOME", home_text), ("HF_TOKEN", "env-token")])
+                .token
+                .as_deref(),
+            Some("env-token")
+        );
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("token"), "home-token").unwrap();
+        assert_eq!(
+            hub(&[
+                ("HOME", home_text),
+                ("HF_HOME", other.path().to_str().unwrap())
+            ])
+            .token
+            .as_deref(),
+            Some("home-token")
+        );
     }
 
     #[test]

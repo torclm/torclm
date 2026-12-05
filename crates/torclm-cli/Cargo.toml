@@ -20,7 +20,11 @@ kernels = ["dep:torclm-kernels"]
 
 [dependencies]
 clap.workspace = true
+rustix.workspace = true
+rustls.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "macros", "sync"] }
 torclm-api = { path = "../torclm-api" }
 torclm-cache = { path = "../torclm-cache" }
@@ -33,6 +37,7 @@ torclm-server = { path = "../torclm-server" }
 time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

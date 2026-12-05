@@ -1,4 +1,4 @@
-//! `torclm chat --model-dir <dir>`: a conversation with the model in the terminal.
+//! `torclm chat --model <folder or hub id>`: a conversation with the model in the terminal.
 //!
 //! Each line of standard input is one user turn. Every turn renders the whole conversation with
 //! the model's chat template and prefills it again from the start: the template drops the
