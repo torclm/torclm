@@ -1,0 +1,258 @@
+//! The KV pool's size: how `--kv-cache-memory-bytes`, `--gpu-memory-utilization` and the default
+//! become bytes, and then whole blocks of token slots.
+
+use torclm_cache::{BLOCK_SIZE, blocks_for};
+
+use crate::error::CliError;
+use crate::fmt::size;
+
+/// The KV pool's default size: 18 GiB, which is 131,072 tokens of an 8B model with 147,456
+/// bytes a token, the pool the engine had before `--kv-cache-memory-bytes`. Fixed, not a
+/// fraction of memory as in vLLM: the memory is shared with the system.
+pub const DEFAULT_KV_POOL_BYTES: u64 = 18 << 30;
+
+/// The KV pool's size and what to say about how it was chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pool {
+    /// Bytes of pool.
+    pub bytes: u64,
+    /// A start-up line, when the choice deserves one.
+    pub note: Option<String>,
+    /// Where the size came from, for a refusal that names it.
+    pub source: PoolSource,
+}
+
+/// Where the KV pool's size came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolSource {
+    /// `--kv-cache-memory-bytes`.
+    Bytes,
+    /// `--gpu-memory-utilization`.
+    Fraction,
+    /// Neither: the default pool.
+    Default,
+}
+
+impl PoolSource {
+    /// How a refusal names the pool's source.
+    pub fn describe(self) -> &'static str {
+        match self {
+            PoolSource::Bytes => "--kv-cache-memory-bytes",
+            PoolSource::Fraction => "the pool left by --gpu-memory-utilization",
+            PoolSource::Default => "the default KV pool (--kv-cache-memory-bytes not given)",
+        }
+    }
+
+    /// The option to raise to get a bigger pool.
+    pub fn raise(self) -> &'static str {
+        match self {
+            PoolSource::Fraction => "--gpu-memory-utilization",
+            PoolSource::Bytes | PoolSource::Default => "--kv-cache-memory-bytes",
+        }
+    }
+}
+
+/// The KV pool's bytes. `bytes` (`--kv-cache-memory-bytes`) wins over `fraction`
+/// (`--gpu-memory-utilization`), as in vLLM, and says so when both are given. A `fraction` of
+/// `total` bytes of memory is the budget for everything the server holds: the pool is what is
+/// left after `fixed` (weights and workspace), refused with the numbers when nothing is left.
+/// With neither, [`DEFAULT_KV_POOL_BYTES`].
+pub fn pool_bytes(
+    bytes: Option<u64>,
+    fraction: Option<f64>,
+    total: u64,
+    fixed: u64,
+) -> Result<Pool, CliError> {
+    match (bytes, fraction) {
+        (Some(bytes), None) => Ok(Pool {
+            bytes,
+            note: None,
+            source: PoolSource::Bytes,
+        }),
+        (Some(bytes), Some(_)) => Ok(Pool {
+            bytes,
+            note: Some(
+                "--gpu-memory-utilization is ignored: --kv-cache-memory-bytes sets the KV pool"
+                    .to_string(),
+            ),
+            source: PoolSource::Bytes,
+        }),
+        (None, None) => Ok(Pool {
+            bytes: DEFAULT_KV_POOL_BYTES,
+            note: None,
+            source: PoolSource::Default,
+        }),
+        (None, Some(fraction)) => {
+            // `f64` to `u64` saturates; the fraction is in (0, 1], so the budget is at most `total`.
+            let budget = ((total as f64) * fraction) as u64;
+            let budget = budget.min(total);
+            match budget.checked_sub(fixed).filter(|left| *left > 0) {
+                Some(left) => Ok(Pool {
+                    bytes: left,
+                    note: Some(format!(
+                        "--gpu-memory-utilization {fraction}: {} of {} for weights and \
+                         workspace ({}) and a KV pool of {}",
+                        size(budget),
+                        size(total),
+                        size(fixed),
+                        size(left)
+                    )),
+                    source: PoolSource::Fraction,
+                }),
+                None => Err(CliError::Usage(format!(
+                    "--gpu-memory-utilization {fraction} allows {} of the {} of memory; the \
+                     weights and workspace alone need {}, so no KV pool is left: raise the \
+                     fraction",
+                    size(budget),
+                    size(total),
+                    size(fixed)
+                ))),
+            }
+        }
+    }
+}
+
+/// The KV pool's token slots for `bytes` of pool at `bytes_per_token` a token: whole blocks of
+/// [`BLOCK_SIZE`], rounded down. It must hold one request of `max_model_len` tokens at least.
+pub fn kv_pool_tokens(
+    bytes: u64,
+    bytes_per_token: u64,
+    max_model_len: usize,
+    source: PoolSource,
+) -> Result<usize, CliError> {
+    let tokens = usize::try_from(bytes / bytes_per_token.max(1)).unwrap_or(usize::MAX);
+    let tokens = tokens - tokens % BLOCK_SIZE;
+    if tokens < max_model_len {
+        let needed = blocks_for(max_model_len).saturating_mul(BLOCK_SIZE) as u64 * bytes_per_token;
+        return Err(CliError::Usage(format!(
+            "{}: a KV pool of {} holds {tokens} tokens ({} a token) but --max-model-len \
+             {max_model_len} needs {} at least: raise {} or lower --max-model-len",
+            source.describe(),
+            size(bytes),
+            size(bytes_per_token),
+            size(needed),
+            source.raise()
+        )));
+    }
+    Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    /// An 8B model: 36 layers, 8 KV heads of 128, keys and values in BF16.
+    const BYTES_PER_TOKEN_8B: u64 = 147_456;
+
+    #[test]
+    fn the_default_pool_holds_what_the_old_default_did() {
+        let tokens =
+            kv_pool_tokens(18 << 30, BYTES_PER_TOKEN_8B, 40_960, PoolSource::Default).unwrap();
+        assert_eq!(tokens, 131_072);
+    }
+
+    #[test]
+    fn the_pool_is_whole_blocks_and_holds_one_full_request() {
+        let tokens = kv_pool_tokens(10_000_000, 1000, 100, PoolSource::Bytes).unwrap();
+        assert_eq!(tokens, 10_000);
+        assert_eq!(tokens % BLOCK_SIZE, 0);
+        let error =
+            kv_pool_tokens(1 << 30, BYTES_PER_TOKEN_8B, 40_960, PoolSource::Bytes).unwrap_err();
+        assert_eq!(error.exit_code(), 64);
+        assert!(error.message().contains("--kv-cache-memory-bytes"));
+        assert!(error.message().contains("--max-model-len 40960"));
+    }
+
+    #[test]
+    fn a_fraction_of_the_memory_less_weights_and_workspace_is_the_pool() {
+        // 120 GiB total, 0.5: a 60 GiB budget; 16 GiB of weights and 1 GiB of workspace.
+        let pool = pool_bytes(None, Some(0.5), 120 * GIB, 17 * GIB).unwrap();
+        assert_eq!(pool.bytes, 43 * GIB);
+        assert!(pool.note.unwrap().contains("--gpu-memory-utilization 0.5"));
+        // The whole machine.
+        assert_eq!(
+            pool_bytes(None, Some(1.0), 120 * GIB, 17 * GIB)
+                .unwrap()
+                .bytes,
+            103 * GIB
+        );
+    }
+
+    #[test]
+    fn a_fraction_too_small_for_the_weights_is_refused_with_the_numbers() {
+        for fraction in [0.1, 0.14] {
+            let error = pool_bytes(None, Some(fraction), 120 * GIB, 17 * GIB).unwrap_err();
+            assert_eq!(error.exit_code(), 64, "{fraction}");
+            let message = error.message();
+            assert!(message.contains("--gpu-memory-utilization"), "{message}");
+            assert!(message.contains("no KV pool is left"), "{message}");
+            assert!(message.contains("GiB"), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_bytes_win_over_the_fraction_and_say_so() {
+        let both = pool_bytes(Some(5 * GIB), Some(0.9), 120 * GIB, 17 * GIB).unwrap();
+        assert_eq!(both.bytes, 5 * GIB);
+        assert!(both.note.unwrap().contains("is ignored"));
+        let bytes = pool_bytes(Some(5 * GIB), None, 120 * GIB, 17 * GIB).unwrap();
+        assert_eq!((bytes.bytes, bytes.note), (5 * GIB, None));
+    }
+
+    #[test]
+    fn with_neither_the_pool_is_18_gib() {
+        let pool = pool_bytes(None, None, 120 * GIB, 17 * GIB).unwrap();
+        assert_eq!((pool.bytes, pool.note), (18 * GIB, None));
+        assert_eq!(
+            kv_pool_tokens(pool.bytes, BYTES_PER_TOKEN_8B, 40_960, pool.source).unwrap(),
+            131_072
+        );
+    }
+
+    #[test]
+    fn a_pool_from_a_fraction_too_small_for_the_context_is_refused() {
+        let pool = pool_bytes(None, Some(0.2), 120 * GIB, 17 * GIB).unwrap();
+        assert_eq!(pool.bytes, 7 * GIB);
+        let error =
+            kv_pool_tokens(pool.bytes, BYTES_PER_TOKEN_8B, 131_072, pool.source).unwrap_err();
+        assert!(error.message().contains("--max-model-len 131072"));
+    }
+
+    #[test]
+    fn a_pool_refusal_names_where_the_pool_came_from() {
+        let refused = |pool: Pool| {
+            kv_pool_tokens(pool.bytes, BYTES_PER_TOKEN_8B, 40_960, pool.source)
+                .unwrap_err()
+                .message()
+                .to_string()
+        };
+        let bytes = refused(pool_bytes(Some(GIB), None, 0, 0).unwrap());
+        assert!(bytes.starts_with("--kv-cache-memory-bytes:"), "{bytes}");
+        assert!(bytes.contains("raise --kv-cache-memory-bytes"), "{bytes}");
+        let fraction = kv_pool_tokens(7 * GIB, BYTES_PER_TOKEN_8B, 131_072, PoolSource::Fraction)
+            .unwrap_err()
+            .message()
+            .to_string();
+        assert!(fraction.contains("--gpu-memory-utilization"), "{fraction}");
+        assert!(
+            fraction.contains("raise --gpu-memory-utilization"),
+            "{fraction}"
+        );
+        // The default pool of 18 GiB is too small for a length of 200,000 tokens.
+        let default = kv_pool_tokens(
+            DEFAULT_KV_POOL_BYTES,
+            BYTES_PER_TOKEN_8B,
+            200_000,
+            PoolSource::Default,
+        )
+        .unwrap_err();
+        assert!(
+            default.message().contains("the default KV pool"),
+            "{}",
+            default.message()
+        );
+        assert!(default.message().contains("--kv-cache-memory-bytes"));
+    }
+}

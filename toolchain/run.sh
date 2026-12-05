@@ -6,7 +6,7 @@
 #   toolchain/run.sh --gpu --no-network target/release/torclm-gpu-checks   # run built code with no network
 #   toolchain/run.sh --gpu --profile nsys profile ...  # a profiler run (see below)
 #   toolchain/run.sh --name <name> ...                 # name the container, so a caller can `docker kill` it
-#   printf 'hello\n' | toolchain/run.sh --stdin --gpu --no-network target/release/torclm chat --model-dir ...
+#   printf 'hello\n' | toolchain/run.sh --stdin --gpu --no-network target/release/torclm chat --model ...
 #   toolchain/run.sh --gpu --no-network --mount-ro /abs/dir target/release/torclm-gpu-checks --model-dir /abs/dir/x
 #
 # `--stdin` passes the caller's standard input to the command (docker drops it otherwise), for a

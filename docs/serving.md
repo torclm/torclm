@@ -136,16 +136,16 @@ The calibration's hard rule: a local engine is not a public service by accident.
 | `--allowed-host` | none | a host name clients reach the server by (repeatable) |
 | `--served-model-name` | the id or the folder's name | the model's name in the API |
 | `--api-key` | none | the key; `TORCLM_API_KEY` does the same, and both set to different keys is refused (neither is printed) |
-| `--max-model-len` | the model's served positions (40,960 for Qwen3) | tokens one request holds, prompt and reply; `128k` is 128,000 and `128K` is 131,072, as in vLLM |
+| `--max-model-len` | the model's served positions (40,960 for Qwen3) | tokens one request holds, prompt and reply; `128k` is 128,000 and `128K` is 131,072; `auto` and `-1` mean the default, as in vLLM; a length over the model's positions is refused first |
 | `--kv-cache-memory-bytes` | `18Gi` | bytes of the KV pool, `18G` and `18Gi` alike; at least one request of `--max-model-len` must fit. Wins over `--gpu-memory-utilization` (one start-up line says the fraction is ignored), as in vLLM |
 | `--gpu-memory-utilization` | not set | a fraction in (0, 1] of the machine's total memory (`MemTotal`) this server may use for weights, KV pool and workspace; the pool is what is left, refused with the numbers when nothing is. Without it and without `--kv-cache-memory-bytes` the pool is a fixed 18 GiB |
 | `--max-num-seqs` | 8 | requests running at once |
 | `--max-num-batched-tokens` | 2,048 | rows one step computes at most |
 | `--long-prefill-token-threshold` | 512 | rows of a prompt chunk while another request runs; alone, a prompt is not cut (vLLM's default is off) |
 | `--reproducible` | off | every projection on the tensor-core GEMM |
-| `--log-level` | `info` | before the command |
+| `--log-level` | `info` | accepted anywhere on the line |
 
-`chat` and `inspect` take `--max-model-len` (default 4,096 there).
+`chat` and `inspect` take `--max-model-len` (default 4,096 there, also for `auto` and `-1`).
 
 Some vLLM options are accepted so a pasted command still starts, and one start-up line says they have no effect: `--enable-auto-tool-choice`, `--tool-call-parser hermes`, `--reasoning-parser qwen3` (TorcLM always parses Qwen3's tool calls and reasoning), `--trust-remote-code` (TorcLM never runs code from a checkpoint), and, at the value TorcLM already uses and no other, `--dtype auto|bfloat16`, `--tensor-parallel-size 1`, `--kv-cache-dtype auto`, `--block-size 16`, `--enable-chunked-prefill`, `--enforce-eager`. Any other option is unknown.
 

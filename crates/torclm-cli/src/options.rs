@@ -30,7 +30,9 @@ pub fn human_int(text: &str) -> Result<u64, String> {
             if !number.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(bad());
             }
-            let n: u64 = number.parse().map_err(|_| bad())?;
+            let n: u64 = number
+                .parse()
+                .map_err(|_| format!("`{text}` is too large"))?;
             n.checked_mul(multiplier)
                 .ok_or_else(|| format!("`{text}` is too large"))
         }
@@ -61,11 +63,16 @@ pub fn human_int(text: &str) -> Result<u64, String> {
                 .ok_or_else(|| format!("`{text}` has too many decimals"))?;
             let whole: u128 = whole.parse().map_err(|_| bad())?;
             let fraction: u128 = fraction.parse().map_err(|_| bad())?;
-            let total = (whole * scale + fraction) * u128::from(multiplier);
+            let too_large = || format!("`{text}` is too large");
+            let total = whole
+                .checked_mul(scale)
+                .and_then(|v| v.checked_add(fraction))
+                .and_then(|v| v.checked_mul(u128::from(multiplier)))
+                .ok_or_else(too_large)?;
             if !total.is_multiple_of(scale) {
                 return Err(format!("`{text}` is not a whole number of units"));
             }
-            u64::try_from(total / scale).map_err(|_| format!("`{text}` is too large"))
+            u64::try_from(total / scale).map_err(|_| too_large())
         }
     }
 }
@@ -101,9 +108,17 @@ fn split_suffix(text: &str) -> (&str, u64, bool) {
     (&text[..text.len() - 1], multiplier, decimal)
 }
 
+/// What `--max-model-len auto` and `-1` parse to: the default (the model's served positions
+/// for `serve`; 4,096 for `chat` and `inspect`). A literal `0` is refused.
+pub const AUTO_LEN: usize = 0;
+
 /// A `--max-model-len` value: a number of tokens (vLLM's forms: `40960`, `128k`, `128K`), at
-/// least 1. The model's own limit is checked once the model is known.
+/// least 1, or `auto` / `-1` for the default, as in vLLM ([`AUTO_LEN`]). The model's own limit
+/// is checked once the model is known.
 pub fn max_model_len_arg(text: &str) -> Result<usize, String> {
+    if text.trim() == "auto" || text.trim() == "-1" {
+        return Ok(AUTO_LEN);
+    }
     match usize::try_from(human_int(text)?) {
         Ok(0) => Err("a context holds at least 1 token".to_string()),
         Ok(n) => Ok(n),
@@ -332,6 +347,15 @@ mod tests {
             assert!(human_int(text).is_err(), "{text}");
         }
         assert!(human_int("20000000000T").is_err());
+        for huge in [
+            "170141183460469231731687303715884106.0k",
+            "18446744073709551616",
+            "18446744073709551615k",
+            "18446744073709551.616t",
+        ] {
+            let error = human_int(huge).unwrap_err();
+            assert!(error.contains("too large"), "{huge}: {error}");
+        }
         assert!(
             human_int("1.5K").unwrap_err().contains("1.5k"),
             "the message suggests the decimal suffix"
@@ -342,6 +366,9 @@ mod tests {
     fn counts_are_at_least_one() {
         assert_eq!(max_model_len_arg("128k"), Ok(128_000));
         assert!(max_model_len_arg("0").is_err());
+        assert_eq!(max_model_len_arg("auto"), Ok(AUTO_LEN));
+        assert_eq!(max_model_len_arg("-1"), Ok(AUTO_LEN));
+        assert!(max_model_len_arg("-2").is_err() && max_model_len_arg("Auto").is_err());
         assert_eq!(kv_bytes_arg("18Gi"), Ok(19_327_352_832));
         assert!(kv_bytes_arg("0").is_err());
         assert_eq!(positive_arg("4k"), Ok(4000));

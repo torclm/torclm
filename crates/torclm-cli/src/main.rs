@@ -24,6 +24,7 @@ mod inspect;
 mod load;
 mod logging;
 mod options;
+mod pool;
 mod serve;
 mod tokenize;
 
@@ -37,7 +38,7 @@ use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
 use crate::options::{
-    ModelArg, VllmOnly, fraction_arg, kv_bytes_arg, max_model_len_arg, positive_arg,
+    AUTO_LEN, ModelArg, VllmOnly, fraction_arg, kv_bytes_arg, max_model_len_arg, positive_arg,
 };
 
 /// A `--temperature` value: a number in [0, 2] (0 is greedy).
@@ -110,7 +111,7 @@ enum Command {
         hub: HubArgs,
         /// Tokens of context to plan the KV cache and workspace for (vLLM's number forms:
         /// 128k, 128K; default 4096).
-        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = max_model_len_arg)]
+        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = max_model_len_arg, allow_negative_numbers = true)]
         max_model_len: usize,
     },
     /// Load a checkpoint onto the GPU and check three tensors against the files.
@@ -153,8 +154,8 @@ enum Command {
         #[arg(long)]
         no_think: bool,
         /// Tokens of context: the conversation and the reply must fit (memory is planned for
-        /// it; vLLM's number forms: 8k, 8K; default 4096).
-        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = max_model_len_arg)]
+        /// it; vLLM's number forms: 8k, 8K; `auto` or -1: the default, 4096).
+        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = max_model_len_arg, allow_negative_numbers = true)]
         max_model_len: usize,
         /// Stop each reply after this many tokens (default: at its end or the context's).
         #[arg(long)]
@@ -193,8 +194,9 @@ enum Command {
         #[arg(long)]
         api_key: Option<String>,
         /// Tokens one request holds at most, prompt and reply (vLLM's number forms: 128k,
-        /// 128K; default: the positions the model is served at, 40,960 for the supported family).
-        #[arg(long, value_parser = max_model_len_arg)]
+        /// 128K; `auto` or -1, or leaving it out: the positions the model is served at,
+        /// 40,960 for the supported family).
+        #[arg(long, value_parser = max_model_len_arg, allow_negative_numbers = true)]
         max_model_len: Option<usize>,
         /// Bytes of the KV pool, shared by every request (18G and 18Gi are 18 GiB). Wins over
         /// `--gpu-memory-utilization`. With neither, the pool is 18 GiB. It does not depend on
@@ -248,6 +250,15 @@ fn main() -> ExitCode {
     }
 }
 
+/// The context of `chat` and `inspect`: the default for `auto` or -1.
+fn or_default(max_model_len: usize) -> usize {
+    if max_model_len == AUTO_LEN {
+        inspect::DEFAULT_CONTEXT
+    } else {
+        max_model_len
+    }
+}
+
 /// The folder of `model`, resolved with the hub settings of the environment.
 fn model(model: &str, hub: &HubArgs, config: &HubConfig) -> Result<hub::Model, CliError> {
     hub::resolve(model, &hub.fetch(), config)
@@ -263,7 +274,7 @@ fn run(command: Command) -> Result<(), CliError> {
         } => {
             let config = Config::from_env()?;
             let model = model(&value, &hub, &config.hub)?;
-            inspect::run(&model.dir, max_model_len, &config)
+            inspect::run(&model.dir, or_default(max_model_len), &config)
         }
         Command::Load { model: value, hub } => {
             let config = Config::from_env()?;
@@ -302,7 +313,7 @@ fn run(command: Command) -> Result<(), CliError> {
                 &model.dir,
                 chat::Options {
                     no_think,
-                    context: max_model_len,
+                    context: or_default(max_model_len),
                     max_tokens,
                     temperature,
                     seed,
@@ -340,7 +351,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     allowed_hosts,
                     served_model_name,
                     api_key,
-                    max_model_len,
+                    max_model_len: max_model_len.filter(|n| *n != AUTO_LEN),
                     kv_cache_memory_bytes,
                     gpu_memory_utilization,
                     max_num_seqs,

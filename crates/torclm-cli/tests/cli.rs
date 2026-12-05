@@ -188,6 +188,13 @@ fn vllm_number_forms_are_judged_before_anything_runs() {
     for args in [
         vec!["serve", &dir, "--max-model-len", "0"],
         vec!["serve", &dir, "--max-model-len", "1.5K"],
+        vec!["serve", &dir, "--max-model-len", "-2"],
+        vec![
+            "serve",
+            &dir,
+            "--max-model-len",
+            "170141183460469231731687303715884106.0k",
+        ],
         vec!["serve", &dir, "--max-model-len", "lots"],
         vec!["serve", &dir, "--kv-cache-memory-bytes", "18GB"],
         vec!["serve", &dir, "--kv-cache-memory-bytes", "0"],
@@ -291,7 +298,10 @@ fn the_new_names_and_the_vllm_forms_are_accepted() {
             "--kv-cache-memory-bytes",
             "5Gi",
         ],
+        vec!["serve", dir.as_str(), "--max-model-len", "auto"],
+        vec!["serve", dir.as_str(), "--max-model-len", "-1"],
         vec!["chat", dir.as_str(), "--max-model-len", "8k"],
+        vec!["chat", dir.as_str(), "--max-model-len", "-1"],
     ] {
         // Parsed, then stopped by the missing kernels (exit 3), not by the command line (64).
         let output = torclm(&args);
