@@ -116,7 +116,7 @@ fn a_wrong_command_line_exits_64_and_help_exits_0() {
 #[test]
 fn chat_without_kernels_exits_3() {
     let dir = fixture("");
-    let output = torclm(&["chat", "--model-dir", dir.to_str().unwrap(), "--no-think"]);
+    let output = torclm(&["chat", "--model", dir.to_str().unwrap(), "--no-think"]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("this build has no GPU kernels"),
@@ -131,6 +131,189 @@ fn chat_needs_a_model_folder() {
     let output = torclm(&["chat"]);
     assert_eq!(output.status.code(), Some(64));
     assert!(stderr(&output).contains("--model"), "{}", stderr(&output));
+}
+
+/// The tiny fixture's folder as text.
+fn tiny() -> String {
+    fixture("").to_str().unwrap().to_string()
+}
+
+#[test]
+fn the_old_option_names_are_gone() {
+    let dir = tiny();
+    for old in [
+        vec!["serve", "--model", &dir, "--context", "4096"],
+        vec!["serve", "--model", &dir, "--kv-tokens", "32768"],
+        vec!["serve", "--model", &dir, "--max-running", "4"],
+        vec!["serve", "--model", &dir, "--step-rows", "1024"],
+        vec!["serve", "--model", &dir, "--prefill-cap", "256"],
+        vec!["serve", "--model-dir", &dir],
+        vec!["chat", "--model-dir", &dir],
+        vec!["chat", "--model", &dir, "--context", "4096"],
+        vec!["inspect", &dir, "--context", "4096"],
+    ] {
+        let output = torclm(&old);
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{old:?}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{old:?}");
+    }
+}
+
+#[test]
+fn the_model_is_positional_or_an_option_but_not_both_and_not_neither() {
+    let dir = tiny();
+    for args in [
+        vec!["serve"],
+        vec!["serve", &dir, "--model", &dir],
+        vec!["chat"],
+        vec!["chat", &dir, "--model", &dir],
+    ] {
+        let output = torclm(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn vllm_number_forms_are_judged_before_anything_runs() {
+    let dir = tiny();
+    for args in [
+        vec!["serve", &dir, "--max-model-len", "0"],
+        vec!["serve", &dir, "--max-model-len", "1.5K"],
+        vec!["serve", &dir, "--max-model-len", "-2"],
+        vec![
+            "serve",
+            &dir,
+            "--max-model-len",
+            "170141183460469231731687303715884106.0k",
+        ],
+        vec!["serve", &dir, "--max-model-len", "lots"],
+        vec!["serve", &dir, "--kv-cache-memory-bytes", "18GB"],
+        vec!["serve", &dir, "--kv-cache-memory-bytes", "0"],
+        vec!["serve", &dir, "--max-num-seqs", "0"],
+        vec!["inspect", &dir, "--max-model-len", "0"],
+    ] {
+        let output = torclm(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn only_neutral_vllm_values_are_accepted() {
+    let dir = tiny();
+    for args in [
+        vec!["--dtype", "float16"],
+        vec!["--tensor-parallel-size", "2"],
+        vec!["--kv-cache-dtype", "fp8"],
+        vec!["--block-size", "32"],
+        vec!["--tool-call-parser", "mistral"],
+        vec!["--reasoning-parser", "deepseek_r1"],
+        vec!["--gpu-memory-utilization", "0"],
+        vec!["--gpu-memory-utilization", "1.5"],
+        vec!["--gpu-memory-utilization", "most"],
+        vec!["--gpu-memory-utilization"],
+        vec!["--no-such-vllm-option"],
+        vec!["--no-enable-chunked-prefill"],
+    ] {
+        let mut line = vec!["serve", dir.as_str()];
+        line.extend_from_slice(&args);
+        let output = torclm(&line);
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[cfg(not(feature = "kernels"))]
+#[test]
+fn the_new_names_and_the_vllm_forms_are_accepted() {
+    let dir = tiny();
+    for args in [
+        vec!["serve", dir.as_str()],
+        vec!["serve", "--model", dir.as_str()],
+        vec![
+            "serve",
+            dir.as_str(),
+            "--max-model-len",
+            "128k",
+            "--kv-cache-memory-bytes",
+            "18Gi",
+            "--max-num-seqs",
+            "4",
+            "--max-num-batched-tokens",
+            "2k",
+            "--long-prefill-token-threshold",
+            "256",
+        ],
+        vec![
+            "serve",
+            dir.as_str(),
+            "--max-model-len",
+            "128K",
+            "--kv-cache-memory-bytes",
+            "18G",
+        ],
+        vec![
+            "serve",
+            dir.as_str(),
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "hermes",
+            "--reasoning-parser",
+            "qwen3",
+            "--trust-remote-code",
+            "--dtype",
+            "bfloat16",
+            "--tensor-parallel-size",
+            "1",
+            "--kv-cache-dtype",
+            "auto",
+            "--block-size",
+            "16",
+            "--enable-chunked-prefill",
+            "--enforce-eager",
+        ],
+        vec!["serve", dir.as_str(), "--gpu-memory-utilization", "0.9"],
+        vec![
+            "serve",
+            dir.as_str(),
+            "--gpu-memory-utilization",
+            "0.9",
+            "--kv-cache-memory-bytes",
+            "5Gi",
+        ],
+        vec!["serve", dir.as_str(), "--max-model-len", "auto"],
+        vec!["serve", dir.as_str(), "--max-model-len", "-1"],
+        vec!["chat", dir.as_str(), "--max-model-len", "8k"],
+        vec!["chat", dir.as_str(), "--max-model-len", "-1"],
+    ] {
+        // Parsed, then stopped by the missing kernels (exit 3), not by the command line (64).
+        let output = torclm(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    let output = torclm(&["inspect", &dir, "--max-model-len", "8k"]);
+    assert_ne!(output.status.code(), Some(64), "{}", stderr(&output));
 }
 
 /// `torclm` with the hub settings pointed at `cache` and an address nothing listens on.
@@ -213,7 +396,7 @@ fn model_help_states_the_rule_and_the_alias() {
         let help = torclm(&[command, "--help"]);
         let text = stdout(&help);
         assert!(text.contains("--model <FOLDER|ID>"), "{text}");
-        assert!(text.contains("model-dir"), "{text}");
+        assert!(!text.contains("model-dir"), "{text}");
         assert!(text.contains("--revision"), "{text}");
         assert!(text.contains("--offline"), "{text}");
         assert!(text.contains("`./`"), "{text}");
@@ -226,11 +409,11 @@ fn context_out_of_range_exits_64() {
     for command in ["chat", "inspect"] {
         let mut args = vec![command];
         if command == "chat" {
-            args.extend(["--model-dir", dir.to_str().unwrap()]);
+            args.extend(["--model", dir.to_str().unwrap()]);
         } else {
             args.push(dir.to_str().unwrap());
         }
-        args.extend(["--context", "0"]);
+        args.extend(["--max-model-len", "0"]);
         let output = torclm(&args);
         assert_eq!(
             output.status.code(),
@@ -238,7 +421,11 @@ fn context_out_of_range_exits_64() {
             "{command}: {}",
             stderr(&output)
         );
-        assert!(stderr(&output).contains("--context"), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("--max-model-len"),
+            "{}",
+            stderr(&output)
+        );
         assert!(stdout(&output).is_empty());
     }
 }
@@ -248,7 +435,7 @@ fn context_out_of_range_exits_64() {
 fn serve_without_kernels_exits_3() {
     let dir = fixture("");
     let output = Command::new(env!("CARGO_BIN_EXE_torclm"))
-        .args(["serve", "--model-dir", dir.to_str().unwrap()])
+        .args(["serve", "--model", dir.to_str().unwrap()])
         .env_remove("TORCLM_HOST_RESERVE_GIB")
         .env("TORCLM_API_KEY", "cli-test-key-text")
         .output()
@@ -278,21 +465,15 @@ fn serve_and_chat_refuse_bad_numbers_with_64() {
     let dir = fixture("");
     let dir = dir.to_str().unwrap();
     for args in [
-        vec!["serve", "--model-dir", dir, "--max-running", "0"],
-        vec!["serve", "--model-dir", dir, "--host", "localhost"],
-        vec!["serve", "--model-dir", dir, "--port", "70000"],
-        vec!["chat", "--model-dir", dir, "--temperature", "2.5"],
-        vec!["chat", "--model-dir", dir, "--temperature", "-1"],
-        vec!["chat", "--model-dir", dir, "--seed", "-3"],
-        vec![
-            "serve",
-            "--model-dir",
-            dir,
-            "--allowed-host",
-            "box.lan:8000",
-        ],
-        vec!["serve", "--model-dir", dir, "--allowed-host", "[::1]"],
-        vec!["serve", "--model-dir", dir, "--allowed-host", ""],
+        vec!["serve", "--model", dir, "--max-num-seqs", "0"],
+        vec!["serve", "--model", dir, "--host", "localhost"],
+        vec!["serve", "--model", dir, "--port", "70000"],
+        vec!["chat", "--model", dir, "--temperature", "2.5"],
+        vec!["chat", "--model", dir, "--temperature", "-1"],
+        vec!["chat", "--model", dir, "--seed", "-3"],
+        vec!["serve", "--model", dir, "--allowed-host", "box.lan:8000"],
+        vec!["serve", "--model", dir, "--allowed-host", "[::1]"],
+        vec!["serve", "--model", dir, "--allowed-host", ""],
     ] {
         let output = torclm(&args);
         assert_eq!(

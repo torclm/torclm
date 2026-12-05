@@ -1,8 +1,8 @@
 //! The memory plan: what MemAvailable says, and what the plan accepts or refuses.
 
 use torclm_gpu::{
-    DEFAULT_HOST_RESERVE_BYTES, MemoryRequest, PlanError, parse_mem_available, plan,
-    plan_with_device,
+    DEFAULT_HOST_RESERVE_BYTES, MemoryRequest, PlanError, parse_mem_available, parse_mem_total,
+    plan, plan_with_device,
 };
 
 const GIB: u64 = 1 << 30;
@@ -12,6 +12,8 @@ fn parse_mem_available_reads_kib() {
     let text = "MemTotal: 127535724 kB\nMemAvailable: 49283112 kB\n";
     assert_eq!(parse_mem_available(text), Some(49_283_112 * 1024));
     assert_eq!(parse_mem_available("MemTotal: 127535724 kB\n"), None);
+    assert_eq!(parse_mem_total(text), Some(127_535_724 * 1024));
+    assert_eq!(parse_mem_total("MemAvailable: 1 kB\n"), None);
 }
 
 #[test]

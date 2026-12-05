@@ -23,6 +23,8 @@ mod hub;
 mod inspect;
 mod load;
 mod logging;
+mod options;
+mod pool;
 mod serve;
 mod tokenize;
 
@@ -35,16 +37,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
-
-/// A `--context` value: a whole number of tokens, at least 1 (the model's upper limit is
-/// checked once the model is known, and refused the same way).
-fn context_arg(text: &str) -> Result<usize, String> {
-    match text.parse::<usize>() {
-        Ok(0) => Err("a context holds at least 1 token".to_string()),
-        Ok(n) => Ok(n),
-        Err(e) => Err(format!("`{text}` is not a number of tokens: {e}")),
-    }
-}
+use crate::options::{
+    AUTO_LEN, ModelArg, VllmOnly, fraction_arg, kv_bytes_arg, max_model_len_arg, positive_arg,
+};
 
 /// A `--temperature` value: a number in [0, 2] (0 is greedy).
 fn temperature_arg(text: &str) -> Result<f32, String> {
@@ -52,15 +47,6 @@ fn temperature_arg(text: &str) -> Result<f32, String> {
         Ok(t) if (0.0..=2.0).contains(&t) => Ok(t),
         Ok(t) => Err(format!("{t} is outside [0, 2]")),
         Err(e) => Err(format!("`{text}` is not a number: {e}")),
-    }
-}
-
-/// A count that must be at least 1 (requests running, rows of a step).
-fn positive_arg(text: &str) -> Result<usize, String> {
-    match text.parse::<usize>() {
-        Ok(0) => Err("it must be at least 1".to_string()),
-        Ok(n) => Ok(n),
-        Err(e) => Err(format!("`{text}` is not a whole number: {e}")),
     }
 }
 
@@ -123,9 +109,10 @@ enum Command {
         model: String,
         #[command(flatten)]
         hub: HubArgs,
-        /// Tokens of context to plan the KV cache and workspace for.
-        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = context_arg)]
-        context: usize,
+        /// Tokens of context to plan the KV cache and workspace for (vLLM's number forms:
+        /// 128k, 128K; default 4096).
+        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = max_model_len_arg, allow_negative_numbers = true)]
+        max_model_len: usize,
     },
     /// Load a checkpoint onto the GPU and check three tensors against the files.
     Load {
@@ -159,19 +146,17 @@ enum Command {
     },
     /// Talk with a model: one turn a line on standard input, the reply streamed.
     Chat {
-        /// The model: a folder, or a Hugging Face hub id (`owner/name`) looked up in the
-        /// Hugging Face cache and downloaded when missing. An existing folder is a folder; a
-        /// value starting with `/`, `./`, `../` or `~` is always one.
-        #[arg(long, visible_alias = "model-dir", value_name = "FOLDER|ID")]
-        model: String,
+        #[command(flatten)]
+        model: ModelArg,
         #[command(flatten)]
         hub: HubArgs,
         /// Ask the chat template not to think.
         #[arg(long)]
         no_think: bool,
-        /// Tokens of context: the conversation and the reply must fit (memory is planned for it).
-        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = context_arg)]
-        context: usize,
+        /// Tokens of context: the conversation and the reply must fit (memory is planned for
+        /// it; vLLM's number forms: 8k, 8K; `auto` or -1: the default, 4096).
+        #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = max_model_len_arg, allow_negative_numbers = true)]
+        max_model_len: usize,
         /// Stop each reply after this many tokens (default: at its end or the context's).
         #[arg(long)]
         max_tokens: Option<usize>,
@@ -185,11 +170,8 @@ enum Command {
     /// Serve the model over HTTP: OpenAI's Chat Completions (`/v1/chat/completions`), with
     /// `/v1/models` and `/health`.
     Serve {
-        /// The model: a folder, or a Hugging Face hub id (`owner/name`) looked up in the
-        /// Hugging Face cache and downloaded when missing. An existing folder is a folder; a
-        /// value starting with `/`, `./`, `../` or `~` is always one.
-        #[arg(long, visible_alias = "model-dir", value_name = "FOLDER|ID")]
-        model: String,
+        #[command(flatten)]
+        model: ModelArg,
         #[command(flatten)]
         hub: HubArgs,
         /// The address to listen on. Anything but a loopback address exposes the model to the
@@ -208,28 +190,39 @@ enum Command {
         #[arg(long)]
         served_model_name: Option<String>,
         /// Require `Authorization: Bearer <key>`. Prefer the TORCLM_API_KEY variable: a flag
-        /// shows in the process list.
+        /// shows in the process list. Both set to different keys is refused.
         #[arg(long)]
         api_key: Option<String>,
-        /// Tokens one request holds at most, prompt and reply.
-        #[arg(long, default_value_t = 32_768, value_parser = context_arg)]
-        context: usize,
-        /// Token slots of the KV pool, shared by every request (a multiple of 16).
-        #[arg(long, default_value_t = 131_072, value_parser = positive_arg)]
-        kv_tokens: usize,
+        /// Tokens one request holds at most, prompt and reply (vLLM's number forms: 128k,
+        /// 128K; `auto` or -1, or leaving it out: the positions the model is served at,
+        /// 40,960 for the supported family).
+        #[arg(long, value_parser = max_model_len_arg, allow_negative_numbers = true)]
+        max_model_len: Option<usize>,
+        /// Bytes of the KV pool, shared by every request (18G and 18Gi are 18 GiB). Wins over
+        /// `--gpu-memory-utilization`. With neither, the pool is 18 GiB. It does not depend on
+        /// `--max-model-len`, which it must hold at least once.
+        #[arg(long, value_parser = kv_bytes_arg)]
+        kv_cache_memory_bytes: Option<u64>,
+        /// The fraction (0 to 1] of the machine's total memory this server may use for the
+        /// weights, the KV pool and the workspace; the pool gets what is left. Ignored when
+        /// `--kv-cache-memory-bytes` is given.
+        #[arg(long, value_name = "FRACTION", value_parser = fraction_arg)]
+        gpu_memory_utilization: Option<f64>,
         /// Requests running at once; the others wait.
         #[arg(long, default_value_t = 8, value_parser = positive_arg)]
-        max_running: usize,
-        /// Rows one step computes at most.
-        #[arg(long, default_value_t = 2048, value_parser = positive_arg)]
-        step_rows: usize,
-        /// Rows of a prompt chunk while another request runs.
+        max_num_seqs: usize,
+        /// Rows one step computes at most (prompt rows and decode rows together).
+        #[arg(long, default_value = "2048", value_parser = positive_arg)]
+        max_num_batched_tokens: usize,
+        /// Rows of a prompt chunk while another request runs (alone, a prompt is not cut).
         #[arg(long, default_value_t = 512, value_parser = positive_arg)]
-        prefill_cap: usize,
+        long_prefill_token_threshold: usize,
         /// Every projection on the tensor-core GEMM, so a reply never depends on the requests
         /// beside it.
         #[arg(long)]
         reproducible: bool,
+        #[command(flatten)]
+        vllm: Box<VllmOnly>,
     },
 }
 
@@ -257,6 +250,15 @@ fn main() -> ExitCode {
     }
 }
 
+/// The context of `chat` and `inspect`: the default for `auto` or -1.
+fn or_default(max_model_len: usize) -> usize {
+    if max_model_len == AUTO_LEN {
+        inspect::DEFAULT_CONTEXT
+    } else {
+        max_model_len
+    }
+}
+
 /// The folder of `model`, resolved with the hub settings of the environment.
 fn model(model: &str, hub: &HubArgs, config: &HubConfig) -> Result<hub::Model, CliError> {
     hub::resolve(model, &hub.fetch(), config)
@@ -268,11 +270,11 @@ fn run(command: Command) -> Result<(), CliError> {
         Command::Inspect {
             model: value,
             hub,
-            context,
+            max_model_len,
         } => {
             let config = Config::from_env()?;
             let model = model(&value, &hub, &config.hub)?;
-            inspect::run(&model.dir, context, &config)
+            inspect::run(&model.dir, or_default(max_model_len), &config)
         }
         Command::Load { model: value, hub } => {
             let config = Config::from_env()?;
@@ -300,18 +302,18 @@ fn run(command: Command) -> Result<(), CliError> {
             model: value,
             hub,
             no_think,
-            context,
+            max_model_len,
             max_tokens,
             temperature,
             seed,
         } => {
             let config = Config::from_env()?;
-            let model = model(&value, &hub, &config.hub)?;
+            let model = model(value.value(), &hub, &config.hub)?;
             chat::run(
                 &model.dir,
                 chat::Options {
                     no_think,
-                    context,
+                    context: or_default(max_model_len),
                     max_tokens,
                     temperature,
                     seed,
@@ -327,15 +329,17 @@ fn run(command: Command) -> Result<(), CliError> {
             allowed_hosts,
             served_model_name,
             api_key,
-            context,
-            kv_tokens,
-            max_running,
-            step_rows,
-            prefill_cap,
+            max_model_len,
+            kv_cache_memory_bytes,
+            gpu_memory_utilization,
+            max_num_seqs,
+            max_num_batched_tokens,
+            long_prefill_token_threshold,
             reproducible,
+            vllm,
         } => {
             let config = Config::from_env()?;
-            let model = model(&value, &hub, &config.hub)?;
+            let model = model(value.value(), &hub, &config.hub)?;
             let served_model_name = served_model_name
                 .or(model.hub_id)
                 .or_else(|| hub::cache_snapshot_id(&model.dir));
@@ -347,12 +351,14 @@ fn run(command: Command) -> Result<(), CliError> {
                     allowed_hosts,
                     served_model_name,
                     api_key,
-                    context,
-                    kv_tokens,
-                    max_running,
-                    step_rows,
-                    prefill_cap,
+                    max_model_len: max_model_len.filter(|n| *n != AUTO_LEN),
+                    kv_cache_memory_bytes,
+                    gpu_memory_utilization,
+                    max_num_seqs,
+                    max_num_batched_tokens,
+                    long_prefill_token_threshold,
                     reproducible,
+                    vllm_note: vllm.note(),
                 },
                 &config,
             )

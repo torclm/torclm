@@ -233,7 +233,7 @@ fn answer(
             err,
             "[this conversation is {prompt_tokens} tokens with your message, and the context \
              holds {context}, with no room left for a reply: the message was not sent; /reset \
-             starts a new conversation, or run again with a larger --context]"
+             starts a new conversation, or run again with a larger --max-model-len]"
         )
         .map_err(io)?;
         return Ok(Answer::Refused);
@@ -322,7 +322,7 @@ fn answer(
             writeln!(
                 err,
                 "[the context of {context} tokens is full, which ends this conversation; the \
-                 next line starts a new one, or run again with a larger --context]"
+                 next line starts a new one, or run again with a larger --max-model-len]"
             )
             .map_err(io)?;
             Answer::ContextFull

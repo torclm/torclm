@@ -12,10 +12,10 @@ use std::time::Instant;
 
 use torclm_cache::BLOCK_SIZE;
 use torclm_engine::{EngineConfig, EngineHandle, Session, SessionOptions, spawn};
-use torclm_gpu::{Gpu, MemoryPlan};
+use torclm_gpu::{Gpu, MemoryPlan, mem_total_bytes};
 use torclm_model::generation::{SamplingDefaults, eos_ids, sampling_defaults};
-use torclm_model::plan::check_context;
-use torclm_model::{LoadStats, ModelShape};
+use torclm_model::plan::{check_context, serve_request};
+use torclm_model::{Checkpoint, LoadStats, ModelShape};
 use torclm_server::{AppState, ServerConfig, TextSide, served_name};
 use tracing::{info, warn};
 
@@ -23,9 +23,10 @@ use crate::config::{API_KEY_VARIABLE, Config};
 use crate::error::CliError;
 use crate::fmt::size;
 use crate::logging::log_open;
+use crate::pool::{kv_pool_tokens, pool_bytes};
 
 /// What the command line asked for.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct Options {
     /// The address to listen on.
     pub host: IpAddr,
@@ -37,18 +38,23 @@ pub struct Options {
     pub served_model_name: Option<String>,
     /// The key from `--api-key` (wins over `TORCLM_API_KEY`).
     pub api_key: Option<String>,
-    /// The most tokens one request holds, prompt and reply.
-    pub context: usize,
-    /// Token slots of the KV pool, shared by every request.
-    pub kv_tokens: usize,
+    /// The most tokens one request holds, prompt and reply (`None`: the positions the model is
+    /// served at).
+    pub max_model_len: Option<usize>,
+    /// Bytes of the KV pool, shared by every request (`None`: from the fraction, or 18 GiB).
+    pub kv_cache_memory_bytes: Option<u64>,
+    /// The fraction of the machine's memory the server may use (`None`: not given).
+    pub gpu_memory_utilization: Option<f64>,
     /// Requests running at once.
-    pub max_running: usize,
+    pub max_num_seqs: usize,
     /// Rows one step computes at most.
-    pub step_rows: usize,
+    pub max_num_batched_tokens: usize,
     /// Rows of a prompt chunk while another request runs.
-    pub prefill_cap: usize,
+    pub long_prefill_token_threshold: usize,
     /// Every projection on the tensor-core GEMM: a reply never depends on its companions.
     pub reproducible: bool,
+    /// The start-up line naming the vLLM-only options given, if any.
+    pub vllm_note: Option<String>,
 }
 
 /// What a command without GPU kernels says.
@@ -86,7 +92,7 @@ pub fn start_engine(
     let position_note = family.position_note();
     check_context(family.shape(), session.context).map_err(|_| {
         CliError::Usage(format!(
-            "--context {}: the model supports 1 to {} tokens",
+            "--max-model-len {}: the model supports 1 to {} tokens",
             session.context,
             family.shape().max_positions
         ))
@@ -175,31 +181,76 @@ fn print_sampling(defaults: Option<&SamplingDefaults>) {
     }
 }
 
+/// The key to require and where it came from (`--api-key` or the variable): `(None, "")` when
+/// there is none. Both given and different is refused, naming both and printing neither.
+fn resolve_api_key(
+    flag: Option<&str>,
+    config: &Config,
+) -> Result<(Option<String>, &'static str), CliError> {
+    match (flag, config.api_key.as_deref()) {
+        (Some(""), _) => Err(CliError::Usage(
+            "--api-key is empty; give a key, or leave the flag out".to_string(),
+        )),
+        (Some(flag), Some(variable)) if flag != variable => Err(CliError::Usage(format!(
+            "--api-key and {API_KEY_VARIABLE} are both set and differ; keep one of them"
+        ))),
+        (Some(flag), _) => Ok((Some(flag.to_string()), "--api-key")),
+        (None, Some(variable)) => Ok((Some(variable.to_string()), API_KEY_VARIABLE)),
+        (None, None) => Ok((None, "")),
+    }
+}
+
 /// Runs the command.
 pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError> {
     if !cfg!(feature = "kernels") {
         return Err(CliError::Unsupported(NO_KERNELS.to_string()));
     }
-    let (api_key, key_source) = match (&options.api_key, &config.api_key) {
-        (Some(key), _) if key.is_empty() => {
-            return Err(CliError::Usage(
-                "--api-key is empty; give a key, or leave the flag out".to_string(),
-            ));
+    let (api_key, key_source) = resolve_api_key(options.api_key.as_deref(), config)?;
+    // The model's numbers decide the default context and the pool's tokens.
+    let family = torclm_families::open(dir)?;
+    let max_model_len = options
+        .max_model_len
+        .unwrap_or(family.shape().max_positions);
+    // The model's own limit first: the pool cannot help a length the model does not serve.
+    check_context(family.shape(), max_model_len).map_err(|_| {
+        CliError::Usage(format!(
+            "--max-model-len {max_model_len}: the model supports 1 to {} tokens",
+            family.shape().max_positions
+        ))
+    })?;
+    let spec = family.state_spec();
+    let bytes_per_token = spec.bytes_per_token();
+    let pool = match (
+        options.kv_cache_memory_bytes,
+        options.gpu_memory_utilization,
+    ) {
+        (None, Some(fraction)) => {
+            // Weights and workspace are counted as the memory plan counts them, with no pool.
+            let weights = family.loadable(&Checkpoint::open(dir)?)?.device_bytes();
+            let fixed = serve_request(
+                weights,
+                &spec,
+                family.shape(),
+                0,
+                options.max_num_batched_tokens,
+            )
+            .total();
+            pool_bytes(None, Some(fraction), mem_total_bytes()?, fixed)?
         }
-        (Some(key), _) => (Some(key.clone()), "--api-key"),
-        (None, Some(key)) => (Some(key.clone()), API_KEY_VARIABLE),
-        (None, None) => (None, ""),
+        (bytes, fraction) => pool_bytes(bytes, fraction, 0, 0)?,
     };
+    let kv_tokens = kv_pool_tokens(pool.bytes, bytes_per_token, max_model_len, pool.source)?;
+    drop(family);
     let engine_config = EngineConfig {
-        max_running: options.max_running,
-        step_rows: options.step_rows,
-        prefill_cap: options.prefill_cap,
+        max_running: options.max_num_seqs,
+        step_rows: options.max_num_batched_tokens,
+        prefill_cap: options.long_prefill_token_threshold,
         ..EngineConfig::default()
     };
     let session = SessionOptions {
-        context: options.context,
-        kv_tokens: options.kv_tokens,
-        step_rows: options.step_rows,
+        context: max_model_len,
+        kv_tokens,
+        step_rows: options.max_num_batched_tokens,
         reserve: config.host_reserve_bytes,
         reproducible: options.reproducible,
     };
@@ -214,20 +265,26 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     let address = listener.local_addr().unwrap_or(address);
 
     let started = start_engine(dir, session, engine_config)?;
-    print_started(&started, options.context);
+    print_started(&started, max_model_len);
     println!(
         "limits: context {} tokens per request, {} running, steps of {} rows, prompt chunks of \
          {} rows while others run{}",
-        options.context,
-        options.max_running,
-        options.step_rows,
-        options.prefill_cap,
+        max_model_len,
+        options.max_num_seqs,
+        options.max_num_batched_tokens,
+        options.long_prefill_token_threshold,
         if options.reproducible {
             "; reproducible (every projection on the tensor-core GEMM)"
         } else {
             ""
         }
     );
+    if let Some(note) = &pool.note {
+        println!("{note}");
+    }
+    if let Some(note) = &options.vllm_note {
+        println!("{note}");
+    }
     print_sampling(defaults.as_ref());
     match &api_key {
         Some(_) => println!("API key: required (from {key_source})"),
@@ -330,5 +387,40 @@ async fn signal() {
     tokio::select! {
         () = interrupt => {}
         () = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_key(key: Option<&str>) -> Config {
+        Config::from_reserve_gib(None)
+            .unwrap()
+            .with_api_key(key.map(str::to_string))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_flag_and_the_variable() {
+        assert_eq!(resolve_api_key(None, &with_key(None)).unwrap(), (None, ""));
+        let (key, from) = resolve_api_key(None, &with_key(Some("from-env"))).unwrap();
+        assert_eq!((key.as_deref(), from), (Some("from-env"), API_KEY_VARIABLE));
+        let (key, from) = resolve_api_key(Some("from-flag"), &with_key(None)).unwrap();
+        assert_eq!((key.as_deref(), from), (Some("from-flag"), "--api-key"));
+        // The same key twice is fine; the flag is the source.
+        let (key, from) = resolve_api_key(Some("same"), &with_key(Some("same"))).unwrap();
+        assert_eq!((key.as_deref(), from), (Some("same"), "--api-key"));
+        assert!(resolve_api_key(Some(""), &with_key(None)).is_err());
+    }
+
+    #[test]
+    fn two_different_keys_are_refused_without_printing_either() {
+        let error =
+            resolve_api_key(Some("flag-secret"), &with_key(Some("env-secret"))).unwrap_err();
+        assert_eq!(error.exit_code(), 64);
+        let message = error.message();
+        assert!(message.contains("--api-key") && message.contains(API_KEY_VARIABLE));
+        assert!(!message.contains("flag-secret") && !message.contains("env-secret"));
     }
 }
