@@ -104,6 +104,12 @@ pub trait Family {
     /// it runs before any GPU allocation.
     fn check_weights(&self, ckpt: &Checkpoint) -> Result<(), ModelError>;
 
+    /// A line saying so when the engine serves fewer positions than the model declares (the
+    /// cap applies); `None` otherwise. Printed by `inspect` and at `serve` start-up.
+    fn position_note(&self) -> Option<String> {
+        None
+    }
+
     /// The output head is the embedding table (tied embeddings): the checkpoint has no tensor of
     /// its own for it and the table is loaded, and counted in the memory plan, once.
     fn tied_embeddings(&self) -> bool {

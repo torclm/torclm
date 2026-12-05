@@ -84,6 +84,10 @@ impl Family for Qwen3 {
         check_weights(&self.config, ckpt)
     }
 
+    fn position_note(&self) -> Option<String> {
+        self.config.positions_note()
+    }
+
     fn tied_embeddings(&self) -> bool {
         self.config.tie_word_embeddings
     }

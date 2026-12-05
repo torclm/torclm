@@ -123,6 +123,30 @@ fn config_accepts_what_changes_nothing() {
 }
 
 #[test]
+fn config_caps_the_positions_it_serves() {
+    let positions = |declared: u64| {
+        Qwen3Config::parse(&with("max_position_embeddings", json!(declared))).unwrap()
+    };
+    // More than the engine serves (Qwen3-4B 2507 declares 262,144): capped, and said.
+    let long = positions(262_144);
+    assert_eq!(long.positions(), 40_960);
+    assert_eq!(long.shape().max_positions, 40_960);
+    assert_eq!(long.max_position_embeddings, 262_144);
+    assert_eq!(
+        long.positions_note().unwrap(),
+        "positions: 40960 of the model's 262144"
+    );
+    // Exactly the cap (Qwen3-8B): unchanged, no note.
+    let same = positions(40_960);
+    assert_eq!(same.shape().max_positions, 40_960);
+    assert!(same.positions_note().is_none());
+    // Fewer: its own value.
+    let short = positions(32_768);
+    assert_eq!(short.shape().max_positions, 32_768);
+    assert!(short.positions_note().is_none());
+}
+
+#[test]
 fn config_reads_tied_embeddings() {
     // Absent means untied (the Qwen3 default); `true` ties the head to the embedding table.
     let mut config = fixture();
@@ -168,10 +192,6 @@ fn config_refuses_missing_and_malformed_numbers() {
         "rope_parameters"
     );
     // More positions than the engine supports (the RoPE table is built for all of them).
-    assert_eq!(
-        refused_field(&with("max_position_embeddings", json!(40_961))),
-        "max_position_embeddings"
-    );
     // Two RoPE bases that disagree.
     assert_eq!(
         refused_field(&with(

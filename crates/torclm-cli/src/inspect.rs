@@ -163,6 +163,10 @@ pub fn run(dir: &Path, context: usize, config: &Config) -> Result<(), CliError> 
     let available = mem_available_bytes()?;
     let sizing = match known_family(dir)? {
         Ok(family) => {
+            let sizing = RunSizing::of(&*family, &ckpt, context)?;
+            if let Some(note) = family.position_note() {
+                println!("{note}");
+            }
             if family.tied_embeddings() {
                 println!("head: tied to the embedding table, loaded once");
                 for name in family.skipped_tensors() {
@@ -171,7 +175,7 @@ pub fn run(dir: &Path, context: usize, config: &Config) -> Result<(), CliError> 
                     }
                 }
             }
-            Some(RunSizing::of(&*family, &ckpt, context)?)
+            Some(sizing)
         }
         Err(reason) => {
             println!("run at a context: not planned ({reason}); the weights alone are judged");

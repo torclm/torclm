@@ -66,6 +66,8 @@ pub struct Started {
     pub load: LoadStats,
     /// The model's numbers.
     pub shape: ModelShape,
+    /// Says so when the model declares more positions than the engine serves.
+    pub position_note: Option<String>,
     /// `(kv_tokens, step_rows)`.
     pub geometry: (usize, usize),
     /// Seconds from the call to ready.
@@ -81,6 +83,7 @@ pub fn start_engine(
     config: EngineConfig,
 ) -> Result<Started, CliError> {
     let family = torclm_families::open(dir)?;
+    let position_note = family.position_note();
     check_context(family.shape(), session.context).map_err(|_| {
         CliError::Usage(format!(
             "--context {}: the model supports 1 to {} tokens",
@@ -122,6 +125,7 @@ pub fn start_engine(
         plan,
         load,
         shape,
+        position_note,
         geometry,
         seconds,
     })
@@ -131,6 +135,9 @@ pub fn start_engine(
 pub fn print_started(started: &Started, context: usize) {
     let r = &started.plan.request;
     let (kv_tokens, step_rows) = started.geometry;
+    if let Some(note) = &started.position_note {
+        println!("{note}");
+    }
     println!(
         "weights: {}, loaded in {:.1} s",
         size(r.weights),

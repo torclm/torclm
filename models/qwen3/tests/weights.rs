@@ -250,8 +250,8 @@ fn weights_tied_have_no_head_tensor() {
 fn weights_tied_ignore_a_stray_head() {
     let tied = config_tied(true);
     let mut tensors = expected_tensors(&tied);
-    // Whatever the stray tensor holds, it is not loaded: here even a wrong shape.
-    tensors.push(("lm_head.weight".to_string(), vec![3, 5]));
+    // A stray head of the right shape is not loaded.
+    tensors.push(("lm_head.weight".to_string(), HEAD_SHAPE.to_vec()));
     let ckpt = checkpoint(tensors);
     check_weights(&tied, &ckpt).unwrap();
     let family = Qwen3::new(tied);
@@ -263,6 +263,23 @@ fn weights_tied_ignore_a_stray_head() {
         loaded.device_bytes(),
         checkpoint(expected_tensors(&config_tied(true))).device_bytes()
     );
+    // A stray head of the wrong shape or dtype is refused, naming it.
+    let mut bad = expected_tensors(&config_tied(true));
+    bad.push(("lm_head.weight".to_string(), vec![3, 5]));
+    assert!(matches!(
+        check_weights(&config_tied(true), &checkpoint(bad)),
+        Err(ModelError::TensorShape { name, .. }) if name == "lm_head.weight"
+    ));
+    let mut ckpt = checkpoint({
+        let mut t = expected_tensors(&config_tied(true));
+        t.push(("lm_head.weight".to_string(), HEAD_SHAPE.to_vec()));
+        t
+    });
+    ckpt.tensors.get_mut("lm_head.weight").unwrap().dtype = Dtype::F16;
+    assert!(matches!(
+        check_weights(&config_tied(true), &ckpt),
+        Err(ModelError::TensorDtype { name, .. }) if name == "lm_head.weight"
+    ));
     // Another unknown tensor is still refused.
     let mut tensors = expected_tensors(&config_tied(true));
     tensors.push(("lm_head.bias".to_string(), vec![5]));

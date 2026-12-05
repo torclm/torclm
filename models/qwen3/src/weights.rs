@@ -167,11 +167,19 @@ pub fn expected_tensors(c: &Qwen3Config) -> Vec<(String, Vec<u64>)> {
 /// Refuses a checkpoint that is not exactly the expected tensors: the first missing one (in
 /// model order), then one of the wrong shape or dtype, then the first extra one (in name order).
 /// An untied checkpoint without `lm_head.weight` is refused as missing it. With tied embeddings
-/// a stray `lm_head.weight` is accepted whatever it holds: it is not loaded.
+/// a stray `lm_head.weight` is accepted if it is `[vocab, hidden]` BF16 (refused naming it
+/// otherwise): it is not loaded.
 /// Headers only: nothing is read from the weights and nothing is allocated.
 pub fn check_weights(c: &Qwen3Config, ckpt: &Checkpoint) -> Result<(), ModelError> {
     let expected = expected_tensors(c);
-    for (name, shape) in &expected {
+    // A stray head of a tied checkpoint is not loaded, but it must be what it says it is.
+    let stray = (c.tie_word_embeddings && ckpt.tensors.contains_key(LM_HEAD)).then(|| {
+        (
+            LM_HEAD.to_string(),
+            vec![c.vocab_size as u64, c.hidden_size as u64],
+        )
+    });
+    for (name, shape) in expected.iter().chain(&stray) {
         let Some(found) = ckpt.tensors.get(name) else {
             return Err(ModelError::MissingTensor { name: name.clone() });
         };

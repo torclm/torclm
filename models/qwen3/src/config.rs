@@ -39,10 +39,11 @@ pub struct Qwen3Config {
 /// The one head size the attention kernel serves.
 const HEAD_DIM: usize = 128;
 
-/// The most positions accepted: those of the checkpoint this engine is checked with. The RoPE
-/// table is built at `bind` for every position the model supports (10 MiB at this cap) and is
-/// not counted by the memory plan, so the cap keeps it small; a longer context needs a RoPE
-/// scaling, which is refused anyway.
+/// The most positions served: those of the checkpoint this engine is checked with. A model that
+/// declares more (Qwen3-4B 2507: 262,144) is served up to this number, not refused. The RoPE
+/// table is built at `bind` for every served position (10 MiB at this cap) and sized by the
+/// memory plan, so the cap keeps it small; a longer context needs a RoPE scaling, which is
+/// refused anyway.
 pub const MAX_POSITIONS: usize = 40_960;
 
 fn refuse(field: &str, detail: impl Into<String>) -> ModelError {
@@ -102,22 +103,32 @@ impl Qwen3Config {
             head_dim: self.head_dim,
             intermediate: self.intermediate_size,
             vocab: self.vocab_size,
-            max_positions: self.max_position_embeddings,
+            max_positions: self.positions(),
         }
+    }
+
+    /// The positions the engine serves: the model's `max_position_embeddings`, at most
+    /// [`MAX_POSITIONS`]. Everything that is sized by positions (the RoPE table, the attention
+    /// scratch, the context a request may use, the memory plan) takes this number.
+    pub fn positions(&self) -> usize {
+        self.max_position_embeddings.min(MAX_POSITIONS)
+    }
+
+    /// A line for `inspect` and `serve` when the model declares more positions than the engine
+    /// serves; `None` when it serves them all.
+    pub fn positions_note(&self) -> Option<String> {
+        (self.max_position_embeddings > MAX_POSITIONS).then(|| {
+            format!(
+                "positions: {} of the model's {}",
+                self.positions(),
+                self.max_position_embeddings
+            )
+        })
     }
 
     /// The sizes the kernels need: heads in whole groups, a head of 128, every matrix width a
     /// multiple of 8 (the kernels read 16-byte words).
     fn check_dimensions(&self) -> Result<(), ModelError> {
-        if self.max_position_embeddings > MAX_POSITIONS {
-            return Err(refuse(
-                "max_position_embeddings",
-                format!(
-                    "{}; this engine supports at most {MAX_POSITIONS}",
-                    self.max_position_embeddings
-                ),
-            ));
-        }
         if !self
             .num_attention_heads
             .is_multiple_of(self.num_key_value_heads)

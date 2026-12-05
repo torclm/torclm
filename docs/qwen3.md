@@ -4,7 +4,7 @@ The first model family TorcLM runs, in `models/qwen3`, checked on `Qwen/Qwen3-8B
 
 ## The checkpoints it runs
 
-The family reads the sizes from `config.json`, so every dense Qwen3 checkpoint that has BF16 weights, heads of 128 and the options below runs. Qwen3-8B is the model the engine is tuned and checked on; the others are the same code on other numbers, with one difference between them, the head: the 0.6B, 1.7B and 4B checkpoints tie it to the embedding table (see below).
+The family reads the sizes from `config.json`, so every dense Qwen3 checkpoint that has BF16 weights, heads of 128 and the options below runs. Qwen3-8B is the model the engine is tuned and checked on; the others are the same code on other numbers, with two differences between them, the head and the context: the 0.6B, 1.7B and 4B checkpoints tie it to the embedding table (see below), and the 2507 variants declare a context of 262,144 positions, of which the engine serves 40,960.
 
 | Checkpoint | Embeddings | Level of checking |
 | --- | --- | --- |
@@ -31,7 +31,7 @@ The core of the engine names no model. The registry in `models/families` reads `
 | `vocab_size` | 151,936 | Embedding rows and logits; must match both tensors |
 | `rms_norm_eps` | 1e-6 | Every RMSNorm, the per-head ones included |
 | `rope_theta` | 1,000,000 | The RoPE base; if `rope_parameters` also gives one, the two must agree |
-| `max_position_embeddings` | 40,960 | The longest context; at most 40,960 (the RoPE table is built for every position at load) |
+| `max_position_embeddings` | 40,960 | The longest context. The engine serves at most 40,960 positions: a model that declares more (Qwen3-4B 2507 declares 262,144, with `rope_theta` 5,000,000, which is used as given) loads and is capped at 40,960, everywhere positions size something (the RoPE table, built for every served position at load; the attention scratch; the context a request may use; the memory plan). `torclm inspect` and the `serve` start-up print `positions: 40960 of the model's 262144` when the cap applies. A model that declares fewer keeps its own value |
 
 `tie_word_embeddings` is read, not refused: `false` or absent (Qwen3-8B, 14B, 32B) gives the head its own tensor, `lm_head.weight`; `true` (Qwen3-0.6B, 1.7B, 4B) makes the embedding table the head.
 
@@ -39,7 +39,7 @@ Refused unless they have the one value implemented (absent means the Qwen3 defau
 
 ## The weights
 
-`weights.rs` lists the tensors the configuration implies: the embedding `[vocab][hidden]`, then 11 per layer (`input_layernorm`, `q_proj`, `k_proj`, `v_proj`, `o_proj`, `q_norm`, `k_norm`, `post_attention_layernorm`, `gate_proj`, `up_proj`, `down_proj`), then the final norm and `lm_head`: 399 tensors for Qwen3-8B, 16.38 GB. With tied embeddings there is no `lm_head` tensor: the head reads `model.embed_tokens.weight` (the same `[vocab][hidden]` layout), which is loaded once, bound to the head by sharing its device region (no copy), and counted once in the memory plan. As `transformers` does, a tied checkpoint that also ships `lm_head.weight` has it ignored: it is neither loaded nor counted. An untied checkpoint without `lm_head.weight` is refused, naming the tensor. `torclm inspect` prints `head: tied to the embedding table, loaded once` for a tied model. `check_weights` reads the checkpoint's headers only and refuses a missing tensor, an extra one, a shape that disagrees with the configuration and a dtype other than BF16, naming the tensor, before any GPU allocation. Matrices are `[out][in]`, row-major, as stored; the kernels read them in place from the arena.
+`weights.rs` lists the tensors the configuration implies: the embedding `[vocab][hidden]`, then 11 per layer (`input_layernorm`, `q_proj`, `k_proj`, `v_proj`, `o_proj`, `q_norm`, `k_norm`, `post_attention_layernorm`, `gate_proj`, `up_proj`, `down_proj`), then the final norm and `lm_head`: 399 tensors for Qwen3-8B, 16.38 GB. With tied embeddings there is no `lm_head` tensor: the head reads `model.embed_tokens.weight` (the same `[vocab][hidden]` layout), which is loaded once, bound to the head by sharing its device region (no copy), and counted once in the memory plan. As `transformers` does, a tied checkpoint that also ships `lm_head.weight` has it ignored: it is neither loaded nor counted (it must still be `[vocab][hidden]` BF16, or it is refused, naming it). An untied checkpoint without `lm_head.weight` is refused, naming the tensor. `torclm inspect` prints `head: tied to the embedding table, loaded once` for a tied model. `check_weights` reads the checkpoint's headers only and refuses a missing tensor, an extra one, a shape that disagrees with the configuration and a dtype other than BF16, naming the tensor, before any GPU allocation. Matrices are `[out][in]`, row-major, as stored; the kernels read them in place from the arena.
 
 ## The forward pass
 

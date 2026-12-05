@@ -43,7 +43,7 @@ pub struct Qwen3Forward {
 
 impl Qwen3Forward {
     /// Finds every tensor of the configuration in `weights` and uploads the RoPE table for all
-    /// `max_position_embeddings` positions (10 MiB for Qwen3-8B).
+    /// `positions()` positions, at most 40,960 (10 MiB for Qwen3-8B).
     pub fn bind(c: &Qwen3Config, gpu: &Gpu, weights: &WeightMap) -> Result<Self, ModelError> {
         let region = |name: &String| {
             weights
@@ -67,12 +67,7 @@ impl Qwen3Forward {
             } else {
                 region(&LM_HEAD.to_string())?
             },
-            rope_table: upload_rope_table(
-                gpu,
-                c.rope_theta,
-                c.head_dim,
-                c.max_position_embeddings,
-            )?,
+            rope_table: upload_rope_table(gpu, c.rope_theta, c.head_dim, c.positions())?,
         })
     }
 
