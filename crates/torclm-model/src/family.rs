@@ -104,6 +104,32 @@ pub trait Family {
     /// it runs before any GPU allocation.
     fn check_weights(&self, ckpt: &Checkpoint) -> Result<(), ModelError>;
 
+    /// A line saying so when the engine serves fewer positions than the model declares (the
+    /// cap applies); `None` otherwise. Printed by `inspect` and at `serve` start-up.
+    fn position_note(&self) -> Option<String> {
+        None
+    }
+
+    /// The output head is the embedding table (tied embeddings): the checkpoint has no tensor of
+    /// its own for it and the table is loaded, and counted in the memory plan, once.
+    fn tied_embeddings(&self) -> bool {
+        false
+    }
+
+    /// Tensors a checkpoint may carry that this family does not load (a head that ties
+    /// embeddings but ships its own tensor anyway, which `transformers` ignores too). Accepted by
+    /// [`Family::check_weights`], left out of the load and of the memory plan.
+    fn skipped_tensors(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The checkpoint as it is loaded: checked by [`Family::check_weights`], without the
+    /// [`Family::skipped_tensors`]. Every caller that sizes or loads weights goes through this.
+    fn loadable(&self, ckpt: &Checkpoint) -> Result<Checkpoint, ModelError> {
+        self.check_weights(ckpt)?;
+        Ok(ckpt.without(&self.skipped_tensors()))
+    }
+
     /// Binds the loaded weights into a forward pass. It keeps the weights' regions, never a
     /// borrow of the arena: views are taken from `Run::arena` at each call.
     fn bind(&self, gpu: &Gpu, weights: &WeightMap) -> Result<Box<dyn Forward>, ModelError>;

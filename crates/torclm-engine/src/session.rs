@@ -145,7 +145,7 @@ impl<'g> Session<'g> {
         check_context(family.shape(), options.context)?;
         options.check()?;
         let ckpt = Checkpoint::open(dir).map_err(torclm_model::ModelError::from)?;
-        family.check_weights(&ckpt)?;
+        let ckpt = family.loadable(&ckpt)?;
         let spec = family.state_spec();
         let request = serve_request(
             ckpt.device_bytes(),

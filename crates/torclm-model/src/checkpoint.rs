@@ -130,6 +130,20 @@ impl Checkpoint {
         })
     }
 
+    /// This checkpoint without the tensors in `names` (those absent are ignored): what a family
+    /// loads when the checkpoint carries tensors it does not use.
+    pub fn without(&self, names: &[String]) -> Checkpoint {
+        Checkpoint {
+            dir: self.dir.clone(),
+            tensors: self
+                .tensors
+                .iter()
+                .filter(|(name, _)| !names.contains(name))
+                .map(|(name, info)| (name.clone(), info.clone()))
+                .collect(),
+        }
+    }
+
     /// Arena space the weights need once loaded: each tensor's size rounded up to the arena's
     /// 256-byte alignment, summed (`u64::MAX` if that overflows, which no arena can satisfy).
     pub fn device_bytes(&self) -> u64 {

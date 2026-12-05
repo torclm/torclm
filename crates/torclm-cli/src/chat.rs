@@ -78,10 +78,14 @@ pub struct Settings {
 const BF16_BYTES: u64 = 2;
 
 /// The bytes a decoded token reads from `weights` bytes of weights: every weight once, except
-/// the embedding table, of which it reads one row (its token's). The families keep the head as
-/// its own tensor (tied embeddings are refused), so the table is not read again as the head.
-pub fn bytes_per_token(weights: u64, shape: &ModelShape) -> u64 {
+/// the embedding table, of which it reads one row (its token's). With the head as its own tensor
+/// the table is not read again as the head. With tied embeddings (`tied`) the table is the head,
+/// so the token reads all of it, and its embedding row besides.
+pub fn bytes_per_token(weights: u64, shape: &ModelShape, tied: bool) -> u64 {
     let row = shape.hidden as u64 * BF16_BYTES;
+    if tied {
+        return weights.saturating_add(row);
+    }
     let table = shape.vocab as u64 * row;
     weights.saturating_sub(table) + row
 }
@@ -93,6 +97,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     }
     // Refused before the load, with the hint, when the context does not fit.
     let family = torclm_families::open(dir)?;
+    let tied = family.tied_embeddings();
     RunSizing::of(&*family, &Checkpoint::open(dir)?, options.context)?
         .plan(mem_available_bytes()?, config.host_reserve_bytes)?;
     let text = Text::open(dir)?;
@@ -112,7 +117,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     let settings = Settings {
         options,
         defaults,
-        bytes_per_token: bytes_per_token(started.load.bytes, &started.shape),
+        bytes_per_token: bytes_per_token(started.load.bytes, &started.shape, tied),
         terminal: stdin.is_terminal(),
     };
     println!("one line is one turn; /reset starts a new conversation; end of input ends");

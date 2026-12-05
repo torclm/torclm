@@ -6,9 +6,9 @@
 
 use std::path::PathBuf;
 
-use torclm_model::{Checkpoint, Dtype, ModelError, TensorInfo};
+use torclm_model::{Checkpoint, Dtype, Family, ModelError, TensorInfo};
 use torclm_qwen3::reference::{LayerWeightsF64, layer_f64};
-use torclm_qwen3::{LayerTensors, Qwen3Config, check_weights, expected_tensors};
+use torclm_qwen3::{LayerTensors, Qwen3, Qwen3Config, check_weights, expected_tensors};
 use torclm_reference::ops::rope_table;
 
 const FIXTURE: &str = include_str!("fixtures/config.json");
@@ -45,6 +45,15 @@ fn checkpoint(tensors: Vec<(String, Vec<u64>)>) -> Checkpoint {
 fn full() -> Checkpoint {
     checkpoint(expected_tensors(&config()))
 }
+
+/// The configuration with `tie_word_embeddings` set to `tied`.
+fn config_tied(tied: bool) -> Qwen3Config {
+    let mut config: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    config["tie_word_embeddings"] = tied.into();
+    Qwen3Config::parse(&config.to_string()).unwrap()
+}
+
+const HEAD_SHAPE: [u64; 2] = [151_936, 4096];
 
 #[test]
 fn weights_match_the_config() {
@@ -218,4 +227,89 @@ fn moving_every_position_by_one_changes_the_layer() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f64::max);
     assert!(largest > rms / 32.0, "largest change {largest}, rms {rms}");
+}
+
+#[test]
+fn weights_tied_have_no_head_tensor() {
+    let tied = config_tied(true);
+    let expected = expected_tensors(&tied);
+    assert_eq!(expected.len(), 398);
+    assert!(expected.iter().all(|(name, _)| name != "lm_head.weight"));
+    let ckpt = checkpoint(expected);
+    check_weights(&tied, &ckpt).unwrap();
+    // Loaded once: the whole checkpoint, and nothing is skipped from it.
+    let family = Qwen3::new(tied);
+    assert!(family.tied_embeddings());
+    assert_eq!(family.loadable(&ckpt).unwrap().tensors.len(), 398);
+    // The memory plan counts the table once: a tied checkpoint is one table smaller.
+    let table = HEAD_SHAPE.iter().product::<u64>() * 2;
+    assert_eq!(full().device_bytes() - ckpt.device_bytes(), table);
+}
+
+#[test]
+fn weights_tied_ignore_a_stray_head() {
+    let tied = config_tied(true);
+    let mut tensors = expected_tensors(&tied);
+    // A stray head of the right shape is not loaded.
+    tensors.push(("lm_head.weight".to_string(), HEAD_SHAPE.to_vec()));
+    let ckpt = checkpoint(tensors);
+    check_weights(&tied, &ckpt).unwrap();
+    let family = Qwen3::new(tied);
+    let loaded = family.loadable(&ckpt).unwrap();
+    assert!(!loaded.tensors.contains_key("lm_head.weight"));
+    assert!(loaded.tensors.contains_key("model.embed_tokens.weight"));
+    assert_eq!(loaded.tensors.len(), 398);
+    assert_eq!(
+        loaded.device_bytes(),
+        checkpoint(expected_tensors(&config_tied(true))).device_bytes()
+    );
+    // A stray head of the wrong shape or dtype is refused, naming it.
+    let mut bad = expected_tensors(&config_tied(true));
+    bad.push(("lm_head.weight".to_string(), vec![3, 5]));
+    assert!(matches!(
+        check_weights(&config_tied(true), &checkpoint(bad)),
+        Err(ModelError::TensorShape { name, .. }) if name == "lm_head.weight"
+    ));
+    let mut ckpt = checkpoint({
+        let mut t = expected_tensors(&config_tied(true));
+        t.push(("lm_head.weight".to_string(), HEAD_SHAPE.to_vec()));
+        t
+    });
+    ckpt.tensors.get_mut("lm_head.weight").unwrap().dtype = Dtype::F16;
+    assert!(matches!(
+        check_weights(&config_tied(true), &ckpt),
+        Err(ModelError::TensorDtype { name, .. }) if name == "lm_head.weight"
+    ));
+    // Another unknown tensor is still refused.
+    let mut tensors = expected_tensors(&config_tied(true));
+    tensors.push(("lm_head.bias".to_string(), vec![5]));
+    assert!(matches!(
+        check_weights(&config_tied(true), &checkpoint(tensors)),
+        Err(ModelError::UnexpectedTensor { name }) if name == "lm_head.bias"
+    ));
+}
+
+#[test]
+fn weights_untied_keep_their_head() {
+    for config in [config(), config_tied(false)] {
+        let ckpt = full();
+        let family = Qwen3::new(config);
+        assert!(!family.tied_embeddings());
+        assert!(family.skipped_tensors().is_empty());
+        let loaded = family.loadable(&ckpt).unwrap();
+        assert_eq!(loaded.tensors.len(), 399);
+        assert_eq!(loaded.device_bytes(), ckpt.device_bytes());
+    }
+}
+
+#[test]
+fn weights_untied_without_a_head_refused() {
+    let mut ckpt = full();
+    ckpt.tensors.remove("lm_head.weight");
+    for config in [config(), config_tied(false)] {
+        match Qwen3::new(config).loadable(&ckpt) {
+            Err(ModelError::MissingTensor { name }) => assert_eq!(name, "lm_head.weight"),
+            other => panic!("{other:?}"),
+        }
+    }
 }

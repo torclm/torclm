@@ -98,7 +98,7 @@ OpenAI's Chat Completions, as published in OpenAI's API reference (`crates/torcl
 
 - **Reasoning and tool calls are parsed, but a call is not guaranteed valid.** See [Reasoning and tool calls](#reasoning-and-tool-calls). Nothing constrains what the model writes: a malformed call stays text. Grammar-constrained generation (`tool_choice: "required"`, a named function, calls that are valid by construction) comes in M6.
 - **No prefix cache.** Every request prefills its whole prompt, even a conversation that only grew by one turn. M4.
-- **One model family**: Qwen3 (checked on Qwen3-8B).
+- **One model family**: Qwen3 (8B is tuned and checked against transformers; the 0.6B, 1.7B, 4B, 14B and 32B checkpoints are to be measured, see [Qwen3](qwen3.md#the-checkpoints-it-runs)).
 - **Sampling on the CPU**, no logprobs, no penalties, no structured output. Its cost is the client's choice and shared: with top-k off (`top_k` 0 or −1) and top-p below 1, every row sorts all 151,936 ids, about 9 ms a row on the engine thread (a top-k above 64 sorts that many ids, so a large one costs nearly as much), which every request's step waits for (about 13 % of a 71 ms decode step for one such client; eight double the step). The checkpoint's defaults (top-k 20) take the one-pass path. The GPU sampler of M4 removes this.
 
 ## Reasoning and tool calls

@@ -29,13 +29,23 @@ fn families_open_reads_the_family_config() {
     assert_eq!(family.shape().layers, 36);
     assert_eq!(family.state_spec().bytes_per_token(), 147_456);
 
-    // The family's own refusals come through the registry.
+    // Tied embeddings open: the head reads the embedding table.
     let tied = config.replace(
         "\"tie_word_embeddings\": false",
         "\"tie_word_embeddings\": true",
     );
+    assert!(
+        torclm_families::open(folder(&tied).path())
+            .unwrap()
+            .tied_embeddings()
+    );
+    // The family's own refusals come through the registry.
+    let bad = config.replace(
+        "\"tie_word_embeddings\": false",
+        "\"tie_word_embeddings\": \"yes\"",
+    );
     assert!(matches!(
-        torclm_families::open(folder(&tied).path()),
+        torclm_families::open(folder(&bad).path()),
         Err(ModelError::Config { field, .. }) if field == "tie_word_embeddings"
     ));
 }

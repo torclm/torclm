@@ -34,7 +34,7 @@ impl RunSizing {
         ckpt: &Checkpoint,
         context: usize,
     ) -> Result<RunSizing, CliError> {
-        family.check_weights(ckpt)?;
+        let ckpt = &family.loadable(ckpt)?;
         RunSizing::new(
             ckpt.device_bytes(),
             &family.state_spec(),
@@ -162,7 +162,21 @@ pub fn run(dir: &Path, context: usize, config: &Config) -> Result<(), CliError> 
     let ckpt = Checkpoint::open(dir)?;
     let available = mem_available_bytes()?;
     let sizing = match known_family(dir)? {
-        Ok(family) => Some(RunSizing::of(&*family, &ckpt, context)?),
+        Ok(family) => {
+            let sizing = RunSizing::of(&*family, &ckpt, context)?;
+            if let Some(note) = family.position_note() {
+                println!("{note}");
+            }
+            if family.tied_embeddings() {
+                println!("head: tied to the embedding table, loaded once");
+                for name in family.skipped_tensors() {
+                    if ckpt.tensors.contains_key(&name) {
+                        println!("not loaded: {name} (the embedding table is the head)");
+                    }
+                }
+            }
+            Some(sizing)
+        }
         Err(reason) => {
             println!("run at a context: not planned ({reason}); the weights alone are judged");
             None
