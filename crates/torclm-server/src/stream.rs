@@ -17,10 +17,13 @@ use axum::response::sse::Event as SseEvent;
 use futures_core::Stream;
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedReceiver;
-use torclm_api::{ApiErrorBody, ChatCompletionChunk, Usage};
+use torclm_api::{
+    ApiErrorBody, ChatCompletionChunk, FinishReason, Part, ReplyParser, ToolCall, Usage,
+};
 use torclm_engine::{EngineHandle, Event};
 use torclm_model::RequestId;
 
+use crate::ids::new_call_id;
 use crate::reply::{Ending, Outcome, Reply};
 use crate::request_log::RequestLog;
 
@@ -80,12 +83,15 @@ pub(crate) struct ChunkHeader {
 pub(crate) struct ReplyStream {
     events: UnboundedReceiver<Event>,
     reply: Reply,
+    parser: ReplyParser,
     guard: CancelOnDrop,
     log: RequestLog,
     header: ChunkHeader,
     include_usage: bool,
     broken: Arc<AtomicBool>,
     out: VecDeque<SseEvent>,
+    /// The function calls sent so far: the next one's index.
+    calls_sent: usize,
     ended: bool,
 }
 
@@ -94,6 +100,7 @@ impl ReplyStream {
     pub fn new(
         events: UnboundedReceiver<Event>,
         reply: Reply,
+        parser: ReplyParser,
         guard: CancelOnDrop,
         log: RequestLog,
         header: ChunkHeader,
@@ -104,12 +111,14 @@ impl ReplyStream {
         let mut stream = ReplyStream {
             events,
             reply,
+            parser,
             guard,
             log,
             header,
             include_usage,
             broken,
             out: VecDeque::new(),
+            calls_sent: 0,
             ended: false,
         };
         stream.push(&first);
@@ -122,10 +131,25 @@ impl ReplyStream {
         self.out.push_back(SseEvent::default().data(data));
     }
 
-    fn content(&mut self, text: String) {
-        if !text.is_empty() {
+    /// One chunk for each part of the structured reply, in order. A function call is one delta
+    /// carrying the whole call.
+    fn parts(&mut self, parts: Vec<Part>) {
+        for part in parts {
             let h = &self.header;
-            let chunk = ChatCompletionChunk::content(&h.id, h.created, &h.model, text);
+            let chunk = match part {
+                Part::Content(text) => {
+                    ChatCompletionChunk::content(&h.id, h.created, &h.model, text)
+                }
+                Part::Reasoning(text) => {
+                    ChatCompletionChunk::reasoning(&h.id, h.created, &h.model, text)
+                }
+                Part::ToolCall(call) => {
+                    let call = ToolCall::new(new_call_id(), call);
+                    let index = self.calls_sent;
+                    self.calls_sent += 1;
+                    ChatCompletionChunk::tool_call(&h.id, h.created, &h.model, index, call)
+                }
+            };
             self.push(&chunk);
         }
     }
@@ -133,7 +157,10 @@ impl ReplyStream {
     /// Turns one event (`None`: the events ended) into SSE events.
     fn on_event(&mut self, event: Option<Event>) {
         match self.reply.on_event(event) {
-            Outcome::Text(text) => self.content(text),
+            Outcome::Text(text) => {
+                let parts = self.parser.push(&text);
+                self.parts(parts);
+            }
             Outcome::Done {
                 text,
                 ending,
@@ -141,9 +168,16 @@ impl ReplyStream {
                 completion_tokens,
             } => {
                 self.guard.ended(ending);
-                self.content(text);
+                let mut parts = self.parser.push(&text);
+                parts.extend(self.parser.finish());
+                self.parts(parts);
+                let finish = if self.calls_sent > 0 {
+                    FinishReason::ToolCalls
+                } else {
+                    ending.api()
+                };
                 let h = &self.header;
-                let last = ChatCompletionChunk::last(&h.id, h.created, &h.model, ending.api());
+                let last = ChatCompletionChunk::last(&h.id, h.created, &h.model, finish);
                 self.push(&last);
                 if self.include_usage {
                     let h = &self.header;
@@ -156,6 +190,7 @@ impl ReplyStream {
                     self.push(&usage);
                 }
                 self.out.push_back(SseEvent::default().data("[DONE]"));
+                self.log.tool_calls(self.calls_sent);
                 self.log
                     .ended(ending.word(), 200, prompt_tokens, completion_tokens);
                 self.ended = true;

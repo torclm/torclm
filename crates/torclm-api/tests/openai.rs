@@ -4,8 +4,8 @@
 
 use serde_json::{Value, json};
 use torclm_api::{
-    ApiErrorBody, ChatCompletion, ChatCompletionChunk, FinishReason, Usage, ValidRequest,
-    chat_completion_id, parse_request, validate,
+    ApiErrorBody, ChatCompletion, ChatCompletionChunk, FinishReason, FunctionCall, ResponseMessage,
+    ToolCall, Usage, ValidRequest, chat_completion_id, parse_request, validate,
 };
 
 fn fixture(name: &str) -> Value {
@@ -80,7 +80,7 @@ fn response_shapes_match_fixtures() {
         id.clone(),
         created,
         model.into(),
-        "Hello! How can I help you today?".into(),
+        ResponseMessage::text("Hello! How can I help you today?".into()),
         FinishReason::Stop,
         Usage::new(19, 10),
     );
@@ -412,4 +412,86 @@ fn duplicate_keys_are_refused_at_every_level() {
         r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "a", "text": "b"}]}]}"#,
     );
     assert!(deep.error.message.contains("duplicate field `text`"));
+}
+
+fn call(name: &str, arguments: &str) -> ToolCall {
+    ToolCall::new(
+        "call_abcdefghijklmnopqrstuvwx".into(),
+        FunctionCall {
+            name: name.into(),
+            arguments: arguments.into(),
+        },
+    )
+}
+
+#[test]
+fn a_reply_with_reasoning_and_a_call_has_openai_shape() {
+    let message = ResponseMessage::structured(
+        " \n".into(),
+        "I should look it up.".into(),
+        vec![call("get_weather", r#"{"city":"Paris"}"#)],
+    );
+    let completion = ChatCompletion::new(
+        "chatcmpl-x".into(),
+        1,
+        "m".into(),
+        message,
+        FinishReason::ToolCalls,
+        Usage::new(3, 4),
+    );
+    let value = serde_json::to_value(&completion).unwrap();
+    assert_eq!(
+        value["choices"][0],
+        serde_json::json!({
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": "I should look it up.",
+                "tool_calls": [{
+                    "id": "call_abcdefghijklmnopqrstuvwx",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+                }]
+            },
+            "finish_reason": "tool_calls",
+            "logprobs": null
+        })
+    );
+}
+
+#[test]
+fn a_plain_message_has_no_reasoning_or_call_fields() {
+    let message = ResponseMessage::structured("Hi".into(), String::new(), Vec::new());
+    assert_eq!(
+        serde_json::to_value(&message).unwrap(),
+        serde_json::json!({"role": "assistant", "content": "Hi"})
+    );
+    // Whitespace-only content stays a string when there is no call.
+    let message = ResponseMessage::structured(" ".into(), String::new(), Vec::new());
+    assert_eq!(serde_json::to_value(&message).unwrap()["content"], " ");
+}
+
+#[test]
+fn streamed_deltas_have_openai_shape() {
+    let chunk = ChatCompletionChunk::reasoning("id", 1, "m", "hmm".into());
+    let value = serde_json::to_value(&chunk).unwrap();
+    assert_eq!(
+        value["choices"][0]["delta"],
+        serde_json::json!({"reasoning_content": "hmm"})
+    );
+    let chunk = ChatCompletionChunk::tool_call("id", 1, "m", 1, call("f", "{}"));
+    let value = serde_json::to_value(&chunk).unwrap();
+    assert_eq!(
+        value["choices"][0]["delta"],
+        serde_json::json!({"tool_calls": [{
+            "index": 1,
+            "id": "call_abcdefghijklmnopqrstuvwx",
+            "type": "function",
+            "function": {"name": "f", "arguments": "{}"}
+        }]})
+    );
+    let last = ChatCompletionChunk::last("id", 1, "m", FinishReason::ToolCalls);
+    let value = serde_json::to_value(&last).unwrap();
+    assert_eq!(value["choices"][0]["finish_reason"], "tool_calls");
 }

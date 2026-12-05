@@ -1,9 +1,6 @@
 //! The routes: chat completions (JSON or SSE), the model list and the served model, health.
 
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -17,7 +14,8 @@ use axum::routing::{get, post};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 use torclm_api::{
-    ApiErrorBody, ChatCompletion, Usage, ValidRequest, chat_completion_id, parse_request, validate,
+    ApiErrorBody, ChatCompletion, Part, ReplyParser, ResponseMessage, ToolCall, Usage,
+    ValidRequest, parse_request, validate,
 };
 use torclm_engine::{Event, Health, RequestOptions, Sampling, SamplingRequest, fallback_seed};
 use torclm_model::RequestId;
@@ -25,6 +23,7 @@ use torclm_model::generation::SamplingDefaults;
 
 use crate::auth::{AllowedHosts, KeyDigest, require_host, require_key};
 use crate::error::{HttpError, json, sampling_refused};
+use crate::ids::{new_call_id, new_chat_id};
 use crate::limit::with_permit;
 use crate::reply::{Outcome, Reply};
 use crate::request_log::{Logged, RequestLog, access_log};
@@ -54,17 +53,6 @@ pub(crate) fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// A fresh `chatcmpl-` id. Ids must be unique, not secret, and must show nothing else: a
-/// process-wide counter through two randomly keyed hashers (the standard library's SipHash), 128
-/// bits. Not the sampler's seed sequence, whose next values an id would otherwise reveal.
-fn new_id() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    static KEYS: OnceLock<(RandomState, RandomState)> = OnceLock::new();
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let (high, low) = KEYS.get_or_init(|| (RandomState::new(), RandomState::new()));
-    chat_completion_id(u128::from(high.hash_one(n)) << 64 | u128::from(low.hash_one(n)))
-}
-
 /// What a request keeps once its prompt is made: the conversation and the tools are gone, so a
 /// long reply does not hold them (only the prompt ids, in the engine).
 struct Kept {
@@ -73,6 +61,10 @@ struct Kept {
     stream: bool,
     include_usage: bool,
     sampling: Sampling,
+    /// The prompt ends inside an open `<think>`: the reply starts in reasoning.
+    reasoning_open: bool,
+    /// The request has `tools`: `<tool_call>` blocks of the reply become function calls.
+    tools: bool,
 }
 
 /// A request accepted by the engine.
@@ -90,7 +82,7 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let mut log = RequestLog::new(new_id(), &method, &uri);
+    let mut log = RequestLog::new(new_chat_id(), &method, &uri);
     let admitted = match admit(&state, &headers, body).await {
         Ok(admitted) => admitted,
         Err(error) => {
@@ -108,6 +100,7 @@ async fn chat_completions(
     log.stream(kept.stream);
     let guard = CancelOnDrop::new(state.engine.clone(), request);
     let reply = Reply::new(&state.text.tokenizer, kept.stops, prompt_tokens);
+    let parser = ReplyParser::new(kept.reasoning_open, kept.tools);
     let header = ChunkHeader {
         id: log.id().to_string(),
         created: unix_seconds(),
@@ -118,6 +111,7 @@ async fn chat_completions(
         let stream = ReplyStream::new(
             events,
             reply,
+            parser,
             guard,
             log,
             header,
@@ -132,7 +126,7 @@ async fn chat_completions(
                 .into_response(),
         )
     } else {
-        Logged::mark(whole(&state, events, reply, guard, log, header).await)
+        Logged::mark(whole(&state, events, reply, parser, guard, log, header).await)
     }
 }
 
@@ -226,19 +220,24 @@ fn prepare(
         fallback_seed(),
     )
     .map_err(sampling_refused)?;
-    let prompt = text.prompt(&messages, &render).map_err(|e| match e {
-        PromptError::Render(e) => HttpError::invalid(
-            format!("the chat template could not render `messages`: {e}"),
-            Some("messages"),
-        ),
-        PromptError::Encode(e) => HttpError::server(format!("tokenizing the prompt: {e}")),
-    })?;
+    let tools = render.tools.is_some();
+    let (prompt, reasoning_open) =
+        text.prompt_and_state(&messages, &render)
+            .map_err(|e| match e {
+                PromptError::Render(e) => HttpError::invalid(
+                    format!("the chat template could not render `messages`: {e}"),
+                    Some("messages"),
+                ),
+                PromptError::Encode(e) => HttpError::server(format!("tokenizing the prompt: {e}")),
+            })?;
     let kept = Kept {
         max_tokens,
         stops,
         stream,
         include_usage,
         sampling,
+        reasoning_open,
+        tools,
     };
     Ok((kept, prompt))
 }
@@ -249,16 +248,17 @@ async fn whole(
     state: &AppState,
     mut events: UnboundedReceiver<Event>,
     mut reply: Reply,
+    mut parser: ReplyParser,
     mut guard: CancelOnDrop,
     mut log: RequestLog,
     header: ChunkHeader,
 ) -> Response {
-    let mut content = String::new();
+    let mut message = Message::default();
     loop {
         let event = events.recv().await;
         match reply.on_event(event) {
             Outcome::Text(text) => {
-                content.push_str(&text);
+                message.add(parser.push(&text));
                 log.counts(reply.prompt_tokens(), reply.completion_tokens());
             }
             Outcome::Done {
@@ -268,14 +268,21 @@ async fn whole(
                 completion_tokens,
             } => {
                 guard.ended(ending);
-                content.push_str(&text);
+                message.add(parser.push(&text));
+                message.add(parser.finish());
+                let finish = if message.tool_calls.is_empty() {
+                    ending.api()
+                } else {
+                    torclm_api::FinishReason::ToolCalls
+                };
+                log.tool_calls(message.tool_calls.len());
                 log.ended(ending.word(), 200, prompt_tokens, completion_tokens);
                 let body = ChatCompletion::new(
                     header.id,
                     header.created,
                     header.model,
-                    content,
-                    ending.api(),
+                    message.into_response(),
+                    finish,
                     Usage::new(prompt_tokens, completion_tokens),
                 );
                 return json(StatusCode::OK, &body);
@@ -303,6 +310,30 @@ async fn whole(
                 return HttpError::server(message).into_response();
             }
         }
+    }
+}
+
+/// The parts of a non-streamed reply, gathered.
+#[derive(Default)]
+struct Message {
+    reasoning: String,
+    content: String,
+    tool_calls: Vec<ToolCall>,
+}
+
+impl Message {
+    fn add(&mut self, parts: Vec<Part>) {
+        for part in parts {
+            match part {
+                Part::Reasoning(text) => self.reasoning.push_str(&text),
+                Part::Content(text) => self.content.push_str(&text),
+                Part::ToolCall(call) => self.tool_calls.push(ToolCall::new(new_call_id(), call)),
+            }
+        }
+    }
+
+    fn into_response(self) -> ResponseMessage {
+        ResponseMessage::structured(self.content, self.reasoning, self.tool_calls)
     }
 }
 

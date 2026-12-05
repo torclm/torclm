@@ -1,0 +1,1 @@
+{% for m in messages %}<|{{ m.role }}|> {{ m.content }} <|end|> {% endfor %}{% if add_generation_prompt %}<|assistant|>{% if enable_thinking is defined %}{% if enable_thinking %} <think>{% else %} <think> </think>{% endif %}{% endif %}{% endif %}

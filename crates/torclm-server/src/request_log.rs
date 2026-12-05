@@ -44,6 +44,8 @@ pub(crate) struct RequestRecord {
     pub duration: Duration,
     /// Why it ended: `stop`, `length`, `cancelled` or `error`.
     pub finish: Option<&'static str>,
+    /// The function calls the reply holds (only a count: never a name or an argument).
+    pub tool_calls: Option<usize>,
     /// The field a refusal names.
     pub param: Option<String>,
 }
@@ -88,6 +90,9 @@ impl RequestRecord {
         }
         if let Some(finish) = self.finish {
             let _ = write!(line, " finish={finish}");
+        }
+        if let Some(n) = self.tool_calls.filter(|&n| n > 0) {
+            let _ = write!(line, " tool_calls={n}");
         }
         if let Some(param) = &self.param {
             let _ = write!(line, " param={param}");
@@ -244,6 +249,11 @@ impl RequestLog {
         }
     }
 
+    /// The reply holds `n` function calls so far.
+    pub fn tool_calls(&mut self, n: usize) {
+        self.record.tool_calls = Some(n);
+    }
+
     /// A refusal: the status and the field, never the message.
     pub fn refused(&mut self, error: &HttpError) {
         self.record.status = Some(error.status.as_u16());
@@ -321,6 +331,7 @@ mod tests {
             ttft: Some(Duration::from_millis(250)),
             duration: Duration::from_millis(3250),
             finish: Some("stop"),
+            tool_calls: None,
             param: None,
         }
     }
@@ -332,6 +343,20 @@ mod tests {
             "request id=0a1b2c3d method=POST path=/v1/chat/completions status=200 stream=true \
              prompt_tokens=12 completion_tokens=41 ttft_ms=250 duration_ms=3250 tok_s=13.3 \
              finish=stop"
+        );
+    }
+
+    #[test]
+    fn a_line_counts_function_calls_and_names_none() {
+        let mut record = done();
+        record.tool_calls = Some(0);
+        assert!(!record.line().contains("tool_calls"));
+        record.tool_calls = Some(2);
+        assert_eq!(
+            record.line(),
+            "request id=0a1b2c3d method=POST path=/v1/chat/completions status=200 stream=true \
+             prompt_tokens=12 completion_tokens=41 ttft_ms=250 duration_ms=3250 tok_s=13.3 \
+             finish=stop tool_calls=2"
         );
     }
 

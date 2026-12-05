@@ -31,6 +31,7 @@
 
 mod auth;
 mod error;
+mod ids;
 mod limit;
 mod reply;
 mod request_log;
@@ -177,13 +178,26 @@ impl TextSide {
         messages: &[Message],
         options: &RenderOptions,
     ) -> Result<Vec<u32>, PromptError> {
+        self.prompt_and_state(messages, options).map(|(ids, _)| ids)
+    }
+
+    /// [`TextSide::prompt`], and whether the rendered prompt ends inside an open `<think>`
+    /// (so the reply starts in reasoning, see [`torclm_api::prompt_opens_reasoning`]).
+    pub fn prompt_and_state(
+        &self,
+        messages: &[Message],
+        options: &RenderOptions,
+    ) -> Result<(Vec<u32>, bool), PromptError> {
         let text = self
             .template
             .render(messages, options)
             .map_err(PromptError::Render)?;
-        self.tokenizer
+        let opens_reasoning = torclm_api::prompt_opens_reasoning(&text);
+        let ids = self
+            .tokenizer
             .encode(&text, false)
-            .map_err(PromptError::Encode)
+            .map_err(PromptError::Encode)?;
+        Ok((ids, opens_reasoning))
     }
 }
 
