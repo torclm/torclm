@@ -5,14 +5,19 @@
 //! the step before any is read, as RoPE-and-store runs before attention. A logits row at
 //! position `p` reads the request's tokens at positions `0..=p` back through its table and
 //! favours `(1 + Σ tokens) mod vocab`. So the answers depend on every token the request holds,
-//! through its own blocks: a wrong slot, a wrong table or a block shared between requests changes
-//! them, and [`PagedFake::misreads`] counts every read of a slot another request or position
-//! wrote last.
+//! through its blocks: a wrong slot or a wrong table changes them.
+//!
+//! As real K and V depend on every token before them, each slot also keeps a digest chained over
+//! the prefix it was computed after (its writer's slots for positions `0..p`, read through the
+//! writer's table, and each row's kind), and [`PagedFake::misreads`] counts every read of a slot
+//! that holds another position, or a digest other than the one the reader's own slots chain to:
+//! K and V computed after a different prefix. A block shared by requests with the same prefix
+//! (the prefix cache) reads correctly; one shared after a different prefix does not.
 
 use std::time::Duration;
 
 use torclm_cache::BLOCK_SIZE;
-use torclm_model::{RequestId, StepBatch, Tables};
+use torclm_model::{RequestId, RowKind, StepBatch, Tables};
 
 pub use crate::thread::{Hooks, spawn_with_hooks};
 use crate::{EngineError, Step};
@@ -21,14 +26,32 @@ use crate::{EngineError, Step};
 /// one has a probability of about 0.15, so sampled draws really depend on their keys.
 const FAVOURED: f32 = 1.0;
 
+/// One slot's content: what its K and V would be computed from.
+#[derive(Debug, Clone, Copy)]
+struct Written {
+    position: u32,
+    token: u32,
+    kind: RowKind,
+    digest: u64,
+}
+
+/// The digest of a prefix ending in `token` of `kind`, after a prefix of digest `before`.
+fn chain(before: u64, token: u32, kind: RowKind) -> u64 {
+    let mut z = before ^ (u64::from(token) << 1 | u64::from(kind == RowKind::Decode));
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// A fake model over a paged pool (see the module documentation).
 #[derive(Debug, Clone)]
 pub struct PagedFake {
     vocab: usize,
     capacity: usize,
     max_rows: usize,
-    /// Per slot: the request, position and token that wrote it last.
-    slots: Vec<Option<(RequestId, u32, u32)>>,
+    /// Per slot, what wrote it last: position, token, kind, and digest of the prefix up to it.
+    slots: Vec<Option<Written>>,
     fail_at: Option<u64>,
     delay: Duration,
     steps: u64,
@@ -68,7 +91,7 @@ impl PagedFake {
         self.steps
     }
 
-    /// Reads of a slot that another request, or another position, wrote last.
+    /// Reads of a slot holding another position, or K and V computed after another prefix.
     pub fn misreads(&self) -> u64 {
         self.misreads
     }
@@ -131,27 +154,49 @@ impl Step for PagedFake {
                 row.position, self.capacity
             )));
         }
-        // Every row's K and V first, as RoPE-and-store does before attention.
+        // Every row's K and V first, as RoPE-and-store does before attention (in row order, so
+        // a request's earlier row of this step is written before its next one reads it).
         for row in batch.rows() {
+            let before = match row.position.checked_sub(1) {
+                None => 0,
+                Some(p) => {
+                    let slot = Self::slot(batch.tables(), row.request, p)?;
+                    match self.slots[slot] {
+                        Some(w) if w.position == p => w.digest,
+                        _ => {
+                            self.misreads += 1;
+                            0
+                        }
+                    }
+                }
+            };
             let slot = Self::slot(batch.tables(), row.request, row.position)?;
             let cell = self
                 .slots
                 .get_mut(slot)
                 .ok_or_else(|| EngineError::Shape(format!("slot {slot} is outside the pool")))?;
-            *cell = Some((row.request, row.position, row.token));
+            *cell = Some(Written {
+                position: row.position,
+                token: row.token,
+                kind: row.kind,
+                digest: chain(before, row.token, row.kind),
+            });
         }
         let mut out = Vec::with_capacity(batch.logit_rows().len());
         for &r in batch.logit_rows() {
             let row = batch.rows()[r];
             let mut sum: u64 = 0;
+            let mut digest = 0;
             for p in 0..=row.position {
                 let slot = Self::slot(batch.tables(), row.request, p)?;
                 match self.slots[slot] {
-                    Some((request, position, token)) => {
-                        if request != row.request || position != p {
+                    Some(w) => {
+                        // The digest the reader's own slots chain to, up to this one.
+                        digest = chain(digest, w.token, w.kind);
+                        if w.position != p || w.digest != digest {
                             self.misreads += 1;
                         }
-                        sum += u64::from(token);
+                        sum += u64::from(w.token);
                     }
                     None => self.misreads += 1,
                 }

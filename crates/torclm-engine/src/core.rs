@@ -8,6 +8,11 @@
 //! and preemption change nothing). Then the stops: a stop id, `max_tokens`, or prompt + reply
 //! filling the request's bound, `min(context cap, allocator blocks × 16)` tokens (the usual
 //! `max_model_len` convention). A request that ends gives its blocks back at once.
+//!
+//! With the prefix cache on ([`EngineConfig::prefix_cache`]), each step's rows are first checked
+//! to write only blocks their request alone holds and no name covers (else the engine fails
+//! rather than overwrite a shared prefix), and once the step ran each request publishes the
+//! blocks it completed as prompt rows.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +25,7 @@ use crate::config::{ConfigError, EngineConfig};
 use crate::events::{Event, FinishReason, Health, Limits, RequestOptions, SubmitError};
 use crate::greedy::{check_finite, log_softmax, top_k};
 use crate::request::{Queue, Seq};
-use crate::scheduler::{build_batch, schedule};
+use crate::scheduler::{Plan, build_batch, schedule};
 use crate::thread::HealthCell;
 use crate::{EngineError, Step, sample};
 
@@ -36,6 +41,8 @@ pub struct StepReport {
     /// Requests that ended this step, whatever the reason (a stop, a cancel, a gone receiver, a
     /// failure of their own), in the order they ended.
     pub finished: Vec<RequestId>,
+    /// Requests admitted this step with a prefix-cache hit, and the prompt tokens hit.
+    pub cached: Vec<(RequestId, usize)>,
 }
 
 /// The engine's own state of one request; its tokens and blocks are in the queue's [`Seq`].
@@ -97,7 +104,10 @@ impl<S: Step> EngineCore<S> {
         Ok(EngineCore {
             model,
             config,
-            alloc: BlockAllocator::new(blocks),
+            alloc: match config.prefix_cache {
+                Some(root) => BlockAllocator::with_prefix_cache(blocks, root),
+                None => BlockAllocator::new(blocks),
+            },
             queue: Queue::new(),
             requests: HashMap::new(),
             limits,
@@ -217,6 +227,7 @@ impl<S: Step> EngineCore<S> {
 
         let plan = schedule(&mut self.queue, &mut self.alloc, &self.config);
         report.preempted.clone_from(&plan.preempted);
+        report.cached.clone_from(&plan.cached);
         for &id in &plan.never_fits {
             // The scheduler released its blocks and dropped its `Seq`; only the reply is left.
             if let Some(request) = self.requests.remove(&id) {
@@ -247,6 +258,9 @@ impl<S: Step> EngineCore<S> {
             Ok(batch) => batch,
             Err(e) => return Err(self.fail(e.into())),
         };
+        if let Err(e) = check_writes(&self.queue, &plan, &self.alloc) {
+            return Err(self.fail(e));
+        }
         report.rows = batch.rows().len();
         report.logit_rows = batch.logit_rows().len();
         let logits = match self.model.step(&batch) {
@@ -274,6 +288,10 @@ impl<S: Step> EngineCore<S> {
                 continue;
             };
             seq.computed += entry.rows;
+            if let Err(err) = seq.publish(&mut self.alloc) {
+                // A table and the pool disagree: a bug, as for a refused release.
+                panic!("request {}'s blocks cannot be published: {err}", entry.id.0);
+            }
             let (Some(row), Some(request)) = (row, self.requests.get_mut(&entry.id)) else {
                 continue;
             };
@@ -298,9 +316,19 @@ impl<S: Step> EngineCore<S> {
         self.queue.is_empty()
     }
 
-    /// Blocks free in the allocator.
+    /// Blocks free in the allocator (with the prefix cache on, not counting the cached ones).
     pub fn free_blocks(&self) -> usize {
         self.alloc.free_blocks() as usize
+    }
+
+    /// Blocks cached and unreferenced (prefix cache on): findable by a later request, evictable.
+    pub fn cached_blocks(&self) -> usize {
+        self.alloc.cached_blocks() as usize
+    }
+
+    /// Blocks held by at least one request.
+    pub fn referenced_blocks(&self) -> usize {
+        self.alloc.referenced_blocks() as usize
     }
 
     /// Blocks the allocator holds.
@@ -358,6 +386,30 @@ impl<S: Step> EngineCore<S> {
         self.end_all(&format!("the engine failed: {e}"));
         e
     }
+}
+
+/// Refuses a plan that would write a block another request holds or a name covers: the rows of
+/// each entry, at positions `start .. start + rows`, must land in blocks with a count of 1 and no
+/// name. The scheduler never plans one (a hit stops at a block boundary and a request writes only
+/// at or after its `computed`); this makes the rule a checked one, before any launch.
+fn check_writes(queue: &Queue, plan: &Plan, alloc: &BlockAllocator) -> Result<(), EngineError> {
+    for entry in &plan.entries {
+        let Some(seq) = queue.running.iter().find(|s| s.id == entry.id) else {
+            continue;
+        };
+        let first = entry.start / BLOCK_SIZE;
+        let last = (entry.start + entry.rows).div_ceil(BLOCK_SIZE);
+        for &block in seq.table.blocks().get(first..last).unwrap_or_default() {
+            if alloc.ref_count(block) != 1 || alloc.is_published(block) {
+                return Err(EngineError::Stopped(format!(
+                    "request {} would write block {block}, which is shared or in the prefix \
+                     cache",
+                    entry.id.0
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Chooses `seq`'s next id from its logits `row` (forced, else sampled keyed by the id's

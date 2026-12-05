@@ -1,6 +1,7 @@
 //! The engine's limits: how many requests run, how many rows a step computes, how long a prompt
 //! chunk may be while others run.
 
+use torclm_cache::BlockHash;
 use torclm_model::MAX_LOGIT_ROWS;
 
 /// The engine's limits. The defaults are the approved ones (design §3.3); they are printed at
@@ -25,6 +26,11 @@ pub struct EngineConfig {
     /// request at `min(context cap, allocator blocks × 16)` tokens and refuses at submit a prompt
     /// past that bound, so a request alone always fits (see [`schedule`](crate::schedule)).
     pub block_limit: Option<u32>,
+    /// The prefix cache: `Some(root)` turns it on, every block name chained from `root`
+    /// ([`BlockHash::root`], naming the checkpoint, RoPE settings, dtype and mode the session
+    /// runs with); `None` (the default) leaves it off, and the engine allocates exactly as
+    /// without one.
+    pub prefix_cache: Option<BlockHash>,
 }
 
 impl Default for EngineConfig {
@@ -35,6 +41,7 @@ impl Default for EngineConfig {
             prefill_cap: 512,
             control_capacity: 64,
             block_limit: None,
+            prefix_cache: None,
         }
     }
 }

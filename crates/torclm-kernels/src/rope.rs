@@ -32,11 +32,11 @@
 //!
 //! Positions and slots are validated on the CPU by [`RopeRows`]: no slot twice in one launch,
 //! always (two rows with one slot would write one cache slot from two threads, the property the
-//! kernel's safety relies on; it holds because no block is in two tables, which the batch
-//! refuses first), each position inside the angle table and each slot inside the cache (except
-//! for the constructor that exists to test the kernel's own range checks). Two rows of different
-//! requests may share a position: only slots must differ. The kernel checks the ranges itself,
-//! as a launch contract cannot see device memory.
+//! kernel's safety relies on; it holds because a block written in a step is in one table only,
+//! which the batch refuses first), each position inside the angle table and each slot inside the
+//! cache (except for the constructor that exists to test the kernel's own range checks). Two
+//! rows of different requests may share a position: only slots must differ. The kernel checks
+//! the ranges itself, as a launch contract cannot see device memory.
 
 use std::sync::Arc;
 
