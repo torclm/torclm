@@ -14,13 +14,13 @@ Speed, measured on a DGX Spark with receipts (0.1.0's release checks, `torclm se
 
 | What | Measured | Target |
 | --- | --- | --- |
-| First token of a 4,000-token prompt (engine / over HTTP) | 1.56 / 1.56 s, 1.55 / 1.55 s | ≤ 3 s |
-| Decode, one request, short prompt | 14.3, 14.3 tokens/s | ≥ 14 |
-| Decode, one request, at 4K context | 13.9, 13.7 tokens/s | ≥ 12 |
-| Decode, 4 requests at 1K context, in total | 54.8, 54.8 tokens/s | ≥ 45 |
-| Decode, 8 requests at 1K context, in total (information) | 102, 103 tokens/s | |
+| First token of a 4,000-token prompt (engine / over HTTP) | 1.54 / 1.55 s, 1.55 / 1.55 s | ≤ 3 s |
+| Decode, one request, short prompt | 14.2, 14.2 tokens/s | ≥ 14 |
+| Decode, one request, at 4K context | 13.9, 13.8 tokens/s | ≥ 12 |
+| Decode, 4 requests at 1K context, in total | 54.6, 54.5 tokens/s | ≥ 45 |
+| Decode, 8 requests at 1K context, in total (information) | 102, 102 tokens/s | |
 
-One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 19 to 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 18 to 19 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
 The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means). Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.3 measured above with a receipt.
 
