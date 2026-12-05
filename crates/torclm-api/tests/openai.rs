@@ -495,3 +495,12 @@ fn streamed_deltas_have_openai_shape() {
     let value = serde_json::to_value(&last).unwrap();
     assert_eq!(value["choices"][0]["finish_reason"], "tool_calls");
 }
+
+#[test]
+fn whitespace_only_reasoning_is_left_out() {
+    let message = ResponseMessage::structured("Hi".into(), "\n\n".into(), Vec::new());
+    assert_eq!(
+        serde_json::to_value(&message).unwrap(),
+        serde_json::json!({"role": "assistant", "content": "Hi"})
+    );
+}

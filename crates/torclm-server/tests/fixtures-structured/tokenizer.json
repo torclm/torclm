@@ -74,6 +74,15 @@
    "rstrip": false,
    "normalized": false,
    "special": false
+  },
+  {
+   "id": 20,
+   "content": "\n\n",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": false
   }
  ],
  "normalizer": null,
@@ -104,7 +113,8 @@
    "\"Paris\"}}": 16,
    "{\"name\":\"get_time\",\"arguments\":{}}": 17,
    "not-json": 18,
-   "café": 19
+   "café": 19,
+   "\n\n": 20
   },
   "unk_token": "[UNK]"
  }

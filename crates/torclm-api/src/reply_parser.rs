@@ -79,6 +79,14 @@ pub struct ReplyParser {
     tools: bool,
     held: String,
     calls: usize,
+    /// Whitespace-only reasoning, held until text follows (dropped if `</think>` comes first).
+    reasoning_ws: String,
+    /// Non-whitespace reasoning was released.
+    reasoning_seen: bool,
+    /// With tools: whitespace-only content, held until text follows (dropped if a call follows).
+    content_ws: String,
+    /// Non-whitespace content was released.
+    content_seen: bool,
 }
 
 impl ReplyParser {
@@ -95,6 +103,10 @@ impl ReplyParser {
             tools,
             held: String::new(),
             calls: 0,
+            reasoning_ws: String::new(),
+            reasoning_seen: false,
+            content_ws: String::new(),
+            content_seen: false,
         }
     }
 
@@ -118,10 +130,20 @@ impl ReplyParser {
         self.run(&mut out);
         let rest = std::mem::take(&mut self.held);
         match self.mode {
-            Mode::Reasoning => reasoning(&mut out, rest),
-            Mode::Content => content(&mut out, rest),
-            Mode::Call => content(&mut out, format!("{CALL_OPEN}{rest}")),
+            Mode::Reasoning => {
+                // Whitespace-only reasoning is absent.
+                self.emit_reasoning(&mut out, rest);
+                self.reasoning_ws.clear();
+            }
+            Mode::Content => self.emit_content(&mut out, rest),
+            Mode::Call => self.emit_content(&mut out, format!("{CALL_OPEN}{rest}")),
         }
+        if self.calls > 0 && !self.content_seen {
+            // Whitespace-only content beside calls is absent (the plain reply says null).
+            self.content_ws.clear();
+        }
+        let ws = std::mem::take(&mut self.content_ws);
+        content(&mut out, ws);
         out
     }
 
@@ -139,21 +161,55 @@ impl ReplyParser {
     }
 
     /// Releases `held[..n]` as `make`'s part and drops it.
-    fn release(&mut self, n: usize, out: &mut Vec<Part>, make: fn(&mut Vec<Part>, String)) {
+    fn release(&mut self, n: usize, out: &mut Vec<Part>, reasoning: bool) {
         let text: String = self.held.drain(..n).collect();
-        make(out, text);
+        if reasoning {
+            self.emit_reasoning(out, text);
+        } else {
+            self.emit_content(out, text);
+        }
+    }
+
+    /// Reasoning text out; whitespace before the first non-whitespace is held.
+    fn emit_reasoning(&mut self, out: &mut Vec<Part>, text: String) {
+        if !self.reasoning_seen {
+            if text.trim().is_empty() {
+                self.reasoning_ws.push_str(&text);
+                return;
+            }
+            self.reasoning_seen = true;
+            let ws = std::mem::take(&mut self.reasoning_ws);
+            reasoning(out, ws + &text);
+            return;
+        }
+        reasoning(out, text);
+    }
+
+    /// Content text out; with tools, whitespace before the first non-whitespace is held, so a
+    /// call that follows leaves no content, as in the plain reply.
+    fn emit_content(&mut self, out: &mut Vec<Part>, text: String) {
+        if !self.tools || self.content_seen {
+            content(out, text);
+        } else if text.trim().is_empty() {
+            self.content_ws.push_str(&text);
+        } else {
+            self.content_seen = true;
+            let ws = std::mem::take(&mut self.content_ws);
+            content(out, ws + &text);
+        }
     }
 
     fn in_reasoning(&mut self, out: &mut Vec<Part>) -> bool {
         if let Some(at) = self.held.find(THINK_CLOSE) {
-            self.release(at, out, reasoning);
+            self.release(at, out, true);
             self.held.drain(..THINK_CLOSE.len());
+            self.reasoning_ws.clear();
             self.mode = Mode::Content;
             self.lead = Lead::Trim;
             return true;
         }
         let n = self.held.len() - tag_prefix_len(&self.held, THINK_CLOSE);
-        self.release(n, out, reasoning);
+        self.release(n, out, true);
         false
     }
 
@@ -191,7 +247,7 @@ impl ReplyParser {
                 if self.tools
                     && let Some(at) = self.held.find(CALL_OPEN)
                 {
-                    self.release(at, out, content);
+                    self.release(at, out, false);
                     self.held.drain(..CALL_OPEN.len());
                     self.mode = Mode::Call;
                     return true;
@@ -201,7 +257,7 @@ impl ReplyParser {
                 } else {
                     0
                 };
-                self.release(self.held.len() - held_back, out, content);
+                self.release(self.held.len() - held_back, out, false);
                 false
             }
         }
@@ -216,11 +272,14 @@ impl ReplyParser {
         self.mode = Mode::Content;
         if let Some(call) = parse_call(&body) {
             self.calls += 1;
+            if !self.content_seen {
+                self.content_ws.clear();
+            }
             self.lead = Lead::Trim;
             out.push(Part::ToolCall(call));
         } else {
             self.lead = Lead::Plain;
-            content(out, format!("{CALL_OPEN}{body}{CALL_CLOSE}"));
+            self.emit_content(out, format!("{CALL_OPEN}{body}{CALL_CLOSE}"));
         }
         true
     }

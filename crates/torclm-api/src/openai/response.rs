@@ -71,7 +71,7 @@ impl ResponseMessage {
         }
     }
 
-    /// A message from the parts of a structured reply. `reasoning` is kept only when not empty;
+    /// A message from the parts of a structured reply. `reasoning` is kept only when not whitespace-only;
     /// `content` becomes null when it is only whitespace and there are function calls.
     pub fn structured(
         content: String,
@@ -86,7 +86,7 @@ impl ResponseMessage {
         ResponseMessage {
             role: "assistant",
             content,
-            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+            reasoning_content: (!reasoning.trim().is_empty()).then_some(reasoning),
             tool_calls,
         }
     }

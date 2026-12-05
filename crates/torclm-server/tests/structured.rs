@@ -29,6 +29,7 @@ const CALL_END: u32 = 8;
 const PLAN: u32 = 10;
 const ANSWER: u32 = 11;
 const NOT_JSON: u32 = 18;
+const NEWLINES: u32 = 20;
 /// The body of a call to `get_weather` with `{"city": "Paris"}`.
 const WEATHER_BODY: [u32; 5] = [12, 13, 14, 15, 16];
 /// The body of a call to `get_time` with `{}`.
@@ -91,6 +92,19 @@ fn body(extra: Value) -> Value {
 
 /// An app whose model says `script` to `request`.
 fn app_saying(script: Vec<u32>, request: &Value) -> Router {
+    app_with(script, request, fake(256))
+}
+
+/// The same, with a model that takes 5 ms a step (a reply a client can leave).
+fn app_saying_slowly(script: Vec<u32>, request: &Value) -> Router {
+    app_with(
+        script,
+        request,
+        fake(256).with_delay(std::time::Duration::from_millis(5)),
+    )
+}
+
+fn app_with(script: Vec<u32>, request: &Value, inner: PagedFake) -> Router {
     let text = text();
     let enable_thinking = request["chat_template_kwargs"]["enable_thinking"].as_bool();
     let messages = [Message {
@@ -110,7 +124,7 @@ fn app_saying(script: Vec<u32>, request: &Value) -> Router {
         )
         .unwrap();
     let model = Scripted {
-        inner: fake(256),
+        inner,
         prompt_len: prompt.len(),
         script,
     };
@@ -343,7 +357,8 @@ async fn a_stop_string_acts_on_the_raw_text_and_the_rest_is_parsed() {
     // The stop string is inside the reasoning's text: the reply ends there, as reasoning.
     let request = body(json!({"stop": ["plan"]}));
     let (message, finish) = plain(vec![THINK, PLAN, THINK_END, ANSWER], request).await;
-    assert_eq!(message["reasoning_content"], " ");
+    // What is left of the reasoning is whitespace: absent.
+    assert_eq!(message.get("reasoning_content"), None);
     assert_eq!(message["content"], "");
     assert_eq!(finish, "stop");
 }
@@ -423,4 +438,78 @@ async fn no_calls_no_tool_calls_field_in_the_log() {
     assert_eq!(status, StatusCode::OK);
     let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(!text.contains("tool_calls"), "{text}");
+}
+
+#[tokio::test]
+async fn whitespace_before_a_call_is_absent_in_both_shapes() {
+    let script = [&[NEWLINES][..], &weather()].concat();
+    let request = body(json!({"tools": tools()}));
+    let (message, finish) = plain(script.clone(), request.clone()).await;
+    assert_eq!(message["content"], Value::Null);
+    assert_eq!(finish, "tool_calls");
+    let first = streamed(script, request).await;
+    assert_eq!(first.content, "");
+    assert_eq!(first.calls.len(), 1);
+    // Text before the call keeps its whitespace in both.
+    let script = [&[ANSWER, NEWLINES][..], &weather()].concat();
+    let request = body(json!({"tools": tools()}));
+    let (message, _) = plain(script.clone(), request.clone()).await;
+    let again = streamed(script, request).await;
+    assert_eq!(message["content"], again.content.as_str());
+    assert!(again.content.starts_with("answer"));
+}
+
+#[tokio::test]
+async fn whitespace_only_reasoning_is_absent_in_both_shapes() {
+    let script = vec![THINK, NEWLINES, THINK_END, NEWLINES, ANSWER];
+    let (message, _) = plain(script.clone(), body(json!({}))).await;
+    assert_eq!(message.get("reasoning_content"), None);
+    assert_eq!(message["content"], "answer");
+    let streamed = streamed(script, body(json!({}))).await;
+    assert_eq!(streamed.reasoning, "");
+    assert_eq!(streamed.content, "answer");
+    // Cut inside whitespace-only reasoning: still absent.
+    let request = body(json!({"max_tokens": 2}));
+    let (message, _) = plain(vec![THINK, NEWLINES, ANSWER], request.clone()).await;
+    assert_eq!(message.get("reasoning_content"), None);
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_after_a_call_still_has_it_counted_in_the_log() {
+    let logs = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(Level::INFO)
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut request = body(json!({"tools": tools(), "max_tokens": 200}));
+    request["stream"] = json!(true);
+    let script = [weather(), vec![ANSWER; 150]].concat();
+    let app = app_saying_slowly(script, &request);
+    let response = tower::ServiceExt::oneshot(app, post(&request))
+        .await
+        .unwrap();
+    let mut body = response.into_body();
+    let mut seen = String::new();
+    while !seen.contains("tool_calls") {
+        let frame = http_body_util::BodyExt::frame(&mut body)
+            .await
+            .expect("the stream goes on")
+            .unwrap();
+        if let Some(data) = frame.data_ref() {
+            seen.push_str(&String::from_utf8_lossy(data));
+        }
+    }
+    drop(body);
+    let end = std::time::Instant::now();
+    let text = loop {
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        if text.contains("finish=") || end.elapsed() > std::time::Duration::from_secs(10) {
+            break text;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert!(text.contains("finish=cancelled"), "{text}");
+    assert!(text.contains("tool_calls=1"), "{text}");
 }

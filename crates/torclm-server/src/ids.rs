@@ -30,8 +30,8 @@ const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn
 /// A fresh function-call id: `call_` and 24 letters and digits (OpenAI's shape).
 pub(crate) fn new_call_id() -> String {
     let mut id = String::from("call_");
-    // 128 bits per draw feed 21 characters of 6 bits; two draws give the 24 needed. Taking each
-    // character modulo 62 leaves a bias far below what an id's uniqueness needs.
+    // 16 base-62 digits from the first draw (62^16 < 2^128), the other 8 from a second one. The
+    // modulo bias is far below what an id's uniqueness needs.
     let mut bits = draw();
     for i in 0..24 {
         if i == 16 {

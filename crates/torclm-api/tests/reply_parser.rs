@@ -258,3 +258,30 @@ fn the_prompt_decides_where_the_reply_starts() {
         "<|im_start|>assistant\n<think>\n\n</think>\n\n"
     ));
 }
+
+#[test]
+fn whitespace_before_a_call_is_not_content() {
+    let r = parse_every_way(false, true, &format!("\n\n{WEATHER}"));
+    assert_eq!(r.content, "");
+    assert_eq!(r.calls, [call("get_weather", WEATHER_ARGS)]);
+    // Text before keeps its whitespace; an invalid call releases what was held.
+    let r = parse_every_way(false, true, &format!("Hi\n\n{WEATHER}"));
+    assert_eq!(r.content, "Hi\n\n");
+    let r = parse_every_way(false, true, "\n\n<tool_call>oops</tool_call>");
+    assert_eq!(r.content, "\n\n<tool_call>oops</tool_call>");
+    // Whitespace alone, without a call, is still content.
+    let r = parse_every_way(false, true, "  ");
+    assert_eq!(r.content, "  ");
+}
+
+#[test]
+fn whitespace_only_reasoning_is_absent() {
+    let r = parse_every_way(false, false, "<think>\n\n</think>\n\nHi");
+    assert_eq!(r.reasoning, "");
+    assert_eq!(r.content, "Hi");
+    let r = parse_every_way(false, false, "<think>\n\n");
+    assert_eq!(r.reasoning, "");
+    // Otherwise untouched.
+    let r = parse_every_way(false, false, "<think>\n\n a \n</think>x");
+    assert_eq!(r.reasoning, "\n\n a \n");
+}

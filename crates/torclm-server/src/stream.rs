@@ -144,6 +144,7 @@ impl ReplyStream {
                     ChatCompletionChunk::reasoning(&h.id, h.created, &h.model, text)
                 }
                 Part::ToolCall(call) => {
+                    self.log.tool_calls(self.calls_sent + 1);
                     let call = ToolCall::new(new_call_id(), call);
                     let index = self.calls_sent;
                     self.calls_sent += 1;
