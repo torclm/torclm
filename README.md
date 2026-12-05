@@ -22,7 +22,17 @@ Speed, measured on a DGX Spark with receipts (`torclm serve`'s defaults, median 
 
 One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 20 to 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
-Honest limits of what is built: reasoning (`reasoning_content`) and tool calls (`tool_calls`) are parsed from the model's text, but nothing constrains what the model writes, so a malformed call stays text, and `tool_choice: "required"` or a named function (calls valid by construction, through grammars) comes in M6; there is no prefix cache yet, so every request prefills its whole conversation; one model family (Qwen3: 8B is the model the engine is tuned and checked on; 0.6B, 1.7B, 4B, 14B and 32B load the same way, their level of checking is to be measured, see [Qwen3](docs/qwen3.md#the-checkpoints-it-runs)); sampling runs on the CPU, with temperature, top-k, top-p and a seed, and no logprobs or penalties.
+The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means). Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.3 measured above with a receipt.
+
+| Checkpoint | Level of checking | Decode, one request |
+| --- | --- | --- |
+| Qwen3-8B | checked against `transformers`, alone and batched; the model the engine is tuned on | 13.8 tokens/s |
+| Qwen3-4B | checked against `transformers`, alone and batched, under its own tolerances, looser than 8B's (top-1 bound 0.62 against 0.27) | 25 tokens/s |
+| Qwen3-0.6B, 1.7B | runs: loads, answers, calls tools | 119, 54 tokens/s |
+| Qwen3-4B-Instruct-2507 | runs: loads, answers, calls tools | 25 tokens/s |
+| Qwen3-14B, 32B | runs: loads, answers, calls tools | 7.8, 3.4 tokens/s |
+
+Honest limits of what is built: reasoning (`reasoning_content`) and tool calls (`tool_calls`) are parsed from the model's text, but nothing constrains what the model writes, so a malformed call stays text, and `tool_choice: "required"` or a named function (calls valid by construction, through grammars) comes in M6; there is no prefix cache yet, so every request prefills its whole conversation; one model family, Qwen3 (the sizes and how far each is checked are above); sampling runs on the CPU, with temperature, top-k, top-p and a seed, and no logprobs or penalties.
 
 ## What it will be
 
