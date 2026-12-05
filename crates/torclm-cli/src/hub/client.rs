@@ -13,7 +13,7 @@
 
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use ureq::Agent;
@@ -25,6 +25,9 @@ const MAX_REDIRECTS: usize = 10;
 
 /// The largest listing read (a repository with many thousands of files stays far below).
 const MAX_LISTING_BYTES: u64 = 32 << 20;
+
+/// The whole listing call, redirects and body included, ends within this time.
+const LISTING_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Why a hub call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,8 +121,20 @@ impl Client {
         let origin = origin(&uri)
             .filter(|(scheme, _, _)| scheme == "http" || scheme == "https")
             .ok_or_else(|| format!("`{endpoint}` is not an http or https address"))?;
+        // A user name or password in the address would be printed in logs and messages: the
+        // hub never uses one (the token is its credential), so it is refused, unprinted.
+        if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+            return Err(
+                "the address holds a user name or password; give the token in HF_TOKEN \
+                        instead"
+                    .to_string(),
+            );
+        }
         if uri.query().is_some() || endpoint.contains('#') {
             return Err(format!("`{endpoint}` has a query or a fragment"));
+        }
+        if token.is_some() && origin.0 == "http" {
+            tracing::warn!("the hub token is sent unencrypted to {endpoint}: use https");
         }
         // `ring`, as ruled: rustls 0.23.48 deprecates it for lacking post-quantum key
         // exchange; the alternative, `aws-lc-rs`, is a C library built from source.
@@ -154,14 +169,22 @@ impl Client {
         &self.endpoint
     }
 
-    /// `GET url`, following redirects; the final response (2xx).
-    fn get(&self, url: &str) -> Result<Response<ureq::Body>, HubError> {
+    /// `GET url`, following redirects; the final response (2xx). With a `deadline`, every
+    /// hop and the final body must be done by then.
+    fn get(&self, url: &str, deadline: Option<Instant>) -> Result<Response<ureq::Body>, HubError> {
         let mut url = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
             let uri: Uri = url
                 .parse()
                 .map_err(|_| HubError::Protocol("a redirect to an unusable address".into()))?;
             let mut request = self.agent.get(&url);
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(HubError::Network("the hub did not answer in time".into()));
+                }
+                request = request.config().timeout_global(Some(left)).build();
+            }
             if let Some(token) = &self.token
                 && origin(&uri).as_ref() == Some(&self.origin)
             {
@@ -199,7 +222,7 @@ impl Client {
             self.endpoint,
             revision.replace('/', "%2F")
         );
-        let mut response = self.get(&url)?;
+        let mut response = self.get(&url, Some(Instant::now() + LISTING_DEADLINE))?;
         let bytes = response
             .body_mut()
             .with_config()
@@ -247,7 +270,7 @@ impl Client {
         progress: &mut dyn FnMut(u64),
     ) -> Result<(), HubError> {
         let url = format!("{}/{id}/resolve/{commit}/{name}", self.endpoint);
-        let response = self.get(&url)?;
+        let response = self.get(&url, None)?;
         let mut reader = response.into_body().into_reader();
         let mut buffer = vec![0u8; 1 << 20];
         let mut done = 0u64;
@@ -268,7 +291,7 @@ impl Client {
 
 /// Where a redirect from `from` to `location` leads: an absolute `http`/`https` address (not
 /// from `https` down to `http`), or a path on the same origin.
-fn redirect_target(from: &Uri, location: &str) -> Result<String, HubError> {
+pub(super) fn redirect_target(from: &Uri, location: &str) -> Result<String, HubError> {
     let refused = || HubError::Protocol(format!("a redirect to {location:?} is refused"));
     if location.starts_with('/') && !location.starts_with("//") {
         let scheme = from.scheme_str().ok_or_else(refused)?;

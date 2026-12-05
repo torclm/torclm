@@ -1,9 +1,12 @@
 //! A model given as a folder or as a Hugging Face hub id, made a folder before anything else runs.
 //!
 //! **Folder or id.** A value that names an existing folder is a folder. A value starting with
-//! `/`, `./`, `../` or `~` is always a folder (missing: "no such folder"). Otherwise a valid hub
-//! id (`name` or `owner/name`: ASCII letters, digits, `-`, `_`, `.`; no `..`, no leading `.` or
-//! `-`, at most 96 characters a part) is a hub id, and anything else is a wrong command line.
+//! `/`, `./`, `../` or `~` is always a folder (missing: "no such folder"; `~` is not expanded).
+//! Otherwise a valid hub id is a hub id, and anything else is a wrong command line. A valid id
+//! follows the hub's own rule: `name` or `owner/name`, ASCII letters, digits, `-`, `_`, `.`; no
+//! part starting or ending with `.` or `-`, no `--` or `..`, not ending with `.git`, at most 96
+//! characters a part. (`--` separates the parts in the cache's folder names, so an id holding one
+//! could share a folder with another id.)
 //!
 //! **A hub id** is looked up in the Hugging Face cache first ([`cache`]): the snapshot of the
 //! revision's commit, if it holds every file the engine reads, is used without any network call.
@@ -42,6 +45,9 @@ pub const DEFAULT_REVISION: &str = "main";
 
 /// Free space kept on the cache's filesystem beyond the download.
 const DISK_MARGIN: u64 = 2 << 30;
+
+/// The largest file believed: 1 TiB (a model's shards are a few GB each).
+const MAX_FILE: u64 = 1 << 40;
 
 /// The longest part of a hub id.
 const MAX_ID_PART: usize = 96;
@@ -88,8 +94,11 @@ pub fn is_hub_id(id: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
                 && !part.starts_with(['.', '-'])
-                && !part.contains("..")
+                && !part.ends_with(['.', '-'])
         })
+        && !id.contains("--")
+        && !id.contains("..")
+        && !id.ends_with(".git")
 }
 
 /// Whether `revision` is a branch, tag or commit name we accept: `/`-separated parts of ASCII
@@ -128,7 +137,12 @@ pub fn parse_model(value: &str) -> Result<ModelArg, CliError> {
         return if path.is_dir() {
             Ok(ModelArg::Folder(path.to_path_buf()))
         } else {
-            Err(CliError::failed(format!("no such folder: {value}")))
+            let note = if value.starts_with('~') {
+                " (`~` is not expanded here: give the full path)"
+            } else {
+                ""
+            };
+            Err(CliError::failed(format!("no such folder: {value}{note}")))
         };
     }
     if !value.is_empty() && path.is_dir() {
@@ -221,12 +235,23 @@ fn download(
             "{id} at {revision} has no .safetensors files: TorcLM reads safetensors only"
         )));
     }
-    let total: u64 = files.iter().map(|f| f.size).sum();
-    let missing: u64 = files
+    // Sizes are the server's numbers: summed without wrapping, an absurd total is refused.
+    let sum = |sizes: Vec<u64>| {
+        sizes
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| {
+                CliError::failed(format!(
+                    "the hub listed sizes for {id} whose total does not fit in 64 bits; refused"
+                ))
+            })
+    };
+    let total = sum(files.iter().map(|f| f.size).collect())?;
+    let missing = sum(files
         .iter()
-        .filter(|f| !repo.has_blob(&f.blob))
+        .filter(|f| !repo.has_blob(f))
         .map(|f| f.size)
-        .sum();
+        .collect())?;
     info!(
         "{id} at {}: {} files, {} ({} to download)",
         listing.commit,
@@ -296,6 +321,12 @@ fn select(files: &[client::RemoteFile]) -> Result<Vec<FileEntry>, CliError> {
                 )));
             }
         };
+        if file.size > MAX_FILE {
+            return Err(CliError::failed(format!(
+                "the hub listed `{name}` at {} bytes, more than any model file; refused",
+                file.size
+            )));
+        }
         chosen.push(FileEntry {
             name: name.to_string(),
             size: file.size,

@@ -8,9 +8,14 @@
 //!     refs/<revision>                        the commit a branch or tag points to
 //! ```
 //!
-//! Writing: a file is downloaded to `blobs/<hash>.incomplete` (opened without following a
-//! link, locked against a second download), checked (its size, and its SHA-256 for the large
-//! files the hub stores that way), then renamed to `blobs/<hash>` and linked from the snapshot.
+//! Writing: each file is handled under the lock the Hugging Face CLI takes for the same blob
+//! (`<cache>/.locks/models--<owner>--<name>/<hash>.lock`, an exclusive `flock`, waited for when
+//! another download holds it), so TorcLM and the CLI never write the same blob at once. The file
+//! is downloaded to `blobs/<hash>.incomplete` (opened without following a link, `flock`ed too,
+//! and checked to still be the file at that path), checked (the bytes received, their SHA-256
+//! for the large files the hub stores that way, and the length on disk), then renamed to
+//! `blobs/<hash>` and linked from the snapshot. A blob already present is used only when its
+//! length is the listed one.
 //! `refs/<revision>` is written last, once every file is in place, so an interrupted download
 //! never looks complete. Every folder written to is checked to be inside the cache. Every name
 //! used in a path was validated before (the hub id, the revision, the commit, the hashes and the
@@ -18,12 +23,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{FlockOperation, OFlags, flock, statvfs};
+use rustix::io::Errno;
 use sha2::{Digest, Sha256};
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{is_commit, is_revision};
 use crate::error::CliError;
@@ -53,15 +59,19 @@ pub struct FileEntry {
 #[derive(Debug, Clone)]
 pub struct RepoCache {
     root: PathBuf,
+    /// `models--<owner>--<name>`.
+    name: String,
     dir: PathBuf,
 }
 
 impl RepoCache {
     /// The folder of the hub id `id` (already validated) in the cache `root`.
     pub fn new(root: &Path, id: &str) -> RepoCache {
+        let name = format!("models--{}", id.replace('/', "--"));
         RepoCache {
             root: root.to_path_buf(),
-            dir: root.join(format!("models--{}", id.replace('/', "--"))),
+            dir: root.join(&name),
+            name,
         }
     }
 
@@ -79,9 +89,10 @@ impl RepoCache {
         self.dir.join("blobs").join(blob)
     }
 
-    /// Whether the blob `blob` is already in the cache.
-    pub fn has_blob(&self, blob: &str) -> bool {
-        self.blob_path(blob).is_file()
+    /// Whether the blob of `file` is already in the cache, at its listed length.
+    pub fn has_blob(&self, file: &FileEntry) -> bool {
+        std::fs::metadata(self.blob_path(&file.blob))
+            .is_ok_and(|m| m.is_file() && m.len() == file.size)
     }
 
     /// The commit `revision` names in the cache: itself for a commit hash, else what
@@ -157,15 +168,50 @@ impl RepoCache {
         get: impl FnOnce(&mut dyn Write, &mut dyn FnMut(u64)) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         let blobs = self.folder(&self.dir.join("blobs"))?;
-        let blob = blobs.join(&file.blob);
-        if blob.is_file() {
+        let _lock = self.lock(file)?;
+        if self.has_blob(file) {
             info!("{}: in the cache", file.name);
         } else {
+            if self.blob_path(&file.blob).exists() {
+                warn!(
+                    "{}: the cached copy is not the listed size; downloading it again",
+                    file.name
+                );
+            }
             info!("downloading {} ({})", file.name, size(file.size));
             self.download_blob(file, &blobs, get)?;
         }
         let snapshot = self.folder(&self.snapshot(commit))?;
         link(&snapshot.join(&file.name), &file.blob)
+    }
+
+    /// Takes the Hugging Face CLI's lock of `file`'s blob, waiting while another download holds
+    /// it. Held until the returned file is dropped.
+    fn lock(&self, file: &FileEntry) -> Result<File, CliError> {
+        let dir = self.folder(&self.root.join(".locks").join(&self.name))?;
+        let path = dir.join(format!("{}.lock", file.blob));
+        let io = |e: io::Error| CliError::failed(format!("{}: {e}", path.display()));
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o664)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+            .map_err(io)?;
+        match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(lock),
+            Err(Errno::WOULDBLOCK) => {}
+            Err(e) => return Err(io(e.into())),
+        }
+        info!(
+            "{}: another download holds {}; waiting for it",
+            file.name,
+            path.display()
+        );
+        flock(&lock, FlockOperation::LockExclusive).map_err(|e| io(e.into()))?;
+        Ok(lock)
     }
 
     fn download_blob(
@@ -183,19 +229,42 @@ impl RepoCache {
             .custom_flags(OFlags::NOFOLLOW.bits() as i32)
             .open(&partial)
             .map_err(io)?;
-        flock(&out, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
-            CliError::failed(format!(
-                "another download of {} is running into {}; wait for it",
-                file.name,
+        match flock(&out, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(Errno::WOULDBLOCK) => {
+                return Err(CliError::failed(format!(
+                    "another program is writing {} without the Hugging Face cache's lock; \
+                     stop it, or remove the file, and try again",
+                    partial.display()
+                )));
+            }
+            Err(e) => return Err(io(e.into())),
+        }
+        // The file locked must be the one at the path (not one renamed or replaced meanwhile).
+        let opened = out.metadata().map_err(io)?;
+        let at_path = std::fs::symlink_metadata(&partial).map_err(io)?;
+        if (opened.dev(), opened.ino()) != (at_path.dev(), at_path.ino()) {
+            return Err(CliError::failed(format!(
+                "{} changed while it was being opened; try again",
                 partial.display()
-            ))
-        })?;
+            )));
+        }
         let mut out = out;
+        // Both locks are held: no cooperating writer owns this partial file, so it restarts.
         out.set_len(0).map_err(io)?;
-        // The lock is held (by `out`) until the rename: a second download cannot write into
-        // the file once it is the blob.
         let result = self
             .write_checked(file, &mut out, get)
+            .and_then(|()| {
+                let on_disk = out.metadata().map_err(io)?.len();
+                if on_disk == file.size {
+                    Ok(())
+                } else {
+                    Err(CliError::failed(format!(
+                        "{}: {on_disk} bytes on disk, the hub listed {}; refused",
+                        file.name, file.size
+                    )))
+                }
+            })
             .and_then(|()| std::fs::rename(&partial, blobs.join(&file.blob)).map_err(io));
         if result.is_err() {
             let _ = std::fs::remove_file(&partial);
@@ -258,8 +327,12 @@ impl RepoCache {
         let parent = self.folder(&parent)?;
         let name = path.file_name().unwrap_or_default();
         let target = parent.join(name);
+        // A name of its own for each attempt: a temporary file left by a crash never blocks.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         let temp = parent.join(format!(
-            "{}.torclm-{}",
+            "{}.torclm-{}-{nanos}",
             name.to_string_lossy(),
             std::process::id()
         ));

@@ -14,6 +14,16 @@
 //! - The token: `HF_TOKEN`, else the file the CLI's login saves (`HF_HOME/token`, by default
 //!   `~/.cache/huggingface/token`), else none. Never printed.
 //! - `HF_HUB_OFFLINE` set to `1` or `true`: no download, the cache only (as `--offline`).
+//!
+//! Libraries read a few variables themselves, outside this file (documented exceptions):
+//!
+//! - `RUST_LOG`: `tracing-subscriber`'s filter ([`crate::logging`]).
+//! - `SSL_CERT_FILE` and `SSL_CERT_DIR`: on Linux, the TLS root certificates, read by
+//!   `rustls-native-certs` (through `rustls-platform-verifier`) and `openssl-probe` when a hub
+//!   download opens its first connection. Kept: it is how a container points at its
+//!   certificates.
+//! - The proxy variables (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, any case):
+//!   probed by `ureq`'s default configuration, then discarded (no proxy is used).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
