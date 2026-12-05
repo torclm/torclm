@@ -260,13 +260,16 @@ async fn whole(
             Outcome::Text(text) => {
                 message.add(parser.push(&text));
                 log.counts(reply.prompt_tokens(), reply.completion_tokens());
+                log.cached(reply.cached_tokens());
             }
             Outcome::Done {
                 text,
                 ending,
                 prompt_tokens,
                 completion_tokens,
+                cached_tokens,
             } => {
+                log.cached(Some(cached_tokens));
                 guard.ended(ending);
                 message.add(parser.push(&text));
                 message.add(parser.finish());
@@ -283,7 +286,7 @@ async fn whole(
                     header.model,
                     message.into_response(),
                     finish,
-                    Usage::new(prompt_tokens, completion_tokens),
+                    Usage::new(prompt_tokens, completion_tokens, cached_tokens),
                 );
                 return json(StatusCode::OK, &body);
             }

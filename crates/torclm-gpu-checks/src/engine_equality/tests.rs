@@ -110,6 +110,7 @@ fn reply(ids: &[u32], gap: f64) -> Reply {
             reason: FinishReason::MaxTokens,
             prompt_tokens: 3,
             completion_tokens: ids.len(),
+            cached_tokens: 0,
         }),
         refused: None,
     }
@@ -170,4 +171,115 @@ fn e5_needs_a_victim_with_a_generated_id_compared_past_its_preemption() {
     assert!(!resumed_judged(&[(0, 3)], &[None]));
     // One good victim among others is enough.
     assert!(resumed_judged(&[(0, 0), (1, 2)], &[Some(10), Some(5)]));
+}
+
+/// Stand-ins for the 8 oracle prompts with the lengths of the 8B model's oracle files, distinct from their first token
+/// except `06-thinking-off`, which starts with all of `05-thinking-on` (as the real pair does).
+fn oracle_shaped() -> Vec<torclm_oracle::OracleFile> {
+    let lengths = [
+        ("01-one-line", 19),
+        ("02-long-text", 1143),
+        ("03-three-turns", 93),
+        ("04-tools", 348),
+        ("05-thinking-on", 40),
+        ("06-thinking-off", 44),
+        ("07-french-chinese", 45),
+        ("08-code-emoji-literal", 88),
+    ];
+    let mut files: Vec<torclm_oracle::OracleFile> = lengths
+        .iter()
+        .enumerate()
+        .map(|(k, &(id, len))| torclm_oracle::OracleFile {
+            id: id.to_string(),
+            input_ids: (0..len as u32)
+                .map(|i| (i * 7 + 3 * k as u32 + 1) % VOCAB as u32)
+                .collect(),
+            greedy_ids: Vec::new(),
+            top_logprobs: Vec::new(),
+            teacher_forced: None,
+        })
+        .collect();
+    let on = files[4].input_ids.clone();
+    files[5].input_ids[..on.len()].copy_from_slice(&on);
+    files
+}
+
+/// A core of the checks' shape (steps of 2,048 rows, the cache on) over the paged fake.
+fn cached_core(block_limit: Option<u32>) -> EngineCore<PagedFake> {
+    let config = EngineConfig {
+        step_rows: 2048,
+        block_limit,
+        prefix_cache: Some(torclm_engine::prefix_root(
+            "the checks' fake",
+            torclm_engine::ROPE_AS_CONFIGURED,
+            true,
+        )),
+        ..EngineConfig::default()
+    };
+    EngineCore::new(PagedFake::new(VOCAB, 4096, 2048, 2048), config).unwrap()
+}
+
+#[test]
+fn the_cache_scenarios_hit_preempt_and_evict_and_warm_equals_cold_on_the_fake() {
+    use super::cache::{PRESSURE_IDS, fixed, requirements, scenarios};
+    let references = oracle_shaped();
+    let free = RequestOptions {
+        max_tokens: Some(64),
+        top_logprobs: 2,
+        ..RequestOptions::default()
+    };
+    let all = scenarios(&references, &free, &fixed(PRESSURE_IDS, 2, false)).unwrap();
+    assert_eq!(all.len(), 3);
+    for scenario in &all {
+        let mut core = cached_core(scenario.block_limit);
+        let warm = super::warm_runs(&mut core, &scenario.runs).unwrap();
+        assert_eq!(requirements(scenario, &warm), Vec::<String>::new());
+        assert_eq!(core.model_mut().misreads(), 0, "{}", scenario.name);
+        for (run, outcome) in scenario.runs.iter().zip(&warm) {
+            for (submission, reply) in run.submissions.iter().zip(&outcome.replies) {
+                let one = [Submission::at(
+                    submission.prompt.clone(),
+                    submission.options.clone(),
+                    0,
+                )];
+                let cold =
+                    drive(&mut cached_core(scenario.block_limit), &one, &mut no_cancel).unwrap();
+                assert_eq!(reply.ids, cold.replies[0].ids, "{}", scenario.name);
+                assert_eq!(finished(reply), finished(&cold.replies[0]));
+            }
+        }
+    }
+    // The hits the module documentation states.
+    let hits = |s: usize| -> Vec<usize> {
+        let mut core = cached_core(all[s].block_limit);
+        super::warm_runs(&mut core, &all[s].runs)
+            .unwrap()
+            .iter()
+            .map(super::Outcome::hit_tokens)
+            .collect()
+    };
+    assert_eq!(hits(0), [0, 1136]);
+    assert_eq!(hits(1), [0, 320, 0, 32, 0]);
+    // (c): the five later arrivals each find the 512-token prefix the first published (on the
+    // fake: 3 preemptions, 8 evictions, readmissions hitting again).
+    let pressure = super::warm_runs(&mut cached_core(all[2].block_limit), &all[2].runs).unwrap();
+    let first: Vec<(usize, usize)> = pressure[0].hits.iter().copied().take(5).collect();
+    assert_eq!(first, [(1, 512), (2, 512), (3, 512), (4, 512), (5, 512)]);
+}
+
+#[test]
+fn a_warm_run_that_hits_nothing_fails_its_requirements() {
+    use super::cache::{fixed, requirements, scenarios};
+    let references = oracle_shaped();
+    let all = scenarios(&references, &fixed(4, 2, false), &fixed(4, 2, false)).unwrap();
+    // (a) run on two cores: the second run is cold, and fails.
+    let cold: Vec<_> = all[0]
+        .runs
+        .iter()
+        .map(|run| super::warm_runs(&mut cached_core(None), std::slice::from_ref(run)).unwrap())
+        .map(|mut o| o.remove(0))
+        .collect();
+    let failures = requirements(&all[0], &cold);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("run 1 hit nothing"));
 }

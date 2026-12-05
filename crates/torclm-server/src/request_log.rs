@@ -36,6 +36,8 @@ pub(crate) struct RequestRecord {
     pub stream: Option<bool>,
     /// The prompt's tokens (a request the engine accepted).
     pub prompt_tokens: Option<usize>,
+    /// Prompt tokens the prefix cache held (once the engine said: its first token, or the end).
+    pub cached_tokens: Option<usize>,
     /// The reply's tokens so far.
     pub completion_tokens: Option<usize>,
     /// Time from the request's start to its first token, when one came.
@@ -77,6 +79,9 @@ impl RequestRecord {
         }
         if let Some(n) = self.prompt_tokens {
             let _ = write!(line, " prompt_tokens={n}");
+        }
+        if let Some(n) = self.cached_tokens {
+            let _ = write!(line, " cached={n}");
         }
         if let Some(n) = self.completion_tokens {
             let _ = write!(line, " completion_tokens={n}");
@@ -249,6 +254,13 @@ impl RequestLog {
         }
     }
 
+    /// Prompt tokens the prefix cache held, when known (a count, never a name or text).
+    pub fn cached(&mut self, cached_tokens: Option<usize>) {
+        if cached_tokens.is_some() {
+            self.record.cached_tokens = cached_tokens;
+        }
+    }
+
     /// The reply holds `n` function calls so far.
     pub fn tool_calls(&mut self, n: usize) {
         self.record.tool_calls = Some(n);
@@ -327,6 +339,7 @@ mod tests {
             status: Some(200),
             stream: Some(true),
             prompt_tokens: Some(12),
+            cached_tokens: Some(0),
             completion_tokens: Some(41),
             ttft: Some(Duration::from_millis(250)),
             duration: Duration::from_millis(3250),
@@ -341,7 +354,7 @@ mod tests {
         assert_eq!(
             done().line(),
             "request id=0a1b2c3d method=POST path=/v1/chat/completions status=200 stream=true \
-             prompt_tokens=12 completion_tokens=41 ttft_ms=250 duration_ms=3250 tok_s=13.3 \
+             prompt_tokens=12 cached=0 completion_tokens=41 ttft_ms=250 duration_ms=3250 tok_s=13.3 \
              finish=stop"
         );
     }
@@ -355,7 +368,7 @@ mod tests {
         assert_eq!(
             record.line(),
             "request id=0a1b2c3d method=POST path=/v1/chat/completions status=200 stream=true \
-             prompt_tokens=12 completion_tokens=41 ttft_ms=250 duration_ms=3250 tok_s=13.3 \
+             prompt_tokens=12 cached=0 completion_tokens=41 ttft_ms=250 duration_ms=3250 tok_s=13.3 \
              finish=stop tool_calls=2"
         );
     }

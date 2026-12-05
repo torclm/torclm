@@ -32,11 +32,11 @@ const E6_DECODE: &str = "03-three-turns";
 const E6_IDS: usize = 5;
 
 /// How many times E7 submits each prompt.
-const E7_COPIES: usize = 3;
+pub(super) const E7_COPIES: usize = 3;
 
 /// The prompts `keys` (indices into the oracle files), all before the first step, as free runs
 /// with their top-20.
-fn everyone(b: &Bench<'_, '_>, keys: &[usize]) -> Vec<Submission> {
+pub(super) fn everyone(b: &Bench<'_, '_>, keys: &[usize]) -> Vec<Submission> {
     let options = b.free_options(super::TOP, false);
     keys.iter()
         .map(|&k| Submission::at(b.references[k].input_ids.clone(), options.clone(), 0))
@@ -44,7 +44,7 @@ fn everyone(b: &Bench<'_, '_>, keys: &[usize]) -> Vec<Submission> {
 }
 
 /// The 8 prompts in file order, `copies` times over.
-fn file_order(b: &Bench<'_, '_>, copies: usize) -> Vec<usize> {
+pub(super) fn file_order(b: &Bench<'_, '_>, copies: usize) -> Vec<usize> {
     (0..copies).flat_map(|_| 0..b.references.len()).collect()
 }
 
@@ -113,11 +113,14 @@ pub(super) fn e5(b: &mut Bench<'_, '_>) -> Result<(), String> {
     }
     println!(
         "INFO e5_preemption: {} prompts on {E5_BLOCKS} blocks, default mode: {} preemptions \
-         ({:?}), {} steps; near ties {:?}; max |Δ| of the chosen id's log-probability {:.4}",
+         ({:?}), {} steps, {} prompt tokens from the prefix cache ({} admissions); near ties \
+         {:?}; max |Δ| of the chosen id's log-probability {:.4}",
         submissions.len(),
         outcome.preemptions,
         victims(&b.references, &outcome, &keys),
         outcome.steps,
+        outcome.hit_tokens(),
+        outcome.hits.len(),
         judged.near_ties,
         judged.max_delta
     );
@@ -222,12 +225,14 @@ pub(super) fn e6(b: &mut Bench<'_, '_>) -> Result<(), String> {
     failures.extend(judged.failures);
     println!(
         "INFO e6_cancellation: {n} prompts, {E6_RUNNING} running: cancelled {} waiting, {} after \
-         its first {first_chunk}-row chunk, {} after {E6_IDS} ids; {} of {} blocks free once \
-         idle; {} survivors, near ties {near_ties:?}, max |Δ| {max_delta:.4}; {} steps",
+         its first {first_chunk}-row chunk, {} after {E6_IDS} ids; once idle {} free + {} \
+         cached of {} blocks, none held; {} survivors, near ties {near_ties:?}, max |Δ| \
+         {max_delta:.4}; {} steps",
         b.references[waiting].id,
         b.references[prefill].id,
         b.references[decode].id,
         outcome.free_blocks,
+        outcome.cached_blocks,
         outcome.total_blocks,
         n - cancelled.len(),
         outcome.steps
@@ -256,12 +261,14 @@ pub(super) fn e7(b: &mut Bench<'_, '_>) -> Result<(), String> {
     println!(
         "INFO e7_pressure: {} submissions ({} running at most): {refused} refused, {} pass \
          against their solo runs; near ties {near_ties:?}; max |Δ| {max_delta:.4}; {} steps, {} \
-         preemptions",
+         preemptions, {} prompt tokens from the prefix cache ({} admissions)",
         submissions.len(),
         b.config().max_running,
         passed,
         outcome.steps,
-        outcome.preemptions
+        outcome.preemptions,
+        outcome.hit_tokens(),
+        outcome.hits.len()
     );
     verdict(failures)
 }

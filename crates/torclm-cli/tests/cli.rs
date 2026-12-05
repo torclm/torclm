@@ -302,6 +302,9 @@ fn the_new_names_and_the_vllm_forms_are_accepted() {
         vec!["serve", dir.as_str(), "--max-model-len", "-1"],
         vec!["chat", dir.as_str(), "--max-model-len", "8k"],
         vec!["chat", dir.as_str(), "--max-model-len", "-1"],
+        vec!["serve", dir.as_str(), "--enable-prefix-caching"],
+        vec!["serve", dir.as_str(), "--no-enable-prefix-caching"],
+        vec!["chat", dir.as_str(), "--no-enable-prefix-caching"],
     ] {
         // Parsed, then stopped by the missing kernels (exit 3), not by the command line (64).
         let output = torclm(&args);
@@ -314,6 +317,9 @@ fn the_new_names_and_the_vllm_forms_are_accepted() {
     }
     let output = torclm(&["inspect", &dir, "--max-model-len", "8k"]);
     assert_ne!(output.status.code(), Some(64), "{}", stderr(&output));
+    // `inspect` loads nothing and has no cache to switch.
+    let output = torclm(&["inspect", &dir, "--no-enable-prefix-caching"]);
+    assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
 }
 
 /// `torclm` with the hub settings pointed at `cache` and an address nothing listens on.

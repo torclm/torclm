@@ -32,12 +32,12 @@ use crate::hash::BlockHash;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CacheError {
     /// Fewer blocks available (free, plus cached ones that may be evicted) than asked for.
-    #[error("{wanted} blocks wanted, {free} free")]
+    #[error("{wanted} blocks wanted, {available} available (free or cached)")]
     Exhausted {
         /// Blocks asked for.
         wanted: u32,
         /// Blocks available: free, plus cached and unreferenced (evictable).
-        free: u32,
+        available: u32,
     },
     /// A block that is not allocated: freed twice, not a block of the pool, or published while
     /// no request holds it.
@@ -58,6 +58,12 @@ pub enum CacheError {
         /// The block.
         block: u32,
     },
+    /// The prefix cache cleared while requests still hold blocks.
+    #[error("the prefix cache cannot be cleared while {referenced} blocks are held")]
+    InUse {
+        /// Blocks held by at least one request.
+        referenced: u32,
+    },
 }
 
 /// The prefix index: names of blocks, and the LRU queue of cached, unreferenced blocks.
@@ -76,6 +82,8 @@ struct PrefixIndex {
     queued: Vec<Option<u64>>,
     /// The next key of `lru`.
     clock: u64,
+    /// Cached blocks evicted since the pool was made (their names dropped to make room).
+    evictions: u64,
 }
 
 impl PrefixIndex {
@@ -124,6 +132,7 @@ impl BlockAllocator {
                 lru: BTreeMap::new(),
                 queued: vec![None; blocks as usize],
                 clock: 0,
+                evictions: 0,
             }),
             ..BlockAllocator::new(blocks)
         }
@@ -142,7 +151,7 @@ impl BlockAllocator {
         if n > available {
             return Err(CacheError::Exhausted {
                 wanted: n,
-                free: available,
+                available,
             });
         }
         let from_free = (n as usize).min(self.free.len());
@@ -182,7 +191,37 @@ impl BlockAllocator {
         if let Some(name) = ix.names[block as usize].take() {
             ix.by_name.remove(&name);
         }
+        ix.evictions += 1;
         block
+    }
+
+    /// Empties the prefix index: every cached block becomes free, and the pool is as
+    /// [`with_prefix_cache`](BlockAllocator::with_prefix_cache) made it (the same root, the free
+    /// list in its first order, so the same calls yield the same blocks again). Refused, with
+    /// nothing changed, while any block is held ([`CacheError::InUse`]): a held block may be named
+    /// and read by its holders. With the prefix cache off, nothing to clear.
+    pub fn clear_prefix_cache(&mut self) -> Result<(), CacheError> {
+        let referenced = self.referenced_blocks();
+        if referenced > 0 {
+            return Err(CacheError::InUse { referenced });
+        }
+        let blocks = self.total_blocks();
+        if let Some(ix) = self.index.as_mut() {
+            ix.by_name.clear();
+            ix.names.fill(None);
+            ix.lru.clear();
+            ix.queued.fill(None);
+            ix.clock = 0;
+        }
+        self.free = (0..blocks).rev().collect();
+        self.debug_check();
+        Ok(())
+    }
+
+    /// Cached blocks evicted since the pool was made (0 with the prefix cache off). Clearing the
+    /// cache is not an eviction.
+    pub fn evictions(&self) -> u64 {
+        self.index.as_ref().map_or(0, |ix| ix.evictions)
     }
 
     /// Gives `blocks` back: each one's count is lowered; a block reaching zero goes to the free
@@ -245,17 +284,19 @@ impl BlockAllocator {
     /// ([`CacheError::NotCached`]). With an empty hit it is [`allocate`](BlockAllocator::allocate).
     pub fn acquire(&mut self, hit: &[u32], new: u32) -> Result<Vec<u32>, CacheError> {
         let mut evictable_hits = 0_u32;
-        for (i, &block) in hit.iter().enumerate() {
-            if !self.is_published(block) || hit[..i].contains(&block) {
+        let mut listed = vec![false; self.refs.len()];
+        for &block in hit {
+            if !self.is_published(block) || listed[block as usize] {
                 return Err(CacheError::NotCached { block });
             }
+            listed[block as usize] = true;
             evictable_hits += u32::from(self.refs[block as usize] == 0);
         }
         let available = self.available_blocks() - evictable_hits;
         if new > available {
             return Err(CacheError::Exhausted {
                 wanted: new,
-                free: available,
+                available,
             });
         }
         if let Some(ix) = self.index.as_mut() {

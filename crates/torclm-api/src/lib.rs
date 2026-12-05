@@ -26,8 +26,8 @@ mod tokenizer;
 pub use error::ApiError;
 pub use openai::{
     ApiErrorBody, ApiErrorDetail, ChatCompletion, ChatCompletionChunk, ChatRequest, Choice,
-    ChunkChoice, Delta, FinishReason, ResponseMessage, SamplingFields, ToolCall, ToolCallDelta,
-    Usage, ValidRequest, chat_completion_id, parse_request, validate,
+    ChunkChoice, Delta, FinishReason, PromptTokensDetails, ResponseMessage, SamplingFields,
+    ToolCall, ToolCallDelta, Usage, ValidRequest, chat_completion_id, parse_request, validate,
 };
 pub use reply_parser::{FunctionCall, Part, ReplyParser, prompt_opens_reasoning};
 pub use sized_prompt::{SizedPrompt, sized_prompt};

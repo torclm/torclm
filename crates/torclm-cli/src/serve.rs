@@ -11,7 +11,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use torclm_cache::BLOCK_SIZE;
-use torclm_engine::{EngineConfig, EngineHandle, Session, SessionOptions, spawn};
+use torclm_cache::BlockHash;
+use torclm_engine::{
+    EngineConfig, EngineHandle, ROPE_AS_CONFIGURED, Session, SessionOptions, checkpoint_name,
+    prefix_root, spawn,
+};
 use torclm_gpu::{Gpu, MemoryPlan, mem_total_bytes};
 use torclm_model::generation::{SamplingDefaults, eos_ids, sampling_defaults};
 use torclm_model::plan::{check_context, serve_request};
@@ -23,6 +27,7 @@ use crate::config::{API_KEY_VARIABLE, Config};
 use crate::error::CliError;
 use crate::fmt::size;
 use crate::logging::log_open;
+use crate::options::prefix_cache_line;
 use crate::pool::{kv_pool_tokens, pool_bytes};
 
 /// What the command line asked for.
@@ -53,6 +58,8 @@ pub struct Options {
     pub long_prefill_token_threshold: usize,
     /// Every projection on the tensor-core GEMM: a reply never depends on its companions.
     pub reproducible: bool,
+    /// The prefix cache (`--enable-prefix-caching`, the default).
+    pub prefix_caching: bool,
     /// The start-up line naming the vLLM-only options given, if any.
     pub vllm_note: Option<String>,
 }
@@ -181,6 +188,25 @@ fn print_sampling(defaults: Option<&SamplingDefaults>) {
     }
 }
 
+/// The prefix cache's chain root for the checkpoint in `dir` served as configured, in the given
+/// mode (`None` when the cache is off). A hash of local facts (the folder, its `config.json`):
+/// never printed.
+pub fn prefix_cache(
+    dir: &Path,
+    on: bool,
+    reproducible: bool,
+) -> Result<Option<BlockHash>, CliError> {
+    if !on {
+        return Ok(None);
+    }
+    let checkpoint = checkpoint_name(dir)?;
+    Ok(Some(prefix_root(
+        &checkpoint,
+        ROPE_AS_CONFIGURED,
+        reproducible,
+    )))
+}
+
 /// The key to require and where it came from (`--api-key` or the variable): `(None, "")` when
 /// there is none. Both given and different is refused, naming both and printing neither.
 fn resolve_api_key(
@@ -245,6 +271,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         max_running: options.max_num_seqs,
         step_rows: options.max_num_batched_tokens,
         prefill_cap: options.long_prefill_token_threshold,
+        prefix_cache: prefix_cache(dir, options.prefix_caching, options.reproducible)?,
         ..EngineConfig::default()
     };
     let session = SessionOptions {
@@ -279,6 +306,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
             ""
         }
     );
+    println!("{}", prefix_cache_line(options.prefix_caching));
     if let Some(note) = &pool.note {
         println!("{note}");
     }

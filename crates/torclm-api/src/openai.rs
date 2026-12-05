@@ -15,8 +15,8 @@ mod response;
 mod validate;
 
 pub use response::{
-    ChatCompletion, ChatCompletionChunk, Choice, ChunkChoice, Delta, FinishReason, ResponseMessage,
-    ToolCall, ToolCallDelta, Usage, chat_completion_id,
+    ChatCompletion, ChatCompletionChunk, Choice, ChunkChoice, Delta, FinishReason,
+    PromptTokensDetails, ResponseMessage, ToolCall, ToolCallDelta, Usage, chat_completion_id,
 };
 pub use validate::{SamplingFields, ValidRequest, validate};
 

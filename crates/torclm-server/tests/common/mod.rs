@@ -15,7 +15,7 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use torclm_api::{Message, RenderOptions};
 use torclm_engine::testing::PagedFake;
-use torclm_engine::{EngineConfig, EngineHandle, Step, spawn};
+use torclm_engine::{EngineConfig, EngineHandle, ROPE_AS_CONFIGURED, Step, prefix_root, spawn};
 use torclm_server::{AppState, ServerConfig, TextSide, router};
 use tower::ServiceExt;
 
@@ -33,6 +33,7 @@ pub fn text() -> Arc<TextSide> {
     Arc::new(TextSide::open(&fixtures()).expect("the fixtures load"))
 }
 
+/// The engine's limits, with the prefix cache on, as `torclm serve` runs by default.
 pub fn config(step_rows: usize) -> EngineConfig {
     EngineConfig {
         max_running: 4,
@@ -40,7 +41,7 @@ pub fn config(step_rows: usize) -> EngineConfig {
         prefill_cap: step_rows.min(32),
         control_capacity: 64,
         block_limit: None,
-        prefix_cache: None,
+        prefix_cache: Some(prefix_root("test fixtures", ROPE_AS_CONFIGURED, false)),
     }
 }
 
@@ -173,8 +174,10 @@ pub async fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// Whether every block of the engine is free.
+/// Whether no block of the engine is held: every block free or cached, none leaked.
 pub fn all_free(engine: &EngineHandle) -> bool {
     let stats = engine.stats();
-    stats.total_blocks > 0 && stats.free_blocks == stats.total_blocks
+    stats.total_blocks > 0
+        && stats.referenced_blocks == 0
+        && stats.free_blocks + stats.cached_blocks == stats.total_blocks
 }

@@ -126,6 +126,7 @@ pub fn solo(
         .collect()
 }
 
+/// The end of a request the prefix cache did not help (off, or a miss).
 pub fn finished(
     reason: FinishReason,
     prompt_tokens: usize,
@@ -135,6 +136,7 @@ pub fn finished(
         reason,
         prompt_tokens,
         completion_tokens,
+        cached_tokens: 0,
     })
 }
 

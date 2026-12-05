@@ -37,7 +37,7 @@
 //! The scheduler is a pure function of the queue and the allocator: the same state gives the
 //! same plan. It does not advance `computed` or append tokens; the engine does once the step ran.
 
-use torclm_cache::{BLOCK_SIZE, BlockAllocator, blocks_for, chain_hashes};
+use torclm_cache::{BLOCK_SIZE, BlockAllocator, CacheError, blocks_for, chain_hashes};
 use torclm_model::{BatchError, RequestId, Row, SeqBlocks, StepBatch};
 
 use crate::config::EngineConfig;
@@ -260,8 +260,16 @@ fn admit(
         }
         let new = blocks_for(computed + rows).saturating_sub(hit.len());
         let new = u32::try_from(new).unwrap_or(u32::MAX);
-        let Ok(blocks) = alloc.acquire(&hit, new) else {
-            return;
+        let blocks = match alloc.acquire(&hit, new) {
+            Ok(blocks) => blocks,
+            // Not enough free or evictable blocks: it waits, and nobody overtakes it.
+            Err(CacheError::Exhausted { .. }) => return,
+            // A hit the pool refuses (a lookup and the index disagree): a bug, as a refused
+            // release is.
+            Err(err) => panic!(
+                "request {}'s prefix-cache hit is refused by the pool: {err}",
+                seq.id.0
+            ),
         };
         let Some(mut seq) = queue.waiting.pop_front() else {
             return;

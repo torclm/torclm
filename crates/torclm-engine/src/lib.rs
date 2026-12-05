@@ -19,6 +19,7 @@ mod events;
 mod generate;
 pub mod greedy;
 pub mod philox;
+mod prefix;
 mod request;
 pub mod sample;
 mod scheduler;
@@ -35,6 +36,7 @@ pub use events::{EngineStats, Event, FinishReason, Health, Limits, RequestOption
 pub use generate::{
     GenerateOptions, Generated, SCORED_TOP, Step, StopReason, generate, position_scores, score,
 };
+pub use prefix::{KV_DTYPE, ROPE_AS_CONFIGURED, checkpoint_name, prefix_root};
 pub use request::{Queue, Seq};
 pub use sample::{Sampling, SamplingRequest, fallback_seed, sample};
 pub use scheduler::{Plan, PlanEntry, build_batch, schedule};

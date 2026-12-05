@@ -82,7 +82,7 @@ fn response_shapes_match_fixtures() {
         model.into(),
         ResponseMessage::text("Hello! How can I help you today?".into()),
         FinishReason::Stop,
-        Usage::new(19, 10),
+        Usage::new(19, 10, 16),
     );
     assert_eq!(
         serde_json::to_value(&completion).unwrap(),
@@ -104,7 +104,7 @@ fn response_shapes_match_fixtures() {
         ),
         (
             "chunk_usage.json",
-            ChatCompletionChunk::usage(&id, created, model, Usage::new(19, 10)),
+            ChatCompletionChunk::usage(&id, created, model, Usage::new(19, 10, 16)),
         ),
     ];
     for (name, chunk) in chunks {
@@ -437,7 +437,7 @@ fn a_reply_with_reasoning_and_a_call_has_openai_shape() {
         "m".into(),
         message,
         FinishReason::ToolCalls,
-        Usage::new(3, 4),
+        Usage::new(3, 4, 0),
     );
     let value = serde_json::to_value(&completion).unwrap();
     assert_eq!(

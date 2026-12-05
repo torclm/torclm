@@ -190,7 +190,10 @@ fn lru_evicts_the_oldest_and_a_request_tail_first() {
     assert_eq!(evicted(&mut pool), a[0]);
     assert_eq!(
         pool.allocate(1),
-        Err(CacheError::Exhausted { wanted: 1, free: 0 })
+        Err(CacheError::Exhausted {
+            wanted: 1,
+            available: 0
+        })
     );
     pool.check().unwrap();
 }
@@ -217,7 +220,10 @@ fn a_referenced_block_is_never_evicted() {
     // Every block is held: nothing to evict, though two of them are named.
     assert_eq!(
         pool.allocate(1),
-        Err(CacheError::Exhausted { wanted: 1, free: 0 })
+        Err(CacheError::Exhausted {
+            wanted: 1,
+            available: 0
+        })
     );
     assert_eq!(pool.lookup(&names, 2), a);
     pool.check().unwrap();
@@ -235,7 +241,10 @@ fn a_hit_counts_its_own_blocks_as_taken() {
     // Free + evictable is 3, but taking the hit consumes two of them: two new blocks do not fit.
     assert_eq!(
         pool.acquire(&hit, 2),
-        Err(CacheError::Exhausted { wanted: 2, free: 1 })
+        Err(CacheError::Exhausted {
+            wanted: 2,
+            available: 1
+        })
     );
     assert_eq!(pool.cached_blocks(), 2, "a refusal changes nothing");
     assert_eq!(pool.ref_count(a[0]), 0);
@@ -309,4 +318,36 @@ fn off_names_nothing() {
     // Released in table order, last in first out: as M3.
     assert_eq!(pool.allocate(2).unwrap(), vec![a[1], a[0]]);
     pool.check().unwrap();
+}
+
+#[test]
+fn clearing_empties_the_index_and_is_refused_while_a_block_is_held() {
+    let names = chain_hashes(root(), &tokens(3, 0));
+    let mut pool = BlockAllocator::with_prefix_cache(4, root());
+    let fresh = BlockAllocator::with_prefix_cache(4, root())
+        .allocate(4)
+        .unwrap();
+    let a = published(&mut pool, &names);
+    assert_eq!(
+        pool.clear_prefix_cache(),
+        Err(CacheError::InUse { referenced: 3 })
+    );
+    assert_eq!(pool.lookup(&names, 3), a, "a refusal changes nothing");
+    pool.release(&a).unwrap();
+    // Two evictions to make room for two blocks past the one free.
+    let b = pool.allocate(3).unwrap();
+    assert_eq!(pool.evictions(), 2);
+    pool.release(&b).unwrap();
+    assert_eq!(pool.cached_blocks(), 1);
+    pool.clear_prefix_cache().unwrap();
+    assert_eq!(pool.lookup(&names, 3), Vec::<u32>::new());
+    assert_eq!((pool.free_blocks(), pool.cached_blocks()), (4, 0));
+    assert_eq!(pool.evictions(), 2, "clearing is not evicting");
+    // Cleared, the pool hands blocks out as a new one does.
+    assert_eq!(pool.allocate(4).unwrap(), fresh);
+    pool.check().unwrap();
+    // Off: nothing to clear, nothing evicted.
+    let mut off = BlockAllocator::new(2);
+    assert_eq!(off.clear_prefix_cache(), Ok(()));
+    assert_eq!(off.evictions(), 0);
 }

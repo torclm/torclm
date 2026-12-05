@@ -14,12 +14,21 @@
 //!
 //! The checks: [`oracle`] (E1 the oracle rule under batching, E2 concurrent against solo),
 //! [`isolation`] (E3 companions, E4 reproducible resume, E8 determinism, the bitwise ones),
-//! [`pressure`] (E5 preemption, E6 cancellation, E7 more requests than run at once).
+//! [`pressure`] (E5 preemption, E6 cancellation, E7 more requests than run at once), [`cache`]
+//! (E9 warm = cold bit for bit, E10 warm = cold under the rule, E11 the pool's accounting).
+//!
+//! The prefix cache is on in every run, as `torclm serve` runs by default, its chain root naming
+//! the checkpoint and the run's mode. Each run starts from an empty cache: a run is a new core
+//! (whose pool is empty), or a run on a kept core after [`EngineCore::clear_prefix_cache`] (E8,
+//! E9, E10). Once idle, every run must hold no block: free + cached = the pool, its invariants
+//! intact.
 
+mod cache;
 mod isolation;
 mod judge;
 mod oracle;
 mod pressure;
+mod runs;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -27,14 +36,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use torclm_engine::{
-    EngineConfig, EngineCore, EngineError, Event, FinishReason, RequestOptions, Session,
-    SessionOptions, Step, StepReport,
+    EngineConfig, EngineCore, EngineError, Event, FinishReason, ROPE_AS_CONFIGURED, RequestOptions,
+    Session, SessionOptions, Step, StepReport, checkpoint_name, prefix_root,
 };
 use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu, mem_available_bytes};
 use torclm_model::{RequestId, StepBatch};
 use torclm_oracle::{Manifest, OracleFile, Tolerances, read_dir, read_tolerances_for};
 
 use judge::{against_solo, bitwise};
+use runs::{Run, idle_pool, warm_runs};
 
 /// The context cap of a request (the checks' usual 4,096).
 const CONTEXT: usize = 4096;
@@ -68,7 +78,7 @@ const RESUME_ORDER: [&str; 8] = [
 ];
 
 /// The checks, in the order they run.
-const CHECKS: [(&str, Check); 8] = [
+const CHECKS: [(&str, Check); 11] = [
     ("e1_oracle_under_batching", oracle::e1),
     ("e2_concurrent_equals_solo", oracle::e2),
     ("e3_companion_invariance", isolation::e3),
@@ -77,6 +87,9 @@ const CHECKS: [(&str, Check); 8] = [
     ("e6_cancellation", pressure::e6),
     ("e7_pressure", pressure::e7),
     ("e8_determinism", isolation::e8),
+    ("e9_warm_equals_cold", cache::e9),
+    ("e10_warm_under_the_rule", cache::e10),
+    ("e11_cache_accounting", cache::e11),
 ];
 
 /// One check over the shared session.
@@ -113,10 +126,11 @@ pub fn run(
         let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
         let tol =
             read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
+        let checkpoint = checkpoint_name(model_dir).map_err(text)?;
         let session = open_session(gpu, model_dir)?;
-        Ok::<_, String>((manifest, references, tol, session))
+        Ok::<_, String>((manifest, references, tol, checkpoint, session))
     })();
-    let (manifest, references, tol, mut session) = match loaded {
+    let (manifest, references, tol, checkpoint, mut session) = match loaded {
         Ok(loaded) => loaded,
         Err(e) => {
             for (name, _) in wanted {
@@ -127,7 +141,7 @@ pub fn run(
     };
     println!(
         "INFO engine_equality: {} prompts; context {CONTEXT}, pool {KV_TOKENS} tokens, step \
-         {STEP_ROWS} rows, temperature 0; δ {}",
+         {STEP_ROWS} rows, temperature 0, prefix cache on; δ {}",
         references.len(),
         tol.delta
     );
@@ -136,6 +150,7 @@ pub fn run(
         manifest,
         references,
         tol,
+        checkpoint,
         solo_default: None,
     };
     for (name, check) in wanted {
@@ -196,27 +211,50 @@ fn open_session<'g>(gpu: &'g Gpu, model_dir: &Path) -> Result<Session<'g>, Strin
 }
 
 /// A borrowed session behind [`Step`], so each run's core can be dropped and the session kept.
-pub(crate) struct Borrowed<'s, 'g>(pub(crate) &'s mut Session<'g>);
+/// It keeps the mode the session had when the core was made, and refuses a step in another: the
+/// mode is part of the prefix cache's chain root, so it never changes under a live core.
+pub(crate) struct Borrowed<'s, 'g> {
+    session: &'s mut Session<'g>,
+    reproducible: bool,
+}
+
+impl<'s, 'g> Borrowed<'s, 'g> {
+    /// `session`, in the mode it has now.
+    pub(crate) fn new(session: &'s mut Session<'g>) -> Borrowed<'s, 'g> {
+        let reproducible = session.reproducible();
+        Borrowed {
+            session,
+            reproducible,
+        }
+    }
+}
 
 impl Step for Borrowed<'_, '_> {
     fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
-        self.0.step(batch)
+        if self.session.reproducible() != self.reproducible {
+            return Err(EngineError::Options(
+                "the session's mode changed under a live core (the prefix cache's root names \
+                 the mode): make a new core instead"
+                    .to_string(),
+            ));
+        }
+        self.session.step(batch)
     }
 
     fn capacity(&self) -> usize {
-        self.0.capacity()
+        self.session.capacity()
     }
 
     fn max_rows(&self) -> usize {
-        self.0.max_rows()
+        self.session.max_rows()
     }
 
     fn pool_blocks(&self) -> usize {
-        self.0.pool_blocks()
+        self.session.pool_blocks()
     }
 
     fn vocab(&self) -> usize {
-        self.0.vocab()
+        self.session.vocab()
     }
 }
 
@@ -227,6 +265,8 @@ pub(crate) struct Bench<'s, 'g> {
     manifest: Manifest,
     references: Vec<OracleFile>,
     tol: Tolerances,
+    /// What names the checkpoint in the prefix cache's root ([`checkpoint_name`]).
+    checkpoint: String,
     solo_default: Option<Vec<Reply>>,
 }
 
@@ -251,8 +291,9 @@ impl Bench<'_, '_> {
         }
     }
 
-    /// Runs `submissions` through a new core over the session in the given mode, cancelling what
-    /// `on_step` names after each step; refuses a run that leaves a block allocated once idle.
+    /// Runs `submissions` through a new core over the session in the given mode, with the prefix
+    /// cache on and empty, cancelling what `on_step` names after each step; refuses a run that
+    /// leaves a block held once idle ([`idle_pool`]).
     fn run_engine(
         &mut self,
         reproducible: bool,
@@ -261,17 +302,38 @@ impl Bench<'_, '_> {
         on_step: &mut OnStep<'_>,
     ) -> Result<Outcome, String> {
         self.session.set_reproducible(reproducible);
-        let mut core = EngineCore::new(Borrowed(self.session), config).map_err(text)?;
-        let outcome = drive(&mut core, submissions, on_step)?;
-        drop(core);
+        let root = prefix_root(&self.checkpoint, ROPE_AS_CONFIGURED, reproducible);
+        let config = EngineConfig {
+            prefix_cache: Some(root),
+            ..config
+        };
+        let made = EngineCore::new(Borrowed::new(self.session), config).map_err(text);
+        let outcome = made.and_then(|mut core| drive(&mut core, submissions, on_step));
         self.session.set_reproducible(false);
-        if outcome.free_blocks != outcome.total_blocks {
-            return Err(format!(
-                "{} of {} blocks free once idle",
-                outcome.free_blocks, outcome.total_blocks
-            ));
-        }
+        let outcome = outcome?;
+        idle_pool(&outcome)?;
         Ok(outcome)
+    }
+
+    /// Runs `runs` one after the other on one core over the session in the given mode, the
+    /// prefix cache on (empty at first, and cleared before each run that asks), so a run finds
+    /// what the runs before it left in the cache. Each run must end with no block held.
+    fn warm(
+        &mut self,
+        reproducible: bool,
+        config: EngineConfig,
+        runs: &[Run],
+    ) -> Result<Vec<Outcome>, String> {
+        self.session.set_reproducible(reproducible);
+        let root = prefix_root(&self.checkpoint, ROPE_AS_CONFIGURED, reproducible);
+        let config = EngineConfig {
+            prefix_cache: Some(root),
+            ..config
+        };
+        let made = EngineCore::new(Borrowed::new(self.session), config).map_err(text);
+        let outcomes = made.and_then(|mut core| warm_runs(&mut core, runs));
+        self.session.set_reproducible(false);
+        outcomes
     }
 
     /// Each prompt alone in the core with `options`, in file order.
@@ -348,8 +410,17 @@ pub(crate) struct Outcome {
     preemptions: usize,
     /// Each preemption: the submission preempted and the ids it had then (it resumes from them).
     victims: Vec<(usize, usize)>,
+    /// Each admission with a prefix-cache hit: the submission and the prompt tokens hit.
+    hits: Vec<(usize, usize)>,
+    /// Cached blocks evicted during the run.
+    evictions: u64,
+    /// Once idle: blocks free, cached (findable, evictable), held, and in the pool.
     free_blocks: usize,
+    cached_blocks: usize,
+    referenced_blocks: usize,
     total_blocks: usize,
+    /// The pool's invariants once idle ([`EngineCore::check_pool`]).
+    pool: Result<(), String>,
 }
 
 /// Called after each step with the step's report, the replies so far and the steps run; returns
@@ -380,7 +451,8 @@ pub(crate) fn drive<S: Step>(
     let mut receivers: Vec<Option<UnboundedReceiver<Event>>> = (0..n).map(|_| None).collect();
     let mut submitted = vec![false; n];
     let (mut clock, mut steps, mut preemptions) = (0, 0, 0);
-    let mut victims = Vec::new();
+    let (mut victims, mut hits) = (Vec::new(), Vec::new());
+    let evictions = core.evictions();
     loop {
         for (i, s) in submissions.iter().enumerate() {
             if !submitted[i] && s.at_step <= clock {
@@ -405,6 +477,7 @@ pub(crate) fn drive<S: Step>(
             steps += 1;
         }
         preemptions += report.preempted.len();
+        hits.extend(report.cached.iter().map(|&(id, n)| (id.0 as usize, n)));
         drain(&mut receivers, &mut replies);
         // A request preempted this step computed no row in it: its ids are those it had.
         for id in &report.preempted {
@@ -420,8 +493,13 @@ pub(crate) fn drive<S: Step>(
         steps,
         preemptions,
         victims,
+        hits,
+        evictions: core.evictions() - evictions,
         free_blocks: core.free_blocks(),
+        cached_blocks: core.cached_blocks(),
+        referenced_blocks: core.referenced_blocks(),
         total_blocks: core.total_blocks(),
+        pool: core.check_pool(),
     })
 }
 
@@ -435,6 +513,7 @@ fn drain(receivers: &mut [Option<UnboundedReceiver<Event>>], replies: &mut [Repl
                     id,
                     top_logprobs,
                     logits,
+                    ..
                 }) => {
                     reply.ids.push(id);
                     reply.top.push(top_logprobs);

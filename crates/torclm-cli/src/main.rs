@@ -38,7 +38,8 @@ use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
 use crate::options::{
-    AUTO_LEN, ModelArg, VllmOnly, fraction_arg, kv_bytes_arg, max_model_len_arg, positive_arg,
+    AUTO_LEN, ModelArg, PrefixCaching, VllmOnly, fraction_arg, kv_bytes_arg, max_model_len_arg,
+    positive_arg,
 };
 
 /// A `--temperature` value: a number in [0, 2] (0 is greedy).
@@ -166,6 +167,8 @@ enum Command {
         /// The key of the random draws, for a reply that can be drawn again (default: fresh).
         #[arg(long)]
         seed: Option<u64>,
+        #[command(flatten)]
+        prefix_caching: PrefixCaching,
     },
     /// Serve the model over HTTP: OpenAI's Chat Completions (`/v1/chat/completions`), with
     /// `/v1/models` and `/health`.
@@ -221,6 +224,8 @@ enum Command {
         /// beside it.
         #[arg(long)]
         reproducible: bool,
+        #[command(flatten)]
+        prefix_caching: PrefixCaching,
         #[command(flatten)]
         vllm: Box<VllmOnly>,
     },
@@ -306,6 +311,7 @@ fn run(command: Command) -> Result<(), CliError> {
             max_tokens,
             temperature,
             seed,
+            prefix_caching,
         } => {
             let config = Config::from_env()?;
             let model = model(value.value(), &hub, &config.hub)?;
@@ -317,6 +323,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     max_tokens,
                     temperature,
                     seed,
+                    prefix_caching: prefix_caching.on(),
                 },
                 &config,
             )
@@ -336,6 +343,7 @@ fn run(command: Command) -> Result<(), CliError> {
             max_num_batched_tokens,
             long_prefill_token_threshold,
             reproducible,
+            prefix_caching,
             vllm,
         } => {
             let config = Config::from_env()?;
@@ -358,6 +366,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     max_num_batched_tokens,
                     long_prefill_token_threshold,
                     reproducible,
+                    prefix_caching: prefix_caching.on(),
                     vllm_note: vllm.note(),
                 },
                 &config,

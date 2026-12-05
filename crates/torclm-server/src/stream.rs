@@ -167,7 +167,9 @@ impl ReplyStream {
                 ending,
                 prompt_tokens,
                 completion_tokens,
+                cached_tokens,
             } => {
+                self.log.cached(Some(cached_tokens));
                 self.guard.ended(ending);
                 let mut parts = self.parser.push(&text);
                 parts.extend(self.parser.finish());
@@ -186,7 +188,7 @@ impl ReplyStream {
                         &h.id,
                         h.created,
                         &h.model,
-                        Usage::new(prompt_tokens, completion_tokens),
+                        Usage::new(prompt_tokens, completion_tokens, cached_tokens),
                     );
                     self.push(&usage);
                 }
@@ -239,6 +241,7 @@ impl Stream for ReplyStream {
                     let (prompt, completion) =
                         (this.reply.prompt_tokens(), this.reply.completion_tokens());
                     this.log.counts(prompt, completion);
+                    this.log.cached(this.reply.cached_tokens());
                 }
             }
         }

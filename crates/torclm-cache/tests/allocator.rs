@@ -7,7 +7,10 @@ fn allocate_is_all_or_nothing() {
     let mut pool = BlockAllocator::new(4);
     assert_eq!(
         pool.allocate(5),
-        Err(CacheError::Exhausted { wanted: 5, free: 4 })
+        Err(CacheError::Exhausted {
+            wanted: 5,
+            available: 4
+        })
     );
     assert_eq!(pool.free_blocks(), 4);
     assert_eq!(pool.allocate(4).unwrap().len(), 4);

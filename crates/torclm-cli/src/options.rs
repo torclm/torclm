@@ -167,6 +167,35 @@ impl ModelArg {
     }
 }
 
+/// The prefix cache's switch, vLLM's two flags (`--enable-prefix-caching`,
+/// `--no-enable-prefix-caching`): on unless turned off, the last one given wins.
+#[derive(Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefixCaching {
+    /// Reuse the keys and values a recent request computed for the same start of a prompt (the
+    /// default): a conversation's next turn computes only what is new.
+    #[arg(long, overrides_with = "no_enable_prefix_caching")]
+    enable_prefix_caching: bool,
+    /// Compute every prompt from its first token.
+    #[arg(long, overrides_with = "enable_prefix_caching")]
+    no_enable_prefix_caching: bool,
+}
+
+impl PrefixCaching {
+    /// Whether the prefix cache is on.
+    pub fn on(&self) -> bool {
+        !self.no_enable_prefix_caching
+    }
+}
+
+/// The start-up line saying whether the prefix cache is on (never a hash or a prompt).
+pub fn prefix_cache_line(on: bool) -> String {
+    if on {
+        format!("prefix cache: on, blocks of {}", torclm_cache::BLOCK_SIZE)
+    } else {
+        "prefix cache: off (--no-enable-prefix-caching)".to_string()
+    }
+}
+
 /// What a vLLM-only option may be, and the message when it is not.
 fn only(name: &str, accepted: &[&str]) -> impl Fn(&str) -> Result<String, String> + Clone {
     let name = name.to_string();
@@ -395,6 +424,35 @@ mod tests {
         assert_eq!(fraction_arg("1"), Ok(1.0));
         assert!(fraction_arg("0").is_err() && fraction_arg("1.1").is_err());
         assert!(fraction_arg("nan").is_err() && fraction_arg("x").is_err());
+    }
+
+    #[test]
+    fn the_prefix_cache_is_on_unless_turned_off_and_the_last_flag_wins() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            switch: PrefixCaching,
+        }
+        let on = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("torclm").chain(args.iter().copied()))
+                .unwrap()
+                .switch
+                .on()
+        };
+        assert!(on(&[]));
+        assert!(on(&["--enable-prefix-caching"]));
+        assert!(!on(&["--no-enable-prefix-caching"]));
+        assert!(on(&[
+            "--no-enable-prefix-caching",
+            "--enable-prefix-caching"
+        ]));
+        assert!(!on(&[
+            "--enable-prefix-caching",
+            "--no-enable-prefix-caching"
+        ]));
+        assert_eq!(prefix_cache_line(true), "prefix cache: on, blocks of 16");
+        assert!(prefix_cache_line(false).starts_with("prefix cache: off"));
     }
 
     #[test]

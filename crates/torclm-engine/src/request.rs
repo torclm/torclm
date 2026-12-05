@@ -94,6 +94,10 @@ impl Seq {
         let done = (self.computed.min(self.prompt_len) / BLOCK_SIZE)
             .min(names.len())
             .min(self.table.blocks().len());
+        if self.published >= done {
+            // Nothing new (a decoding request, or a chunk that did not complete a block).
+            return Ok(0);
+        }
         let mut named = 0;
         let blocks = &self.table.blocks()[..done];
         for (&block, &name) in blocks.iter().zip(names).skip(self.published) {
