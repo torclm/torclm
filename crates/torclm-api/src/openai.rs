@@ -10,13 +10,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use torclm_cache::CacheSalt;
 
 mod response;
 mod validate;
 
 pub use response::{
-    ChatCompletion, ChatCompletionChunk, Choice, ChunkChoice, Delta, FinishReason, ResponseMessage,
-    ToolCall, ToolCallDelta, Usage, chat_completion_id,
+    ChatCompletion, ChatCompletionChunk, Choice, ChunkChoice, Delta, FinishReason,
+    PromptTokensDetails, ResponseMessage, ToolCall, ToolCallDelta, Usage, chat_completion_id,
 };
 pub use validate::{SamplingFields, ValidRequest, validate};
 
@@ -74,6 +75,8 @@ pub struct ChatRequest {
     pub store: Option<Value>,
     /// Accepted and ignored.
     pub parallel_tool_calls: Option<Value>,
+    /// The prefix cache's salt (vLLM's field), checked as it is parsed; never echoed.
+    pub cache_salt: Option<CacheSalt>,
     /// Every other field: refused by [`validate`], naming the first.
     pub unknown: BTreeMap<String, Value>,
 }
@@ -150,6 +153,22 @@ pub fn parse_request(body: &[u8]) -> Result<ChatRequest, ApiErrorBody> {
         parallel_tool_calls: take(&mut map, "parallel_tool_calls")?,
         ..ChatRequest::default()
     };
+    // Checked here, so the salt's text lives only in a type that never prints it.
+    // A value of another type is refused without quoting it (serde's message would).
+    match map.remove("cache_salt") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(salt)) => {
+            let salt = CacheSalt::new(salt)
+                .map_err(|message| ApiErrorBody::invalid_request(message, Some("cache_salt")))?;
+            req.cache_salt = Some(salt);
+        }
+        Some(_) => {
+            return Err(ApiErrorBody::invalid_request(
+                "`cache_salt` must be a non-empty string",
+                Some("cache_salt"),
+            ));
+        }
+    }
     if let Some(messages) = take::<Vec<Value>>(&mut map, "messages")? {
         for (i, message) in messages.into_iter().enumerate() {
             req.messages.push(request_message(i, message)?);

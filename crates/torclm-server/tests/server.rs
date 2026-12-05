@@ -39,7 +39,7 @@ async fn chat_completion_non_stream_shape() {
     assert_eq!(
         reply["usage"],
         json!({"prompt_tokens": prompt.len(), "completion_tokens": 5,
-            "total_tokens": prompt.len() + 5})
+            "total_tokens": prompt.len() + 5, "prompt_tokens_details": {"cached_tokens": 0}})
     );
 }
 
@@ -76,7 +76,7 @@ async fn stream_chunks_shape_and_done() {
     assert_eq!(
         usage["usage"],
         json!({"prompt_tokens": prompt.len(), "completion_tokens": 6,
-            "total_tokens": prompt.len() + 6})
+            "total_tokens": prompt.len() + 6, "prompt_tokens_details": {"cached_tokens": 0}})
     );
     let text: String = middle[1..]
         .iter()

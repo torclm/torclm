@@ -58,6 +58,8 @@ pub enum Outcome {
         prompt_tokens: usize,
         /// Tokens generated (up to the one that completed a stop string).
         completion_tokens: usize,
+        /// Prompt tokens the prefix cache held (from the first token, or the end).
+        cached_tokens: usize,
     },
     /// The reply failed: the engine's error, its events ended without an end (the engine
     /// thread is gone: `engine_gone` is set), or the text side failed (the reply could not be
@@ -79,6 +81,7 @@ pub struct Reply {
     stops: StopMatcher,
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_tokens: Option<usize>,
     ended: bool,
 }
 
@@ -91,6 +94,7 @@ impl Reply {
             stops: StopMatcher::new(stops),
             prompt_tokens,
             completion_tokens: 0,
+            cached_tokens: None,
             ended: false,
         }
     }
@@ -105,6 +109,11 @@ impl Reply {
         self.completion_tokens
     }
 
+    /// Prompt tokens the prefix cache held, once the engine said (its first token, or the end).
+    pub fn cached_tokens(&self) -> Option<usize> {
+        self.cached_tokens
+    }
+
     /// Folds the next event (`None`: the events ended) into the reply. After an outcome other
     /// than [`Outcome::Text`], the reply is over and every later call fails.
     pub fn on_event(&mut self, event: Option<Event>) -> Outcome {
@@ -112,7 +121,12 @@ impl Reply {
             return self.fail("the reply already ended".to_string(), false, true);
         }
         match event {
-            Some(Event::Token { id, .. }) => {
+            Some(Event::Token {
+                id, cached_tokens, ..
+            }) => {
+                if cached_tokens.is_some() {
+                    self.cached_tokens = cached_tokens;
+                }
                 self.completion_tokens += 1;
                 let piece = match self.text.push(id) {
                     Ok(piece) => piece,
@@ -131,9 +145,11 @@ impl Reply {
                 reason,
                 prompt_tokens,
                 completion_tokens,
+                cached_tokens,
             }) => {
                 self.prompt_tokens = prompt_tokens;
                 self.completion_tokens = completion_tokens;
+                self.cached_tokens = Some(cached_tokens);
                 let tail = self.stops.finish();
                 self.done(tail, Ending::Engine(reason))
             }
@@ -153,6 +169,8 @@ impl Reply {
             ending,
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
+            // Every reply that ends has had a first token or a `Finished`, which both say.
+            cached_tokens: self.cached_tokens.unwrap_or(0),
         }
     }
 

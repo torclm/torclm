@@ -82,7 +82,7 @@ fn response_shapes_match_fixtures() {
         model.into(),
         ResponseMessage::text("Hello! How can I help you today?".into()),
         FinishReason::Stop,
-        Usage::new(19, 10),
+        Usage::new(19, 10, 16),
     );
     assert_eq!(
         serde_json::to_value(&completion).unwrap(),
@@ -104,7 +104,7 @@ fn response_shapes_match_fixtures() {
         ),
         (
             "chunk_usage.json",
-            ChatCompletionChunk::usage(&id, created, model, Usage::new(19, 10)),
+            ChatCompletionChunk::usage(&id, created, model, Usage::new(19, 10, 16)),
         ),
     ];
     for (name, chunk) in chunks {
@@ -437,7 +437,7 @@ fn a_reply_with_reasoning_and_a_call_has_openai_shape() {
         "m".into(),
         message,
         FinishReason::ToolCalls,
-        Usage::new(3, 4),
+        Usage::new(3, 4, 0),
     );
     let value = serde_json::to_value(&completion).unwrap();
     assert_eq!(
@@ -503,4 +503,49 @@ fn whitespace_only_reasoning_is_left_out() {
         serde_json::to_value(&message).unwrap(),
         serde_json::json!({"role": "assistant", "content": "Hi"})
     );
+}
+
+#[test]
+fn cache_salt_is_a_short_non_empty_string_never_echoed() {
+    let ok = request(with(json!({"cache_salt": "tenant-7f3a"}))).unwrap();
+    assert!(ok.cache_salt.is_some());
+    assert_eq!(format!("{:?}", ok.cache_salt), "Some(CacheSalt(..))");
+    assert!(request(with(json!({}))).unwrap().cache_salt.is_none());
+    assert!(
+        request(with(json!({"cache_salt": null})))
+            .unwrap()
+            .cache_salt
+            .is_none()
+    );
+    refused(with(json!({"cache_salt": ""})), "cache_salt", "non-empty");
+    let long = "s".repeat(129);
+    refused(
+        with(json!({"cache_salt": long})),
+        "cache_salt",
+        "at most 128",
+    );
+    let err = request(with(json!({"cache_salt": long}))).unwrap_err();
+    assert!(
+        !err.error.message.contains(&long[..20]),
+        "the salt is echoed"
+    );
+    for other in [
+        json!(7123),
+        json!(true),
+        json!(2.5),
+        json!(["s3cr3t"]),
+        json!({"k": "s3cr3t"}),
+    ] {
+        refused(
+            with(json!({"cache_salt": other})),
+            "cache_salt",
+            "non-empty string",
+        );
+        let err = request(with(json!({"cache_salt": other}))).unwrap_err();
+        let body = serde_json::to_string(&err).unwrap();
+        assert!(
+            !body.contains("7123") && !body.contains("s3cr3t") && !body.contains("2.5"),
+            "{body}"
+        );
+    }
 }

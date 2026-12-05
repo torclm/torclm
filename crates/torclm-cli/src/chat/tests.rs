@@ -196,6 +196,7 @@ fn options() -> Options {
         max_tokens: None,
         temperature: None,
         seed: None,
+        prefix_caching: true,
     }
 }
 

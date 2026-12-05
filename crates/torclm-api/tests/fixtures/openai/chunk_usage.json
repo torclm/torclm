@@ -1,1 +1,1 @@
-{"id":"chatcmpl-0123456789abcdef0123456789abcdef","object":"chat.completion.chunk","created":1741569952,"model":"qwen3-8b","choices":[],"usage":{"prompt_tokens":19,"completion_tokens":10,"total_tokens":29}}
+{"id":"chatcmpl-0123456789abcdef0123456789abcdef","object":"chat.completion.chunk","created":1741569952,"model":"qwen3-8b","choices":[],"usage":{"prompt_tokens":19,"completion_tokens":10,"total_tokens":29,"prompt_tokens_details":{"cached_tokens":16}}}

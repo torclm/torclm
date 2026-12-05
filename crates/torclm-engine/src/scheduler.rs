@@ -37,7 +37,7 @@
 //! The scheduler is a pure function of the queue and the allocator: the same state gives the
 //! same plan. It does not advance `computed` or append tokens; the engine does once the step ran.
 
-use torclm_cache::{BLOCK_SIZE, BlockAllocator, blocks_for, chain_hashes};
+use torclm_cache::{BLOCK_SIZE, BlockAllocator, CacheError, blocks_for, chain_hashes};
 use torclm_model::{BatchError, RequestId, Row, SeqBlocks, StepBatch};
 
 use crate::config::EngineConfig;
@@ -260,8 +260,16 @@ fn admit(
         }
         let new = blocks_for(computed + rows).saturating_sub(hit.len());
         let new = u32::try_from(new).unwrap_or(u32::MAX);
-        let Ok(blocks) = alloc.acquire(&hit, new) else {
-            return;
+        let blocks = match alloc.acquire(&hit, new) {
+            Ok(blocks) => blocks,
+            // Not enough free or evictable blocks: it waits, and nobody overtakes it.
+            Err(CacheError::Exhausted { .. }) => return,
+            // A hit the pool refuses (a lookup and the index disagree): a bug, as a refused
+            // release is.
+            Err(err) => panic!(
+                "request {}'s prefix-cache hit is refused by the pool: {err}",
+                seq.id.0
+            ),
         };
         let Some(mut seq) = queue.waiting.pop_front() else {
             return;
@@ -282,15 +290,19 @@ fn admit(
 
 /// The blocks of `seq`'s prompt already in the prefix cache (none with the cache off), at most
 /// `(tokens - 1) / 16` of them, so at least one token is computed: its logits choose the next.
-/// Names the prompt's full blocks first, once per request.
+/// Names the prompt's full blocks first, once per request, from the root salted with the
+/// request's `cache_salt` if it has one.
 fn cache_hit(seq: &mut Seq, alloc: &BlockAllocator) -> Vec<u32> {
     let Some(root) = alloc.chain_root() else {
         return Vec::new();
     };
     let prompt = &seq.tokens[..seq.prompt_len.min(seq.tokens.len())];
-    let names = seq
-        .prompt_names
-        .get_or_insert_with(|| chain_hashes(root, prompt));
+    let salt = seq.cache_salt.as_ref();
+    // A salted request's chain starts from the root salted with it: it shares only its salt's.
+    let names = seq.prompt_names.get_or_insert_with(|| {
+        let root = salt.map_or(root, |salt| root.salted(salt));
+        chain_hashes(root, prompt)
+    });
     let cap = seq.tokens.len().saturating_sub(1) / BLOCK_SIZE;
     alloc.lookup(names, cap)
 }

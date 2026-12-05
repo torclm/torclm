@@ -6,11 +6,11 @@ mod common;
 
 use common::*;
 use tokio::sync::mpsc;
-use torclm_cache::{BlockAllocator, BlockHash, RootParts};
+use torclm_cache::{BlockAllocator, BlockHash, CacheSalt, RootParts};
 use torclm_engine::testing::PagedFake;
 use torclm_engine::{
-    EngineConfig, EngineCore, FinishReason, Plan, Queue, RequestOptions, Seq, Step, StepReport,
-    schedule,
+    EngineConfig, EngineCore, Event, FinishReason, Plan, Queue, RequestOptions, Seq, Step,
+    StepReport, schedule,
 };
 use torclm_model::{RequestId, Row, RowKind, SeqBlocks, StepBatch};
 
@@ -259,7 +259,7 @@ fn warm_equals_cold_on_fake() {
     assert_eq!(first[0], cold[0]);
     for _ in 0..2 {
         let (replies, reports) = run_ids(&mut warm, &requests);
-        assert_eq!(replies, cold);
+        assert_eq!(replies.iter().map(as_cold).collect::<Vec<_>>(), cold);
         let hits: usize = reports.iter().map(|r| r.cached.len()).sum();
         let preempted: usize = reports.iter().map(|r| r.preempted.len()).sum();
         assert!(hits >= 3, "{hits} hits");
@@ -272,6 +272,15 @@ fn warm_equals_cold_on_fake() {
         warm.total_blocks()
     );
     assert!(warm.cached_blocks() > 0);
+}
+
+/// `reply` with its end's `cached_tokens` set to 0: what a cold run of the same request ends with.
+fn as_cold(reply: &Reply) -> Reply {
+    let mut reply = reply.clone();
+    if let Some(Event::Finished { cached_tokens, .. }) = reply.end.as_mut() {
+        *cached_tokens = 0;
+    }
+    reply
 }
 
 /// [`run`], with request ids that do not collide with an earlier run on the same engine.
@@ -308,7 +317,7 @@ fn the_same_prompt_twice_hits_all_but_its_last_token() {
     let (once, reports) = run_ids(&mut c, &[(p.clone(), greedy(Some(5)))]);
     assert!(reports.iter().all(|r| r.cached.is_empty()), "a cold cache");
     let (twice, reports) = run_ids(&mut c, &[(p.clone(), greedy(Some(5)))]);
-    assert_eq!(once, twice);
+    assert_eq!(once, vec![as_cold(&twice[0])]);
     let hits: Vec<usize> = reports
         .iter()
         .flat_map(|r| &r.cached)
@@ -316,7 +325,15 @@ fn the_same_prompt_twice_hits_all_but_its_last_token() {
         .collect();
     // 50 tokens: three full blocks, all hit (48 < 50).
     assert_eq!(hits, vec![48]);
-    assert_eq!(twice[0].end, finished(FinishReason::MaxTokens, 50, 5));
+    assert_eq!(
+        twice[0].end,
+        Some(Event::Finished {
+            reason: FinishReason::MaxTokens,
+            prompt_tokens: 50,
+            completion_tokens: 5,
+            cached_tokens: 48,
+        })
+    );
     assert_eq!(c.model_mut().misreads(), 0);
 }
 
@@ -401,4 +418,72 @@ fn off_is_the_default() {
     assert!(reports.iter().all(|r| r.cached.is_empty()));
     assert_eq!(c.cached_blocks(), 0);
     assert_eq!(c.free_blocks(), c.total_blocks());
+}
+
+#[test]
+fn the_first_token_and_the_end_say_what_the_cache_held() {
+    let cfg = cached_config(config(4, 64, 64));
+    let p = prompt(40, 2);
+    let mut c = core(cfg, 128, 16);
+    let events = |c: &mut EngineCore<PagedFake>, id: u64| {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        c.submit(RequestId(id), p.clone(), greedy(Some(3)), tx)
+            .unwrap();
+        run_to_idle(c);
+        let mut all = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            all.push(e);
+        }
+        all
+    };
+    let cached = |all: &[Event]| -> Vec<Option<usize>> {
+        all.iter()
+            .map(|e| match e {
+                Event::Token { cached_tokens, .. } => *cached_tokens,
+                Event::Finished { cached_tokens, .. } => Some(*cached_tokens),
+                Event::Error(_) => None,
+            })
+            .collect()
+    };
+    // Cold: 0 on the first token and the end, nothing on the others.
+    assert_eq!(cached(&events(&mut c, 1)), [Some(0), None, None, Some(0)]);
+    // Warm: two full blocks of the 40 tokens.
+    assert_eq!(cached(&events(&mut c, 2)), [Some(32), None, None, Some(32)]);
+    // Cleared, it is cold again; a clear is refused while a request waits.
+    c.clear_prefix_cache().unwrap();
+    assert_eq!(c.cached_blocks(), 0);
+    assert_eq!(cached(&events(&mut c, 3)), [Some(0), None, None, Some(0)]);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    c.submit(RequestId(4), p.clone(), greedy(Some(3)), tx)
+        .unwrap();
+    assert!(matches!(
+        c.clear_prefix_cache(),
+        Err(torclm_engine::EngineError::CacheBusy(_))
+    ));
+    run_to_idle(&mut c);
+    c.clear_prefix_cache().unwrap();
+    assert_eq!(c.free_blocks(), c.total_blocks());
+}
+
+#[test]
+fn a_salt_shares_only_with_the_same_salt() {
+    let cfg = cached_config(config(4, 64, 64));
+    let p = prompt(40, 5);
+    let salted = |salt: Option<&str>| RequestOptions {
+        cache_salt: salt.map(|s| CacheSalt::new(s.to_string()).unwrap()),
+        ..greedy(Some(2))
+    };
+    let mut c = core(cfg, 128, 32);
+    let hit = |c: &mut EngineCore<PagedFake>, salt: Option<&str>| -> usize {
+        let (replies, reports) = run_ids(c, &[(p.clone(), salted(salt))]);
+        assert_eq!(replies[0].ids.len(), 2);
+        reports.iter().flat_map(|r| &r.cached).map(|h| h.1).sum()
+    };
+    assert_eq!(hit(&mut c, Some("a")), 0, "a cold cache");
+    assert_eq!(hit(&mut c, Some("b")), 0, "another salt");
+    assert_eq!(hit(&mut c, None), 0, "no salt against salted blocks");
+    assert_eq!(hit(&mut c, Some("a")), 32, "the same salt");
+    assert_eq!(hit(&mut c, None), 32, "unsalted against the unsalted run");
+    assert_eq!(hit(&mut c, Some("b")), 32);
+    assert_eq!(c.model_mut().misreads(), 0);
 }

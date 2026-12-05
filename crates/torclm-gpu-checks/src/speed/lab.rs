@@ -86,11 +86,17 @@ fn end<S: Step>(core: &mut EngineCore<S>, live: &[Live]) -> Result<(), String> {
     for l in live {
         core.cancel(l.id);
     }
-    if !core.is_idle() || core.free_blocks() != core.total_blocks() {
+    // No block held once idle: every block free, or cached when the prefix cache is on.
+    if !core.is_idle()
+        || core.referenced_blocks() != 0
+        || core.free_blocks() + core.cached_blocks() != core.total_blocks()
+    {
         return Err(format!(
-            "after the run: idle {}, {} of {} blocks free",
+            "after the run: idle {}, {} blocks held, {} free + {} cached of {}",
             core.is_idle(),
+            core.referenced_blocks(),
             core.free_blocks(),
+            core.cached_blocks(),
             core.total_blocks()
         ));
     }
@@ -166,8 +172,9 @@ impl Lab<'_, '_> {
         }
         self.session.set_reproducible(reproducible);
         let runs = {
-            let mut core = EngineCore::new(Borrowed(&mut *self.session), EngineConfig::default())
-                .map_err(text)?;
+            let mut core =
+                EngineCore::new(Borrowed::new(&mut *self.session), EngineConfig::default())
+                    .map_err(text)?;
             repeat(|| decode_window(&mut core, self.inputs, n, prompt))
         };
         self.session.set_reproducible(false);
@@ -280,7 +287,7 @@ impl Lab<'_, '_> {
             };
             let runs = {
                 let mut core =
-                    EngineCore::new(Borrowed(&mut *self.session), config).map_err(text)?;
+                    EngineCore::new(Borrowed::new(&mut *self.session), config).map_err(text)?;
                 repeat(|| chunk_run(&mut core, self.inputs, &short, &long))?
             };
             let pick = |f: fn(&Chunked) -> f64| runs.iter().map(f).collect::<Vec<_>>();

@@ -75,6 +75,7 @@ async fn a_completion_writes_one_line_without_the_prompt() {
         "status=200",
         "stream=false",
         "prompt_tokens=",
+        "cached=0",
         "completion_tokens=3",
         "ttft_ms=",
         "duration_ms=",
@@ -183,4 +184,32 @@ async fn the_model_list_is_one_info_line() {
     let lines = logs.lines();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("path=/v1/models") && lines[0].contains("status=200"));
+}
+
+#[tokio::test]
+async fn a_warm_request_logs_what_the_prefix_cache_held() {
+    let (logs, _guard) = capture(Level::INFO);
+    let app = app(engine(fake(256), 64));
+    let message = format!("{MARKER} a b c d e f g h i j k l m n o p q r s t u v w x y z");
+    let body = json!({"messages": [user(&message)], "max_tokens": 2, "temperature": 0,
+        "cache_salt": format!("salt-{MARKER}")});
+    for _ in 0..2 {
+        let (status, reply) = call_json(&app, post(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    let prompt = prompt_of(&[("user", &message)]);
+    let hit = (prompt.len() - 1) / 16 * 16;
+    assert!(hit > 0, "a prompt of {} tokens", prompt.len());
+    let lines = logs.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains(" cached=0 "), "{}", lines[0]);
+    assert!(
+        lines[1].contains(&format!(" cached={hit} ")),
+        "{}",
+        lines[1]
+    );
+    // Neither the prompt nor the salt.
+    for line in &lines {
+        assert!(!line.contains(MARKER), "{line}");
+    }
 }

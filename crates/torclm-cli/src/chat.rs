@@ -1,9 +1,12 @@
 //! `torclm chat --model <folder or hub id>`: a conversation with the model in the terminal.
 //!
 //! Each line of standard input is one user turn. Every turn renders the whole conversation with
-//! the model's chat template and prefills it again from the start: the template drops the
-//! thinking of earlier assistant turns, so the tokens of earlier turns are not the ones the
-//! model computed last time, and reusing their keys and values would be wrong. Each turn is
+//! the model's chat template and submits it whole. With the prefix cache on (the default), the
+//! engine finds the full blocks of 16 tokens an earlier turn computed as its prompt, unchanged,
+//! and computes only the rest: the template drops the thinking of earlier assistant turns, so the
+//! latest reply's tokens differ from the ones the model generated, and only blocks whose tokens
+//! and everything before them are the same are reused (the cache names a block by its whole
+//! prefix). Each turn is
 //! submitted to the engine thread, as `torclm serve` submits a request, and the reply is
 //! streamed as whole characters through the same [`Reply`] the server uses. Sampling follows the
 //! checkpoint's defaults unless `--temperature` says otherwise (`--temperature 0` is M2's greedy
@@ -26,7 +29,8 @@ use torclm_server::{Ending, Outcome, PromptError, Reply, TextSide};
 use crate::config::Config;
 use crate::error::CliError;
 use crate::inspect::RunSizing;
-use crate::serve::{NO_KERNELS, print_started, start_engine};
+use crate::options::prefix_cache_line;
+use crate::serve::{NO_KERNELS, prefix_cache, print_started, start_engine};
 
 /// What the command line asked for.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +45,8 @@ pub struct Options {
     pub temperature: Option<f32>,
     /// The key of the draws (`None`: a fresh one per turn).
     pub seed: Option<u64>,
+    /// The prefix cache (`--enable-prefix-caching`, the default).
+    pub prefix_caching: bool,
 }
 
 /// The text side of a model folder: how a conversation becomes ids and ids become text.
@@ -109,10 +115,12 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         max_running: 1,
         step_rows: options.context,
         prefill_cap: options.context,
+        prefix_cache: prefix_cache(dir, options.prefix_caching, session.reproducible)?,
         ..EngineConfig::default()
     };
     let started = start_engine(dir, session, engine)?;
     print_started(&started, options.context);
+    println!("{}", prefix_cache_line(options.prefix_caching));
     let stdin = std::io::stdin();
     let settings = Settings {
         options,
@@ -255,6 +263,7 @@ fn answer(
         top_logprobs: 0,
         forced: Vec::new(),
         capture_logits: false,
+        cache_salt: None,
     };
 
     let submitted = Instant::now();
@@ -264,7 +273,7 @@ fn answer(
     let mut reply = Reply::new(&text.side.tokenizer, Vec::new(), prompt_tokens);
     let mut stored = String::new();
     let mut first: Option<Instant> = None;
-    let (ending, completion_tokens) = loop {
+    let (ending, completion_tokens, cached_tokens) = loop {
         let event = events.blocking_recv();
         if first.is_none() && matches!(event, Some(Event::Token { .. })) {
             first = Some(Instant::now());
@@ -278,13 +287,14 @@ fn answer(
                 text: piece,
                 ending,
                 completion_tokens,
+                cached_tokens,
                 ..
             } => {
                 write_piece(out, &piece)?;
                 stored.push_str(&piece);
                 writeln!(out).map_err(io)?;
                 out.flush().map_err(io)?;
-                break (ending, completion_tokens);
+                break (ending, completion_tokens, cached_tokens);
             }
             Outcome::Failed { message, .. } => {
                 return Err(CliError::failed(format!("the engine failed: {message}")));
@@ -294,6 +304,7 @@ fn answer(
     let ended = Instant::now();
     let timing = Timing {
         prompt_tokens,
+        cached_tokens,
         completion_tokens,
         prefill_seconds: first.map_or(0.0, |f| (f - submitted).as_secs_f64()),
         decode_seconds: first.map_or(0.0, |f| (ended - f).as_secs_f64()),
@@ -362,6 +373,8 @@ fn close_unfinished_thinking(reply: &str) -> String {
 /// step), the decode the time from it to the end, over one fewer step than tokens.
 struct Timing {
     prompt_tokens: usize,
+    /// Prompt tokens the prefix cache held, not computed again.
+    cached_tokens: usize,
     completion_tokens: usize,
     prefill_seconds: f64,
     decode_seconds: f64,
@@ -369,12 +382,16 @@ struct Timing {
 
 impl Timing {
     /// `prefill 19 tokens in 1.20 s; decode 63 tokens at 7.10 tokens/s, 107.4 GB/s read`, where
-    /// the bandwidth is [`bytes_per_token`] over the time of a decode step.
+    /// the bandwidth is [`bytes_per_token`] over the time of a decode step; `(96 from the prefix
+    /// cache)` after the prefill's time when the cache held some of the prompt.
     fn line(&self, bytes_per_token: u64) -> String {
-        let prefill = format!(
+        let mut prefill = format!(
             "prefill {} tokens in {:.2} s",
             self.prompt_tokens, self.prefill_seconds
         );
+        if self.cached_tokens > 0 {
+            prefill.push_str(&format!(" ({} from the prefix cache)", self.cached_tokens));
+        }
         let steps = self.completion_tokens.saturating_sub(1);
         if steps == 0 || self.decode_seconds <= 0.0 {
             return format!("{prefill}; decode 0 tokens");

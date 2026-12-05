@@ -208,12 +208,21 @@ impl<'g> Session<'g> {
     /// on, every projection goes to the tensor-core GEMM (`LinearRoute::MmaAlways`); off, steps
     /// of up to 16 rows go back to the decode GEMV kernels (the default route). Only the route changes, so one load
     /// serves both modes (the engine's equality checks run both on one session).
+    ///
+    /// The mode changes a prompt row's K and V bits, so it is part of the prefix cache's chain
+    /// root ([`prefix_root`](crate::prefix_root)): never switch it under a live
+    /// [`EngineCore`](crate::EngineCore) with the cache on.
     pub fn set_reproducible(&mut self, on: bool) {
         self.kernels.linear_route = if on {
             LinearRoute::MmaAlways
         } else {
             LinearRoute::default()
         };
+    }
+
+    /// Whether the reproducible mode is on ([`set_reproducible`](Session::set_reproducible)).
+    pub fn reproducible(&self) -> bool {
+        self.kernels.linear_route == LinearRoute::MmaAlways
     }
 
     /// The memory plan the session was admitted with.

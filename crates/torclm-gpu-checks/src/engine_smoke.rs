@@ -1,7 +1,8 @@
 //! `engine_smoke`: the engine thread on the real model. [`spawn`] opens the device and the
 //! session on the engine thread (a KV pool of 32,768 tokens, steps of 2,048 rows), the oracle
-//! prompts are submitted at once, greedy, 32 ids each: every request must finish and every block
-//! must be free afterwards. Prints the steps, the rows per step and the preemptions; how many
+//! prompts are submitted at once, greedy, 32 ids each, the prefix cache on as `torclm serve` runs
+//! by default: every request must finish and no block may be held afterwards (free + cached =
+//! the pool). Prints the steps, the rows per step and the preemptions; how many
 //! leading ids equal the reference's greedy ids is printed for information (batching may change
 //! a near tie; the equality checks are the oracle rule's, elsewhere).
 
@@ -9,7 +10,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use torclm_engine::{
-    EngineConfig, Event, FinishReason, RequestOptions, Session, SessionOptions, spawn,
+    EngineConfig, Event, FinishReason, ROPE_AS_CONFIGURED, RequestOptions, Session, SessionOptions,
+    checkpoint_name, prefix_root, spawn,
 };
 use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu};
 use torclm_oracle::read_dir;
@@ -36,8 +38,10 @@ struct Reply {
 /// Runs the smoke check; `Err` names what went wrong.
 pub fn check(model_dir: &Path, oracle_dir: &Path) -> Result<(), String> {
     let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
+    let checkpoint = checkpoint_name(model_dir).map_err(text)?;
     let config = EngineConfig {
         step_rows: STEP_ROWS,
+        prefix_cache: Some(prefix_root(&checkpoint, ROPE_AS_CONFIGURED, false)),
         ..EngineConfig::default()
     };
     let options = SessionOptions {
@@ -150,19 +154,24 @@ pub fn check(model_dir: &Path, oracle_dir: &Path) -> Result<(), String> {
     }
     println!(
         "INFO engine_smoke: {} requests, {generated} ids in {seconds:.2} s; {} steps, {:.1} rows \
-         per step (peak {}), {} preemptions; free blocks {} of {}",
+         per step (peak {}), {} preemptions; {} prompt tokens from the prefix cache; once idle \
+         {} blocks held, {} free + {} cached of {}",
         references.len(),
         stats.steps,
         stats.rows as f64 / stats.steps.max(1) as f64,
         stats.peak_rows,
         stats.preemptions,
+        stats.cached_tokens,
+        stats.referenced_blocks,
         stats.free_blocks,
+        stats.cached_blocks,
         stats.total_blocks
     );
-    if stats.free_blocks != stats.total_blocks {
+    if stats.referenced_blocks != 0 || stats.free_blocks + stats.cached_blocks != stats.total_blocks
+    {
         failures.push(format!(
-            "{} of {} blocks free when idle",
-            stats.free_blocks, stats.total_blocks
+            "once idle: {} blocks held, {} free + {} cached of {}",
+            stats.referenced_blocks, stats.free_blocks, stats.cached_blocks, stats.total_blocks
         ));
     }
     if let Err(e) = joined {

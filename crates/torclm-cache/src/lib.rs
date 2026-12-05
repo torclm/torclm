@@ -16,7 +16,7 @@ mod hash;
 mod table;
 
 pub use allocator::{BlockAllocator, CacheError};
-pub use hash::{BlockHash, RootParts, chain_hashes};
+pub use hash::{BlockHash, CacheSalt, MAX_CACHE_SALT_CHARS, RootParts, chain_hashes};
 pub use table::BlockTable;
 
 /// Token slots per block. The one definition of the block size on the host; the kernels keep a

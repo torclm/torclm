@@ -26,15 +26,25 @@ pub struct Usage {
     pub completion_tokens: usize,
     /// Their sum.
     pub total_tokens: usize,
+    /// What the prompt's tokens were made of; always present, as OpenAI sends it.
+    pub prompt_tokens_details: PromptTokensDetails,
+}
+
+/// The prompt tokens' breakdown (OpenAI's `usage.prompt_tokens_details`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PromptTokensDetails {
+    /// Prompt tokens found in the prefix cache, not computed again (0 with the cache off).
+    pub cached_tokens: usize,
 }
 
 impl Usage {
-    /// Counts for a prompt and a completion.
-    pub fn new(prompt_tokens: usize, completion_tokens: usize) -> Usage {
+    /// Counts for a prompt and a completion, `cached_tokens` of the prompt from the prefix cache.
+    pub fn new(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> Usage {
         Usage {
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
+            prompt_tokens_details: PromptTokensDetails { cached_tokens },
         }
     }
 }

@@ -178,10 +178,13 @@ impl<S: Step> EngineCore<S> {
                 reason: FinishReason::MaxTokens,
                 prompt_tokens: prompt_len,
                 completion_tokens: 0,
+                cached_tokens: 0,
             });
             return Ok(());
         }
-        self.queue.push_waiting(Seq::new(id, prompt));
+        let mut seq = Seq::new(id, prompt);
+        seq.cache_salt = options.cache_salt.clone();
+        self.queue.push_waiting(seq);
         self.requests.insert(
             id,
             Request {
@@ -317,8 +320,46 @@ impl<S: Step> EngineCore<S> {
     }
 
     /// Blocks free in the allocator (with the prefix cache on, not counting the cached ones).
+    /// Idle, the pool is whole when [`referenced_blocks`](EngineCore::referenced_blocks) is 0:
+    /// `free + cached == total`.
     pub fn free_blocks(&self) -> usize {
         self.alloc.free_blocks() as usize
+    }
+
+    /// The pool's invariants ([`BlockAllocator::check`]): every block free, cached or held,
+    /// never two of them, the index and the names agreeing; the first one broken, described.
+    pub fn check_pool(&self) -> Result<(), String> {
+        self.alloc.check()
+    }
+
+    /// Whether the prefix cache is on ([`EngineConfig::prefix_cache`]).
+    pub fn prefix_cache(&self) -> bool {
+        self.alloc.chain_root().is_some()
+    }
+
+    /// Cached blocks evicted to make room since the core was made.
+    pub fn evictions(&self) -> u64 {
+        self.alloc.evictions()
+    }
+
+    /// Empties the prefix cache: every cached block becomes free, and the pool is as a new
+    /// core's. For the checks, so a run is not warmed by the one before; a server never needs it
+    /// (its root is fixed for its life). Refused while any request waits or runs.
+    ///
+    /// The chain's root is fixed for the core's life. Nothing that changes a token's K and V
+    /// (the session's mode, through [`model_mut`](EngineCore::model_mut)) may change while the
+    /// core lives: the cache would serve blocks computed the other way. The checks switch modes
+    /// between cores, each made with its mode's root.
+    pub fn clear_prefix_cache(&mut self) -> Result<(), EngineError> {
+        if !self.queue.is_empty() {
+            return Err(EngineError::CacheBusy(format!(
+                "{} requests wait or run",
+                self.queue.waiting.len() + self.queue.running.len()
+            )));
+        }
+        self.alloc
+            .clear_prefix_cache()
+            .map_err(|e| EngineError::CacheBusy(e.to_string()))
     }
 
     /// Blocks cached and unreferenced (prefix cache on): findable by a later request, evictable.
@@ -336,7 +377,9 @@ impl<S: Step> EngineCore<S> {
         self.alloc.total_blocks() as usize
     }
 
-    /// The model (a check reaches the session through it, between steps).
+    /// The model (a check reaches the session through it, between steps). With the prefix cache
+    /// on, never change through it what the chain's root names (the reproducible mode): make a
+    /// new core with the new root instead (see [`clear_prefix_cache`](EngineCore::clear_prefix_cache)).
     pub fn model_mut(&mut self) -> &mut S {
         &mut self.model
     }
@@ -344,14 +387,17 @@ impl<S: Step> EngineCore<S> {
     /// Takes request `id` out: from the queue with its blocks released, and from the requests,
     /// sending its last event.
     fn end(&mut self, id: RequestId, ending: Ending) {
-        if let Some(mut seq) = self.queue.remove(id)
-            && let Err(err) = seq.release(&mut self.alloc)
-        {
-            // A table holding a block the allocator does not count is a bug, as in `schedule`.
-            panic!(
-                "request {}'s table holds a block the allocator refuses: {err}",
-                id.0
-            );
+        let mut cached_tokens = 0;
+        if let Some(mut seq) = self.queue.remove(id) {
+            cached_tokens = seq.cached_tokens.unwrap_or(0);
+            if let Err(err) = seq.release(&mut self.alloc) {
+                // A table holding a block the allocator does not count is a bug, as in
+                // `schedule`.
+                panic!(
+                    "request {}'s table holds a block the allocator refuses: {err}",
+                    id.0
+                );
+            }
         }
         let Some(request) = self.requests.remove(&id) else {
             return;
@@ -361,6 +407,7 @@ impl<S: Step> EngineCore<S> {
                 reason,
                 prompt_tokens: request.prompt_len,
                 completion_tokens: request.generated,
+                cached_tokens,
             },
             Ending::Failed(message) => Event::Error(message),
             Ending::Gone => return,
@@ -394,12 +441,23 @@ impl<S: Step> EngineCore<S> {
 /// at or after its `computed`); this makes the rule a checked one, before any launch.
 fn check_writes(queue: &Queue, plan: &Plan, alloc: &BlockAllocator) -> Result<(), EngineError> {
     for entry in &plan.entries {
+        // `build_batch` refuses both cases first; a guard does not pass what it cannot see.
         let Some(seq) = queue.running.iter().find(|s| s.id == entry.id) else {
-            continue;
+            return Err(EngineError::Stopped(format!(
+                "request {} is planned but not running",
+                entry.id.0
+            )));
         };
         let first = entry.start / BLOCK_SIZE;
         let last = (entry.start + entry.rows).div_ceil(BLOCK_SIZE);
-        for &block in seq.table.blocks().get(first..last).unwrap_or_default() {
+        let Some(written) = seq.table.blocks().get(first..last) else {
+            return Err(EngineError::Stopped(format!(
+                "request {} would write past its table of {} blocks",
+                entry.id.0,
+                seq.table.blocks().len()
+            )));
+        };
+        for &block in written {
             if alloc.ref_count(block) != 1 || alloc.is_published(block) {
                 return Err(EngineError::Stopped(format!(
                     "request {} would write block {block}, which is shared or in the prefix \
@@ -439,12 +497,15 @@ fn next_id(seq: &mut Seq, request: &mut Request, row: Vec<f32>, bound: usize) ->
         Vec::new()
     };
     let logits = options.capture_logits.then_some(row);
+    // The first token says how much of the prompt the cache held (admitted before it was sent).
+    let cached_tokens = (index == 0).then(|| seq.cached_tokens.unwrap_or(0));
     seq.tokens.push(id);
     request.generated += 1;
     let sent = request.events.send(Event::Token {
         id,
         top_logprobs,
         logits,
+        cached_tokens,
     });
     if sent.is_err() {
         // Nobody listens: a cancel.

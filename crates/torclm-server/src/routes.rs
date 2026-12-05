@@ -65,6 +65,8 @@ struct Kept {
     reasoning_open: bool,
     /// The request has `tools`: `<tool_call>` blocks of the reply become function calls.
     tools: bool,
+    /// The prefix cache's salt (never logged).
+    cache_salt: Option<torclm_api::CacheSalt>,
 }
 
 /// A request accepted by the engine.
@@ -179,6 +181,7 @@ async fn admit(
         top_logprobs: 0,
         forced: Vec::new(),
         capture_logits: false,
+        cache_salt: kept.cache_salt.clone(),
     };
     let (request, events) = state.engine.submit(prompt, options).await?;
     Ok(Admitted {
@@ -205,6 +208,7 @@ fn prepare(
         stream,
         include_usage,
         sampling: fields,
+        cache_salt,
     } = parse_request(body)
         .and_then(validate)
         .map_err(HttpError::from_body)?;
@@ -238,6 +242,7 @@ fn prepare(
         sampling,
         reasoning_open,
         tools,
+        cache_salt,
     };
     Ok((kept, prompt))
 }
@@ -260,13 +265,16 @@ async fn whole(
             Outcome::Text(text) => {
                 message.add(parser.push(&text));
                 log.counts(reply.prompt_tokens(), reply.completion_tokens());
+                log.cached(reply.cached_tokens());
             }
             Outcome::Done {
                 text,
                 ending,
                 prompt_tokens,
                 completion_tokens,
+                cached_tokens,
             } => {
+                log.cached(Some(cached_tokens));
                 guard.ended(ending);
                 message.add(parser.push(&text));
                 message.add(parser.finish());
@@ -283,7 +291,7 @@ async fn whole(
                     header.model,
                     message.into_response(),
                     finish,
-                    Usage::new(prompt_tokens, completion_tokens),
+                    Usage::new(prompt_tokens, completion_tokens, cached_tokens),
                 );
                 return json(StatusCode::OK, &body);
             }

@@ -266,6 +266,7 @@ fn forced_tokens_are_fed() {
                 id,
                 top_logprobs,
                 logits,
+                ..
             } => {
                 assert_eq!(top_logprobs.len(), 2);
                 assert_eq!(logits.as_ref().map(Vec::len), Some(VOCAB));

@@ -11,14 +11,16 @@
 //!   resumed; every id and logit must equal the solo runs' bit for bit. That is what the
 //!   reproducible mode promises: every projection on the tensor-core GEMM (a row's bits do not
 //!   depend on its neighbours), attention invariant to the chunk start and the batch position.
-//! - **E8** (`e8_determinism`), default mode: E2's concurrent submission twice; the same inputs
-//!   in the same steps must give the same bits (no race, no stale state between runs).
+//! - **E8** (`e8_determinism`), default mode: E2's concurrent submission twice, on one core with
+//!   the prefix cache cleared before each run (else the second run would hit the first's blocks
+//!   and change its step shapes); the same inputs in the same steps must give the same bits (no
+//!   race, no stale state between runs, nothing left by the clear).
 
 use torclm_engine::{EngineConfig, RequestOptions};
 use torclm_kernels::paged::BLOCK_SIZE;
 
 use super::{
-    Bench, RESUME_ORDER, Submission, bitwise, finished, indices, no_cancel, verdict, victims,
+    Bench, RESUME_ORDER, Run, Submission, bitwise, finished, indices, no_cancel, verdict, victims,
 };
 
 /// The request E3 watches.
@@ -145,13 +147,15 @@ pub(super) fn e4(b: &mut Bench<'_, '_>) -> Result<(), String> {
     }
     println!(
         "INFO e4_reproducible_resume: {} prompts on {E4_BLOCKS} blocks ({} tokens), reproducible \
-         mode: {} preemptions ({:?}), {} steps; {identical} of {} bit-identical to their solo \
-         runs ({rows} rows of logits)",
+         mode: {} preemptions ({:?}), {} steps, {} prompt tokens from the prefix cache ({} \
+         admissions); {identical} of {} bit-identical to their solo runs ({rows} rows of logits)",
         keys.len(),
         E4_BLOCKS as usize * BLOCK_SIZE,
         together.preemptions,
         victims(&b.references, &together, &keys),
         together.steps,
+        together.hit_tokens(),
+        together.hits.len(),
         keys.len()
     );
     verdict(failures)
@@ -165,8 +169,21 @@ pub(super) fn e8(b: &mut Bench<'_, '_>) -> Result<(), String> {
         .iter()
         .map(|r| Submission::at(r.input_ids.clone(), options.clone(), 0))
         .collect();
-    let first = b.run_engine(false, b.config(), &submissions, &mut no_cancel)?;
-    let second = b.run_engine(false, b.config(), &submissions, &mut no_cancel)?;
+    let run = Run {
+        submissions,
+        clear_before: true,
+    };
+    let mut runs = b.warm(false, b.config(), &[run.clone(), run])?.into_iter();
+    let (Some(first), Some(second)) = (runs.next(), runs.next()) else {
+        return Err("two runs made fewer outcomes".to_string());
+    };
+    if first.hit_tokens() + second.hit_tokens() > 0 {
+        return Err(format!(
+            "a run started from an empty cache hit {} and {} tokens",
+            first.hit_tokens(),
+            second.hit_tokens()
+        ));
+    }
     let mut failures = Vec::new();
     let mut rows = 0;
     for ((r, x), y) in references.iter().zip(&first.replies).zip(&second.replies) {

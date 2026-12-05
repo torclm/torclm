@@ -10,9 +10,14 @@
 //! As real K and V depend on every token before them, each slot also keeps a digest chained over
 //! the prefix it was computed after (its writer's slots for positions `0..p`, read through the
 //! writer's table, and each row's kind), and [`PagedFake::misreads`] counts every read of a slot
-//! that holds another position, or a digest other than the one the reader's own slots chain to:
-//! K and V computed after a different prefix. A block shared by requests with the same prefix
-//! (the prefix cache) reads correctly; one shared after a different prefix does not.
+//! that holds another position, or K and V computed after a prefix other than the slots the
+//! reader's table leads to. A block shared by requests with the same prefix (the prefix cache)
+//! reads correctly; one shared after a different prefix does not.
+//!
+//! What it cannot see: the fake knows the reader's tokens only through its table, so a table
+//! that points, from block 0, at a self-consistent chain of another conversation is not a
+//! misread here. The answers (warm = cold) and the property test's per-position identity check
+//! catch that case.
 
 use std::time::Duration;
 

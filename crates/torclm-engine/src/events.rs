@@ -1,6 +1,8 @@
 //! What a request asks the engine for, what the engine sends back, and why it can refuse: the
 //! types both sides of the engine thread share (design §3.1, §3.2, §3.6).
 
+use torclm_cache::CacheSalt;
+
 use crate::Sampling;
 
 /// What one request asks for, besides its prompt.
@@ -20,6 +22,9 @@ pub struct RequestOptions {
     pub forced: Vec<u32>,
     /// Send each token's whole row of logits ([`Event::Token::logits`]), for the bitwise checks.
     pub capture_logits: bool,
+    /// The prefix cache's salt (vLLM's `cache_salt`): the request shares blocks only with
+    /// requests of the same salt (`None` shares with the unsalted ones).
+    pub cache_salt: Option<CacheSalt>,
 }
 
 impl Default for RequestOptions {
@@ -40,6 +45,7 @@ impl Default for RequestOptions {
             top_logprobs: 0,
             forced: Vec::new(),
             capture_logits: false,
+            cache_salt: None,
         }
     }
 }
@@ -75,6 +81,10 @@ pub enum Event {
         top_logprobs: Vec<(u32, f64)>,
         /// The whole row of logits the id was chosen from, when `capture_logits` was asked.
         logits: Option<Vec<f32>>,
+        /// On the reply's first token only: the prompt tokens the prefix cache held when the
+        /// request was first admitted (0 for a miss, or with the cache off); `None` on every
+        /// later token. A reply a stop string ends early still has its count.
+        cached_tokens: Option<usize>,
     },
     /// The reply is complete.
     Finished {
@@ -84,6 +94,10 @@ pub enum Event {
         prompt_tokens: usize,
         /// Ids generated (sent as `Token` events).
         completion_tokens: usize,
+        /// Prompt tokens the prefix cache held when the request was first admitted, not computed
+        /// again (0 for a miss, with the cache off, or a request never admitted). A request
+        /// preempted and readmitted keeps its first admission's count.
+        cached_tokens: usize,
     },
     /// The request failed (a device failure, a shutdown, a non-finite logit); nothing follows.
     Error(String),
@@ -186,8 +200,17 @@ pub struct EngineStats {
     pub peak_rows: usize,
     /// Preemptions, all steps together.
     pub preemptions: u64,
-    /// Blocks free after the last step.
+    /// Blocks free after the last step: neither held nor cached.
     pub free_blocks: usize,
+    /// Blocks cached and unreferenced after the last step (prefix cache on): findable by a
+    /// later request, evictable. Idle, `free_blocks + cached_blocks == total_blocks`.
+    pub cached_blocks: usize,
+    /// Blocks held by at least one request after the last step (0 once idle, else a leak).
+    pub referenced_blocks: usize,
+    /// Prompt tokens taken from the prefix cache at admission, all requests together.
+    pub cached_tokens: u64,
+    /// Cached blocks evicted to make room, all steps together.
+    pub evictions: u64,
     /// Blocks the engine allocates from.
     pub total_blocks: usize,
     /// Submissions that found the control channel full and waited for room.
