@@ -90,8 +90,8 @@ impl Config {
                     )));
                 }
                 if gib == 0 {
-                    eprintln!(
-                        "warning: {RESERVE_VARIABLE} is 0: nothing is kept for the system, so a \
+                    tracing::warn!(
+                        "{RESERVE_VARIABLE} is 0: nothing is kept for the system, so a \
                          load can starve it of memory"
                     );
                 }

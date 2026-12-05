@@ -50,11 +50,11 @@ pub(crate) struct RequestRecord {
 
 impl RequestRecord {
     /// Tokens after the first, per second of decoding (the time between the first token and
-    /// the end); `None` when there is no such time.
+    /// the end); `None` for fewer than 2 tokens or a decode time under 1 ms.
     pub fn tokens_per_second(&self) -> Option<f64> {
         let (completion, ttft) = (self.completion_tokens?, self.ttft?);
         let decode = self.duration.checked_sub(ttft)?.as_secs_f64();
-        (completion > 1 && decode > 0.0).then(|| (completion - 1) as f64 / decode)
+        (completion > 1 && decode >= 0.001).then(|| (completion - 1) as f64 / decode)
     }
 
     /// The line: `request` then `key=value` pairs, in a fixed order.
@@ -368,7 +368,12 @@ mod tests {
         assert!((record.tokens_per_second().unwrap() - 40.0 / 3.0).abs() < 1e-9);
         record.completion_tokens = Some(1);
         assert_eq!(record.tokens_per_second(), None);
+        // A decode time under a millisecond gives no rate (it would be noise).
         record.completion_tokens = Some(5);
+        record.duration = Duration::from_millis(250) + Duration::from_micros(500);
+        assert_eq!(record.tokens_per_second(), None);
+        record.duration = Duration::from_millis(251);
+        assert!(record.tokens_per_second().is_some());
         record.ttft = None;
         assert_eq!(record.tokens_per_second(), None);
     }

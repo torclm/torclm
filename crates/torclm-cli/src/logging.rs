@@ -17,8 +17,6 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::time::UtcTime;
 
-use crate::fmt::size;
-
 /// A `--log-level` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LogLevel {
@@ -100,15 +98,20 @@ pub fn progress_line(percent: u64, done: u64, total: u64) -> String {
     )
 }
 
+/// GiB with two decimals and no unit or space, for a `key=value` field.
+fn gib(bytes: u64) -> String {
+    format!("{:.2}", bytes as f64 / (1u64 << 30) as f64)
+}
+
 /// The memory plan, one line.
 pub fn log_plan(plan: &MemoryPlan) {
     let r = plan.request;
     info!(
-        weights = %size(r.weights),
-        kv_pool = %size(r.state),
-        workspace = %size(r.workspace),
-        reserve = %size(plan.reserve),
-        usable = %size(plan.usable),
+        weights_gib = %gib(r.weights),
+        kv_pool_gib = %gib(r.state),
+        workspace_gib = %gib(r.workspace),
+        reserve_gib = %gib(plan.reserve),
+        usable_gib = %gib(plan.usable),
         "memory plan"
     );
 }
@@ -139,6 +142,12 @@ pub fn log_open() -> impl FnMut(OpenEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_figures_are_bare_numbers() {
+        assert_eq!(gib(16 << 30), "16.00");
+        assert_eq!(gib(3 << 29), "1.50");
+    }
 
     #[test]
     fn a_line_is_reported_at_each_tenth_passed_once() {
