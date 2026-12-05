@@ -3,8 +3,8 @@
 TorcLM's own code (tokenizer, chat template, and later the forward pass) is checked against what
 Hugging Face `transformers` produces for the same model and prompts. This folder holds what makes
 those outputs: the prompts, the generator and the image it runs in. The outputs themselves are
-committed under `oracles/<model>/<revision>/` and are **never overwritten**: a new model revision
-or library version writes a new folder.
+committed under `oracles/<model>/<revision>/` (Qwen3-8B and Qwen3-4B so far) and are **never
+overwritten**: a new model revision or library version writes a new folder.
 
 For each conversation in `prompts.json` an oracle file has the rendered chat template (`text`),
 the prompt token ids, 64 greedily decoded token ids and their text, and the top 20 log-probabilities
@@ -62,6 +62,9 @@ oracle-tolerances`, see `docs/checks.md`).
   for `--dump-dir`.
 - The sdpa manifest's `generate_py_sha256` names `generate.py` as committed at `8278983` (see
   the git history); later edits to this file only reword text.
+- The manifest's `model` is the hub id read from the snapshot path (`models--<owner>--<name>`),
+  so `--model` must be a Hugging Face cache snapshot. The Qwen3-8B manifests predate this and
+  name their `generate.py` by its earlier hashes; the Qwen3-4B ones were made with this version.
 - `python3 -m unittest discover -s oracle` checks the argument rules without a GPU.
 
 ## Regenerate (into a new folder)
@@ -77,6 +80,11 @@ docker run --rm --gpus all --network none --user "$(id -u):$(id -g)" -e HOME=/tm
     --model /hf/models--Qwen--Qwen3-8B/snapshots/<revision> \
     --out /out/qwen3-8b/<revision>
 ```
+
+For the second reference, run it again with `--attention sdpa --teacher-forced-from
+/out/<model>/<revision> --out /out/<model>/<revision>-sdpa`, then derive the tolerances with
+`cargo xtask oracle-tolerances --reference oracles/<model>/<revision> --second
+oracles/<model>/<revision>-sdpa --out oracles/<model>/tolerances-<first 8 of revision>.json`.
 
 `<HF_HUB_CACHE>` is the Hugging Face hub cache folder (`hub/` inside the Hugging Face cache
 directory, where `hf download` puts it). The script refuses to write into an
