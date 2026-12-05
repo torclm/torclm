@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use torclm_cache::{BLOCK_SIZE, BlockAllocator, BlockHash, BlockTable, CacheError};
+use torclm_cache::{BLOCK_SIZE, BlockAllocator, BlockHash, BlockTable, CacheError, CacheSalt};
 use torclm_model::{RequestId, RowKind};
 
 /// One request: its tokens (prompt, then the tokens generated so far), how many of them the KV
@@ -30,6 +30,9 @@ pub struct Seq {
     /// Prompt tokens found in the prefix cache at the request's first admission (`None` before
     /// it; 0 for a miss or with the cache off).
     pub cached_tokens: Option<usize>,
+    /// The request's prefix-cache salt: its chain starts from the pool's root salted with it, so
+    /// it shares blocks only with requests of the same salt.
+    pub cache_salt: Option<CacheSalt>,
 }
 
 impl Seq {
@@ -45,6 +48,7 @@ impl Seq {
             prompt_names: None,
             published: 0,
             cached_tokens: None,
+            cache_salt: None,
         }
     }
 

@@ -19,6 +19,42 @@ use crate::BLOCK_SIZE;
 /// with no such prefix), and versions the encoding: a change of encoding changes every name.
 const ROOT_TAG: &[u8] = b"torclm prefix cache root v1\0";
 
+/// Tells a salted root from any other SHA-256 input of this crate.
+const SALT_TAG: &[u8] = b"torclm prefix cache salt v1\0";
+
+/// The longest [`CacheSalt`], in characters (vLLM's bound).
+pub const MAX_CACHE_SALT_CHARS: usize = 128;
+
+/// A request's `cache_salt` (vLLM's field): requests with different salts, or a salted and an
+/// unsalted one, never share a block, so a client that must not learn what others sent salts
+/// its requests. Checked when made: not empty, at most [`MAX_CACHE_SALT_CHARS`] characters. Its
+/// `Debug` output is redacted: a salt is never logged or echoed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CacheSalt(String);
+
+impl CacheSalt {
+    /// `salt`, refused (with a message that does not quote it) when it is empty or longer than
+    /// [`MAX_CACHE_SALT_CHARS`] characters.
+    pub fn new(salt: String) -> Result<CacheSalt, String> {
+        if salt.is_empty() {
+            return Err("`cache_salt` must be a non-empty string".to_string());
+        }
+        let chars = salt.chars().count();
+        if chars > MAX_CACHE_SALT_CHARS {
+            return Err(format!(
+                "`cache_salt` must be at most {MAX_CACHE_SALT_CHARS} characters, got {chars}"
+            ));
+        }
+        Ok(CacheSalt(salt))
+    }
+}
+
+impl fmt::Debug for CacheSalt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CacheSalt(..)")
+    }
+}
+
 /// The name of a full block of [`BLOCK_SIZE`] tokens and of everything before it, or the root of
 /// a chain. Its `Debug` output is redacted: a name is never logged.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +93,19 @@ impl BlockHash {
             h.update(part.as_bytes());
         }
         h.update([u8::from(parts.reproducible)]);
+        BlockHash(h.finalize().into())
+    }
+
+    /// The root of a salted request's chain: SHA-256 of a tag, this root's 32 bytes, then the
+    /// salt as its length (8 bytes, little-endian) and its bytes. Mixing the salt in once, before
+    /// block 0, names every block of the chain apart (vLLM mixes it into block 0's extra keys,
+    /// the same effect), so different salts, or a salt and none, share nothing.
+    pub fn salted(&self, salt: &CacheSalt) -> BlockHash {
+        let mut h = Sha256::new();
+        h.update(SALT_TAG);
+        h.update(self.0);
+        h.update((salt.0.len() as u64).to_le_bytes());
+        h.update(salt.0.as_bytes());
         BlockHash(h.finalize().into())
     }
 

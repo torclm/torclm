@@ -2,7 +2,10 @@
 //! counts, LRU eviction with tail-first release, never evicting a referenced block, honest
 //! accounting of a hit's blocks, and publication rules.
 
-use torclm_cache::{BLOCK_SIZE, BlockAllocator, BlockHash, CacheError, RootParts, chain_hashes};
+use torclm_cache::{
+    BLOCK_SIZE, BlockAllocator, BlockHash, CacheError, CacheSalt, MAX_CACHE_SALT_CHARS, RootParts,
+    chain_hashes,
+};
 
 const PARTS: RootParts<'static> = RootParts {
     checkpoint: "org/model@0123abcd",
@@ -350,4 +353,29 @@ fn clearing_empties_the_index_and_is_refused_while_a_block_is_held() {
     let mut off = BlockAllocator::new(2);
     assert_eq!(off.clear_prefix_cache(), Ok(()));
     assert_eq!(off.evictions(), 0);
+}
+
+#[test]
+fn a_salt_names_a_chain_of_its_own() {
+    let salt = |s: &str| CacheSalt::new(s.to_string()).unwrap();
+    let (a, b) = (
+        root().salted(&salt("tenant a")),
+        root().salted(&salt("tenant b")),
+    );
+    assert_ne!(a, root());
+    assert_ne!(a, b);
+    assert_eq!(a, root().salted(&salt("tenant a")));
+    let tokens = tokens(2, 0);
+    let names = |r| chain_hashes(r, &tokens);
+    assert!(
+        names(a)
+            .iter()
+            .all(|n| !names(root()).contains(n) && !names(b).contains(n))
+    );
+    // Checked when made, and never printed.
+    assert!(CacheSalt::new(String::new()).is_err());
+    assert!(CacheSalt::new("é".repeat(MAX_CACHE_SALT_CHARS)).is_ok());
+    let long = CacheSalt::new("x".repeat(MAX_CACHE_SALT_CHARS + 1)).unwrap_err();
+    assert!(!long.contains("xxx"), "{long}");
+    assert_eq!(format!("{:?}", salt("secret")), "CacheSalt(..)");
 }

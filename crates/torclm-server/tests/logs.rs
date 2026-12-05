@@ -191,7 +191,8 @@ async fn a_warm_request_logs_what_the_prefix_cache_held() {
     let (logs, _guard) = capture(Level::INFO);
     let app = app(engine(fake(256), 64));
     let message = format!("{MARKER} a b c d e f g h i j k l m n o p q r s t u v w x y z");
-    let body = json!({"messages": [user(&message)], "max_tokens": 2, "temperature": 0});
+    let body = json!({"messages": [user(&message)], "max_tokens": 2, "temperature": 0,
+        "cache_salt": format!("salt-{MARKER}")});
     for _ in 0..2 {
         let (status, reply) = call_json(&app, post(&body)).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
@@ -207,6 +208,7 @@ async fn a_warm_request_logs_what_the_prefix_cache_held() {
         "{}",
         lines[1]
     );
+    // Neither the prompt nor the salt.
     for line in &lines {
         assert!(!line.contains(MARKER), "{line}");
     }

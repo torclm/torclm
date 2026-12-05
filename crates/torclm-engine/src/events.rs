@@ -1,6 +1,8 @@
 //! What a request asks the engine for, what the engine sends back, and why it can refuse: the
 //! types both sides of the engine thread share (design §3.1, §3.2, §3.6).
 
+use torclm_cache::CacheSalt;
+
 use crate::Sampling;
 
 /// What one request asks for, besides its prompt.
@@ -20,6 +22,9 @@ pub struct RequestOptions {
     pub forced: Vec<u32>,
     /// Send each token's whole row of logits ([`Event::Token::logits`]), for the bitwise checks.
     pub capture_logits: bool,
+    /// The prefix cache's salt (vLLM's `cache_salt`): the request shares blocks only with
+    /// requests of the same salt (`None` shares with the unsalted ones).
+    pub cache_salt: Option<CacheSalt>,
 }
 
 impl Default for RequestOptions {
@@ -40,6 +45,7 @@ impl Default for RequestOptions {
             top_logprobs: 0,
             forced: Vec::new(),
             capture_logits: false,
+            cache_salt: None,
         }
     }
 }

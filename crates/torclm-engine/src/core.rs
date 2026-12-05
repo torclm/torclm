@@ -182,7 +182,9 @@ impl<S: Step> EngineCore<S> {
             });
             return Ok(());
         }
-        self.queue.push_waiting(Seq::new(id, prompt));
+        let mut seq = Seq::new(id, prompt);
+        seq.cache_salt = options.cache_salt.clone();
+        self.queue.push_waiting(seq);
         self.requests.insert(
             id,
             Request {

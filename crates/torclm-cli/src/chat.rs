@@ -263,6 +263,7 @@ fn answer(
         top_logprobs: 0,
         forced: Vec::new(),
         capture_logits: false,
+        cache_salt: None,
     };
 
     let submitted = Instant::now();

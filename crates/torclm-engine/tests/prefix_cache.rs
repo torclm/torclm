@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use tokio::sync::mpsc;
-use torclm_cache::{BlockAllocator, BlockHash, RootParts};
+use torclm_cache::{BlockAllocator, BlockHash, CacheSalt, RootParts};
 use torclm_engine::testing::PagedFake;
 use torclm_engine::{
     EngineConfig, EngineCore, Event, FinishReason, Plan, Queue, RequestOptions, Seq, Step,
@@ -460,4 +460,27 @@ fn the_first_token_and_the_end_say_what_the_cache_held() {
     run_to_idle(&mut c);
     c.clear_prefix_cache().unwrap();
     assert_eq!(c.free_blocks(), c.total_blocks());
+}
+
+#[test]
+fn a_salt_shares_only_with_the_same_salt() {
+    let cfg = cached_config(config(4, 64, 64));
+    let p = prompt(40, 5);
+    let salted = |salt: Option<&str>| RequestOptions {
+        cache_salt: salt.map(|s| CacheSalt::new(s.to_string()).unwrap()),
+        ..greedy(Some(2))
+    };
+    let mut c = core(cfg, 128, 32);
+    let hit = |c: &mut EngineCore<PagedFake>, salt: Option<&str>| -> usize {
+        let (replies, reports) = run_ids(c, &[(p.clone(), salted(salt))]);
+        assert_eq!(replies[0].ids.len(), 2);
+        reports.iter().flat_map(|r| &r.cached).map(|h| h.1).sum()
+    };
+    assert_eq!(hit(&mut c, Some("a")), 0, "a cold cache");
+    assert_eq!(hit(&mut c, Some("b")), 0, "another salt");
+    assert_eq!(hit(&mut c, None), 0, "no salt against salted blocks");
+    assert_eq!(hit(&mut c, Some("a")), 32, "the same salt");
+    assert_eq!(hit(&mut c, None), 32, "unsalted against the unsalted run");
+    assert_eq!(hit(&mut c, Some("b")), 32);
+    assert_eq!(c.model_mut().misreads(), 0);
 }

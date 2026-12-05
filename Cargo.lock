@@ -1972,6 +1972,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokenizers",
+ "torclm-cache",
 ]
 
 [[package]]

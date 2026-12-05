@@ -88,3 +88,34 @@ async fn a_reply_a_stop_string_ends_still_reports_them() {
         hit(&prompt)
     );
 }
+
+#[tokio::test]
+async fn a_salt_shares_only_with_the_same_salt() {
+    let app = app(engine(fake(256), 64));
+    let prompt = prompt_of(&[("user", LONG)]);
+    let body = |salt: Option<&str>| {
+        let mut body = json!({"messages": [user(LONG)], "max_tokens": 2, "temperature": 0});
+        if let Some(salt) = salt {
+            body["cache_salt"] = json!(salt);
+        }
+        body
+    };
+    let mut cached = Vec::new();
+    for salt in [
+        Some("tenant a"),
+        Some("tenant b"),
+        None,
+        Some("tenant a"),
+        None,
+    ] {
+        let (status, reply) = call_json(&app, post(&body(salt))).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        cached.push(reply["usage"]["prompt_tokens_details"]["cached_tokens"].clone());
+    }
+    // Another salt, or none, finds nothing; the same salt, or none again, finds its own.
+    let hit = json!(hit(&prompt));
+    assert_eq!(cached, [json!(0), json!(0), json!(0), hit.clone(), hit]);
+    let (status, refused) = call_json(&app, post(&body(Some("")))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error"]["param"], "cache_salt");
+}

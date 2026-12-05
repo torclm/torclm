@@ -2,6 +2,7 @@
 //! names the field and the numbers.
 
 use serde_json::Value;
+use torclm_cache::CacheSalt;
 
 use super::{ApiErrorBody, ChatRequest, RequestMessage, StopField};
 use crate::template::{Message, RenderOptions};
@@ -41,6 +42,8 @@ pub struct ValidRequest {
     pub include_usage: bool,
     /// The sampling values.
     pub sampling: SamplingFields,
+    /// The prefix cache's salt, if the client sent one.
+    pub cache_salt: Option<CacheSalt>,
 }
 
 const MAX_STOPS: usize = 4;
@@ -281,6 +284,7 @@ pub fn validate(req: ChatRequest) -> Result<ValidRequest, ApiErrorBody> {
         stream,
         include_usage,
         sampling,
+        cache_salt: req.cache_salt,
     })
 }
 

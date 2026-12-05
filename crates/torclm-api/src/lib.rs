@@ -35,3 +35,4 @@ pub use stop::{StopMatcher, StopOutcome};
 pub use template::{ChatTemplate, Message, RenderOptions};
 pub use text_stream::TextStream;
 pub use tokenizer::Tokenizer;
+pub use torclm_cache::CacheSalt;
