@@ -4,7 +4,7 @@ Crate: `crates/torclm-api`. It turns a conversation into the token ids a model w
 
 ## What it does
 
-`ChatTemplate` renders a list of messages (role, content, optional reasoning and tool calls), plus options (add the start of an assistant turn, thinking on or off, tool definitions), into the prompt text. `Tokenizer` turns that text into ids and ids into text. `torclm tokenize <model-dir> --messages <file>` shows both steps.
+`ChatTemplate` renders a list of messages (role, content, optional reasoning and tool calls), plus options (add the start of an assistant turn, thinking on or off, tool definitions), into the prompt text. `Tokenizer` turns that text into ids and ids into text. `torclm tokenize <model> --messages <file>` shows both steps (a model folder or a Hugging Face hub id).
 
 ## How it works
 
