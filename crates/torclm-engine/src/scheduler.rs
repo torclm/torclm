@@ -23,10 +23,21 @@
 //! next one becomes the first. A step that preempted admits nobody, so the request just preempted
 //! is not readmitted at once to be preempted again.
 //!
+//! With the prefix cache on (design note of 5 December, §2.2-2.3), admission first looks the
+//! request's prompt up: the longest chain of its full blocks already in the pool, capped so at
+//! least one token is computed (its logits choose the next token). The request starts with those
+//! blocks in its table (their counts raised) and `computed` at the end of the hit; it is admitted
+//! only when its first chunk's new blocks fit in what is free or evictable once the hit blocks are
+//! taken out of the evictable set. A request then writes only positions at or after `computed`,
+//! so never a shared block. After the step, the engine publishes the blocks completed as prompt
+//! rows ([`Seq::publish`]); a released request's published blocks stay cached (a preempted one
+//! finds them again at readmission, unless they were evicted). With the cache off, the lookup is
+//! empty and every step is M3's.
+//!
 //! The scheduler is a pure function of the queue and the allocator: the same state gives the
 //! same plan. It does not advance `computed` or append tokens; the engine does once the step ran.
 
-use torclm_cache::{BlockAllocator, blocks_for};
+use torclm_cache::{BLOCK_SIZE, BlockAllocator, blocks_for, chain_hashes};
 use torclm_model::{BatchError, RequestId, Row, SeqBlocks, StepBatch};
 
 use crate::config::EngineConfig;
@@ -58,6 +69,9 @@ pub struct Plan {
     /// free, they still lack one (they outgrew the pool, which the contract on [`schedule`] rules
     /// out). They are out of the queue, their blocks released; the engine fails them.
     pub never_fits: Vec<RequestId>,
+    /// Requests admitted this step with a prefix-cache hit, and the prompt tokens hit, in
+    /// admission order (a miss is not listed).
+    pub cached: Vec<(RequestId, usize)>,
 }
 
 /// Plans the next step: moves admitted requests from `waiting` to `running`, preempted ones back
@@ -175,6 +189,9 @@ fn reserve(
 
 /// Preempts `victim` by recompute: its blocks back to the pool, nothing computed, its tokens
 /// kept, at the front of the waiting queue; its rows planned this step, if any, are taken back.
+///
+/// With the prefix cache on, its published blocks stay cached (tail first in the LRU queue), so
+/// its readmission most likely finds its prompt again.
 fn preempt(
     mut victim: Seq,
     queue: &mut Queue,
@@ -207,8 +224,9 @@ fn release(seq: &mut Seq, alloc: &mut BlockAllocator) {
     }
 }
 
-/// Admits waiting requests in order while the running limit, the budget and the free blocks
-/// allow; the first one that does not fit stops admission (nobody overtakes it).
+/// Admits waiting requests in order while the running limit, the budget and the blocks allow
+/// (free, or cached and not part of the request's own hit); the first one that does not fit stops
+/// admission (nobody overtakes it). Each starts after its prefix-cache hit, if any.
 fn admit(
     queue: &mut Queue,
     alloc: &mut BlockAllocator,
@@ -217,7 +235,7 @@ fn admit(
     mut budget: usize,
 ) {
     while queue.running.len() < config.max_running && budget > 0 {
-        let Some(seq) = queue.waiting.front() else {
+        let Some(seq) = queue.waiting.front_mut() else {
             return;
         };
         let cap = if queue.running.is_empty() {
@@ -225,21 +243,56 @@ fn admit(
         } else {
             config.prefill_cap
         };
-        let rows = seq.remaining().min(budget).min(cap);
+        debug_assert!(
+            seq.computed == 0 && seq.table.blocks().is_empty(),
+            "a waiting request holds blocks"
+        );
+        let hit = cache_hit(seq, alloc);
+        let computed = hit.len() * BLOCK_SIZE;
+        let rows = seq
+            .tokens
+            .len()
+            .saturating_sub(computed)
+            .min(budget)
+            .min(cap);
         if rows == 0 {
             return;
         }
-        let Ok(blocks) = alloc.allocate(blocks_lacking(seq, rows)) else {
+        let new = blocks_for(computed + rows).saturating_sub(hit.len());
+        let new = u32::try_from(new).unwrap_or(u32::MAX);
+        let Ok(blocks) = alloc.acquire(&hit, new) else {
             return;
         };
         let Some(mut seq) = queue.waiting.pop_front() else {
             return;
         };
+        seq.computed = computed;
+        seq.published = hit.len();
+        seq.cached_tokens.get_or_insert(computed);
+        if computed > 0 {
+            plan.cached.push((seq.id, computed));
+        }
+        seq.table.extend(hit);
         seq.table.extend(blocks);
         plan.entries.push(entry(&seq, rows));
         queue.running.push(seq);
         budget -= rows;
     }
+}
+
+/// The blocks of `seq`'s prompt already in the prefix cache (none with the cache off), at most
+/// `(tokens - 1) / 16` of them, so at least one token is computed: its logits choose the next.
+/// Names the prompt's full blocks first, once per request.
+fn cache_hit(seq: &mut Seq, alloc: &BlockAllocator) -> Vec<u32> {
+    let Some(root) = alloc.chain_root() else {
+        return Vec::new();
+    };
+    let prompt = &seq.tokens[..seq.prompt_len.min(seq.tokens.len())];
+    let names = seq
+        .prompt_names
+        .get_or_insert_with(|| chain_hashes(root, prompt));
+    let cap = seq.tokens.len().saturating_sub(1) / BLOCK_SIZE;
+    alloc.lookup(names, cap)
 }
 
 /// The step batch of `plan`: each entry's rows in plan order (positions `start .. start + rows`,

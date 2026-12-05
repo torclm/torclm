@@ -1,6 +1,6 @@
 [package]
 name = "torclm-cache"
-description = "TorcLM: paged KV cache bookkeeping (block allocator and block tables), CPU only."
+description = "TorcLM: paged KV cache bookkeeping (block pool with reference counts and a prefix index, block tables), CPU only."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+sha2.workspace = true
 thiserror.workspace = true
 
 [lints]

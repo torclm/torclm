@@ -22,6 +22,7 @@ pub fn config(max_running: usize, step_rows: usize, prefill_cap: usize) -> Engin
         prefill_cap,
         control_capacity: 64,
         block_limit: None,
+        prefix_cache: None,
     }
 }
 

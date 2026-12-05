@@ -119,8 +119,10 @@ pub enum BatchError {
         /// The request.
         request: RequestId,
     },
-    /// A block listed twice, in two tables or twice in one.
-    #[error("block {block} is in two tables")]
+    /// A block written in this step (it holds a row's position) that is also in another table,
+    /// or a block listed twice in one table. A block in several tables is shared, read only:
+    /// the RoPE store writes each slot from one row.
+    #[error("block {block} is written in this step but shared (in two tables, or twice in one)")]
     SharedBlock {
         /// The block.
         block: u32,
@@ -202,9 +204,14 @@ impl StepBatch {
     /// ([`BatchError::PositionGap`]), a prompt row follows a decode row of its request
     /// ([`BatchError::PromptAfterDecode`]; a resumed request recomputes its prompt, then its
     /// generated tokens as decode rows), a request lacks its table or a table has no rows
-    /// ([`BatchError::MissingTable`], [`BatchError::ExtraTable`]), a block is in two tables
-    /// ([`BatchError::SharedBlock`]: the RoPE store writes each slot from one row) or a row's
-    /// position is past its table ([`BatchError::PastTable`]).
+    /// ([`BatchError::MissingTable`], [`BatchError::ExtraTable`]), a row's position is past its
+    /// table ([`BatchError::PastTable`]), or a block is listed twice in one table or written in
+    /// this step while in another table too ([`BatchError::SharedBlock`]).
+    ///
+    /// The block rule: **a block written in this step (it holds a row's position) is in exactly
+    /// one table; a block in several tables is written by none.** Shared blocks are a prefix
+    /// several requests read (the prefix cache); the RoPE store writes each slot from one row,
+    /// and with this rule no two rows write one slot (`RopeRows` checks it again at upload).
     pub fn with_tables(
         rows: Vec<Row>,
         logit_rows: Vec<usize>,
@@ -358,7 +365,8 @@ fn check_requests(rows: &[Row]) -> Result<(), BatchError> {
     Ok(())
 }
 
-/// One table per request present, no block in two tables, every row inside its table.
+/// One table per request present, no block twice in one table, every row inside its table, and
+/// no block written by a row while in two tables.
 fn check_tables(rows: &[Row], tables: &[SeqBlocks]) -> Result<(), BatchError> {
     for row in rows {
         if !tables.iter().any(|t| t.request == row.request) {
@@ -375,23 +383,37 @@ fn check_tables(rows: &[Row], tables: &[SeqBlocks]) -> Result<(), BatchError> {
             });
         }
     }
-    let mut seen: Vec<u32> = tables
+    for table in tables {
+        let mut own = table.blocks.clone();
+        own.sort_unstable();
+        if let Some(pair) = own.windows(2).find(|w| w[0] == w[1]) {
+            return Err(BatchError::SharedBlock { block: pair[0] });
+        }
+    }
+    // Blocks in two tables or more (each table lists a block once, checked above).
+    let mut all: Vec<u32> = tables
         .iter()
         .flat_map(|t| t.blocks.iter().copied())
         .collect();
-    seen.sort_unstable();
-    if let Some(pair) = seen.windows(2).find(|w| w[0] == w[1]) {
-        return Err(BatchError::SharedBlock { block: pair[0] });
-    }
+    all.sort_unstable();
+    let mut shared: Vec<u32> = all
+        .windows(2)
+        .filter(|w| w[0] == w[1])
+        .map(|w| w[0])
+        .collect();
+    shared.dedup();
     for (index, row) in rows.iter().enumerate() {
         let table = tables.iter().find(|t| t.request == row.request);
-        let table_tokens = table.map_or(0, |t| t.blocks.len().saturating_mul(BLOCK_SIZE));
-        if row.position as usize >= table_tokens {
+        let blocks = table.map_or(&[][..], |t| &t.blocks[..]);
+        let Some(&block) = blocks.get(row.position as usize / BLOCK_SIZE) else {
             return Err(BatchError::PastTable {
                 row: index,
                 position: row.position,
-                table_tokens,
+                table_tokens: blocks.len().saturating_mul(BLOCK_SIZE),
             });
+        };
+        if shared.binary_search(&block).is_ok() {
+            return Err(BatchError::SharedBlock { block });
         }
     }
     Ok(())

@@ -200,7 +200,7 @@ fn with_tables_validates() {
             request: RequestId(1)
         })
     );
-    // No block in two tables.
+    // A block written in this step (here by both requests) in two tables.
     assert_eq!(
         StepBatch::with_tables(ok_rows(), vec![], vec![table(1, &[1]), table(2, &[0, 1])]),
         Err(BatchError::SharedBlock { block: 1 })
@@ -213,6 +213,49 @@ fn with_tables_validates() {
             position: 16,
             table_tokens: 16
         })
+    );
+}
+
+#[test]
+fn a_shared_block_is_read_only() {
+    // Requests 1 and 2 share block 4 (positions 0-15, a cached prefix) and write their own
+    // blocks after it: accepted.
+    let rows = || vec![row(1, 16, 5), row(1, 17, 6), row(2, 20, 7)];
+    let shared = vec![table(1, &[4, 8]), table(2, &[4, 9])];
+    assert!(StepBatch::with_tables(rows(), vec![1, 2], shared).is_ok());
+    // Three requests on one prefix of two blocks, one of them decoding.
+    let three = vec![
+        row(1, 32, 5),
+        kind(2, 40, RowKind::Decode),
+        row(3, 33, 6),
+        row(3, 34, 7),
+    ];
+    let tables = vec![
+        table(1, &[4, 5, 8]),
+        table(2, &[4, 5, 9]),
+        table(3, &[4, 5, 10]),
+    ];
+    assert!(StepBatch::with_tables(three, vec![0, 1, 3], tables).is_ok());
+    // A row written into the shared block is refused, whoever writes it.
+    let writes_shared = vec![row(1, 16, 5), row(2, 15, 7)];
+    assert_eq!(
+        StepBatch::with_tables(
+            writes_shared,
+            vec![],
+            vec![table(1, &[4, 8]), table(2, &[4])]
+        ),
+        Err(BatchError::SharedBlock { block: 4 })
+    );
+    // One request writing a block another request only reads: refused too.
+    let one_writes = vec![row(1, 3, 5), row(2, 20, 7)];
+    assert_eq!(
+        StepBatch::with_tables(one_writes, vec![], vec![table(1, &[4]), table(2, &[4, 9])]),
+        Err(BatchError::SharedBlock { block: 4 })
+    );
+    // A block twice in one table is refused, written or not.
+    assert_eq!(
+        StepBatch::with_tables(vec![row(1, 16, 5)], vec![], vec![table(1, &[4, 8, 4])]),
+        Err(BatchError::SharedBlock { block: 4 })
     );
 }
 

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use torclm_cache::{BlockAllocator, BlockTable, CacheError};
+use torclm_cache::{BLOCK_SIZE, BlockAllocator, BlockHash, BlockTable, CacheError};
 use torclm_model::{RequestId, RowKind};
 
 /// One request: its tokens (prompt, then the tokens generated so far), how many of them the KV
@@ -20,6 +20,16 @@ pub struct Seq {
     pub computed: usize,
     /// The request's blocks, covering at least its `computed` tokens.
     pub table: BlockTable,
+    /// The names of the prompt's full blocks (the prefix cache's chain), computed once, at the
+    /// request's first admission with the prefix cache on; `None` before, or with it off.
+    pub prompt_names: Option<Vec<BlockHash>>,
+    /// The leading blocks of `table` the prefix index already knows of: taken as a cache hit,
+    /// or published by [`publish`](Seq::publish) (or found named by another copy). The blocks
+    /// from here on are the request's own, written by no one else.
+    pub published: usize,
+    /// Prompt tokens found in the prefix cache at the request's first admission (`None` before
+    /// it; 0 for a miss or with the cache off).
+    pub cached_tokens: Option<usize>,
 }
 
 impl Seq {
@@ -32,6 +42,9 @@ impl Seq {
             tokens: prompt,
             computed: 0,
             table: BlockTable::new(),
+            prompt_names: None,
+            published: 0,
+            cached_tokens: None,
         }
     }
 
@@ -55,16 +68,46 @@ impl Seq {
     /// a copy: the table is cleared only once `alloc` accepted the blocks, so a refused release
     /// ([`CacheError::NotAllocated`]) loses nothing and leaves the table as it was. A refusal is
     /// a bug (a table holding a block the allocator does not count as allocated); do not retry.
+    ///
+    /// The pool releases the table last block first: with the prefix cache on, the request's
+    /// published blocks stay cached, its tail evicted first.
     pub fn release(&mut self, alloc: &mut BlockAllocator) -> Result<(), CacheError> {
         alloc.release(self.table.blocks())?;
         self.table.take();
+        self.published = 0;
         Ok(())
+    }
+
+    /// Publishes, in `alloc`'s prefix index, the request's blocks completed as prompt rows since
+    /// the last call: block `i` once its 16 positions are all computed and all before
+    /// `prompt_len` (a block holding a generated token is never published: in the reproducible
+    /// mode a decode row's K and V are not a prompt row's bits). Call it after a step advanced
+    /// `computed`. Returns the blocks newly named (a block whose name another block already
+    /// holds stays private). Does nothing with the prefix cache off.
+    ///
+    /// A refusal is a bug (a table holding a block the pool does not count, or a block named
+    /// twice); do not retry.
+    pub fn publish(&mut self, alloc: &mut BlockAllocator) -> Result<usize, CacheError> {
+        let Some(names) = &self.prompt_names else {
+            return Ok(0);
+        };
+        let done = (self.computed.min(self.prompt_len) / BLOCK_SIZE)
+            .min(names.len())
+            .min(self.table.blocks().len());
+        let mut named = 0;
+        let blocks = &self.table.blocks()[..done];
+        for (&block, &name) in blocks.iter().zip(names).skip(self.published) {
+            named += usize::from(alloc.publish(block, name)?);
+        }
+        self.published = self.published.max(done);
+        Ok(named)
     }
 }
 
 /// The requests the engine holds: waiting ones (first come, first served; a preempted request
 /// goes back to the front) and running ones, in admission order. A waiting request holds no
-/// blocks and has nothing computed; a running one holds the blocks of what it computed.
+/// blocks and has nothing computed; a running one holds the blocks of what it computed (with the
+/// prefix cache on, the leading ones possibly shared with other requests).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Queue {
     /// Requests not admitted yet, or preempted, in the order they are admitted.
