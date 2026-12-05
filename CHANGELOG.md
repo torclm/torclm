@@ -6,12 +6,15 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [0.1.0] - 2026-12-05
 
-The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points for the book, not releases): `torclm serve` answers OpenAI's Chat Completions with Qwen3-8B on a DGX Spark, for one person and a few agents at once, with every kernel written in Rust. Pre-alpha: it works, it is checked, and it is young.
+The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points for the book, not releases): `torclm serve` answers OpenAI's Chat Completions with Qwen3-8B, and other Qwen3 sizes, on a DGX Spark, for one person and a few agents at once, with every kernel written in Rust. Pre-alpha: it works, it is checked, and it is young.
 
 ### Runs on
 
 - One NVIDIA GPU of compute capability 12.1 (the DGX Spark's GB10), aarch64 Linux, a driver for CUDA 13.0 or newer (R580). The archive's `torclm` binary carries its kernels, compiled ahead of time for `sm_121a`: nothing is compiled at run time.
-- One model family, Qwen3, checked on [`Qwen/Qwen3-8B`](https://huggingface.co/Qwen/Qwen3-8B) at revision `b968826d9c46dd6066d109eabc6255188de91218`, in BF16.
+- One model family, Qwen3, in BF16: the dense checkpoints with heads of 128, each at the level of checking it has reached ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions and the memory each needs):
+  - [`Qwen/Qwen3-8B`](https://huggingface.co/Qwen/Qwen3-8B) at revision `b968826d9c46dd6066d109eabc6255188de91218`: checked against Hugging Face `transformers`, alone and batched; the model the engine is tuned on, and the only one with speed targets.
+  - [`Qwen/Qwen3-4B`](https://huggingface.co/Qwen/Qwen3-4B) at revision `1cfa9a7208912126459214e8b04321603b3df60c`: checked against `transformers`, alone and batched, under its own tolerances, looser than 8B's (each model is held to what its own two references measured).
+  - `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-4B-Instruct-2507`, `Qwen/Qwen3-14B`, `Qwen/Qwen3-32B`: run (they load, answer plain and streamed, and call tools), without a comparison against a reference.
 
 ### Added
 
@@ -23,6 +26,13 @@ The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points f
   - Stop strings (up to 4 of 256 bytes) found on the text wherever the tokens cut it and never shown, even in part; characters split over several tokens (Chinese, emoji) are held back until whole.
   - `--reproducible`: a reply that is bit-identical whatever runs beside it, at a cost of about 20 % of decode speed.
   - Refusals before anything reaches the engine: an OpenAI-shaped 400 naming the field and the numbers for every parameter it cannot honour, 401 without the key when one is set, 403 for a foreign `Host` header, 413 for a body over 2 MiB, 415 for a POST that is not JSON.
+- **Reasoning and tool calls** parsed from Qwen3's reply, plain and streamed:
+  - The reasoning between `<think>` and `</think>` goes to `message.reasoning_content` (`delta.reasoning_content` when streamed), never to `content`; the tags are never shown. A reply cut inside its reasoning keeps it as reasoning; with `chat_template_kwargs.enable_thinking: false` the reply is plain content.
+  - When the request has `tools`, each `<tool_call>` whose body is a JSON object with a string `name` and an object `arguments` becomes an entry of `message.tool_calls` (`{"id": "call_…", "type": "function", "function": {"name", "arguments"}}`, the arguments as a JSON string), in the order written; `finish_reason` is `tool_calls` and `content` is `null` when nothing else is left. Streamed, a call is held until its closing tag and sent as one delta carrying the whole call.
+  - Nothing constrains what the model writes: a call that is not valid JSON, has the wrong shape or is cut by the end of the reply stays in `content` as the model wrote it, and the reply ends `stop` or `length` as usual.
+  - The request's log line gains `tool_calls=<n>`: a count, never a name, an argument or any text.
+- **Tied embeddings**: checkpoints whose head is the embedding table (`tie_word_embeddings`, no `lm_head.weight`: Qwen3-0.6B, 1.7B and 4B) load and run; a GPU check with planted faults covers it.
+- **Positions capped at 40,960**: a checkpoint that declares a longer context (the 2507 variants declare 262,144) loads and is served at most 40,960 positions, and says so at start-up.
 - `torclm chat --model <folder or hub id>`: a conversation in the terminal, one turn a line, through the same engine.
 - **A model by folder or by Hugging Face hub id** (`--model Qwen/Qwen3-8B`; `--model-dir` stays as an alias), for `serve`, `chat`, `inspect`, `load` and `tokenize`:
   - The Hugging Face cache comes first, the same folder `hf download` fills (`HF_HUB_CACHE`, `HF_HOME`, `~/.cache/huggingface/hub`), so a model downloaded once is shared with the Hugging Face tools; a complete snapshot is used with no network call at all. `--revision` picks a branch, a tag or a commit.
@@ -37,7 +47,7 @@ The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points f
 
 ### Checked
 
-Measured on a DGX Spark with `torclm serve`'s defaults, median of 5 runs, on the release's code (commit ec26eac; the one later commit of the release changes only these figures in this changelog, the README and the roadmap); receipts in the release pull request:
+Measured on a DGX Spark with Qwen3-8B and `torclm serve`'s defaults, median of 5 runs, on the release's code (commit ec26eac; the one later commit of the release changes only these figures in this changelog, the README and the roadmap); receipts in the release pull request:
 
 | What | Measured (two passes) | Target |
 | --- | --- | --- |
@@ -49,18 +59,19 @@ Measured on a DGX Spark with `torclm serve`'s defaults, median of 5 runs, on the
 
 Decode is measured on the engine core, an upper bound for `torclm serve`; the first token also over HTTP. `--reproducible` costs 18 to 19 % of decode speed.
 
-- The comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, unchanged and never loosened: all 8 prompts pass, alone; corpus NLL difference 0.000910 against a tolerance of 0.004385.
+- Qwen3-8B, the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, unchanged and never loosened: all 8 prompts pass, alone; corpus NLL difference 0.000910 against a tolerance of 0.004385.
 - The eight engine equality tests pass (batched against solo, companions, preemption and resume, cancellation, pressure, determinism; E1 in both modes, E4 in the reproducible mode, the others in the default mode).
+- Qwen3-4B, under its own references and tolerances, committed before TorcLM ran it: the comparison passes (corpus NLL difference 0.003521 against 0.0066792) and so do the eight engine equality tests, at commit `b240176`.
 
 ### Limits
 
 Honest limits of 0.1.0:
 
-- **Thinking and tool calls come back as plain text** inside `content`: no `reasoning_content`, no `tool_calls` array (M6).
+- **Tool calls are parsed, not guaranteed valid**: nothing constrains what the model writes, so a malformed call stays text. `tool_choice: "required"`, a named function and calls valid by construction (grammars) come in M6; until then they are a 400.
 - **No prefix cache**: every request prefills its whole conversation (M4).
-- **One model family**, Qwen3, checked on Qwen3-8B only.
+- **One model family**, Qwen3: 8B and 4B checked against `transformers`, the 0.6B, 1.7B, 4B-Instruct-2507, 14B and 32B checkpoints run without a comparison against a reference (a subtle error in their numbers could still pass); only 8B is tuned and has speed targets. Qwen3-4B-Thinking-2507 has not been run.
 - **Sampling on the CPU**: no logprobs, no penalties, no structured output. With top-k off and top-p below 1 a row sorts every id, about 9 ms that every request's step waits for (the GPU sampler comes in M4).
-- **Memory**: the defaults (context 32,768 tokens per request, up to 40,960 by flag; pool 131,072 tokens; 8 running) need about 36 GB; `--kv-tokens 32768` needs about 22 GB.
+- **Memory**: for Qwen3-8B the defaults (context 32,768 tokens per request, up to 40,960 by flag; pool 131,072 tokens; 8 running) need about 36 GB; `--kv-tokens 32768` needs about 22 GB. Qwen3-32B needs about 100 GB with the defaults, 74.7 GB with `--kv-tokens 32768`.
 - **Exposure**: it listens on `127.0.0.1` unless `--host` says otherwise; an optional bearer key (`TORCLM_API_KEY`); no CORS; prompts and completions are never logged.
 - **Server limits**: bodies of at most 2 MiB; at most 128 connections open at once, `/health` included (more wait to be accepted); parsing, rendering and tokenizing for at most one request per CPU thread at once (more wait for a turn); a waiting stream gets an SSE comment every 15 seconds.
 - **No per-connection timeouts**: beyond a trusted network, put it behind a reverse proxy with timeouts and TLS.
