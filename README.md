@@ -52,10 +52,18 @@ The plan is in [docs/design.md](docs/design.md).
 
 ## The command
 
-`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`: one turn a line, the reply streamed; `--no-think`, `--max-model-len`, `--max-tokens`, `--temperature`, `--seed`) and serves it (`torclm serve --model <folder or hub id>`, for example `--model Qwen/Qwen3-8B`, taken from the Hugging Face cache or downloaded into it, see [serving](docs/serving.md#the-model-a-folder-or-a-hub-id): OpenAI Chat Completions on `http://127.0.0.1:8000/v1`, loopback only unless `--host` says otherwise, an optional key in `TORCLM_API_KEY`; `--override-generation-config '{"max_new_tokens": N}'` caps every reply, see [the output cap](docs/serving.md#the-output-cap); it has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy, see [serving](docs/serving.md#exposure-and-the-key)). Once `serve` says it is listening:
+`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`: one turn a line, the reply streamed; `--no-think`, `--max-model-len`, `--max-tokens`, `--temperature`, `--seed`) and serves it (`torclm serve --model <folder or hub id>`, for example `--model Qwen/Qwen3-8B`, taken from the Hugging Face cache or downloaded into it, see [serving](docs/serving.md#the-model-a-folder-or-a-hub-id): OpenAI Chat Completions on `http://127.0.0.1:8000/v1`, loopback only unless `--host` says otherwise, an optional key in `TORCLM_API_KEY`; `--override-generation-config '{"max_new_tokens": N}'` caps every reply, see [the output cap](docs/serving.md#the-output-cap); it has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy, see [serving](docs/serving.md#exposure-and-the-key)). To serve Qwen3-8B to a trusted local network, with a key:
+
+```sh
+export TORCLM_API_KEY=<a long random key>
+torclm serve --model Qwen/Qwen3-8B --host 0.0.0.0 --port 8000
+```
+
+The model comes from the Hugging Face cache (`~/.cache/huggingface/hub`, shared with `hf download`) or is downloaded into it once; `--offline` uses the cache only. Once `serve` says it is listening:
 
 ```sh
 curl -sN http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer $TORCLM_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"stream":true}'
 ```
