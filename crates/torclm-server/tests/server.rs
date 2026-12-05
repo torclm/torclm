@@ -410,6 +410,60 @@ async fn models_lists_the_served_name() {
 }
 
 #[tokio::test]
+async fn retrieve_model_returns_the_list_entry_or_404() {
+    let app = app(engine(fake(256), 64));
+    let (_, list) = call_json(&app, get("/v1/models")).await;
+    let (status, reply) = call_json(&app, get(&format!("/v1/models/{SERVED}"))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply, list["data"][0],
+        "the same object as the list's entry"
+    );
+
+    for other in [
+        "/v1/models/other",
+        "/v1/models/other/name",
+        "/v1/models/%2E%2E",
+    ] {
+        let (status, reply) = call_json(&app, get(other)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{other}: {reply}");
+        assert_eq!(reply["error"]["type"], "invalid_request_error", "{other}");
+        assert_eq!(reply["error"]["code"], "model_not_found", "{other}");
+        assert_eq!(reply["error"]["param"], "model", "{other}");
+    }
+}
+
+#[tokio::test]
+async fn retrieve_model_matches_a_hub_id_with_a_slash_and_needs_the_key() {
+    let app = router(state(engine(fake(256), 64), |c| {
+        c.served_model_name = "Qwen/Qwen3-8B".to_string();
+        c.api_key = Some("test-key-2".to_string());
+    }));
+    let keyed = |path: &str| {
+        let mut request = get(path);
+        request
+            .headers_mut()
+            .insert("authorization", "Bearer test-key-2".parse().unwrap());
+        request
+    };
+    let (status, headers, _) = call(&app, get("/v1/models/Qwen/Qwen3-8B")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(headers["www-authenticate"], "Bearer");
+    // An unknown name is refused for the key first: no answer says what is served.
+    assert_eq!(
+        call(&app, get("/v1/models/nothing")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, reply) = call_json(&app, keyed("/v1/models/Qwen/Qwen3-8B")).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["id"], "Qwen/Qwen3-8B");
+    assert_eq!(reply["object"], "model");
+    let (status, reply) = call_json(&app, keyed("/v1/models/Qwen")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(reply["error"]["code"], "model_not_found");
+}
+
+#[tokio::test]
 async fn an_unknown_route_is_404_in_openai_shape() {
     let app = app(engine(fake(256), 64));
     let (status, reply) = call_json(&app, get("/v1/nothing")).await;
