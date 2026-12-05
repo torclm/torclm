@@ -36,5 +36,5 @@ pub use workspace::{INDEX_WORDS_PER_ROW, Workspace};
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};
 pub use error::{LoadError, ModelError};
-pub use load::{LoadStats, WeightMap, load};
+pub use load::{LoadStats, WeightMap, load, load_with_progress};
 pub use verify::verify_tensor;

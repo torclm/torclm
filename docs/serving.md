@@ -110,7 +110,7 @@ The calibration's hard rule: a local engine is not a public service by accident.
 - **No CORS**, and a POST must be `Content-Type: application/json`, so a web page cannot post to the server without the browser asking first, a question nothing here answers.
 - **Limits**: bodies of at most 2 MiB; at most 128 connections open at once (more wait to be accepted until one closes); parsing, rendering and tokenizing for at most one request per CPU thread at once (more wait for a turn); at most 4 stop strings of 256 bytes; the context cap per request; `max_tokens` is clamped to the context and nothing is allocated from it.
 - **No per-connection timeouts.** A client may keep a connection open, or send its headers slowly, for as long as it likes; the connection cap bounds how many it holds, but enough slow clients can hold them all. On a trusted network that is acceptable; beyond one, put `torclm serve` behind a reverse proxy that has timeouts (and TLS). A stream that waits (queued or preempted) sends an SSE comment every 15 seconds, so a proxy's idle timeout does not cut it.
-- **Logs**: one line per request on standard error, with its id, token counts, finish reason and seconds, or the status and the field at fault. Never a prompt, a completion, a key, or an error message (a message can quote the client's values).
+- **Logs**: one line per request on standard error ([Logs](#logs)). Never a prompt, a completion, a key, or an error message (a message can quote the client's values).
 
 ## Trying it
 
@@ -129,6 +129,25 @@ curl -sN http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 With a key, add `-H "Authorization: Bearer $TORCLM_API_KEY"`. Any OpenAI client works the same way with its base URL set to `http://127.0.0.1:8000/v1`.
+
+## Logs
+
+`torclm serve`, `chat` and `load` write logs to standard error, one line each: a UTC timestamp (RFC 3339, milliseconds), the level, the message, then `key=value` fields. The facts a command prints on standard output (`listening on http://...`, the memory figures) are not logs and do not change.
+
+```text
+2026-12-05T10:15:02.412Z  INFO opening model folder=/models/qwen3-8b
+2026-12-05T10:15:03.020Z  INFO memory plan weights_gib=15.26 kv_pool_gib=18.00 workspace_gib=1.52 reserve_gib=8.00 usable_gib=89.10
+2026-12-05T10:15:05.331Z  INFO loading weights 10% (1.6 / 16.4 GB)
+2026-12-05T10:15:19.874Z  INFO weights loaded in 16.8 s (1.0 GB/s)
+2026-12-05T10:15:20.455Z  INFO ready in 18.0 s
+2026-12-05T10:15:20.456Z  INFO listening address=127.0.0.1:8000
+2026-12-05T10:15:41.002Z  INFO request id=3f9c01ab method=POST path=/v1/chat/completions status=200 stream=true prompt_tokens=24 completion_tokens=96 ttft_ms=212 duration_ms=7013 tok_s=14.0 finish=stop
+```
+
+- **Start-up**: `opening model`, the memory plan (weights, KV pool, workspace, the memory kept for the system, what is usable), a line at each tenth of the weights, `weights loaded` with its speed, each later step that takes 0.1 s or more (the device memory probe, the kernel modules, the KV pool and workspace), then `ready in` the seconds since the model opened.
+- **One `request` line when a request ends**: finished, failed, refused or cancelled (its client went away). `id` is the first eight hex digits of the `chatcmpl-` id the reply carries; `status` is the HTTP status (`-` when no response was sent: a client that left a JSON request); `stream` says whether the reply is streamed; `prompt_tokens` and `completion_tokens` count tokens; `ttft_ms` is the time from the request's arrival to its first token; `duration_ms` is its whole time; `tok_s` is the tokens after the first per second of decoding (the time after the first token); `finish` is `stop`, `length`, `cancelled` or `error`. A refused request (400, 401, 403, 404, 413, 415, 503) has no token fields, and a 400 names the field at fault in `param`. A streamed reply's status is the 200 it began with, so one that fails midway says `finish=error`. `/v1/models` is logged like any request; `/health` only at `debug`.
+- **Never logged**: a prompt, a reply, an error message (it can quote the client's values), a header (so never the key or the `Host`), a query string, or a path or method that is not one of this server's own (those are `other`).
+- **Level**: `--log-level error|warn|info|debug|trace` (default `info`), before or after the command. The `RUST_LOG` environment variable, in the standard `tracing` filter syntax (for example `RUST_LOG=torclm_server=debug,info`), wins over the flag when it is set. A filter that names only one crate (`RUST_LOG=torclm_server=debug`) hides every other crate's lines, the start-up ones included: write `RUST_LOG=info,torclm_server=debug` to keep them. Colour is used only when standard error is a terminal.
 
 ## The reproducible mode
 

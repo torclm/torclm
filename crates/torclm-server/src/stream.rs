@@ -21,8 +21,8 @@ use torclm_api::{ApiErrorBody, ChatCompletionChunk, Usage};
 use torclm_engine::{EngineHandle, Event};
 use torclm_model::RequestId;
 
-use crate::error::RequestLog;
 use crate::reply::{Ending, Outcome, Reply};
+use crate::request_log::RequestLog;
 
 /// Cancels the request in the engine when dropped, unless disarmed (the request ended).
 pub(crate) struct CancelOnDrop {
@@ -157,7 +157,7 @@ impl ReplyStream {
                 }
                 self.out.push_back(SseEvent::default().data("[DONE]"));
                 self.log
-                    .ended(ending.word(), prompt_tokens, completion_tokens);
+                    .ended(ending.word(), 200, prompt_tokens, completion_tokens);
                 self.ended = true;
             }
             Outcome::Failed {
@@ -177,7 +177,7 @@ impl ReplyStream {
                 self.push(&ApiErrorBody::server_error(message));
                 let (prompt, completion) =
                     (self.reply.prompt_tokens(), self.reply.completion_tokens());
-                self.log.ended("error", prompt, completion);
+                self.log.ended("error", 200, prompt, completion);
                 self.ended = true;
             }
         }

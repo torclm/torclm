@@ -33,6 +33,7 @@ mod auth;
 mod error;
 mod limit;
 mod reply;
+mod request_log;
 mod routes;
 mod stream;
 

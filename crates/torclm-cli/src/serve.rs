@@ -17,10 +17,12 @@ use torclm_model::generation::{SamplingDefaults, eos_ids, sampling_defaults};
 use torclm_model::plan::check_context;
 use torclm_model::{LoadStats, ModelShape};
 use torclm_server::{AppState, ServerConfig, TextSide, served_name};
+use tracing::{info, warn};
 
 use crate::config::{API_KEY_VARIABLE, Config};
 use crate::error::CliError;
 use crate::fmt::size;
+use crate::logging::log_open;
 
 /// What the command line asked for.
 #[derive(Clone, PartialEq, Eq)]
@@ -93,6 +95,7 @@ pub fn start_engine(
         .check()
         .map_err(|e| CliError::Usage(format!("engine limits: {e}")))?;
     let started = Instant::now();
+    info!(folder = %dir.display(), "opening model");
     let dir: PathBuf = dir.to_path_buf();
     let (facts_tx, facts_rx) = std::sync::mpsc::channel();
     let engine = spawn(config, move |inbox| {
@@ -100,7 +103,7 @@ pub fn start_engine(
         let gpu = Gpu::open(0)?;
         let family = torclm_families::open(&dir)?;
         let shape = *family.shape();
-        let session = Session::open(&gpu, &dir, family, &session)?;
+        let session = Session::open_with(&gpu, &dir, family, &session, &mut log_open())?;
         let _ = facts_tx.send((
             *session.plan(),
             *session.load_stats(),
@@ -112,13 +115,15 @@ pub fn start_engine(
     let (plan, load, shape, geometry) = facts_rx
         .recv()
         .map_err(|_| CliError::failed("the engine started without describing its model"))?;
+    let seconds = started.elapsed().as_secs_f64();
+    info!("ready in {seconds:.1} s");
     Ok(Started {
         engine,
         plan,
         load,
         shape,
         geometry,
-        seconds: started.elapsed().as_secs_f64(),
+        seconds,
     })
 }
 
@@ -222,9 +227,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         None => println!("API key: none"),
     }
     if api_key.is_none() && !options.host.is_loopback() {
-        eprintln!(
-            "warning: listening on {address} without an API key: anyone who can reach this \
-             address can use the model; set {API_KEY_VARIABLE}"
+        warn!(
+            "listening on {address} without an API key: anyone who can reach this address can \
+             use the model; set {API_KEY_VARIABLE}"
         );
     }
     let name = options
@@ -236,6 +241,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         println!("host names allowed: {}", options.allowed_hosts.join(", "));
     }
     println!("listening on http://{address}");
+    info!(%address, "listening");
 
     let server = ServerConfig {
         host: options.host,
@@ -278,8 +284,8 @@ fn serve_until_stopped(
         let listener = tokio::net::TcpListener::from_std(listener)?;
         let shutdown = async move {
             tokio::select! {
-                () = signal() => eprintln!("shutting down: signal received"),
-                () = ended.notified() => eprintln!("shutting down: the engine stopped"),
+                () = signal() => info!("shutting down: signal received"),
+                () = ended.notified() => warn!("shutting down: the engine stopped"),
             }
         };
         torclm_server::serve(listener, state, shutdown).await

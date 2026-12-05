@@ -68,9 +68,7 @@ pub(crate) async fn require_key(
     if admitted {
         next.run(request).await
     } else {
-        let error = HttpError::from_body(ApiErrorBody::invalid_api_key());
-        eprintln!("request -: status {}", error.status.as_u16());
-        error.into_response()
+        HttpError::from_body(ApiErrorBody::invalid_api_key()).into_response()
     }
 }
 
@@ -153,13 +151,12 @@ pub(crate) async fn require_host(
     if admitted {
         next.run(request).await
     } else {
-        let error = HttpError::with_status(
+        HttpError::with_status(
             StatusCode::FORBIDDEN,
             "the Host header names a host this server does not answer for (a missing Host, or \
              a name not given with --allowed-host)",
-        );
-        eprintln!("request -: status {}, host refused", error.status.as_u16());
-        error.into_response()
+        )
+        .into_response()
     }
 }
 

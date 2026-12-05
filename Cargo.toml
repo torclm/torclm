@@ -50,6 +50,9 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 futures-core = "0.3"
 tower = { version = "0.5", default-features = false }
 http-body-util = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi", "time"] }
+time = { version = "0.3", features = ["formatting", "macros"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

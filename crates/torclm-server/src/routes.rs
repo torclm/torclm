@@ -9,8 +9,8 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::from_fn_with_state;
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,9 +24,10 @@ use torclm_model::RequestId;
 use torclm_model::generation::SamplingDefaults;
 
 use crate::auth::{AllowedHosts, KeyDigest, require_host, require_key};
-use crate::error::{HttpError, RequestLog, json, sampling_refused};
+use crate::error::{HttpError, json, sampling_refused};
 use crate::limit::with_permit;
 use crate::reply::{Outcome, Reply};
+use crate::request_log::{Logged, RequestLog, access_log};
 use crate::stream::{CancelOnDrop, ChunkHeader, ReplyStream};
 use crate::{AppState, PromptError, TextSide, unix_seconds};
 
@@ -46,6 +47,8 @@ pub(crate) fn router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(limit))
         // Outermost: every route, the fallback included, checks the Host first.
         .layer(from_fn_with_state(hosts, require_host))
+        // Outside that: the line of every request the routes do not log themselves.
+        .layer(from_fn(access_log))
         .with_state(state)
 }
 
@@ -80,15 +83,17 @@ struct Admitted {
 
 async fn chat_completions(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let mut log = RequestLog::new(new_id());
+    let mut log = RequestLog::new(new_id(), &method, &uri);
     let admitted = match admit(&state, &headers, body).await {
         Ok(admitted) => admitted,
         Err(error) => {
             log.refused(&error);
-            return error.into_response();
+            return Logged::mark(error.into_response());
         }
     };
     let Admitted {
@@ -98,6 +103,7 @@ async fn chat_completions(
         events,
     } = admitted;
     log.counts(prompt_tokens, 0);
+    log.stream(kept.stream);
     let guard = CancelOnDrop::new(state.engine.clone(), request);
     let reply = Reply::new(&state.text.tokenizer, kept.stops, prompt_tokens);
     let header = ChunkHeader {
@@ -106,6 +112,7 @@ async fn chat_completions(
         model: state.config.served_model_name.clone(),
     };
     if kept.stream {
+        log.streaming();
         let stream = ReplyStream::new(
             events,
             reply,
@@ -117,11 +124,13 @@ async fn chat_completions(
         );
         // A comment every 15 s while nothing else is sent (waiting, or preempted), so a proxy or
         // a client with an idle timeout does not close the stream; OpenAI clients ignore it.
-        Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response()
+        Logged::mark(
+            Sse::new(stream)
+                .keep_alive(KeepAlive::default())
+                .into_response(),
+        )
     } else {
-        whole(&state, events, reply, guard, log, header).await
+        Logged::mark(whole(&state, events, reply, guard, log, header).await)
     }
 }
 
@@ -258,7 +267,7 @@ async fn whole(
             } => {
                 guard.ended(ending);
                 content.push_str(&text);
-                log.ended(ending.word(), prompt_tokens, completion_tokens);
+                log.ended(ending.word(), 200, prompt_tokens, completion_tokens);
                 let body = ChatCompletion::new(
                     header.id,
                     header.created,
@@ -283,7 +292,12 @@ async fn whole(
                     // The text side failed while the request still runs: cancel it now.
                     guard.cancel();
                 }
-                log.ended("error", reply.prompt_tokens(), reply.completion_tokens());
+                log.ended(
+                    "error",
+                    500,
+                    reply.prompt_tokens(),
+                    reply.completion_tokens(),
+                );
                 return HttpError::server(message).into_response();
             }
         }

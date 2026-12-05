@@ -33,14 +33,12 @@ impl Ending {
         }
     }
 
-    /// A word for the request's log line.
+    /// A word for the request's log line: `stop`, `length` or `cancelled`.
     pub fn word(self) -> &'static str {
         match self {
-            Ending::Engine(FinishReason::Eos) => "eos",
-            Ending::Engine(FinishReason::MaxTokens) => "max_tokens",
-            Ending::Engine(FinishReason::ContextFull) => "context_full",
+            Ending::Engine(FinishReason::Eos) | Ending::StopString => "stop",
+            Ending::Engine(FinishReason::MaxTokens | FinishReason::ContextFull) => "length",
             Ending::Engine(FinishReason::Cancelled) => "cancelled",
-            Ending::StopString => "stop_string",
         }
     }
 }

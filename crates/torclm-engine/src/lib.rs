@@ -38,5 +38,5 @@ pub use generate::{
 pub use request::{Queue, Seq};
 pub use sample::{Sampling, SamplingRequest, fallback_seed, sample};
 pub use scheduler::{Plan, PlanEntry, build_batch, schedule};
-pub use session::{PROBE_CHUNK_BYTES, Session, SessionOptions};
+pub use session::{OpenEvent, PROBE_CHUNK_BYTES, Session, SessionOptions};
 pub use thread::{EngineHandle, EngineInbox, spawn};

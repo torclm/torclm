@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::time::Instant;
 
 use torclm_cache::{BLOCK_SIZE, blocks_for};
 use torclm_gpu::{
@@ -10,13 +11,38 @@ use torclm_gpu::{
 use torclm_kernels::registry::{Kernels, LinearRoute};
 use torclm_model::plan::{check_context, serve_request};
 use torclm_model::{
-    Checkpoint, Family, Forward, KvCache, LoadStats, ModelShape, Run, StepBatch, Workspace, load,
+    Checkpoint, Family, Forward, KvCache, LoadStats, ModelShape, Run, StepBatch, Workspace,
+    load_with_progress,
 };
 
 use crate::{EngineError, Step};
 
 /// The chunk the memory probe allocates at a time: 1 GiB.
 pub const PROBE_CHUNK_BYTES: u64 = 1 << 30;
+
+/// What [`Session::open_with`] reports as it goes, for a caller that shows the start-up. The
+/// session names no logging crate: the caller decides what to do with each stage.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OpenEvent {
+    /// The memory plan was accepted (after the device probe).
+    Planned(MemoryPlan),
+    /// A chunk of the weights reached the device: bytes copied so far, and the total.
+    Weights {
+        /// Bytes copied so far.
+        done: u64,
+        /// Bytes to copy.
+        total: u64,
+    },
+    /// The weights are on the device.
+    WeightsLoaded(LoadStats),
+    /// A step that takes measurable time ended.
+    Stage {
+        /// A fixed phrase naming the step.
+        name: &'static str,
+        /// Wall-clock seconds it took.
+        seconds: f64,
+    },
+}
 
 /// How a session is sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +130,18 @@ impl<'g> Session<'g> {
         family: Box<dyn Family>,
         options: &SessionOptions,
     ) -> Result<Session<'g>, EngineError> {
+        Session::open_with(gpu, dir, family, options, &mut |_| {})
+    }
+
+    /// [`Session::open`], telling `observe` about the plan, the weight load's progress and each
+    /// stage that takes time ([`OpenEvent`]).
+    pub fn open_with(
+        gpu: &'g Gpu,
+        dir: &Path,
+        family: Box<dyn Family>,
+        options: &SessionOptions,
+        observe: &mut dyn FnMut(OpenEvent),
+    ) -> Result<Session<'g>, EngineError> {
         check_context(family.shape(), options.context)?;
         options.check()?;
         let ckpt = Checkpoint::open(dir).map_err(torclm_model::ModelError::from)?;
@@ -119,19 +157,38 @@ impl<'g> Session<'g> {
         let available = mem_available_bytes()?;
         // The host's figure first: a run it refuses is not worth a probe.
         plan(available, options.reserve, request)?;
+        let probing = Instant::now();
         let device = probe_allocatable(gpu, request.total(), PROBE_CHUNK_BYTES)?;
         let plan = plan_with_device(available, options.reserve, device, request)?;
+        observe(OpenEvent::Stage {
+            name: "device memory probed",
+            seconds: probing.elapsed().as_secs_f64(),
+        });
+        observe(OpenEvent::Planned(plan));
 
         let mut arena = Arena::new(gpu, ckpt.device_bytes())?;
-        let (weights, load) =
-            load(&ckpt, gpu, &mut arena).map_err(torclm_model::ModelError::from)?;
+        let (weights, load) = load_with_progress(&ckpt, gpu, &mut arena, &mut |done, total| {
+            observe(OpenEvent::Weights { done, total });
+        })
+        .map_err(torclm_model::ModelError::from)?;
+        observe(OpenEvent::WeightsLoaded(load));
         let model = family.bind(gpu, &weights)?;
+        let loading = Instant::now();
         let mut kernels = Kernels::load(gpu.context())?;
         if options.reproducible {
             kernels.linear_route = LinearRoute::MmaAlways;
         }
+        observe(OpenEvent::Stage {
+            name: "kernel modules loaded",
+            seconds: loading.elapsed().as_secs_f64(),
+        });
+        let allocating = Instant::now();
         let kv = KvCache::new(gpu, &spec, options.kv_tokens)?;
         let ws = Workspace::new(gpu, family.shape(), options.step_rows)?;
+        observe(OpenEvent::Stage {
+            name: "KV pool and workspace allocated",
+            seconds: allocating.elapsed().as_secs_f64(),
+        });
         Ok(Session {
             gpu,
             family,
