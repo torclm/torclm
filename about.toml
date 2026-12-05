@@ -40,3 +40,50 @@ checksum = "71f321038b088358004bee991635ac09e4c703bec467d3c30c06992c0595f189"
 path = "oniguruma/COPYING"
 license = "BSD-2-Clause"
 checksum = "70ba5469ea0bab6e18a32d7009068f996503168d27be57747e08da34337ff26f"
+
+# ring declares "Apache-2.0 AND ISC" and compiles C and assembly into the binary (the TLS of hub
+# downloads): code from BoringSSL and OpenSSL under Apache-2.0 (LICENSE-BoringSSL), ring's own
+# under ISC (LICENSE-other-bits), and C files that carry their own ISC notices (Google 2014, 2015
+# and 2019; Intel 2014), each reproduced from its header. Without this, cargo-about takes the
+# notices from scattered source headers and misses Google's. Checksums pin ring 0.17.14's files
+# (for a header, from its copyright line to the end of the permission notice).
+[ring.clarify]
+license = "Apache-2.0 AND ISC"
+
+[[ring.clarify.files]]
+path = "LICENSE-BoringSSL"
+license = "Apache-2.0"
+checksum = "005fc765ddc5115da796cca915baa9557abae13ff35e0a47c47affc56f6c414d"
+
+[[ring.clarify.files]]
+path = "LICENSE-other-bits"
+license = "ISC"
+checksum = "f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f"
+
+[[ring.clarify.files]]
+path = "crypto/poly1305/poly1305.c"
+license = "ISC"
+checksum = "ed6813e62aea0e5af661f769415dc44e1d316c37487634181661d9c2ea974391"
+start = "Copyright (c) 2014, Google Inc."
+end = "PERFORMANCE OF THIS SOFTWARE."
+
+[[ring.clarify.files]]
+path = "crypto/fipsmodule/ec/ecp_nistz.h"
+license = "ISC"
+checksum = "a4716a1ece644e3e80c2fab29012c567f6c4edb4a5ad8ff0590e42c2c751b34f"
+start = "Copyright (c) 2015, Google Inc."
+end = "PERFORMANCE OF THIS SOFTWARE."
+
+[[ring.clarify.files]]
+path = "crypto/fipsmodule/aes/aes_nohw.c"
+license = "ISC"
+checksum = "a3e1cc5cfe20882b769f280a2090cbbee3d33f844901379401b6840f7861f7ae"
+start = "Copyright (c) 2019, Google Inc."
+end = "PERFORMANCE OF THIS SOFTWARE."
+
+[[ring.clarify.files]]
+path = "crypto/fipsmodule/ec/ecp_nistz.c"
+license = "ISC"
+checksum = "4e622e20d04fd552b8b528b950c08a8125b0c7f934f20a2a1df75f8273a17773"
+start = "Copyright (c) 2014, Intel Corporation."
+end = "PERFORMANCE OF THIS SOFTWARE."
