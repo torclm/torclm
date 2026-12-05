@@ -265,3 +265,41 @@ fn a_partial_file_locked_by_a_writer_ignoring_the_cli_lock_is_left_alone() {
     );
     assert_eq!(std::fs::read(&partial).unwrap(), b"theirs");
 }
+
+#[test]
+fn no_error_repeats_an_endpoint_password() {
+    let root = tempfile::tempdir().unwrap();
+    for endpoint in [
+        "https://user:pass-word@mirror.example",
+        "http://user:pass-word@127.0.0.1:9/hub",
+        "ftp://user:pass-word@mirror.example",
+        "user:pass-word@mirror.example",
+        "https://user:pass-word@",
+        "https://user:pass-word@mirror example/",
+        "::user:pass-word@::",
+        "https:/user:pass-word@mirror.example",
+    ] {
+        let error = resolve(ID, &fetch("main"), &config(root.path(), endpoint, None)).unwrap_err();
+        assert!(
+            !error.message().contains("pass-word"),
+            "{endpoint}: {}",
+            error.message()
+        );
+        assert!(error.message().contains("HF_ENDPOINT"), "{endpoint}");
+    }
+    // Without user information, an unusable address is refused without repeating it either.
+    let error = resolve(
+        ID,
+        &fetch("main"),
+        &config(root.path(), "ftp://mirror.example", None),
+    )
+    .unwrap_err();
+    assert!(
+        !error.message().contains("mirror.example"),
+        "{}",
+        error.message()
+    );
+    assert!(client::has_userinfo("https://a@b/c"));
+    assert!(!client::has_userinfo("https://b/c@d"));
+    assert!(!client::has_userinfo("https://b?x=@"));
+}

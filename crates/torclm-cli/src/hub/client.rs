@@ -114,24 +114,25 @@ pub struct Client {
 impl Client {
     /// A client of `endpoint` (an `http` or `https` address, a path allowed) sending `token`.
     pub fn new(endpoint: &str, token: Option<String>) -> Result<Client, String> {
-        let endpoint = endpoint.trim_end_matches('/').to_string();
-        let uri: Uri = endpoint
-            .parse()
-            .map_err(|_| format!("`{endpoint}` is not an address"))?;
-        let origin = origin(&uri)
-            .filter(|(scheme, _, _)| scheme == "http" || scheme == "https")
-            .ok_or_else(|| format!("`{endpoint}` is not an http or https address"))?;
         // A user name or password in the address would be printed in logs and messages: the
-        // hub never uses one (the token is its credential), so it is refused, unprinted.
-        if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        // hub never uses one (the token is its credential). Checked first, on the raw text, and
+        // no error here repeats the address (the caller names the variable).
+        if has_userinfo(endpoint) {
             return Err(
                 "the address holds a user name or password; give the token in HF_TOKEN \
-                        instead"
+                 instead"
                     .to_string(),
             );
         }
+        let endpoint = endpoint.trim_end_matches('/').to_string();
+        let uri: Uri = endpoint
+            .parse()
+            .map_err(|_| "it is not an address".to_string())?;
+        let origin = origin(&uri)
+            .filter(|(scheme, _, _)| scheme == "http" || scheme == "https")
+            .ok_or_else(|| "it is not an http or https address".to_string())?;
         if uri.query().is_some() || endpoint.contains('#') {
-            return Err(format!("`{endpoint}` has a query or a fragment"));
+            return Err("it has a query or a fragment".to_string());
         }
         if token.is_some() && origin.0 == "http" {
             tracing::warn!("the hub token is sent unencrypted to {endpoint}: use https");
@@ -286,6 +287,19 @@ impl Client {
             done += n as u64;
             progress(done);
         }
+    }
+}
+
+/// Whether `address` holds user information: an `@` in its authority (between `://` and the
+/// next `/`, `?` or `#`), or anywhere when there is no `://`.
+pub(super) fn has_userinfo(address: &str) -> bool {
+    match address.split_once("://") {
+        Some((_, rest)) => rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .contains('@'),
+        None => address.contains('@'),
     }
 }
 
