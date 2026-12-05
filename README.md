@@ -80,7 +80,7 @@ These are the rules, and they apply from the first kernel on. Every kernel must 
 Any machine with compute capability 12.1, on Linux, with driver R580 (CUDA 13.0) or newer.
 
 - **DGX Spark and other GB10 systems**: supported and tested.
-- **RTX Spark desktops**: best effort, untested.
+- **RTX Spark desktops**, built on the GB10 too (compute capability 12.1): best effort, untested. They are not RTX Blackwell graphics cards, whose compute capability is 12.0: those are not supported.
 - **Memory size** does not matter to the code. Before loading a model, the engine works out what the machine can hold and says so if the model does not fit.
 
 Nothing else is a target: no other GPUs, no Windows, no WSL2.
