@@ -303,3 +303,13 @@ fn serve_and_chat_refuse_bad_numbers_with_64() {
         );
     }
 }
+
+#[test]
+fn version_prints_the_release_and_the_commit() {
+    let output = torclm(&["--version"]);
+    assert!(output.status.success());
+    let line = stdout(&output);
+    let expected = format!("torclm {} (commit ", env!("CARGO_PKG_VERSION"));
+    assert!(line.starts_with(&expected), "{line}");
+    assert!(line.trim_end().ends_with(')'), "{line}");
+}

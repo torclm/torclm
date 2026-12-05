@@ -24,9 +24,15 @@
 //!   certificates.
 //! - The proxy variables (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, any case):
 //!   probed by `ureq`'s default configuration, then discarded (no proxy is used).
+//!
+//! One variable is read when the program is built, not when it runs: `TORCLM_COMMIT`, the commit
+//! `torclm --version` names. A release build sets it (`git rev-parse HEAD`); a build without it
+//! says the commit is unknown (so does an empty value), and a value that is not a lowercase
+//! hexadecimal commit id of 7 to 40 digits stops the build.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use torclm_gpu::DEFAULT_HOST_RESERVE_BYTES;
 
@@ -37,6 +43,53 @@ pub const RESERVE_VARIABLE: &str = "TORCLM_HOST_RESERVE_GIB";
 
 /// The variable that holds `torclm serve`'s API key.
 pub const API_KEY_VARIABLE: &str = "TORCLM_API_KEY";
+
+/// The commit this program was built from, as the build was given it in `TORCLM_COMMIT`; an
+/// empty value counts as unset.
+const BUILD_COMMIT: Option<&str> = match option_env!("TORCLM_COMMIT") {
+    Some(commit) if commit.is_empty() => None,
+    other => other,
+};
+
+// A malformed `TORCLM_COMMIT` fails the build rather than printing something that is not a commit.
+const _: () = assert!(
+    match BUILD_COMMIT {
+        Some(commit) => is_commit_id(commit),
+        None => true,
+    },
+    "TORCLM_COMMIT must be a lowercase hexadecimal commit id of 7 to 40 digits, or unset"
+);
+
+/// Whether `text` is an abbreviated or full commit id: 7 to 40 lowercase hexadecimal digits.
+const fn is_commit_id(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 7 || bytes.len() > 40 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The version line's text after the program's name: the release and the commit, for example
+/// `0.1.0 (commit 0123456789abcdef0123456789abcdef01234567)`.
+pub fn version() -> &'static str {
+    static VERSION: LazyLock<String> =
+        LazyLock::new(|| version_text(env!("CARGO_PKG_VERSION"), BUILD_COMMIT));
+    VERSION.as_str()
+}
+
+fn version_text(release: &str, commit: Option<&str>) -> String {
+    match commit {
+        Some(commit) => format!("{release} (commit {commit})"),
+        None => format!("{release} (commit unknown: built without TORCLM_COMMIT)"),
+    }
+}
 
 /// The largest reserve accepted: 1 TiB, far above any machine this engine runs on. A bigger
 /// number is a typo (bytes given for GiB, for instance).
@@ -372,6 +425,29 @@ mod tests {
             .as_deref(),
             Some("home-token")
         );
+    }
+
+    #[test]
+    fn the_version_names_the_release_and_the_commit() {
+        assert_eq!(
+            version_text("0.1.0", Some("0123456789ab")),
+            "0.1.0 (commit 0123456789ab)"
+        );
+        assert_eq!(
+            version_text("0.1.0", None),
+            "0.1.0 (commit unknown: built without TORCLM_COMMIT)"
+        );
+        assert!(version().starts_with(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn only_a_commit_id_is_taken_as_one() {
+        assert!(is_commit_id("0123456"));
+        assert!(is_commit_id(&"a".repeat(40)));
+        for bad in ["", "012345", "0123456789ABCDEF", "0123456g", "v0.1.0-dirty"] {
+            assert!(!is_commit_id(bad), "{bad}");
+        }
+        assert!(!is_commit_id(&"a".repeat(41)));
     }
 
     #[test]

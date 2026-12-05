@@ -8,21 +8,21 @@
 
 ## Status
 
-Pre-alpha. Milestone M3, serving, is built and awaiting the owner's review; the first release, 0.1, comes after that review. `torclm serve` loads Qwen3-8B once and answers OpenAI's Chat Completions API, streamed or not, for one person and a few agents at once: requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, a client that goes away stops costing anything within one step, and requests beyond capacity wait instead of being refused. Answers are held to the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, alone and batched, and a `--reproducible` mode makes a reply bit-identical whatever runs beside it ([checks](docs/checks.md), [serving](docs/serving.md)). There is nothing to install yet: you build it from source.
+Pre-alpha. Milestone M3, serving, is done; its release is 0.1.0 ([changelog](CHANGELOG.md)). `torclm serve` loads Qwen3-8B once and answers OpenAI's Chat Completions API, streamed or not, for one person and a few agents at once: requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, a client that goes away stops costing anything within one step, and requests beyond capacity wait instead of being refused. Answers are held to the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, alone and batched, and a `--reproducible` mode makes a reply bit-identical whatever runs beside it ([checks](docs/checks.md), [serving](docs/serving.md)). Release 0.1.0 is one archive for the DGX Spark (aarch64 Linux, `sm_121a`): the `torclm` binary with its kernels compiled in, `LICENSE`, `NOTICE`, the changelog and the third-party licences, with its `SHA256SUMS`, on the [releases page](https://github.com/torclm/torclm/releases); or build it from source.
 
-Speed, measured on a DGX Spark with receipts (`torclm serve`'s defaults, median of 5 runs; decode is measured on the engine core, an upper bound for `torclm serve`, and the first token also over HTTP):
+Speed, measured on a DGX Spark with receipts (0.1.0's release checks, `torclm serve`'s defaults, median of 5 runs, two passes; decode is measured on the engine core, an upper bound for `torclm serve`, and the first token also over HTTP):
 
 | What | Measured | Target |
 | --- | --- | --- |
-| First token of a 4,000-token prompt (engine / over HTTP) | 1.54 / 1.55 s | ≤ 3 s |
-| Decode, one request, short prompt | 14.3 tokens/s | ≥ 14 |
-| Decode, one request, at 4K context | 14.0 tokens/s | ≥ 12 |
-| Decode, 4 requests at 1K context, in total | 55 tokens/s | ≥ 45 |
-| Decode, 8 requests at 1K context, in total (information) | 101 tokens/s | |
+| First token of a 4,000-token prompt (engine / over HTTP) | 1.55 / 1.55 s, 1.54 / 1.54 s | ≤ 3 s |
+| Decode, one request, short prompt | 14.2, 14.2 tokens/s | ≥ 14 |
+| Decode, one request, at 4K context | 13.9, 13.9 tokens/s | ≥ 12 |
+| Decode, 4 requests at 1K context, in total | 54.8, 54.9 tokens/s | ≥ 45 |
+| Decode, 8 requests at 1K context, in total (information) | 103, 103 tokens/s | |
 
 One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 20 to 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
-The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means). Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.3 measured above with a receipt.
+The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means). Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.2 measured above with a receipt.
 
 | Checkpoint | Level of checking | Decode, one request |
 | --- | --- | --- |
@@ -47,10 +47,18 @@ The plan is in [docs/design.md](docs/design.md).
 
 ## The command
 
-`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`: one turn a line, the reply streamed; `--no-think`, `--context`, `--max-tokens`, `--temperature`, `--seed`) and serves it (`torclm serve --model <folder or hub id>`, for example `--model Qwen/Qwen3-8B`, taken from the Hugging Face cache or downloaded into it, see [serving](docs/serving.md#the-model-a-folder-or-a-hub-id): OpenAI Chat Completions on `http://127.0.0.1:8000/v1`, loopback only unless `--host` says otherwise, an optional key in `TORCLM_API_KEY`; it has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy, see [serving](docs/serving.md#exposure-and-the-key)). Once `serve` says it is listening:
+`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`: one turn a line, the reply streamed; `--no-think`, `--context`, `--max-tokens`, `--temperature`, `--seed`) and serves it (`torclm serve --model <folder or hub id>`, for example `--model Qwen/Qwen3-8B`, taken from the Hugging Face cache or downloaded into it, see [serving](docs/serving.md#the-model-a-folder-or-a-hub-id): OpenAI Chat Completions on `http://127.0.0.1:8000/v1`, loopback only unless `--host` says otherwise, an optional key in `TORCLM_API_KEY`; it has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy, see [serving](docs/serving.md#exposure-and-the-key)). To serve Qwen3-8B to a trusted local network, with a key:
+
+```sh
+export TORCLM_API_KEY=<a long random key>
+torclm serve --model Qwen/Qwen3-8B --host 0.0.0.0 --port 8000
+```
+
+The model comes from the Hugging Face cache (`~/.cache/huggingface/hub`, shared with `hf download`) or is downloaded into it once; `--offline` uses the cache only. Once `serve` says it is listening:
 
 ```sh
 curl -sN http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer $TORCLM_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"stream":true}'
 ```
@@ -72,7 +80,7 @@ These are the rules, and they apply from the first kernel on. Every kernel must 
 Any machine with compute capability 12.1, on Linux, with driver R580 (CUDA 13.0) or newer.
 
 - **DGX Spark and other GB10 systems**: supported and tested.
-- **RTX Spark desktops**: best effort, untested.
+- **RTX Spark desktops**, built on the GB10 too (compute capability 12.1): best effort, untested. They are not RTX Blackwell graphics cards, whose compute capability is 12.0: those are not supported.
 - **Memory size** does not matter to the code. Before loading a model, the engine works out what the machine can hold and says so if the model does not fit.
 
 Nothing else is a target: no other GPUs, no Windows, no WSL2.
