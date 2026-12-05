@@ -77,7 +77,14 @@ Code from outside is never run this way before a maintainer has read it.
 
 ## The oracle comparison rule (`crates/torclm-oracle`)
 
-TorcLM's output is compared with Hugging Face `transformers` (the oracles in `oracles/`, made by `oracle/generate.py`). Two correct implementations of a BF16 model do not give identical numbers, so the rule says how much they may differ, and the amount is **measured, not guessed**: a second reference (`sdpa` attention, the first reference's greedy ids fed back one at a time with the KV cache, so both have the same shape) is compared with the first, and each tolerance is twice the largest difference seen. The tolerances are in `oracles/qwen3-8b/tolerances-b968826d.json`, were committed before TorcLM ran any forward pass, and are never loosened: a change is a new file that says why. `cargo xtask oracle-tolerances` derives them and refuses to overwrite.
+TorcLM's output is compared with Hugging Face `transformers` (the oracles in `oracles/`, made by `oracle/generate.py`). Two correct implementations of a BF16 model do not give identical numbers, so the rule says how much they may differ, and the amount is **measured, not guessed**: a second reference (`sdpa` attention, the first reference's greedy ids fed back one at a time with the KV cache, so both have the same shape) is compared with the first, and each tolerance is twice the largest difference seen. Each checked model has its own references and tolerances, committed before TorcLM ran any forward pass on that model, and never loosened: a change is a new file that says why. `cargo xtask oracle-tolerances` derives them and refuses to overwrite.
+
+| Model | References | Tolerances | δ | ε | ε̄_mean | ε̄_nll | ε_nll_corpus |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen3-8B | `oracles/qwen3-8b/b968826d…` | `tolerances-b968826d.json` | 1.0000002 | 0.26997 | 0.23815 | 0.014399 | 0.0043854 |
+| Qwen3-4B | `oracles/qwen3-4b/1cfa9a72…` | `tolerances-1cfa9a72.json` | 1.25 | 0.62229 | 0.29381 | 0.022289 | 0.0066792 |
+
+Qwen3-4B's spreads are larger than 8B's (top-1 0.31114 against 0.13498): each model is held to what its own two references measured, not to another model's numbers.
 
 - gap(i): the reference's top-1 log-probability minus its top-2 at generated position i. A **near-tie** is gap(i) < δ; its tied set is the reference's top-20 ids within δ of the top-1.
 - **Uncertain position**: reference gap < 1.0 nat. **Plausible token**: a reference top-20 id with log-probability > −10. Both thresholds were fixed by the owner before any measurement. BF16 logits are coarse at large magnitude, so the gap of a confident position and the tail of the top-20 move by whole steps without meaning anything; only uncertain positions say how close two ids must be to be tied, and only plausible tokens say how far a distribution moved.
