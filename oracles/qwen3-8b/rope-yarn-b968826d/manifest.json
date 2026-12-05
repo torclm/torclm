@@ -67,5 +67,5 @@
  "image_base": "nvcr.io/nvidia/pytorch@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
  "date": "2026-12-05",
  "rope_table_py_sha256": "53803fc750258e1efd770a21b44dd25fe7e1a869291a80a11865456bbfc409c6",
- "generate_py_sha256": "44ef6f072582e8d4b36ed6b4af8d80507e8a12421b98a24ea18a989be9320f4b"
+ "generate_py_sha256": "0c55ec08ba5e024ac1d1bf87a04a58d207173b62cd8a15047b9a3a4b84537075"
 }

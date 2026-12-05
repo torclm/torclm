@@ -347,7 +347,7 @@ def main():
         Path(args.model), config=config, dtype=torch.bfloat16,
         attn_implementation=args.attention).to("cuda").eval()
     rope = rope_facts(model, args.hf_overrides)
-    attention = contextlib.nullcontext()
+    attention = contextlib.nullcontext  # a new context for each run: sdpa_kernel's is single-use
     if args.sdpa_backend:
         from torch.nn.attention import SDPBackend, sdpa_kernel
         from transformers.integrations import sdpa_attention
@@ -356,7 +356,8 @@ def main():
         # prompt rows, query heads packed per key/value head for one-row steps. Same code, only
         # the kernel differs.
         sdpa_attention.use_gqa_in_sdpa = lambda *_args, **_kwargs: False
-        attention = sdpa_kernel([getattr(SDPBackend, SDPA_BACKENDS[args.sdpa_backend])])
+        backend = getattr(SDPBackend, SDPA_BACKENDS[args.sdpa_backend])
+        attention = lambda: sdpa_kernel([backend])
     eos = model.generation_config.eos_token_id
     eos = set(eos if isinstance(eos, list) else [eos])
 
@@ -365,7 +366,7 @@ def main():
         runs = []
         for k in range(args.reruns):
             print(f"run {k + 1} of {args.reruns}", flush=True)
-            with attention:
+            with attention():
                 runs.append(run_all(torch, model, tok, prompts, refs, eos))
         for k, later in enumerate(runs[1:], start=2):
             for a, b in zip(runs[0], later):
