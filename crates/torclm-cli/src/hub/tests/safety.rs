@@ -278,6 +278,8 @@ fn no_error_repeats_an_endpoint_password() {
         "https://user:pass-word@mirror example/",
         "::user:pass-word@::",
         "https:/user:pass-word@mirror.example",
+        "https://u:12/ab@pass-word",
+        "https://pass-word/x@y",
     ] {
         let error = resolve(ID, &fetch("main"), &config(root.path(), endpoint, None)).unwrap_err();
         assert!(
@@ -299,7 +301,9 @@ fn no_error_repeats_an_endpoint_password() {
         "{}",
         error.message()
     );
-    assert!(client::has_userinfo("https://a@b/c"));
-    assert!(!client::has_userinfo("https://b/c@d"));
-    assert!(!client::has_userinfo("https://b?x=@"));
+    use crate::config::has_userinfo;
+    assert!(has_userinfo("https://a@b/c"));
+    assert!(has_userinfo("https://u:12/ab@host"));
+    assert!(!has_userinfo("https://b?x=@"));
+    assert!(!has_userinfo("https://b/c#@"));
 }

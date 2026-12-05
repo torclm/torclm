@@ -85,7 +85,14 @@ impl std::fmt::Debug for HubConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HubConfig")
             .field("cache", &self.cache)
-            .field("endpoint", &self.endpoint)
+            .field(
+                "endpoint",
+                &if has_userinfo(&self.endpoint) {
+                    "<refused: holds a user name or password>"
+                } else {
+                    self.endpoint.as_str()
+                },
+            )
             .field("token", &self.token.as_ref().map(|_| "<set>"))
             .field("offline", &self.offline)
             .finish()
@@ -145,6 +152,16 @@ impl HubConfig {
                 .filter(|t| !t.is_empty()),
             offline,
         })
+    }
+}
+
+/// Whether `address` may hold user information (a user name or password): an `@` after `://`
+/// and before the first `?` or `#`, or anywhere when there is no `://`. Such an endpoint is
+/// refused and never printed.
+pub fn has_userinfo(address: &str) -> bool {
+    match address.split_once("://") {
+        Some((_, rest)) => rest.split(['?', '#']).next().unwrap_or("").contains('@'),
+        None => address.contains('@'),
     }
 }
 
@@ -322,6 +339,8 @@ mod tests {
         assert!(hub(&[("HF_HUB_OFFLINE", "TRUE")]).offline);
         assert!(!hub(&[("HF_HUB_OFFLINE", "0")]).offline);
         assert!(!format!("{set:?}").contains("token-text"));
+        let secret = hub(&[("HF_ENDPOINT", "https://u:pass-word@mirror.example")]);
+        assert!(!format!("{secret:?}").contains("pass-word"));
         assert!(format!("{set:?}").contains("<set>"));
     }
 
