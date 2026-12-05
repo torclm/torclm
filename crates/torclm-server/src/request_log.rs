@@ -128,6 +128,8 @@ pub(crate) fn path_word(uri: &Uri) -> &'static str {
         CHAT => CHAT,
         MODELS => MODELS,
         HEALTH => HEALTH,
+        // The name asked for is the client's: never repeated.
+        path if path.starts_with("/v1/models/") => MODEL,
         _ => "other",
     }
 }
@@ -136,6 +138,8 @@ pub(crate) fn path_word(uri: &Uri) -> &'static str {
 pub(crate) const CHAT: &str = "/v1/chat/completions";
 /// The model list route.
 pub(crate) const MODELS: &str = "/v1/models";
+/// The retrieve-model route, whatever name it was asked with.
+pub(crate) const MODEL: &str = "/v1/models/{model}";
 /// The health route.
 pub(crate) const HEALTH: &str = "/health";
 
@@ -387,6 +391,8 @@ mod tests {
         assert_eq!(path_word(&uri), MODELS);
         let uri: Uri = "/SECRETWORD".parse().unwrap();
         assert_eq!(path_word(&uri), "other");
+        let uri: Uri = "/v1/models/SECRET/WORD".parse().unwrap();
+        assert_eq!(path_word(&uri), MODEL);
     }
 
     #[test]

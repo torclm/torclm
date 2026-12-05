@@ -1,4 +1,4 @@
-//! `torclm serve --model-dir <dir>`: the model behind an OpenAI-compatible endpoint.
+//! `torclm serve --model <folder or hub id>`: the model behind an OpenAI-compatible endpoint.
 //!
 //! The engine thread loads the model (about 15 s for 16 GB of weights) before any async runtime exists,
 //! then the HTTP side runs on tokio ([`torclm_server::serve`]). The listening socket is bound
@@ -33,7 +33,7 @@ pub struct Options {
     pub port: u16,
     /// Host names clients may use besides the loopback ones and `host` (`--allowed-host`).
     pub allowed_hosts: Vec<String>,
-    /// The model's name in the API (default: the folder's name).
+    /// The model's name in the API (default: the hub id, or the folder's name).
     pub served_model_name: Option<String>,
     /// The key from `--api-key` (wins over `TORCLM_API_KEY`).
     pub api_key: Option<String>,

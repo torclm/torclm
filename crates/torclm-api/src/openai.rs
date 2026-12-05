@@ -273,6 +273,17 @@ impl ApiErrorBody {
         )
     }
 
+    /// 404: no model of this name is served (OpenAI's "retrieve model" refusal).
+    pub fn model_not_found(model: &str) -> Self {
+        Self::new(
+            404,
+            "invalid_request_error",
+            format!("The model `{model}` does not exist."),
+            Some("model"),
+            Some("model_not_found"),
+        )
+    }
+
     /// 500: a failure of the server.
     pub fn server_error(message: impl Into<String>) -> Self {
         Self::new(500, "server_error", message.into(), None, None)

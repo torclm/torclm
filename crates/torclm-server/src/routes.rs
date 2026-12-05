@@ -1,4 +1,4 @@
-//! The routes: chat completions (JSON or SSE), the model list, health.
+//! The routes: chat completions (JSON or SSE), the model list and the served model, health.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::sse::{KeepAlive, Sse};
@@ -34,7 +34,9 @@ use crate::{AppState, PromptError, TextSide, unix_seconds};
 pub(crate) fn router(state: AppState) -> Router {
     let mut v1 = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/models", get(models));
+        .route("/v1/models", get(models))
+        // The rest of the path is the id: a hub id (`owner/name`) holds a `/`.
+        .route("/v1/models/{*model}", get(model));
     if let Some(key) = state.config.api_key.as_deref() {
         v1 = v1.route_layer(from_fn_with_state(KeyDigest::of(key), require_key));
     }
@@ -304,18 +306,32 @@ async fn whole(
     }
 }
 
+/// The served model, as one entry of the list and as the answer to a retrieve.
+fn model_object(state: &AppState) -> serde_json::Value {
+    json!({
+        "id": state.config.served_model_name,
+        "object": "model",
+        "created": state.started,
+        "owned_by": "torclm",
+        "max_model_len": state.engine.limits().bound(),
+    })
+}
+
 async fn models(State(state): State<AppState>) -> Response {
     let body = json!({
         "object": "list",
-        "data": [{
-            "id": state.config.served_model_name,
-            "object": "model",
-            "created": state.started,
-            "owned_by": "torclm",
-            "max_model_len": state.engine.limits().bound(),
-        }],
+        "data": [model_object(&state)],
     });
     json(StatusCode::OK, &body)
+}
+
+/// OpenAI's "retrieve model": the served model under its name, else 404 `model_not_found`.
+async fn model(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    if name == state.config.served_model_name {
+        json(StatusCode::OK, &model_object(&state))
+    } else {
+        HttpError::from_body(ApiErrorBody::model_not_found(&name)).into_response()
+    }
 }
 
 async fn health(State(state): State<AppState>) -> Response {
