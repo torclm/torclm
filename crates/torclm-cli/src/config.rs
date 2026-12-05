@@ -27,8 +27,8 @@
 //!
 //! One variable is read when the program is built, not when it runs: `TORCLM_COMMIT`, the commit
 //! `torclm --version` names. A release build sets it (`git rev-parse HEAD`); a build without it
-//! says the commit is unknown (so does an empty value), and a value that is not a lowercase hexadecimal commit id of 7 to
-//! 40 digits stops the build.
+//! says the commit is unknown (so does an empty value), and a value that is not a lowercase
+//! hexadecimal commit id of 7 to 40 digits stops the build.
 
 use std::ffi::OsString;
 use std::path::PathBuf;

@@ -15,7 +15,7 @@ The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points f
 
 ### Added
 
-- `torclm serve --model-dir <folder>`: OpenAI Chat Completions on `http://127.0.0.1:8000/v1/chat/completions`, as one JSON reply or streamed as server-sent events, with `/v1/models` and `/health`.
+- `torclm serve --model <folder or hub id>`: OpenAI Chat Completions on `http://127.0.0.1:8000/v1/chat/completions`, as one JSON reply or streamed as server-sent events, with `/v1/models`, `GET /v1/models/{model}` (the served model, or a 404 `model_not_found`) and `/health`.
   - Requests share every GPU step (continuous batching, up to 8 running, steps of up to 2,048 rows); a long prompt is cut into chunks of 512 rows while others run, so the others keep talking.
   - A paged KV cache (blocks of 16 tokens, a pool of 131,072 tokens by default). More work than memory means waiting, or preemption and recompute of the last admitted request, never a refusal for load and never a deadlock.
   - A client that goes away (a tab closed, `curl` killed, a timeout) stops costing anything within one step.
@@ -23,7 +23,13 @@ The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points f
   - Stop strings (up to 4 of 256 bytes) found on the text wherever the tokens cut it and never shown, even in part; characters split over several tokens (Chinese, emoji) are held back until whole.
   - `--reproducible`: a reply that is bit-identical whatever runs beside it, at a cost of about 20 % of decode speed.
   - Refusals before anything reaches the engine: an OpenAI-shaped 400 naming the field and the numbers for every parameter it cannot honour, 401 without the key when one is set, 403 for a foreign `Host` header, 413 for a body over 2 MiB, 415 for a POST that is not JSON.
-- `torclm chat --model-dir <folder>`: a conversation in the terminal, one turn a line, through the same engine.
+- `torclm chat --model <folder or hub id>`: a conversation in the terminal, one turn a line, through the same engine.
+- **A model by folder or by Hugging Face hub id** (`--model Qwen/Qwen3-8B`; `--model-dir` stays as an alias), for `serve`, `chat`, `inspect`, `load` and `tokenize`:
+  - The Hugging Face cache comes first, the same folder `hf download` fills (`HF_HUB_CACHE`, `HF_HOME`, `~/.cache/huggingface/hub`), so a model downloaded once is shared with the Hugging Face tools; a complete snapshot is used with no network call at all. `--revision` picks a branch, a tag or a commit.
+  - Otherwise TorcLM downloads into that cache itself: only an allow-list of files (the configuration, tokenizer and template files and the top-level `*.safetensors`; never pickles, code or subfolders), the free space checked first, each file checked against the hub's size and, for the large ones, its SHA-256, under the Hugging Face CLI's own locks; an interrupted download resumes and never looks complete.
+  - `--offline` (or `HF_HUB_OFFLINE=1`): the cache only, and a clear error naming `hf download` when the model is missing.
+  - A gated or private model takes a token from `HF_TOKEN` or the Hugging Face CLI's login file; it goes to the hub's own address only and is never printed or logged.
+- **Logs** on standard error, one line each with a UTC timestamp: start-up progress (the model's resolution, the memory plan, the weights by tenths with their speed, `ready in`), then one line per request with its id, status, token counts, time to first token, duration, decode speed and finish reason. Never a prompt, a reply, a key or an error message. `--log-level error|warn|info|debug|trace` (default `info`); `RUST_LOG`, in the `tracing` filter syntax, wins over it.
 - `torclm check`, `torclm inspect`, `torclm load`, `torclm tokenize`: is this machine supported and how fast does it stream memory; what a checkpoint holds and whether it fits; load it and check it against its files; how a conversation is tokenized.
 - `torclm --version` prints the release and the commit it was built from.
 - Kernels, all in Rust (cuda-oxide): a tensor-core BF16 GEMM for prompts, a GEMV for decode, paged attention for prefill and for decode (split at fixed 512-position boundaries), RMSNorm, RoPE, SwiGLU, embedding, residual add. Each is checked against a float64 CPU reference with planted faults, and the ones with shared memory or `cp.async` pass compute-sanitizer.
@@ -57,6 +63,7 @@ Honest limits of 0.1.0:
 - **Exposure**: it listens on `127.0.0.1` unless `--host` says otherwise; an optional bearer key (`TORCLM_API_KEY`); no CORS; prompts and completions are never logged.
 - **Server limits**: bodies of at most 2 MiB; at most 128 connections open at once, `/health` included (more wait to be accepted); parsing, rendering and tokenizing for at most one request per CPU thread at once (more wait for a turn); a waiting stream gets an SSE comment every 15 seconds.
 - **No per-connection timeouts**: beyond a trusted network, put it behind a reverse proxy with timeouts and TLS.
+- **No proxy support for hub downloads**: `HTTPS_PROXY` and the like are ignored; behind a proxy, download with `hf download` and run TorcLM on the cache (`--offline`).
 - **No packages**: one archive for aarch64 Linux, `sm_121a`; other machines build from source.
 
 [Unreleased]: https://github.com/torclm/torclm/compare/v0.1.0...HEAD
