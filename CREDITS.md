@@ -29,5 +29,8 @@ Format: `repo@sha:path`, the repository, the commit that was read, and the file.
 | The reference implementation the oracles are generated with, and whose Qwen3 conventions (RoPE table and rotation, attention, RMSNorm and where each result is rounded) the engine mirrors | `huggingface/transformers@52b080b6416a7897e2af90febeb4dfad22b84d19:src/transformers/models/qwen3/modeling_qwen3.py` |
 | Launch contracts that make the host prove buffer lengths before a kernel runs | `midagedev/bloomery@78a44bd5423ef9a3bcaa423c2403950f0314c4b2:docs/cuda-oxide.md` |
 | ReplaySSM: record the accepted inputs and fold them into recurrent state in closed form | `Neroued/ninfer@22c225b6017d228ed21c9bf1464d3d9ff24b46de:docs/maintainer/speculative-decoding.md` |
+| Reading Qwen3's reasoning split: the `<think>`/`</think>` delimiters, whitespace after the closing tag dropped, and where the reply starts decided from the prompt | `vllm-project/vllm@2503f10dbfcebf17e3234bab4c2928d9655344f2:rust/src/parser/src/reasoning/qwen3.rs` |
+| Reading the Hermes tool-call format (`<tool_call>` JSON bodies) and holding back a suffix that could be a partial tag while streaming | `vllm-project/vllm@2503f10dbfcebf17e3234bab4c2928d9655344f2:vllm/tool_parsers/hermes_tool_parser.py` |
+| Reading the Qwen2.5 tool-call detector: the same `<tool_call>` format, parsed whole once its closing tag arrives, a body that is not JSON skipped | `sgl-project/sglang@4d2b0aea4af1b3d2b7e90c10a46c6e07382c3a4d:python/sglang/srt/function_call/qwen25_detector.py` |
 
 Thanks to the people behind these projects, and to NVIDIA for [cuda-oxide](https://github.com/NVIDIA/cuda-rust), on which the kernels are built.

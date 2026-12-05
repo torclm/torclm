@@ -1,0 +1,121 @@
+{
+ "version": "1.0",
+ "truncation": null,
+ "padding": null,
+ "added_tokens": [
+  {
+   "id": 1,
+   "content": "<|user|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 2,
+   "content": "<|assistant|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 3,
+   "content": "<|end|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 4,
+   "content": "<|system|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 5,
+   "content": "<think>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": false
+  },
+  {
+   "id": 6,
+   "content": "</think>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": false
+  },
+  {
+   "id": 7,
+   "content": "<tool_call>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": false
+  },
+  {
+   "id": 8,
+   "content": "</tool_call>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": false
+  },
+  {
+   "id": 20,
+   "content": "\n\n",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": false
+  }
+ ],
+ "normalizer": null,
+ "pre_tokenizer": {
+  "type": "WhitespaceSplit"
+ },
+ "post_processor": null,
+ "decoder": null,
+ "model": {
+  "type": "WordLevel",
+  "vocab": {
+   "[UNK]": 0,
+   "<|user|>": 1,
+   "<|assistant|>": 2,
+   "<|end|>": 3,
+   "<|system|>": 4,
+   "<think>": 5,
+   "</think>": 6,
+   "<tool_call>": 7,
+   "</tool_call>": 8,
+   "hello": 9,
+   "plan": 10,
+   "answer": 11,
+   "{\"name\":": 12,
+   "\"get_weather\",": 13,
+   "\"arguments\":": 14,
+   "{\"city\":": 15,
+   "\"Paris\"}}": 16,
+   "{\"name\":\"get_time\",\"arguments\":{}}": 17,
+   "not-json": 18,
+   "café": 19,
+   "\n\n": 20
+  },
+  "unk_token": "[UNK]"
+ }
+}
