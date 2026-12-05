@@ -191,7 +191,9 @@ impl Pause {
     /// Pauses the engine at its next hook call and waits until it is there.
     fn hold(&self) {
         self.on.store(true, Ordering::SeqCst);
-        self.arrived.recv().expect("the engine reaches the hook");
+        self.arrived
+            .recv_timeout(PATIENCE)
+            .expect("the engine reaches the hook");
         self.on.store(false, Ordering::SeqCst);
     }
 }
@@ -207,7 +209,8 @@ async fn cancel_and_shutdown_fall_back_when_the_control_channel_is_full() {
         control_capacity: 1,
         ..config(8, 8, 4)
     };
-    let fake = PagedFake::new(VOCAB, 64, 64, 8);
+    // A delay per step: the request outlives the time the test takes to hold the engine.
+    let fake = PagedFake::new(VOCAB, 64, 64, 8).with_delay(Duration::from_millis(10));
     let handle = spawn_with_hooks(cfg, hooks, move |inbox| inbox.run(fake)).unwrap();
     let (id, rx) = handle.submit(prompt(5, 1), greedy(None)).await.unwrap();
 
@@ -230,17 +233,26 @@ async fn cancel_and_shutdown_fall_back_when_the_control_channel_is_full() {
         "{reply:?}"
     );
 
-    // Idle: a message wakes the engine to the hook; the channel filled again, the shutdown takes
-    // the fallback and still stops the engine.
+    // The first half's leftover may still fill the channel, so the first cancel can itself take
+    // the fallback: count once the engine is held, then send cancels until one is refused.
     pause.on.store(true, Ordering::SeqCst);
     handle.cancel(RequestId(u64::MAX - 1));
-    pause.arrived.recv().unwrap();
+    pause
+        .arrived
+        .recv_timeout(PATIENCE)
+        .expect("the engine reaches the hook");
     pause.on.store(false, Ordering::SeqCst);
-    handle.cancel(RequestId(u64::MAX - 2));
+    let held = handle.stats().fallbacks;
+    let mut next = u64::MAX - 2;
+    while handle.stats().fallbacks == held {
+        assert!(next > u64::MAX - 8, "the control channel never filled");
+        handle.cancel(RequestId(next));
+        next -= 1;
+    }
     handle.shutdown();
     assert_eq!(
         handle.stats().fallbacks,
-        2,
+        held + 2,
         "the shutdown took the fallback"
     );
     pause.resume.send(()).unwrap();
@@ -275,7 +287,10 @@ fn a_shutdown_held_before_the_fallback_still_stops_an_idle_engine() {
     // Wake the idle engine and hold it after its drain: the control channel is empty.
     pause.on.store(true, Ordering::SeqCst);
     handle.cancel(RequestId(1));
-    pause.arrived.recv().unwrap();
+    pause
+        .arrived
+        .recv_timeout(PATIENCE)
+        .expect("the engine reaches the hook");
     // Fill the channel, then shut down from another thread: it finds the channel full and is
     // held before the fallback.
     handle.cancel(RequestId(2));
