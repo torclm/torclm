@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::error::CliError;
 use crate::fmt::size;
 
-/// The context the commands plan for unless `--context` says otherwise.
+/// The context the commands plan for unless `--max-model-len` says otherwise.
 pub const DEFAULT_CONTEXT: usize = 4096;
 
 /// What a run of `context` tokens asks of memory: the weights, the KV cache and the workspace.
@@ -53,7 +53,7 @@ impl RunSizing {
     ) -> Result<RunSizing, CliError> {
         check_context(shape, context).map_err(|_| {
             CliError::Usage(format!(
-                "--context {context}: the model supports 1 to {} tokens",
+                "--max-model-len {context}: the model supports 1 to {} tokens",
                 shape.max_positions
             ))
         })?;
@@ -68,7 +68,7 @@ impl RunSizing {
     pub fn plan(&self, available: u64, reserve: u64) -> Result<MemoryPlan, CliError> {
         plan(available, reserve, self.request).map_err(|e| {
             CliError::DoesNotFit(format!(
-                "a context of {} tokens {e}; try a smaller `--context`",
+                "a context of {} tokens {e}; try a smaller `--max-model-len`",
                 self.context
             ))
         })

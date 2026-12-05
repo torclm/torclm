@@ -117,11 +117,29 @@ fn judge(
 
 /// The `MemAvailable` line of a `/proc/meminfo` text, in bytes (the file counts in kB = KiB).
 pub fn parse_mem_available(meminfo: &str) -> Option<u64> {
-    let line = meminfo
-        .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    meminfo_bytes(meminfo, "MemAvailable:")
+}
+
+/// The `MemTotal` line of a `/proc/meminfo` text, in bytes.
+pub fn parse_mem_total(meminfo: &str) -> Option<u64> {
+    meminfo_bytes(meminfo, "MemTotal:")
+}
+
+fn meminfo_bytes(meminfo: &str, key: &str) -> Option<u64> {
+    let line = meminfo.lines().find_map(|l| l.strip_prefix(key))?;
     let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
     kib.checked_mul(1024)
+}
+
+/// `MemTotal` right now, read from `/proc/meminfo`: all the memory of the machine, which on a
+/// unified-memory machine is the device's too.
+pub fn mem_total_bytes() -> Result<u64, GpuError> {
+    let text = std::fs::read_to_string("/proc/meminfo").map_err(|e| GpuError::MemInfo {
+        detail: e.to_string(),
+    })?;
+    parse_mem_total(&text).ok_or_else(|| GpuError::MemInfo {
+        detail: "no MemTotal line".to_string(),
+    })
 }
 
 /// `MemAvailable` right now, read from `/proc/meminfo`.

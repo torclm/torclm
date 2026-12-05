@@ -11,6 +11,11 @@ use serde_json::Value;
 use torclm_gpu::Gpu;
 use torclm_model::{Family, FamilyEntry, ModelError, read_config};
 
+/// The name vLLM's `--reasoning-parser` gives to the reasoning format of the supported family.
+/// `torclm serve` accepts that option at this value only (it always parses the reasoning), so
+/// the family's name stays in this folder.
+pub const VLLM_REASONING_PARSER: &str = "qwen3";
+
 /// Every family this engine runs.
 pub const FAMILIES: &[&FamilyEntry] = &[&torclm_qwen3::FAMILY];
 

@@ -27,7 +27,7 @@ pub use device::{DeviceInfo, Gpu, check_device};
 pub use error::{GpuError, cuda_version};
 pub use memory::{
     DEFAULT_HOST_RESERVE_BYTES, MemoryPlan, MemoryRequest, PlanError, mem_available_bytes,
-    parse_mem_available, plan, plan_with_device,
+    mem_total_bytes, parse_mem_available, parse_mem_total, plan, plan_with_device,
 };
 pub use probe_alloc::{probe_allocatable, probe_allocatable_then};
 pub use resources::{KernelResources, kernel_resources};

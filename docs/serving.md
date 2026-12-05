@@ -27,7 +27,7 @@ From `curl` to the last token (`crates/torclm-server/src/routes.rs`, `crates/tor
 
 1. **Checked.** The body (at most 2 MiB) is parsed and validated: every field this engine cannot honour is a 400 naming it, before anything reaches the engine (see [the API](#the-api-and-its-limits)).
 2. **Rendered and tokenized**, with the model's own chat template. Parsing, rendering and tokenizing run on blocking threads, at most one request per CPU thread at once; the others wait for a turn, holding only their body, so a burst of large requests cannot make the server hold many expanded copies at once (on the DGX Spark, host memory is also the GPU's).
-3. **Submitted.** The handle refuses an empty prompt, or one that leaves no room for a generated token in the context cap (32,768 tokens by default) or in the KV pool: a 400 with the numbers. The engine checks again, with the sampling values and the token ids. Otherwise the request joins the back of the waiting queue.
+3. **Submitted.** The handle refuses an empty prompt, or one that leaves no room for a generated token in the context cap (`--max-model-len`, the model's served positions by default: 40,960 for Qwen3) or in the KV pool: a 400 with the numbers. The engine checks again, with the sampling values and the token ids. Otherwise the request joins the back of the waiting queue.
 4. **Waiting, then running.** Each step the scheduler decides whether it is admitted and how many of its rows run (next section). Its prompt is prefilled in one step if it is alone and fits the step, otherwise in chunks.
 5. **Decoding.** Once its last prompt token has run, every step it is in gives it one row and returns that row's logits; the sampler picks the next id, which goes out at once as a `Token` event and becomes the next row.
 6. **Ending**, in one of five ways:
@@ -47,13 +47,13 @@ From `curl` to the last token (`crates/torclm-server/src/routes.rs`, `crates/tor
 
 `crates/torclm-engine/src/scheduler.rs`, about 300 lines with its documentation. It is a pure function of the queue and the block allocator: the same state gives the same plan, and the CPU tests drive it without a GPU.
 
-**One budget, no phases.** A step computes at most 2,048 rows (`--step-rows`), prompt rows and decode rows together. Each request has a count of tokens already in the cache (`computed`); a step gives it its next rows from what is left of the budget:
+**One budget, no phases.** A step computes at most 2,048 rows (`--max-num-batched-tokens`), prompt rows and decode rows together. Each request has a count of tokens already in the cache (`computed`); a step gives it its next rows from what is left of the budget:
 
 1. every running request that is decoding gets its one row, in admission order;
 2. every running request still prefilling (or recomputing after a preemption) gets its next chunk, in admission order;
-3. then waiting requests are admitted, first come first served, while fewer than 8 run (`--max-running`) and rows are left.
+3. then waiting requests are admitted, first come first served, while fewer than 8 run (`--max-num-seqs`) and rows are left.
 
-**Chunked prefill.** While any other request runs, a chunk is at most 512 rows (`--prefill-cap`), so a 4,000-token prompt arriving beside a conversation costs that conversation a pause of about a quarter of a second a step, not the whole prefill. Alone, a prompt takes the whole budget. The idea is vLLM's `long_prefill_token_threshold`, disabled when only one request is eligible ([credits](../CREDITS.md)).
+**Chunked prefill.** While any other request runs, a chunk is at most 512 rows (`--long-prefill-token-threshold`), so a 4,000-token prompt arriving beside a conversation costs that conversation a pause of about a quarter of a second a step, not the whole prefill. Alone, a prompt takes the whole budget. The idea is vLLM's `long_prefill_token_threshold`, disabled when only one request is eligible ([credits](../CREDITS.md)).
 
 **Memory is taken on demand.** Blocks are allocated for exactly the rows a step computes. A waiting request is admitted only when its first chunk's blocks are free: admission never preempts. When a running request cannot get its next block, **the last admitted request is preempted by recompute**: its blocks go back to the pool, its `computed` to 0, and it returns to the front of the waiting queue with the ids it has generated, which it recomputes with its prompt when it is readmitted. Recomputed generated tokens keep their kind (`Decode`), so the same kernels see them. A step that preempted admits nobody, so the request just preempted is not readmitted at once to be preempted again (vLLM V1 has the same guard).
 
@@ -63,7 +63,7 @@ From `curl` to the last token (`crates/torclm-server/src/routes.rs`, `crates/tor
 
 ## Paged KV
 
-The KV cache is one pool of fixed blocks of 16 token slots (`torclm_cache::BLOCK_SIZE`), allocated once at start-up: 131,072 tokens by default (`--kv-tokens`, a multiple of 16), 8,192 blocks, 147,456 bytes a token for Qwen3-8B (36 layers, 8 key/value heads of 128, keys and values, BF16), 19.3 GB in all.
+The KV cache is one pool of fixed blocks of 16 token slots (`torclm_cache::BLOCK_SIZE`), allocated once at start-up: 18 GiB by default (`--kv-cache-memory-bytes`, the pool's bytes, rounded down to whole blocks; `18G` and `18Gi` are the same). For Qwen3-8B (36 layers, 8 key/value heads of 128, keys and values, BF16) a token takes 147,456 bytes, so the default is 131,072 tokens, 8,192 blocks, 19.3 GB: the pool the engine had before the option was renamed. The pool does not depend on `--max-model-len`; it must hold one request of that length at least, or the start is refused with both numbers.
 
 - **The allocator** (`crates/torclm-cache/src/allocator.rs`) knows which blocks are free; its free list is last in, first out, so the same calls always give the same blocks.
 - **A block table** lists a request's blocks in order: position `p` lives in slot `table[p / 16] * 16 + p % 16` of the pool. A request holds exactly the blocks its computed tokens need, plus those of the rows it is about to compute.
@@ -124,9 +124,36 @@ The calibration's hard rule: a local engine is not a public service by accident.
 - **No per-connection timeouts.** A client may keep a connection open, or send its headers slowly, for as long as it likes; the connection cap bounds how many it holds, but enough slow clients can hold them all. On a trusted network that is acceptable; beyond one, put `torclm serve` behind a reverse proxy that has timeouts (and TLS). A stream that waits (queued or preempted) sends an SSE comment every 15 seconds, so a proxy's idle timeout does not cut it.
 - **Logs**: one line per request on standard error ([Logs](#logs)). Never a prompt, a completion, a key, or an error message (a message can quote the client's values).
 
+## Options
+
+`torclm serve`, `chat` and `inspect` use vLLM's option names where the meaning is the same, so a command written for `vllm serve` is read the same way. The old names (`--context`, `--kv-tokens`, `--max-running`, `--step-rows`, `--prefill-cap`, `--model-dir`) were renamed before the first release and are refused.
+
+| `torclm serve` option | Default | Meaning |
+| --- | --- | --- |
+| `<model>` or `--model` | required | a folder or a hub id |
+| `--revision`, `--offline` | `main`, off | for a hub id |
+| `--host`, `--port` | `127.0.0.1`, 8000 | where to listen (vLLM binds every address by default; TorcLM stays on loopback) |
+| `--allowed-host` | none | a host name clients reach the server by (repeatable) |
+| `--served-model-name` | the id or the folder's name | the model's name in the API |
+| `--api-key` | none | the key; `TORCLM_API_KEY` does the same, and both set to different keys is refused (neither is printed) |
+| `--max-model-len` | the model's served positions (40,960 for Qwen3) | tokens one request holds, prompt and reply; `128k` is 128,000 and `128K` is 131,072, as in vLLM |
+| `--kv-cache-memory-bytes` | `18Gi` | bytes of the KV pool, `18G` and `18Gi` alike; at least one request of `--max-model-len` must fit. Wins over `--gpu-memory-utilization` (one start-up line says the fraction is ignored), as in vLLM |
+| `--gpu-memory-utilization` | not set | a fraction in (0, 1] of the machine's total memory (`MemTotal`) this server may use for weights, KV pool and workspace; the pool is what is left, refused with the numbers when nothing is. Without it and without `--kv-cache-memory-bytes` the pool is a fixed 18 GiB |
+| `--max-num-seqs` | 8 | requests running at once |
+| `--max-num-batched-tokens` | 2,048 | rows one step computes at most |
+| `--long-prefill-token-threshold` | 512 | rows of a prompt chunk while another request runs; alone, a prompt is not cut (vLLM's default is off) |
+| `--reproducible` | off | every projection on the tensor-core GEMM |
+| `--log-level` | `info` | before the command |
+
+`chat` and `inspect` take `--max-model-len` (default 4,096 there).
+
+Some vLLM options are accepted so a pasted command still starts, and one start-up line says they have no effect: `--enable-auto-tool-choice`, `--tool-call-parser hermes`, `--reasoning-parser qwen3` (TorcLM always parses Qwen3's tool calls and reasoning), `--trust-remote-code` (TorcLM never runs code from a checkpoint), and, at the value TorcLM already uses and no other, `--dtype auto|bfloat16`, `--tensor-parallel-size 1`, `--kv-cache-dtype auto`, `--block-size 16`, `--enable-chunked-prefill`, `--enforce-eager`. Any other option is unknown.
+
+Two differences from vLLM are deliberate. The pool is a fixed 18 GiB when neither option is given, where vLLM defaults `--gpu-memory-utilization` to 0.9: on the GB10 the memory is shared with the system, so most of it is not the server's to take. And every size, from either option, is still judged by the memory plan against `MemAvailable` minus the host reserve, and refused with the numbers when it does not fit.
+
 ## The model: a folder or a hub id
 
-`--model` (for `serve` and `chat`; `--model-dir` is an alias) and the model argument of `inspect`, `load` and `tokenize` take a folder or a Hugging Face hub id:
+The model (an argument or `--model` for `serve` and `chat`; the argument of `inspect`, `load` and `tokenize`) is a folder or a Hugging Face hub id:
 
 ```sh
 export TORCLM_API_KEY=<a long random key>
