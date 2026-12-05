@@ -18,10 +18,12 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "mac
 torclm-api = { path = "../torclm-api" }
 torclm-engine = { path = "../torclm-engine" }
 torclm-model = { path = "../torclm-model" }
+tracing.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
 tower = { workspace = true, features = ["util"] }
+tracing-subscriber.workspace = true
 torclm-engine = { path = "../torclm-engine", features = ["testing"] }
 
 [lints]

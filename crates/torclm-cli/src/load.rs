@@ -4,14 +4,17 @@
 use std::path::Path;
 
 use torclm_gpu::{Arena, Gpu, gb_per_s, mem_available_bytes, plan};
-use torclm_model::{Checkpoint, load, verify_tensor};
+use torclm_model::{Checkpoint, load_with_progress, verify_tensor};
+use tracing::info;
 
 use crate::config::Config;
 use crate::error::CliError;
 use crate::fmt::size;
+use crate::logging::{Tenths, log_plan, progress_line};
 
 /// Runs the command.
 pub fn run(dir: &Path, config: &Config) -> Result<(), CliError> {
+    info!(folder = %dir.display(), "opening model");
     let ckpt = Checkpoint::open(dir)?;
     println!(
         "checkpoint: {} tensors, {}",
@@ -20,6 +23,7 @@ pub fn run(dir: &Path, config: &Config) -> Result<(), CliError> {
     );
     let available = mem_available_bytes()?;
     let memory_plan = plan(available, config.host_reserve_bytes, ckpt.memory_request())?;
+    log_plan(&memory_plan);
     println!("MemAvailable: {}", size(memory_plan.available));
     println!("kept for the system: {}", size(memory_plan.reserve));
     println!(
@@ -29,7 +33,17 @@ pub fn run(dir: &Path, config: &Config) -> Result<(), CliError> {
 
     let gpu = Gpu::open(0)?;
     let mut arena = Arena::new(&gpu, memory_plan.request.total())?;
-    let (weights, stats) = load(&ckpt, &gpu, &mut arena)?;
+    let mut tenths = Tenths::default();
+    let (weights, stats) = load_with_progress(&ckpt, &gpu, &mut arena, &mut |done, total| {
+        if let Some(percent) = tenths.advance(done, total) {
+            info!("{}", progress_line(percent, done, total));
+        }
+    })?;
+    info!(
+        "weights loaded in {:.1} s ({:.1} GB/s)",
+        stats.seconds,
+        gb_per_s(stats.bytes, stats.seconds)
+    );
     println!("loaded: {}", size(stats.bytes));
     println!("load time: {:.2} s", stats.seconds);
     println!(

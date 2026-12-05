@@ -30,6 +30,9 @@ torclm-gpu = { path = "../torclm-gpu" }
 torclm-kernels = { path = "../torclm-kernels", optional = true }
 torclm-model = { path = "../torclm-model" }
 torclm-server = { path = "../torclm-server" }
+time.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -18,6 +18,7 @@ mod error;
 mod fmt;
 mod inspect;
 mod load;
+mod logging;
 mod serve;
 mod tokenize;
 
@@ -29,6 +30,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::config::Config;
 use crate::error::{CliError, EXIT_USAGE};
+use crate::logging::LogLevel;
 
 /// A `--context` value: a whole number of tokens, at least 1 (the model's upper limit is
 /// checked once the model is known, and refused the same way).
@@ -76,6 +78,10 @@ fn allowed_host_arg(text: &str) -> Result<String, String> {
 #[derive(Parser)]
 #[command(name = "torclm", version, about)]
 struct Cli {
+    /// How much to log to standard error (the environment variable `RUST_LOG`, in the
+    /// `tracing` filter syntax, wins over this when it is set).
+    #[arg(long, global = true, value_enum, default_value_t = LogLevel::Info)]
+    log_level: LogLevel,
     #[command(subcommand)]
     command: Command,
 }
@@ -194,6 +200,7 @@ fn main() -> ExitCode {
             return ExitCode::from(if e.use_stderr() { EXIT_USAGE } else { 0 });
         }
     };
+    logging::init(cli.log_level);
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
