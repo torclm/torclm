@@ -29,6 +29,8 @@
   "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
   "delta_from": {
     "file": "tolerances-b968826d.json",
-    "reason": "this pair has no uncertain position (every reference gap is at least uncertain_gap), so gap_shift is zero and delta cannot be measured from it; delta comes from that file, every other tolerance is twice this pair's spread"
+    "sha256": "86833d247eb2d246ec2dc34aaa79384ab5b5fdca0b6ddbc697a91441052f53bf",
+    "reference": "b968826d9c46dd6066d109eabc6255188de91218",
+    "reason": "the first reference has no uncertain position (every gap is at least uncertain_gap), so delta cannot be measured from this pair; it comes from that file, derived for the same model and revision with the same thresholds and a measured delta; every other tolerance is twice this pair's spread"
   }
 }

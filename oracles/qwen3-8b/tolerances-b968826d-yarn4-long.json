@@ -37,10 +37,12 @@
       "stopped_at_near_tie": null
     }
   ],
-  "date": "2026-12-05",
+  "date": "2026-12-06",
   "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
   "delta_from": {
     "file": "tolerances-b968826d-yarn4.json",
-    "reason": "this pair has no uncertain position (every reference gap is at least uncertain_gap), so gap_shift is zero and delta cannot be measured from it; delta comes from that file, every other tolerance is twice this pair's spread"
+    "sha256": "e0ba7e29f73e8a5d346af09555453b70bf139f903941e42883cc3a5e1682770a",
+    "reference": "b968826d9c46dd6066d109eabc6255188de91218-yarn4",
+    "reason": "the first reference has no uncertain position (every gap is at least uncertain_gap), so delta cannot be measured from this pair; it comes from that file, derived for the same model and revision with the same thresholds and a measured delta; every other tolerance is twice this pair's spread"
   }
 }
