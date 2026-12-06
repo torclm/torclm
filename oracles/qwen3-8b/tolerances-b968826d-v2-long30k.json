@@ -1,0 +1,44 @@
+{
+  "reference": "b968826d9c46dd6066d109eabc6255188de91218-long30k-flash",
+  "second_reference": "b968826d9c46dd6066d109eabc6255188de91218-long30k-efficient",
+  "multiplier": 2,
+  "spread": {
+    "gap_shift": 0.0,
+    "top1": 0.16072604060173035,
+    "mean_abs": 0.11305629494913164,
+    "nll": 0.001735377018637685,
+    "nll_corpus": 0.001735377018637685,
+    "nll_corpus_standard_error": 0.001735377018637685
+  },
+  "corpus_limit": "epsilon_nll_corpus is twice the standard error of the corpus NLL difference between the two references: sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference, N the positions of all prompts (the token-weighted mean clause (f) compares); the engine's numbers play no part",
+  "delta": 1.0000001788139343,
+  "epsilon": 0.3214520812034607,
+  "epsilon_mean": 0.22611258989826327,
+  "epsilon_nll": 0.00347075403727537,
+  "epsilon_nll_corpus": 0.00347075403727537,
+  "uncertain_gap": 1.0,
+  "plausible_logprob": -10.0,
+  "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
+  "free_run_consequences": [
+    {
+      "prompt": "long-plain-30k",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    }
+  ],
+  "date": "2026-12-06",
+  "rule": "derived after TorcLM had been compared with these references, for the reason given; never loosened without a stated reason; a change is a new file saying why",
+  "supersedes": {
+    "file": "tolerances-b968826d-long30k.json",
+    "sha256": "2e39ef93da795bea603642025b90deb31f3638a0766dd16936f3675ca36f0115",
+    "epsilon_nll_corpus": 0.00347075403727537
+  },
+  "reason": "the owner's decision of 6 December 2026, \"YaRN checks: a documented cos/sin bound, and a corpus limit that cannot shrink by cancellation\": epsilon_nll_corpus is twice the standard error of the two references' corpus NLL difference, a method that per-prompt differences of opposite signs cannot shrink, for every set; derived after TorcLM had been compared with these references, because of that decision; the other tolerances are derived as before",
+  "delta_from": {
+    "file": "tolerances-b968826d-v2.json",
+    "sha256": "d71f578998961fe4776f813a071838c2f308605da036b33187cd147bb3a3627e",
+    "reference": "b968826d9c46dd6066d109eabc6255188de91218",
+    "reason": "the first reference has no uncertain position (every gap is at least uncertain_gap), so delta cannot be measured from this pair; it comes from that file, derived for the same model and revision with the same thresholds and a measured delta; every other tolerance is twice this pair's spread"
+  }
+}

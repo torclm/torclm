@@ -9,13 +9,17 @@
 //! The rule, general to any base and head size:
 //!
 //! 1. **Frequencies.** Each pair's table derives from one FP32 `pow`, `theta^(2i / head_dim)`.
-//!    The reference's is found from its table ([`reference_pos_freqs`]). It must be ours, or one
+//!    The reference's is found from its tables, all together ([`reference_pos_freqs`]). It must be ours, or one
 //!    FP32 step from ours: such a frequency is accepted and listed, with every table value
 //!    derived from it that differs. Anything further fails.
-//! 2. **Values.** With the reference's frequencies, every value must be equal, or an exact BF16
+//! 2. **Values.** With the reference's frequencies, a value that differs may be an exact BF16
 //!    halfway tie: our FP32 value exactly between two BF16 values, where the last bit of the
-//!    FP32 `cos` or `sin` decides the rounding. Ties are listed. Any other difference fails,
-//!    listed with how many FP32 steps our value lies from the halfway point.
+//!    FP32 `cos` or `sin` decides the rounding. Ties are listed.
+//! 3. **`cos` and `sin`** (the owner's decision of 6 December, "a documented cos/sin bound"):
+//!    the reference computed them with CUDA's `cosf` and `sinf`, which NVIDIA documents to 2
+//!    FP32 steps. A value is accepted and listed when an FP32 `cos` or `sin` within 2 steps of
+//!    ours, times the attention factor and rounded as the engine rounds, gives the reference's
+//!    BF16 value. Anything else fails.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,8 +28,11 @@ use torclm_gpu::Gpu;
 use torclm_model::rope::{rope_table, upload_rope_table};
 use torclm_model::{HfOverrides, read_config};
 use torclm_oracle::RopeDump;
+use torclm_reference::ops::rope_inv_freq_of;
 use torclm_reference::ops::{rope_values, rope_values_from};
-use torclm_reference::rope_match::{OtherTable, bf16_bits, reference_pos_freqs};
+use torclm_reference::rope_match::{
+    CUDA_COS_SIN_STEPS, OtherTable, bf16_bits, reference_pos_freqs, steps_to_reach,
+};
 
 use crate::Qwen3Config;
 
@@ -233,17 +240,38 @@ pub fn yarn_table_matches_transformers(
         }
         let values = rope_values_from(hd, theta, Some(yarn), &reference_freqs, &all);
         let left = differing(&values, cos, sin, positions, hd);
-        let (ties, others): (Vec<&Value>, Vec<&Value>) = left.iter().partition(|v| {
+        let (ties, rest): (Vec<&Value>, Vec<&Value>) = left.iter().partition(|v| {
             v.steps_from_halfway() == 0 && bf16_bits(v.ours).abs_diff(v.theirs) == 1
         });
+        // 3. The rest: within CUDA's documented `cosf`/`sinf` error of a value that gives the
+        // reference's BF16 value, or a failure.
+        let m = Some(yarn.attention_factor() as f32);
+        let raw = |v: &Value| {
+            let inv = rope_inv_freq_of(v.pair, hd, theta, Some(yarn), reference_freqs[v.pair]);
+            let angle = v.position as f32 * inv;
+            if v.part == "cos" {
+                angle.cos()
+            } else {
+                angle.sin()
+            }
+        };
+        let (mut within, mut others) = (Vec::new(), Vec::new());
+        for v in rest {
+            match steps_to_reach(raw(v), m, v.theirs, CUDA_COS_SIN_STEPS) {
+                Some(k) => within.push((v, k)),
+                None => others.push(v),
+            }
+        }
         println!(
             "INFO yarn rope table factor {f}: {served} positions served (the device copy is the \
              host table); against transformers over {positions} positions x {half} pairs x cos, \
              sin: {} values differ with our frequencies; with the reference's, {} differ: {} at \
-             exact BF16 halfway ties, {} otherwise",
+             exact BF16 halfway ties, {} within {CUDA_COS_SIN_STEPS} FP32 steps of the \
+             reference's cos or sin, {} otherwise",
             engine.len(),
             left.len(),
             ties.len(),
+            within.len(),
             others.len()
         );
         for v in &ties {
@@ -253,20 +281,27 @@ pub fn yarn_table_matches_transformers(
                 v.line()
             );
         }
+        for (v, k) in &within {
+            println!(
+                "INFO yarn rope table factor {f} accepted cos/sin: {}: an FP32 cos or sin {k} \
+                 step(s) from ours gives the reference's BF16 value (CUDA documents cosf and \
+                 sinf to {CUDA_COS_SIN_STEPS} FP32 steps)",
+                v.line()
+            );
+        }
         if !others.is_empty() {
             let mut by_pair: BTreeMap<usize, usize> = BTreeMap::new();
             for v in &others {
                 *by_pair.entry(v.pair).or_default() += 1;
                 println!(
-                    "INFO yarn rope table factor {f} differs: {}, {} FP32 steps from the halfway \
-                     point (the last bits of the FP32 cos or sin differ between the two \
-                     implementations)",
-                    v.line(),
-                    v.steps_from_halfway().abs()
+                    "INFO yarn rope table factor {f} differs: {}, more than \
+                     {CUDA_COS_SIN_STEPS} FP32 steps of cos or sin from the reference's value",
+                    v.line()
                 );
             }
             failures.push(format!(
-                "factor {f}: {} values differ other than at exact ties (by pair: {by_pair:?})",
+                "factor {f}: {} values differ beyond the ties and CUDA's cos/sin bound (by pair: \
+                 {by_pair:?})",
                 others.len()
             ));
         }

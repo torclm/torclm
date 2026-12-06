@@ -21,6 +21,7 @@ pub use files::{Manifest, OracleError, OracleFile, PositionScores, TeacherForced
 pub use rope_dump::{RopeDump, RopeDumpTable};
 pub use rule::{
     FreeRun, PLAUSIBLE_LOGPROB, TeacherForcedFailure, TeacherForcedReport, UNCERTAIN_GAP,
-    corpus_nll, corpus_nll_diff, free_run, gap, teacher_forced, tied_set,
+    corpus_nll, corpus_nll_diff, corpus_nll_standard_error, free_run, gap, teacher_forced,
+    tied_set,
 };
 pub use tolerances::{Spread, Tolerances, read_tolerances_for, spread, tolerances};

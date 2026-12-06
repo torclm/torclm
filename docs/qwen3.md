@@ -13,7 +13,7 @@ The family reads the sizes from `config.json`, so every dense Qwen3 checkpoint t
 | `Qwen/Qwen3-4B` | `1cfa9a72` | tied | **checked against transformers**: the oracle comparison passes (corpus NLL difference 0.003521, tolerance 0.0066792) and so do the engine equality tests E1-E8, under its own, looser tolerances (below) | 8.04 GB | 25 tokens/s |
 | `Qwen/Qwen3-4B-Instruct-2507` | `cdbee75f` | tied | runs: loads (40,960 of its 262,144 positions), answers, calls tools | 8.04 GB | 25 tokens/s |
 | `Qwen/Qwen3-4B-Thinking-2507` | | tied | not run yet | | |
-| `Qwen/Qwen3-8B` | `b968826d` | untied | **checked against transformers**: the oracle comparison passes (corpus NLL difference 0.000910, tolerance 0.0043854), alone and batched (E1-E8); the model the engine is tuned on | 16.38 GB | 13.8 tokens/s |
+| `Qwen/Qwen3-8B` | `b968826d` | untied | **checked against transformers**: the oracle comparison passes (corpus NLL difference 0.000910, tolerance 0.0025825 since the corpus limit's method of 6 December, 0.0043854 before), alone and batched (E1-E8); the model the engine is tuned on | 16.38 GB | 13.8 tokens/s |
 | `Qwen/Qwen3-14B` | `40c06982` | untied | runs: loads, answers, calls tools | 29.54 GB | 7.8 tokens/s |
 | `Qwen/Qwen3-32B` | `9216db57` | untied | runs: loads, answers, calls tools | 65.52 GB | 3.4 tokens/s |
 

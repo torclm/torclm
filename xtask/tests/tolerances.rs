@@ -87,6 +87,7 @@ fn lend(a: &Path, b: &Path, out: &Path, from: &Path) -> Result<String, String> {
             second: b.to_path_buf(),
             out: out.to_path_buf(),
             delta_from: Some(from.to_path_buf()),
+            supersedes: None,
         },
         "2026-12-06",
     )
@@ -104,6 +105,7 @@ fn delta_from_lends_a_checked_delta_and_records_it() {
             second: b.clone(),
             out: out.clone(),
             delta_from: None,
+            supersedes: None,
         },
         "2026-12-06",
     )
@@ -287,6 +289,7 @@ fn derives_and_refuses_to_overwrite() {
         second: b.clone(),
         out: out.clone(),
         delta_from: None,
+        supersedes: None,
     };
     derive(&options, "2026-12-02").unwrap();
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
@@ -307,6 +310,65 @@ fn derives_and_refuses_to_overwrite() {
 }
 
 #[test]
+fn a_superseding_file_names_the_old_one_and_why() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("ref"), tmp.path().join("ref-sdpa"));
+    write(&a, "eager", None);
+    write(&b, "sdpa", Some((0.0625, 0.0)));
+    let old = tmp.path().join("tol.json");
+    let first = Options {
+        reference: a.clone(),
+        second: b.clone(),
+        out: old.clone(),
+        delta_from: None,
+        supersedes: None,
+    };
+    derive(&first, "2026-12-02").unwrap();
+    let new = tmp.path().join("tol-v2.json");
+    derive(
+        &Options {
+            out: new.clone(),
+            supersedes: Some((old.clone(), "the decision of 6 December".to_string())),
+            ..first.clone()
+        },
+        "2026-12-06",
+    )
+    .unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&new).unwrap()).unwrap();
+    assert_eq!(v["supersedes"]["file"], "tol.json");
+    assert_eq!(v["reason"], "the decision of 6 December");
+    assert!(v["rule"].as_str().unwrap().contains("after TorcLM"));
+    assert!(v["spread"]["nll_corpus_standard_error"].as_f64().unwrap() > 0.0);
+    // One flag without the other is refused, and so is an old file of another reference.
+    let refused = |extra: &[&str]| {
+        let mut all = vec!["--reference", "a", "--second", "b", "--out", "c"];
+        all.extend_from_slice(extra);
+        parse_args(&args(&all)).is_err()
+    };
+    assert!(refused(&["--supersedes", "t.json"]));
+    assert!(refused(&["--reason", "why"]));
+    assert!(refused(&["--supersedes", "t.json", "--reason", " "]));
+    let other = tmp.path().join("other.json");
+    std::fs::write(
+        &other,
+        r#"{"reference": "elsewhere", "epsilon_nll_corpus": 1.0}"#,
+    )
+    .unwrap();
+    assert!(
+        derive(
+            &Options {
+                out: tmp.path().join("tol-v3.json"),
+                supersedes: Some((other, "why".to_string())),
+                ..first
+            },
+            "2026-12-06",
+        )
+        .unwrap_err()
+        .contains("not derived for the reference")
+    );
+}
+
+#[test]
 fn a_zero_spread_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b, out) = (
@@ -322,6 +384,7 @@ fn a_zero_spread_writes_nothing() {
             second: b,
             out: out.clone(),
             delta_from: None,
+            supersedes: None,
         },
         "2026-12-02",
     )

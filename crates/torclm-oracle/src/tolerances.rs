@@ -13,7 +13,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::files::{OracleError, OracleFile, PositionScores};
-use crate::rule::{PLAUSIBLE_LOGPROB, UNCERTAIN_GAP, corpus_nll_diff};
+use crate::rule::{PLAUSIBLE_LOGPROB, UNCERTAIN_GAP, corpus_nll_diff, corpus_nll_standard_error};
 
 /// The measured spread between two references (the unit is natural-log probability).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,8 +27,12 @@ pub struct Spread {
     pub mean_abs: f64,
     /// Largest clause (e) value over prompts.
     pub nll: f64,
-    /// The clause (f) value: the NLL difference over all positions of all prompts together.
+    /// The clause (f) value: the NLL difference over all positions of all prompts together
+    /// (recorded; ε_nll_corpus comes from the next).
     pub nll_corpus: f64,
+    /// The standard error of the clause (f) value ([`corpus_nll_standard_error`]): ε_nll_corpus
+    /// is twice it.
+    pub nll_corpus_standard_error: f64,
 }
 
 /// The tolerances of the rule (see [`crate::rule`]).
@@ -63,6 +67,7 @@ pub fn spread(reference: &[OracleFile], second: &[OracleFile]) -> Result<Spread,
         mean_abs: 0.0,
         nll: 0.0,
         nll_corpus: 0.0,
+        nll_corpus_standard_error: 0.0,
     };
     for (r, s) in reference.iter().zip(second) {
         if r.id != s.id || r.input_ids != s.input_ids {
@@ -130,10 +135,13 @@ pub fn spread(reference: &[OracleFile], second: &[OracleFile]) -> Result<Spread,
         .filter_map(|s| s.teacher_forced.as_ref().map(|t| t.scores.as_slice()))
         .collect();
     out.nll_corpus = corpus_nll_diff(reference, &scores);
+    out.nll_corpus_standard_error = corpus_nll_standard_error(reference, &scores);
     Ok(out)
 }
 
-/// Twice each spread. A spread of exactly zero is refused: it would make the tolerance a demand
+/// Twice each spread, and for ε_nll_corpus twice the standard error of the corpus difference
+/// (the owner's decision of 6 December 2026: twice the signed corpus difference shrank when the
+/// prompts' differences cancelled). A spread of exactly zero is refused: it would make the tolerance a demand
 /// for bit-identical results, which is not what the two references showed.
 pub fn tolerances(spread: &Spread) -> Result<Tolerances, OracleError> {
     let twice = |value: f64, metric: &'static str| {
@@ -148,7 +156,10 @@ pub fn tolerances(spread: &Spread) -> Result<Tolerances, OracleError> {
         epsilon: twice(spread.top1, "top1")?,
         epsilon_mean: twice(spread.mean_abs, "mean_abs")?,
         epsilon_nll: twice(spread.nll, "nll")?,
-        epsilon_nll_corpus: twice(spread.nll_corpus, "nll_corpus")?,
+        epsilon_nll_corpus: twice(
+            spread.nll_corpus_standard_error,
+            "nll_corpus_standard_error",
+        )?,
     })
 }
 
@@ -292,9 +303,13 @@ mod tests {
     fn the_other_sets_of_a_revision_are_read_too() {
         let rev = "b968826d9c46dd6066d109eabc6255188de91218";
         for (set, tolerances) in [
+            ("", "-v2"),
             ("-yarn4", "-yarn4"),
+            ("-yarn4", "-v2-yarn4"),
             ("-yarn4-long-flash", "-yarn4-long"),
+            ("-yarn4-long-flash", "-v2-yarn4-long"),
             ("-long30k-flash", "-long30k"),
+            ("-long30k-flash", "-v2-long30k"),
         ] {
             let dir = committed(&format!("{rev}{set}"));
             let file = committed(&format!("tolerances-b968826d{tolerances}.json"));

@@ -25,6 +25,24 @@ pub fn step_from(value: f32, steps: i32) -> f32 {
     f32::from_bits(value.to_bits().wrapping_add_signed(steps))
 }
 
+/// The error bound of FP32 `cosf` and `sinf` on NVIDIA GPUs: 2 FP32 steps (units in the last
+/// place) over the whole range, as NVIDIA's CUDA Math API documents it ("Single Precision
+/// Mathematical Functions": `cosf`, `sinf`, maximum ulp error 2). A reference table computed on a
+/// GPU may round a `cos` or `sin` that far from the correctly rounded value.
+pub const CUDA_COS_SIN_STEPS: i32 = 2;
+
+/// Whether an FP32 `cos` or `sin` within `max` FP32 steps of ours (`raw`, before the attention
+/// factor) gives the other table's BF16 value `theirs` once scaled and rounded as the engine does
+/// (`raw · m` in FP32, then BF16 to nearest even): the fewest steps that do, or `None`.
+pub fn steps_to_reach(raw: f32, scale: Option<f32>, theirs: u16, max: i32) -> Option<i32> {
+    (0..=max).find(|&k| {
+        [k, -k].into_iter().any(|steps| {
+            let v = step_from(raw, steps);
+            bf16_bits(scale.map_or(v, |m| v * m)) == theirs
+        })
+    })
+}
+
 /// For one frequency pair: our `pos_freq`, the other table's, and how many of the pair's BF16
 /// values (`cos` and `sin` at every position) each one leaves different from the other table.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -258,5 +276,30 @@ mod joint {
         let found = reference_pos_freqs(head_dim, theta, &tables, 3);
         assert!(found.iter().all(|m| m.steps == i32::from(m.pair == 3)));
         assert_eq!(found[3].differ_with_reference, 0);
+    }
+}
+
+#[cfg(test)]
+mod cos_sin_steps {
+    use super::*;
+
+    #[test]
+    fn a_value_two_steps_away_is_reached_and_three_is_not() {
+        // 1 + 2^-8 is halfway between the BF16 values 1 and 1 + 2^-7.
+        let halfway = 1.0f32 + 1.0 / 256.0;
+        let below = step_from(halfway, -2);
+        // Ours rounds down to 1 (0x3f80); the other table has 1 + 2^-7 (0x3f81).
+        assert_eq!(bf16_bits(below), 0x3f80);
+        assert_eq!(steps_to_reach(below, None, 0x3f81, 2), None);
+        assert_eq!(
+            steps_to_reach(step_from(halfway, -1), None, 0x3f81, 2),
+            Some(2)
+        );
+        assert_eq!(steps_to_reach(below, None, 0x3f81, 3), Some(3));
+        assert_eq!(steps_to_reach(below, None, 0x3f80, 2), Some(0));
+        // A value far from any halfway point reaches only its own BF16 value.
+        assert_eq!(steps_to_reach(1.2, None, bf16_bits(1.2) + 1, 2), None);
+        // With an attention factor, the steps are taken before it.
+        assert_eq!(steps_to_reach(1.0, Some(2.0), bf16_bits(2.0), 2), Some(0));
     }
 }
