@@ -145,7 +145,7 @@ impl Yarn {
 
 /// The `head_dim / 2` values `theta^(2i / head_dim)` of every RoPE table: the exponent in FP32,
 /// then the platform's FP32 `powf`, which is correctly rounded here (the owner's decision of 6
-/// December 2026: the engine keeps correctly rounded frequencies; PyTorch's vectorized FP32 `pow`
+/// December 2026: the engine keeps correctly rounded frequencies; transformers' FP32 `pow`, as observed
 /// can be one FP32 step away, which the table check accepts and lists).
 pub fn rope_pos_freqs(head_dim: usize, theta: f64) -> Vec<f32> {
     (0..head_dim / 2)

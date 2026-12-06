@@ -28,9 +28,9 @@ pub fn run_request(
 /// the same, and so is the RoPE table the family uploads at bind time, for all the model's
 /// `max_positions` whatever the pool (10 MiB at 40,960 positions of 128), counted with the
 /// workspace. Not counted, because they live on the host and only while it runs: at bind time,
-/// the RoPE table built on the host before its upload (an `f64` table of `max_positions` x
-/// `head_dim` values, about 42 MB at 40,960 positions of 128, and its 10 MiB BF16 copy, both
-/// freed once the upload is waited for), and at each step the few KB of index buffers (token
+/// the RoPE table built on the host before its upload (`max_positions` x `head_dim` values as
+/// FP32, then as `f64`, then as BF16: about 21 + 42 + 10 MB at 40,960 positions of 128, and
+/// 67 + 134 + 34 MB at 131,072 with YaRN, all freed once the upload is waited for), and at each step the few KB of index buffers (token
 /// ids, positions, block tables). The host reserve absorbs them.
 pub fn serve_request(
     weights: u64,
