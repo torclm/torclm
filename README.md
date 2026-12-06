@@ -15,12 +15,14 @@ Speed, measured on a DGX Spark with receipts (`torclm serve`'s defaults, median 
 | What | Measured | Target |
 | --- | --- | --- |
 | First token of a 4,000-token prompt (engine / over HTTP) | 1.54 / 1.55 s | ≤ 3 s |
+| Prefix cache: first token of a 27,538-token prompt with tool definitions, cold | 34.1 s | |
+| Prefix cache: the next turn, 495 / 998 tokens added (27,520 tokens found) | 1.30 / 2.35 s | ≤ 3 s |
 | Decode, one request, short prompt | 14.3 tokens/s | ≥ 14 |
 | Decode, one request, at 4K context | 14.0 tokens/s | ≥ 12 |
 | Decode, 4 requests at 1K context, in total | 55 tokens/s | ≥ 45 |
 | Decode, 8 requests at 1K context, in total (information) | 101 tokens/s | |
 
-One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 20 to 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+The prefix-cache rows are measured over HTTP on `torclm serve`'s request line, on a conversation built from public text ([serving](docs/serving.md#the-prefix-cache)). One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 20 to 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
 The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means). Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.3 measured above with a receipt.
 
