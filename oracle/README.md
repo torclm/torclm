@@ -62,10 +62,64 @@ oracle-tolerances`, see `docs/checks.md`).
   for `--dump-dir`.
 - The sdpa manifest's `generate_py_sha256` names `generate.py` as committed at `8278983` (see
   the git history); later edits to this file only reword text.
+- The YaRN manifests (`-yarn4*`) and the RoPE table's manifest name `generate.py` as committed in
+  "oracle: a new SDPA backend context for each rerun"; the later change (long prompts allowed
+  without `--hf-overrides`, the position check) does not touch what those runs compute. The
+  `-long30k` manifests name the current file.
 - The manifest's `model` is the hub id read from the snapshot path (`models--<owner>--<name>`),
   so `--model` must be a Hugging Face cache snapshot. The Qwen3-8B manifests predate this and
   name their `generate.py` by its earlier hashes; the Qwen3-4B ones were made with this version.
-- `python3 -m unittest discover -s oracle` checks the argument rules without a GPU.
+- `python3 -m unittest discover -s oracle` checks the argument rules (and `long_prompts.py`'s
+  selection) without a GPU.
+
+## Long contexts: YaRN
+
+Qwen3 reaches 131,072 positions only with YaRN, a change of the RoPE frequencies (Qwen's model
+card, "Processing Long Texts"). YaRN changes every position, short prompts included, so the
+references made without it do not apply and the YaRN references are a set of their own, made
+before TorcLM runs any forward pass with YaRN.
+
+- `--hf-overrides '<json>'` applies the override to the model's configuration before loading,
+  in the spelling of vLLM's Qwen3 recipe and `torclm serve`:
+  `{"rope_parameters": {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings":
+  32768}, "max_position_embeddings": 131072}`. Accepted: `rope_parameters` (or its older name
+  `rope_scaling`) with `rope_type` `"yarn"`, `factor` in (1, 4], `original_max_position_embeddings`,
+  optionally `rope_theta` (it must be the model's), and `max_position_embeddings` up to
+  `original_max_position_embeddings × factor`. Any other key is refused by name. The run checks
+  that the loaded model took it (YaRN, FP32 frequencies, attention factor `0.1 ln(factor) + 1`)
+  and the manifest records `hf_overrides` and `rope`.
+- **The standard prompts with YaRN**: eager, then sdpa teacher-forced from eager, as above, each
+  with the same `--hf-overrides`.
+- **The long prompts.** `long_prompts.py` builds three conversations of about 40,000, 64,000 and
+  120,000 prompt tokens from this repository's own text at a pinned commit (`PINNED_COMMIT`;
+  the input is `git archive` of that commit, whose header names it): one file first, the others
+  by path, whole files while they fit, then a question answered in the first file, so attention
+  that breaks over a long distance shows in the ids. Files that are not UTF-8 text, generated data
+  (`oracles/`, `Cargo.lock`) and files with a special token written literally are left out. The
+  prompts file is not committed (the oracle files carry each prompt's text and token ids, and its
+  SHA-256 is in the manifest); the script rebuilds it byte for byte.
+- **Eager attention cannot run at these lengths** (its score matrix is 32 heads × n² FP32 a layer,
+  about 550 GB at 64K). The long-prompt mode, `--long-prompts <file> --sdpa-backend
+  flash|efficient` (with `--attention sdpa`, and `--hf-overrides` past 40,960 positions), restricts PyTorch's fused
+  attention to one backend with `torch.nn.attention.sdpa_kernel`, so nothing falls back to
+  another kernel. The two references are the flash backend and the memory-efficient backend
+  teacher-forced from it: two correct implementations differing by implementation only. The
+  memory-efficient kernel has no grouped-query mode, so in this mode both runs take transformers'
+  other path for grouped heads (keys and values repeated for prompt rows, query heads packed for
+  one-row steps; `sdpa_gqa` in the manifest): the same transformers code, only the kernel differs.
+- **A long prompt without YaRN.** `long_prompts.py --set plain` builds one prompt of about
+  30,000 tokens (29,888) the same way, with thinking on, for Qwen3-8B as it is (no
+  `--hf-overrides`, within its 40,960 positions); its pair is the same two SDPA backends
+  (`<revision>-long30k-flash`, `<revision>-long30k-efficient`). Eager does not fit at 30K
+  either. `generate.py` refuses a prompt that does not leave room for 64 ids within the
+  model's positions.
+- **The RoPE table.** `rope_table.py` loads the model with YaRN at factors 2.0 and 4.0 the way
+  `generate.py` does and calls its own rotary module on positions 0 to 131,071 on the GPU, as the
+  forward pass does: `cos` and `sin` in FP32 times the attention factor, rounded to BF16.
+  `yarn-factor<F>.safetensors` (`cos`, `sin`, `[131072, 128]` BF16, 64 MiB each) are kept outside
+  the repository; their SHA-256 and the manifest are committed in
+  `oracles/qwen3-8b/rope-yarn-b968826d/`. The manifest also counts the BF16 values the same
+  module gives differently on the CPU.
 
 ## Regenerate (into a new folder)
 
@@ -80,6 +134,27 @@ docker run --rm --gpus all --network none --user "$(id -u):$(id -g)" -e HOME=/tm
     --model /hf/models--Qwen--Qwen3-8B/snapshots/<revision> \
     --out /out/qwen3-8b/<revision>
 ```
+
+With YaRN, add `--hf-overrides '<json>'` to both runs and write `<revision>-yarn4` and
+`<revision>-yarn4-sdpa`. The long pair:
+
+```
+git archive --format=tar <PINNED_COMMIT> > repo.tar
+python long_prompts.py --archive repo.tar --model <snapshot> --out long-prompts.json
+python generate.py --model <snapshot> --hf-overrides '<json>' --attention sdpa \
+  --sdpa-backend flash --long-prompts long-prompts.json --out <revision>-yarn4-long-flash
+python generate.py --model <snapshot> --hf-overrides '<json>' --attention sdpa \
+  --sdpa-backend efficient --long-prompts long-prompts.json \
+  --teacher-forced-from <revision>-yarn4-long-flash --out <revision>-yarn4-long-efficient
+python rope_table.py --model <snapshot> --out <folder outside the repository>
+```
+
+(in the container as above, with the prompts file's folder mounted read-only). At 118,473
+tokens PyTorch's peak allocation was 43.4 GiB (weights, a 17.5 GB cache, activations). The
+long tolerances: `cargo xtask oracle-tolerances --reference <…-long-flash> --second
+<…-long-efficient> --out tolerances-<rev8>-yarn4-long.json --delta-from
+tolerances-<rev8>-yarn4.json` (the long answers have no uncertain position to measure δ from;
+see `docs/checks.md`).
 
 For the second reference, run it again with `--attention sdpa --teacher-forced-from
 /out/<model>/<revision> --out /out/<model>/<revision>-sdpa`, then derive the tolerances with
