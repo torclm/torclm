@@ -208,17 +208,14 @@ mod tests {
         .unwrap();
         assert_eq!(o.yarn_positions(), Some(65_536));
         assert_eq!(o.rope_theta, Some(1e6));
-        // The overridden length caps the positions; so does the engine's most.
+        // The overridden length caps the positions.
         let o = HfOverrides::parse(
             r#"{"rope_parameters":{"rope_type":"yarn","factor":4,"original_max_position_embeddings":32768},"max_position_embeddings":100000}"#,
         )
         .unwrap();
         assert_eq!(o.yarn_positions(), Some(100_000));
-        let o = HfOverrides::parse(
-            r#"{"rope_parameters":{"rope_type":"yarn","factor":4,"original_max_position_embeddings":40960}}"#,
-        )
-        .unwrap();
-        assert_eq!(o.yarn_positions(), Some(MAX_YARN_POSITIONS));
+        // The parser stays general; a family refuses what its checks do not cover (the family
+        // under models/ refuses any original but 32,768).
     }
 
     #[test]

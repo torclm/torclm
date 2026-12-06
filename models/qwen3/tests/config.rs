@@ -320,7 +320,7 @@ fn a_longer_context_is_never_given_yarn_but_the_hint_says_how() {
 #[test]
 fn given_rope_frequencies_are_for_checks_and_checked() {
     let c = Qwen3Config::parse_with(FIXTURE, &overrides(RECIPE)).unwrap();
-    assert_eq!(c.rope_pos_freqs, None);
+    assert_eq!(c.given_rope_pos_freqs(), None);
     let mut freqs = torclm_reference::ops::rope_pos_freqs(128, 1e6);
     assert_eq!(
         c.with_rope_pos_freqs(&freqs)
@@ -335,4 +335,59 @@ fn given_rope_frequencies_are_for_checks_and_checked() {
     let far: Vec<usize> = (0..131_072).collect();
     assert_ne!(given.rope_table(&far), c.rope_table(&far));
     assert!(c.with_rope_pos_freqs(&freqs[..63]).is_err());
+}
+
+#[test]
+fn yarn_outside_what_the_checks_cover_is_refused() {
+    let yarn = |original: u64, factor: f64| {
+        overrides(&format!(
+            r#"{{"rope_parameters":{{"rope_type":"yarn","factor":{factor},"original_max_position_embeddings":{original}}}}}"#
+        ))
+    };
+    let refused =
+        |json: &str, o: &torclm_model::HfOverrides, says: &str| match Qwen3Config::parse_with(
+            json, o,
+        ) {
+            Err(ModelError::Config { field, detail }) => {
+                assert!(
+                    field.contains(says) || detail.contains(says),
+                    "{field}: {detail}"
+                );
+            }
+            other => panic!("expected a refusal naming {says}, got {other:?}"),
+        };
+    // Another original length: the table is checked from 32,768 only.
+    refused(
+        FIXTURE,
+        &yarn(40_960, 4.0),
+        "original_max_position_embeddings",
+    );
+    refused(FIXTURE, &yarn(8_192, 2.0), "32768");
+    // A factor that serves no more than the positions served without YaRN.
+    refused(FIXTURE, &yarn(32_768, 1.1), "no more than the 40960");
+    refused(FIXTURE, &yarn(32_768, 1.25), "no more than the 40960");
+    assert_eq!(
+        Qwen3Config::parse_with(FIXTURE, &yarn(32_768, 1.5))
+            .unwrap()
+            .positions(),
+        49_152
+    );
+    // A checkpoint pretrained otherwise (Qwen3-4B 2507: 262,144 positions, θ 5,000,000): no
+    // YaRN, and no hint proposing it.
+    let native = with("max_position_embeddings", json!(262_144));
+    refused(&native, &yarn(32_768, 4.0), "natively");
+    assert_eq!(
+        Qwen3Config::parse(&native).unwrap().context_hint(100_000),
+        None
+    );
+    let mut other_theta = fixture();
+    other_theta["rope_theta"] = json!(5_000_000.0);
+    let other_theta = other_theta.to_string();
+    refused(&other_theta, &yarn(32_768, 4.0), "rope_theta");
+    assert_eq!(
+        Qwen3Config::parse(&other_theta)
+            .unwrap()
+            .context_hint(100_000),
+        None
+    );
 }

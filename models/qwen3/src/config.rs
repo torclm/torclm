@@ -38,9 +38,9 @@ pub struct Qwen3Config {
     pub hf_overrides: HfOverrides,
     /// For checks only, never from the command line: the RoPE `pos_freq` of each pair
     /// (`theta^(2i / head_dim)`) to build the table from instead of the correctly rounded ones,
-    /// so the engine can run on a reference implementation's own frequencies
-    /// ([`Qwen3Config::with_rope_pos_freqs`]). `None` everywhere else.
-    pub rope_pos_freqs: Option<Vec<f32>>,
+    /// so the engine can run on a reference implementation's own frequencies. Private: set only
+    /// by `Qwen3Config::with_rope_pos_freqs`; `None` everywhere else.
+    rope_pos_freqs: Option<Vec<f32>>,
 }
 
 /// The one head size the attention kernel serves.
@@ -52,6 +52,9 @@ const HEAD_DIM: usize = 128;
 /// the memory plan, so the cap keeps it small. A longer context needs YaRN, which only
 /// `--hf-overrides` turns on.
 pub const MAX_POSITIONS: usize = 40_960;
+
+/// The `rope_theta` the YaRN table check covers (Qwen3-8B's): YaRN is refused for another.
+pub const YARN_CHECKED_THETA: f64 = 1_000_000.0;
 
 /// The context Qwen3 was pretrained at, YaRN's `original_max_position_embeddings` (Qwen's model
 /// card, "Processing Long Texts"): what the hint of a refused long context proposes.
@@ -66,7 +69,8 @@ fn refuse(field: &str, detail: impl Into<String>) -> ModelError {
 
 impl Qwen3Config {
     /// [`Qwen3Config::parse`], then `--hf-overrides` applied: YaRN's settings, with a
-    /// `rope_theta`, if given, that must be the model's.
+    /// `rope_theta`, if given, that must be the model's. YaRN is refused outside what the checks
+    /// cover for this family ([`Qwen3Config::yarn_refusal`]).
     pub fn parse_with(json: &str, overrides: &HfOverrides) -> Result<Qwen3Config, ModelError> {
         let mut config = Qwen3Config::parse(json)?;
         if let Some(theta) = overrides.rope_theta
@@ -77,8 +81,57 @@ impl Qwen3Config {
                 format!("{theta}, but the model's is {}", config.rope_theta),
             ));
         }
+        if let Some(yarn) = overrides.yarn {
+            if let Some(why) = config.yarn_refusal() {
+                return Err(refuse("--hf-overrides rope_parameters", why));
+            }
+            if yarn.original_positions != YARN_ORIGINAL_POSITIONS {
+                return Err(refuse(
+                    "--hf-overrides original_max_position_embeddings",
+                    format!(
+                        "{}; YaRN is checked for this family from {YARN_ORIGINAL_POSITIONS} \
+                         original positions only (Qwen's pretraining context)",
+                        yarn.original_positions
+                    ),
+                ));
+            }
+            let plain = config.positions();
+            config.hf_overrides = *overrides;
+            if config.positions() <= plain {
+                return Err(refuse(
+                    "--hf-overrides rope_parameters.factor",
+                    format!(
+                        "{} serves {} positions with YaRN, no more than the {plain} served \
+                         without it: YaRN would change every position and gain nothing",
+                        yarn.factor,
+                        config.positions()
+                    ),
+                ));
+            }
+        }
         config.hf_overrides = *overrides;
         Ok(config)
+    }
+
+    /// Why this checkpoint may not take YaRN, or `None`: the YaRN table and outputs are checked
+    /// for a model pretrained at [`YARN_ORIGINAL_POSITIONS`] with `rope_theta`
+    /// [`YARN_CHECKED_THETA`]. A checkpoint that declares more than [`MAX_POSITIONS`] natively
+    /// (Qwen3-4B 2507: 262,144, θ 5,000,000) was pretrained otherwise.
+    pub fn yarn_refusal(&self) -> Option<String> {
+        if self.max_position_embeddings > MAX_POSITIONS {
+            return Some(format!(
+                "YaRN is not checked for a checkpoint that declares {} positions natively \
+                 (the engine serves it at {MAX_POSITIONS} without YaRN)",
+                self.max_position_embeddings
+            ));
+        }
+        if self.rope_theta != YARN_CHECKED_THETA {
+            return Some(format!(
+                "YaRN is checked for rope_theta {YARN_CHECKED_THETA} only; this checkpoint's is {}",
+                self.rope_theta
+            ));
+        }
+        None
     }
 
     /// Reads `config.json` and refuses anything the forward pass in this crate would not compute
@@ -156,8 +209,9 @@ impl Qwen3Config {
             .unwrap_or(self.max_position_embeddings.min(MAX_POSITIONS))
     }
 
-    /// The configuration with the table built from `pos_freqs` (one per pair) instead of the
-    /// computed ones: the check-only path of [`Qwen3Config::rope_pos_freqs`].
+    /// For checks only: the configuration with the table built from `pos_freqs` (one per pair)
+    /// instead of the computed ones.
+    #[doc(hidden)]
     pub fn with_rope_pos_freqs(&self, pos_freqs: &[f32]) -> Result<Qwen3Config, ModelError> {
         if pos_freqs.len() != self.head_dim / 2 {
             return Err(refuse(
@@ -169,6 +223,12 @@ impl Qwen3Config {
             rope_pos_freqs: Some(pos_freqs.to_vec()),
             ..self.clone()
         })
+    }
+
+    /// For checks only: the frequencies [`Qwen3Config::with_rope_pos_freqs`] gave, if any.
+    #[doc(hidden)]
+    pub fn given_rope_pos_freqs(&self) -> Option<&[f32]> {
+        self.rope_pos_freqs.as_deref()
     }
 
     /// YaRN's settings, when `--hf-overrides` gave them.
@@ -214,7 +274,7 @@ impl Qwen3Config {
     /// reaches it (Qwen's card: a factor fitted to the context the application needs). `None`
     /// when YaRN is already on, or when no factor up to 4 reaches the context.
     pub fn context_hint(&self, context: usize) -> Option<String> {
-        if self.yarn().is_some() || context <= self.positions() {
+        if self.yarn().is_some() || context <= self.positions() || self.yarn_refusal().is_some() {
             return None;
         }
         let factor = context.div_ceil(YARN_ORIGINAL_POSITIONS);
