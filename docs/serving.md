@@ -21,18 +21,32 @@ They talk through channels only (`crates/torclm-engine/src/thread.rs`):
 
 The idea of one engine thread fed by a bounded channel from the HTTP runtime is mistral.rs's ([credits](../CREDITS.md)).
 
+## The output cap
+
+A reply's token limit is computed in one place from four numbers: the request's `max_completion_tokens` (else its `max_tokens`), the cap, the served `--max-model-len` and the prompt's length.
+
+> limit = min(the request's value, else the cap; the cap; the context left)
+
+The cap is `--override-generation-config '{"max_new_tokens": N}'`, as in vLLM: the limit of a request that sets none, and the most any request gets. Clamping is silent (a request asking for more than the cap, or than the context leaves, is not refused: harnesses send a fixed `max_tokens` whatever the prompt length), and a reply that reaches the limit ends with `finish_reason: "length"`. There is no cap unless one is set; when there is, start-up prints one line on standard error (`output cap: N tokens per reply`). `torclm chat` keeps its own `--max-tokens`.
+
+A prompt that leaves no position for a reply (as long as the context, or longer) is refused before anything runs, streamed or not, in OpenAI's form, so that clients that compact their conversation and retry on this error (OpenCode, for one) can: HTTP 400 with
+
+```json
+{"error": {"message": "This model's maximum context length is 40960 tokens. However, your messages resulted in 41500 tokens. Please reduce the length of the messages.", "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}
+```
+
 ## The life of a request
 
 From `curl` to the last token (`crates/torclm-server/src/routes.rs`, `crates/torclm-engine/src/core.rs`):
 
 1. **Checked.** The body (at most 2 MiB) is parsed and validated: every field this engine cannot honour is a 400 naming it, before anything reaches the engine (see [the API](#the-api-and-its-limits)).
 2. **Rendered and tokenized**, with the model's own chat template. Parsing, rendering and tokenizing run on blocking threads, at most one request per CPU thread at once; the others wait for a turn, holding only their body, so a burst of large requests cannot make the server hold many expanded copies at once (on the DGX Spark, host memory is also the GPU's).
-3. **Submitted.** The handle refuses an empty prompt, or one that leaves no room for a generated token in the context cap (`--max-model-len`, the model's served positions by default: 40,960 for Qwen3) or in the KV pool: a 400 with the numbers. The engine checks again, with the sampling values and the token ids. Otherwise the request joins the back of the waiting queue.
+3. **Submitted.** The handle refuses an empty prompt, or one that leaves no room for a generated token in the context cap (`--max-model-len`, the model's served positions by default: 40,960 for Qwen3) or in the KV pool: a 400 in OpenAI's form, with the numbers ([below](#the-output-cap)). The engine checks again, with the sampling values and the token ids. Otherwise the request joins the back of the waiting queue.
 4. **Waiting, then running.** Each step the scheduler decides whether it is admitted and how many of its rows run (next section). Its prompt is prefilled in one step if it is alone and fits the step, otherwise in chunks.
 5. **Decoding.** Once its last prompt token has run, every step it is in gives it one row and returns that row's logits; the sampler picks the next id, which goes out at once as a `Token` event and becomes the next row.
 6. **Ending**, in one of five ways:
    - a stop id (the checkpoint's end-of-sequence ids, 151643 and 151645 for Qwen3-8B): `stop`;
-   - `max_tokens` ids generated: `length`;
+   - the reply limit reached (the request's `max_tokens`, the output cap, or the context left: see [the output cap](#the-output-cap)): `length`;
    - prompt plus reply fill the request's bound, the context cap or the pool, whichever is smaller: `length` (the usual `max_model_len` convention: prompt + completion ≤ context);
    - a stop string, found by the server on the text, which cancels the request in the engine: `stop`;
    - a cancel: the client went away.
@@ -159,6 +173,7 @@ The calibration's hard rule: a local engine is not a public service by accident.
 | `--max-model-len` | the model's served positions (40,960 for Qwen3) | tokens one request holds, prompt and reply; `128k` is 128,000 and `128K` is 131,072; `auto` and `-1` mean the default, as in vLLM; a length over the model's positions is refused first |
 | `--kv-cache-memory-bytes` | `18Gi` | bytes of the KV pool, `18G` and `18Gi` alike; at least one request of `--max-model-len` must fit. Wins over `--gpu-memory-utilization` (one start-up line says the fraction is ignored), as in vLLM |
 | `--gpu-memory-utilization` | not set | a fraction in (0, 1] of the machine's total memory (`MemTotal`) this server may use for weights, KV pool and workspace; the pool is what is left, refused with the numbers when nothing is. Without it and without `--kv-cache-memory-bytes` the pool is a fixed 18 GiB |
+| `--override-generation-config` | none | vLLM's option, a JSON object of four keys: `max_new_tokens` (the [output cap](#the-output-cap)), and `temperature`, `top_p`, `top_k`, which replace the sampling defaults of `generation_config.json` (a request's own values still win). Any other key is refused, naming it; for example `'{"max_new_tokens": 4096, "temperature": 0.7}'` |
 | `--max-num-seqs` | 8 | requests running at once |
 | `--max-num-batched-tokens` | 2,048 | rows one step computes at most |
 | `--long-prefill-token-threshold` | 512 | rows of a prompt chunk while another request runs; alone, a prompt is not cut (vLLM's default is off) |
@@ -223,7 +238,7 @@ With a key, add `-H "Authorization: Bearer $TORCLM_API_KEY"`. Any OpenAI client 
 
 - **Start-up**: `opening model`, the memory plan (weights, KV pool, workspace, the memory kept for the system, what is usable), a line at each tenth of the weights, `weights loaded` with its speed, each later step that takes 0.1 s or more (the device memory probe, the kernel modules, the KV pool and workspace), then `ready in` the seconds since the model opened.
 - **A model from the hub**, before start-up: `model <id> at <commit> (cache)`, or for a download `looking up <id> at <revision> on <endpoint>`, `<id> at <commit>: <n> files, <size> (<size> to download)`, `downloading <file> (<size>)` (or `<file>: in the cache`), `<file> 30% (1.2 / 3.9 GB)` at each tenth of a file over 100 MiB, then `model <id> at <commit> (downloaded)`, each with the snapshot `folder`.
-- **One `request` line when a request ends**: finished, failed, refused or cancelled (its client went away). `id` is the first eight hex digits of the `chatcmpl-` id the reply carries; `status` is the HTTP status (`-` when no response was sent: a client that left a JSON request); `stream` says whether the reply is streamed; `prompt_tokens` and `completion_tokens` count tokens, and `cached` the prompt tokens taken from the [prefix cache](#the-prefix-cache) (absent when the request ended before the engine said); `ttft_ms` is the time from the request's arrival to its first token; `duration_ms` is its whole time; `tok_s` is the tokens after the first per second of decoding (the time after the first token); `finish` is `stop`, `length`, `cancelled` or `error`. A refused request (400, 401, 403, 404, 413, 415, 503) has no token fields, and a 400 names the field at fault in `param`. A streamed reply's status is the 200 it began with, so one that fails midway says `finish=error`. `/v1/models` is logged like any request, and a retrieve as `path=/v1/models/{model}` (never the name asked for); `/health` only at `debug`.
+- **One `request` line when a request ends**: finished, failed, refused or cancelled (its client went away). `id` is the first eight hex digits of the `chatcmpl-` id the reply carries; `status` is the HTTP status (`-` when no response was sent: a client that left a JSON request); `stream` says whether the reply is streamed; `prompt_tokens` and `completion_tokens` count tokens, and `cached` the prompt tokens taken from the [prefix cache](#the-prefix-cache) (absent when the request ended before the engine said); `ttft_ms` is the time from the request's arrival to its first token; `duration_ms` is its whole time; `tok_s` is the tokens after the first per second of decoding (the time after the first token); `finish` is the reply's own `finish_reason` (`stop`, `length`, `tool_calls`), or `cancelled` or `error`. A refused request (400, 401, 403, 404, 413, 415, 503) has no token fields, and a 400 names the field at fault in `param`. A streamed reply's status is the 200 it began with, so one that fails midway says `finish=error`. `/v1/models` is logged like any request, and a retrieve as `path=/v1/models/{model}` (never the name asked for); `/health` only at `debug`.
 - **Never logged**: a prompt, a reply, an error message (it can quote the client's values), a header (so never the key or the `Host`), a query string, or a path or method that is not one of this server's own (those are `other`).
 - **Level**: `--log-level error|warn|info|debug|trace` (default `info`), before or after the command. The `RUST_LOG` environment variable, in the standard `tracing` filter syntax (for example `RUST_LOG=torclm_server=debug,info`), wins over the flag when it is set. A filter that names only one crate (`RUST_LOG=torclm_server=debug`) hides every other crate's lines, the start-up ones included: write `RUST_LOG=info,torclm_server=debug` to keep them. Colour is used only when standard error is a terminal.
 

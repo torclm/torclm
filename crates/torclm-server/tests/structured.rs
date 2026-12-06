@@ -418,9 +418,27 @@ async fn the_log_line_counts_calls_and_shows_no_text() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("tool_calls=2"), "{}", lines[0]);
+    // The line's finish is the reply's finish_reason.
+    assert!(lines[0].contains("finish=tool_calls"), "{}", lines[0]);
     for secret in ["get_weather", "Paris", "plan", "get_time"] {
         assert!(!lines[0].contains(secret), "{}", lines[0]);
     }
+}
+
+#[tokio::test]
+async fn a_streamed_reply_with_calls_logs_finish_tool_calls() {
+    let logs = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(Level::INFO)
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let request = body(json!({"tools": tools()}));
+    let reply = streamed(weather(), request).await;
+    assert_eq!(reply.finishes, ["tool_calls"]);
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("finish=tool_calls"), "{text}");
 }
 
 #[tokio::test]

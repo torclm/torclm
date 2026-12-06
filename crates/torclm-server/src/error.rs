@@ -49,10 +49,18 @@ impl HttpError {
 impl From<SubmitError> for HttpError {
     fn from(e: SubmitError) -> HttpError {
         match e {
-            SubmitError::EmptyPrompt
-            | SubmitError::TooLong { .. }
-            | SubmitError::NeverFits { .. }
-            | SubmitError::Invalid(_) => HttpError::invalid(e.to_string(), Some("messages")),
+            // A prompt that leaves no room for a reply, whatever bounds it (the context, or the
+            // pool when it is smaller): OpenAI's refusal, which clients know how to act on.
+            SubmitError::TooLong { tokens, context } => {
+                HttpError::from_body(ApiErrorBody::context_length_exceeded(context, tokens))
+            }
+            SubmitError::NeverFits {
+                tokens,
+                pool_tokens,
+            } => HttpError::from_body(ApiErrorBody::context_length_exceeded(pool_tokens, tokens)),
+            SubmitError::EmptyPrompt | SubmitError::Invalid(_) => {
+                HttpError::invalid(e.to_string(), Some("messages"))
+            }
             SubmitError::ShuttingDown | SubmitError::Failed => {
                 HttpError::from_body(ApiErrorBody::unavailable(e.to_string()))
             }

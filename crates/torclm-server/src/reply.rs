@@ -43,6 +43,15 @@ impl Ending {
     }
 }
 
+/// The word of a request's log line for a finished reply: the reply's own `finish_reason`
+/// (`tool_calls` when it holds function calls), else the ending's word.
+pub(crate) fn finish_word(ending: Ending, finish: torclm_api::FinishReason) -> &'static str {
+    match finish {
+        torclm_api::FinishReason::ToolCalls => "tool_calls",
+        _ => ending.word(),
+    }
+}
+
 /// What one event (or the end of the events) means for the reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -181,5 +190,21 @@ impl Reply {
             engine_gone,
             engine_ended,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_word_is_the_replys_finish_reason() {
+        use torclm_api::FinishReason as Api;
+        let eos = Ending::Engine(FinishReason::Eos);
+        assert_eq!(finish_word(eos, Api::ToolCalls), "tool_calls");
+        assert_eq!(finish_word(eos, eos.api()), "stop");
+        let full = Ending::Engine(FinishReason::ContextFull);
+        assert_eq!(finish_word(full, full.api()), "length");
+        assert_eq!(finish_word(Ending::StopString, Api::Stop), "stop");
     }
 }

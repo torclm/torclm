@@ -17,7 +17,7 @@ use torclm_engine::{
     prefix_root, spawn,
 };
 use torclm_gpu::{Gpu, MemoryPlan, mem_total_bytes};
-use torclm_model::generation::{SamplingDefaults, eos_ids, sampling_defaults};
+use torclm_model::generation::{GenerationOverride, SamplingDefaults, eos_ids, sampling_defaults};
 use torclm_model::plan::{check_context, serve_request};
 use torclm_model::{Checkpoint, LoadStats, ModelShape};
 use torclm_server::{AppState, ServerConfig, TextSide, served_name};
@@ -27,7 +27,7 @@ use crate::config::{API_KEY_VARIABLE, Config};
 use crate::error::CliError;
 use crate::fmt::size;
 use crate::logging::log_open;
-use crate::options::prefix_cache_line;
+use crate::options::{output_cap_line, prefix_cache_line};
 use crate::pool::{kv_pool_tokens, pool_bytes};
 
 /// What the command line asked for.
@@ -50,6 +50,8 @@ pub struct Options {
     pub kv_cache_memory_bytes: Option<u64>,
     /// The fraction of the machine's memory the server may use (`None`: not given).
     pub gpu_memory_utilization: Option<f64>,
+    /// `--override-generation-config`: the output cap and the sampling defaults it replaces.
+    pub generation_override: GenerationOverride,
     /// Requests running at once.
     pub max_num_seqs: usize,
     /// Rows one step computes at most.
@@ -181,7 +183,7 @@ pub fn print_started(started: &Started, context: usize) {
 fn print_sampling(defaults: Option<&SamplingDefaults>) {
     match defaults {
         Some(d) => println!(
-            "sampling defaults (generation_config.json): temperature {}, top-k {}, top-p {}",
+            "sampling defaults (generation_config.json, --override-generation-config): temperature {}, top-k {}, top-p {}",
             d.temperature, d.top_k, d.top_p
         ),
         None => println!("sampling defaults: none (greedy unless a request asks)"),
@@ -284,7 +286,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     // The text side first: a folder without a tokenizer or template fails before the load.
     let text = Arc::new(TextSide::open(dir)?);
     let eos = eos_ids(dir)?;
-    let defaults = sampling_defaults(dir)?;
+    let defaults = options.generation_override.apply(sampling_defaults(dir)?);
     let address = SocketAddr::new(options.host, options.port);
     let listener = std::net::TcpListener::bind(address)
         .and_then(|l| l.set_nonblocking(true).map(|()| l))
@@ -314,6 +316,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         println!("{note}");
     }
     print_sampling(defaults.as_ref());
+    if let Some(cap) = options.generation_override.max_new_tokens {
+        eprintln!("{}", output_cap_line(cap));
+    }
     match &api_key {
         Some(_) => println!("API key: required (from {key_source})"),
         None => println!("API key: none"),
@@ -341,6 +346,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         api_key,
         served_model_name: name,
         allowed_hosts: options.allowed_hosts.clone(),
+        max_new_tokens: options.generation_override.max_new_tokens,
         ..ServerConfig::new(String::new())
     };
     let engine = started.engine.clone();

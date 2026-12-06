@@ -123,3 +123,172 @@ pub fn sampling_defaults(dir: &Path) -> Result<Option<SamplingDefaults>, ModelEr
         top_p,
     }))
 }
+
+/// What `--override-generation-config` sets (vLLM's option, four keys): the reply cap and the
+/// sampling defaults. The sampling keys replace the values of `generation_config.json`; a
+/// request's own values still win over both.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GenerationOverride {
+    /// `max_new_tokens`: the most tokens a reply holds, and its default.
+    pub max_new_tokens: Option<usize>,
+    /// `temperature`, in [0, 2].
+    pub temperature: Option<f32>,
+    /// `top_p`, in (0, 1].
+    pub top_p: Option<f32>,
+    /// `top_k`; 0 is off.
+    pub top_k: Option<usize>,
+}
+
+impl GenerationOverride {
+    /// Reads a JSON object. Any key other than the four is refused by name, a value out of range
+    /// is refused naming its key.
+    pub fn parse(text: &str) -> Result<GenerationOverride, String> {
+        let json: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?;
+        let serde_json::Value::Object(map) = json else {
+            return Err("expected a JSON object, such as {\"max_new_tokens\": 4096}".to_string());
+        };
+        let mut out = GenerationOverride::default();
+        for (key, value) in &map {
+            match key.as_str() {
+                "max_new_tokens" => {
+                    out.max_new_tokens = Some(
+                        value
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|n| *n >= 1)
+                            .ok_or_else(|| {
+                                format!("max_new_tokens holds {value}, not an integer of 1 or more")
+                            })?,
+                    );
+                }
+                "temperature" => {
+                    let t = value
+                        .as_f64()
+                        .filter(|t| (0.0..=2.0).contains(t))
+                        .ok_or_else(|| {
+                            format!("temperature holds {value}, not a number in [0, 2]")
+                        })?;
+                    out.temperature = Some(t as f32);
+                }
+                "top_p" => {
+                    let p = value
+                        .as_f64()
+                        .filter(|p| *p > 0.0 && *p <= 1.0)
+                        .ok_or_else(|| format!("top_p holds {value}, not a number in (0, 1]"))?;
+                    out.top_p = Some(p as f32);
+                }
+                "top_k" => {
+                    out.top_k = Some(
+                        value
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| {
+                                format!("top_k holds {value}, not a non-negative integer")
+                            })?,
+                    );
+                }
+                other => {
+                    return Err(format!(
+                        "`{other}` is not supported; the keys are max_new_tokens, temperature, \
+                         top_p and top_k"
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The sampling defaults once the override replaces the checkpoint's: each key given wins;
+    /// the others keep the checkpoint's value, or the neutral one (temperature 1, top-k off,
+    /// top-p 1) when the checkpoint recommends no sampling. No sampling key: `base` unchanged.
+    pub fn apply(&self, base: Option<SamplingDefaults>) -> Option<SamplingDefaults> {
+        if self.temperature.is_none() && self.top_p.is_none() && self.top_k.is_none() {
+            return base;
+        }
+        let base = base.unwrap_or(SamplingDefaults {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+        });
+        Some(SamplingDefaults {
+            temperature: self.temperature.unwrap_or(base.temperature),
+            top_k: self.top_k.unwrap_or(base.top_k),
+            top_p: self.top_p.unwrap_or(base.top_p),
+        })
+    }
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    #[test]
+    fn the_four_keys_parse() {
+        let o = GenerationOverride::parse(
+            r#"{"max_new_tokens": 100, "temperature": 0.5, "top_p": 0.9, "top_k": 20}"#,
+        )
+        .unwrap();
+        assert_eq!(o.max_new_tokens, Some(100));
+        assert_eq!(o.temperature, Some(0.5));
+        assert_eq!(o.top_p, Some(0.9));
+        assert_eq!(o.top_k, Some(20));
+        assert_eq!(
+            GenerationOverride::parse("{}").unwrap(),
+            GenerationOverride::default()
+        );
+    }
+
+    #[test]
+    fn another_key_is_refused_by_name() {
+        for key in [
+            "presence_penalty",
+            "frequency_penalty",
+            "repetition_penalty",
+            "seed",
+        ] {
+            let error = GenerationOverride::parse(&format!(r#"{{"{key}": 1}}"#)).unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
+    }
+
+    #[test]
+    fn bad_values_and_shapes_are_refused() {
+        for text in [
+            "[]",
+            "nope",
+            r#"{"max_new_tokens": 0}"#,
+            r#"{"max_new_tokens": "9"}"#,
+            r#"{"temperature": 3}"#,
+            r#"{"top_p": 0}"#,
+            r#"{"top_k": -1}"#,
+        ] {
+            assert!(GenerationOverride::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn sampling_keys_replace_the_checkpoints_values() {
+        let base = Some(SamplingDefaults {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+        });
+        let o = GenerationOverride::parse(r#"{"temperature": 0.2}"#).unwrap();
+        let got = o.apply(base).unwrap();
+        assert_eq!((got.temperature, got.top_k, got.top_p), (0.2, 20, 0.95));
+        let o = GenerationOverride::parse(r#"{"top_k": 5, "top_p": 0.5}"#).unwrap();
+        let got = o.apply(base).unwrap();
+        assert_eq!((got.temperature, got.top_k, got.top_p), (0.6, 5, 0.5));
+        // No sampling key (the cap alone): the checkpoint's defaults, or none, untouched.
+        let cap = GenerationOverride::parse(r#"{"max_new_tokens": 7}"#).unwrap();
+        assert_eq!(cap.apply(base), base);
+        assert_eq!(cap.apply(None), None);
+        // A key over a checkpoint that recommends nothing: neutral for the others.
+        let got = GenerationOverride::parse(r#"{"top_k": 3}"#)
+            .unwrap()
+            .apply(None)
+            .unwrap();
+        assert_eq!((got.temperature, got.top_k, got.top_p), (1.0, 3, 1.0));
+    }
+}

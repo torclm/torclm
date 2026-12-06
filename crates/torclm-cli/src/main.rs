@@ -38,9 +38,10 @@ use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
 use crate::options::{
-    AUTO_LEN, ModelArg, PrefixCaching, VllmOnly, fraction_arg, kv_bytes_arg, max_model_len_arg,
-    positive_arg,
+    AUTO_LEN, ModelArg, PrefixCaching, VllmOnly, fraction_arg, generation_override_arg,
+    kv_bytes_arg, max_model_len_arg, positive_arg,
 };
+use torclm_model::generation::GenerationOverride;
 
 /// A `--temperature` value: a number in [0, 2] (0 is greedy).
 fn temperature_arg(text: &str) -> Result<f32, String> {
@@ -211,6 +212,12 @@ enum Command {
         /// `--kv-cache-memory-bytes` is given.
         #[arg(long, value_name = "FRACTION", value_parser = fraction_arg)]
         gpu_memory_utilization: Option<f64>,
+        /// Generation defaults as a JSON object, as in vLLM: `max_new_tokens` (the reply limit of
+        /// a request that sets none, and the most any request gets; clamped silently, the reply
+        /// ends with `length`), and `temperature`, `top_p`, `top_k` (they replace the values of
+        /// `generation_config.json`; a request's own values still win). Any other key is refused.
+        #[arg(long, value_name = "JSON", value_parser = generation_override_arg)]
+        override_generation_config: Option<GenerationOverride>,
         /// Requests running at once; the others wait.
         #[arg(long, default_value_t = 8, value_parser = positive_arg)]
         max_num_seqs: usize,
@@ -339,6 +346,7 @@ fn run(command: Command) -> Result<(), CliError> {
             max_model_len,
             kv_cache_memory_bytes,
             gpu_memory_utilization,
+            override_generation_config,
             max_num_seqs,
             max_num_batched_tokens,
             long_prefill_token_threshold,
@@ -362,6 +370,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     max_model_len: max_model_len.filter(|n| *n != AUTO_LEN),
                     kv_cache_memory_bytes,
                     gpu_memory_utilization,
+                    generation_override: override_generation_config.unwrap_or_default(),
                     max_num_seqs,
                     max_num_batched_tokens,
                     long_prefill_token_threshold,
