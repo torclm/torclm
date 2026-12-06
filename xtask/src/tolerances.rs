@@ -1,4 +1,4 @@
-//! `cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file>`
+//! `cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file> [--delta-from <file>]`
 //!
 //! Derives the oracle tolerances from two references and writes them down: twice the largest
 //! difference between the second reference's teacher-forced scores and the first reference's
@@ -8,20 +8,34 @@
 //! derived, plus the corpus-level NLL clause (a near-tie width above 0.125 is recorded with what it
 //! does to each free run). If any fails, or a spread is zero, nothing is written. An existing
 //! `--out` is never overwritten.
+//!
+//! One exception to "a spread is zero": δ, the near-tie width, is measured only at uncertain
+//! positions (a reference gap below `UNCERTAIN_GAP`, 1 nat). A pair whose first reference has
+//! no such position (the long prompts, whose answers are confident) has nothing to measure δ
+//! from. For such a pair only, `--delta-from <tolerances file>` takes δ from another file of the
+//! same model and revision. The flag is refused when the first reference has any uncertain
+//! position (a zero `gap_shift` measured there stays a refused zero spread), and the lending file
+//! must have been derived with the same `uncertain_gap` and `plausible_logprob`, for references
+//! of the same model and revision (its reference folder's manifest, next to it, says so), with a
+//! δ it measured itself (no `delta_from` of its own). The output records the lending file's name,
+//! SHA-256 and reference as `delta_from`; every other tolerance is still twice this pair's own
+//! spread. δ acts only where a reference gap is below δ; with no uncertain position that is a gap
+//! in [1, δ), such as a gap of exactly 1.0 under a δ of 1.0000002, where the lending set's rule
+//! already treats it as a near-tie.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use torclm_oracle::{
     FreeRun, PLAUSIBLE_LOGPROB, PositionScores, UNCERTAIN_GAP, corpus_nll, free_run, read_dir,
     spread, teacher_forced, tolerances,
 };
 
-const USAGE: &str =
-    "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file>";
+const USAGE: &str = "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file> [--delta-from <tolerances file>]";
 
 /// A near-tie width above this makes position 0 of the three-turn oracle (gap 0.125) a near-tie,
 /// which ends its free run before it starts. The owner lifted the stop at this value (decision
@@ -37,11 +51,13 @@ pub struct Options {
     pub second: PathBuf,
     /// The file to write; it must not exist.
     pub out: PathBuf,
+    /// A tolerances file to take δ from, only when this pair has no uncertain position.
+    pub delta_from: Option<PathBuf>,
 }
 
 /// Parses the arguments after `oracle-tolerances`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
-    let (mut reference, mut second, mut out) = (None, None, None);
+    let (mut reference, mut second, mut out, mut delta_from) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it
@@ -51,6 +67,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--reference" => reference = Some(PathBuf::from(value)),
             "--second" => second = Some(PathBuf::from(value)),
             "--out" => out = Some(PathBuf::from(value)),
+            "--delta-from" => delta_from = Some(PathBuf::from(value)),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
@@ -59,6 +76,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             reference,
             second,
             out,
+            delta_from,
         }),
         _ => Err(USAGE.to_string()),
     }
@@ -103,10 +121,30 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             options.out.display()
         ));
     }
-    let (_, first) = read_dir(&options.reference).map_err(|e| e.to_string())?;
+    let (manifest, first) = read_dir(&options.reference).map_err(|e| e.to_string())?;
     let (_, second) = read_dir(&options.second).map_err(|e| e.to_string())?;
     let measured = spread(&first, &second).map_err(|e| e.to_string())?;
-    let tol = tolerances(&measured).map_err(|e| e.to_string())?;
+    let (tol, delta_from) = match &options.delta_from {
+        None => (tolerances(&measured).map_err(|e| e.to_string())?, None),
+        Some(file) => {
+            let uncertain = uncertain_positions(&first);
+            if uncertain != 0 {
+                return Err(format!(
+                    "--delta-from is only for a pair with no uncertain position; the first reference has {uncertain} (gap < {UNCERTAIN_GAP})"
+                ));
+            }
+            let lender = lender(file, &manifest.model, &manifest.revision)?;
+            // Twice the other spreads; δ from the file (half of it stands in for gap_shift,
+            // which is zero here as no position is uncertain).
+            let mut tol = tolerances(&torclm_oracle::Spread {
+                gap_shift: lender.delta / 2.0,
+                ..measured
+            })
+            .map_err(|e| e.to_string())?;
+            tol.delta = lender.delta;
+            (tol, Some(lender))
+        }
+    };
     let mut lines = vec![
         format!(
             "spread: gap_shift {} top1 {} mean_abs {} nll {} nll_corpus {}",
@@ -164,14 +202,20 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             broken.join("\n  ")
         ));
     }
-    if tol.delta > DELTA_NOTE {
+    if let Some(lender) = &delta_from {
+        lines.push(format!(
+            "delta {} from {} (sha256 {}): no uncertain position in this pair",
+            tol.delta, lender.file, lender.sha256
+        ));
+    }
+    if tol.delta > DELTA_NOTE && delta_from.is_none() {
         lines.push(format!(
             "NOTE: delta {} > {DELTA_NOTE}: the three-turn oracle's position 0 (gap 0.125) is a near-tie; see free_run_consequences",
             tol.delta
         ));
     }
 
-    let doc = json!({
+    let mut doc = json!({
         "reference": folder_name(&options.reference),
         "second_reference": folder_name(&options.second),
         "multiplier": 2,
@@ -191,6 +235,14 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         "date": date,
         "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
     });
+    if let Some(lender) = delta_from {
+        doc["delta_from"] = json!({
+            "file": lender.file,
+            "sha256": lender.sha256,
+            "reference": lender.reference,
+            "reason": "the first reference has no uncertain position (every gap is at least uncertain_gap), so delta cannot be measured from this pair; it comes from that file, derived for the same model and revision with the same thresholds and a measured delta; every other tolerance is twice this pair's spread",
+        });
+    }
     let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -200,6 +252,83 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     lines.push(format!("wrote {}", options.out.display()));
     Ok(lines.join("\n"))
+}
+
+/// The positions of the first reference whose top-1/top-2 gap is below [`UNCERTAIN_GAP`].
+fn uncertain_positions(first: &[torclm_oracle::OracleFile]) -> usize {
+    first
+        .iter()
+        .flat_map(|f| &f.top_logprobs)
+        .filter(|top| top[0].1 - top[1].1 < UNCERTAIN_GAP)
+        .count()
+}
+
+/// A tolerances file that lends its δ, checked.
+struct Lender {
+    delta: f64,
+    file: String,
+    sha256: String,
+    reference: String,
+}
+
+/// Reads and checks the `--delta-from` file: a positive δ it measured itself (no `delta_from`),
+/// the code's `uncertain_gap` and `plausible_logprob`, and a reference folder next to it whose
+/// manifest names `model` and `revision`.
+fn lender(file: &Path, model: &str, revision: &str) -> Result<Lender, String> {
+    let at = |m: String| format!("--delta-from {}: {m}", file.display());
+    let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|e| at(e.to_string()))?;
+    let delta = match doc.get("delta").and_then(Value::as_f64) {
+        Some(d) if d > 0.0 && d.is_finite() => d,
+        _ => return Err(at("no positive delta".into())),
+    };
+    if doc.get("delta_from").is_some() {
+        return Err(at(
+            "its delta was itself lent; lend only a measured delta".into()
+        ));
+    }
+    let threshold = |key: &str| doc.get(key).and_then(Value::as_f64);
+    if threshold("uncertain_gap") != Some(UNCERTAIN_GAP)
+        || threshold("plausible_logprob") != Some(PLAUSIBLE_LOGPROB)
+    {
+        return Err(at(format!(
+            "derived with other thresholds than the code's (uncertain_gap {UNCERTAIN_GAP}, plausible_logprob {PLAUSIBLE_LOGPROB})"
+        )));
+    }
+    let reference = doc
+        .get("reference")
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty() && !r.contains(['/', '\\']) && *r != "..")
+        .ok_or_else(|| at("no reference folder name".into()))?;
+    let manifest_path = file
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(reference)
+        .join("manifest.json");
+    let manifest: Value = std::fs::read(&manifest_path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        .map_err(|e| at(format!("its reference {}: {e}", manifest_path.display())))?;
+    let (lent_model, lent_revision) = (
+        manifest.get("model").and_then(Value::as_str),
+        manifest.get("revision").and_then(Value::as_str),
+    );
+    if lent_model != Some(model) || lent_revision != Some(revision) {
+        return Err(at(format!(
+            "derived for {} at {}, not {model} at {revision}",
+            lent_model.unwrap_or("?"),
+            lent_revision.unwrap_or("?")
+        )));
+    }
+    Ok(Lender {
+        delta,
+        file: file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        reference: reference.to_string(),
+    })
 }
 
 /// The UTC date `YYYY-MM-DD` of a Unix time (days since 1970 to a civil date, after Howard

@@ -11,6 +11,210 @@ fn args(a: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn parses_delta_from() {
+    let o = parse_args(&args(&[
+        "--reference",
+        "a",
+        "--second",
+        "b",
+        "--out",
+        "c",
+        "--delta-from",
+        "t.json",
+    ]))
+    .unwrap();
+    assert_eq!(
+        o.delta_from.as_deref().and_then(Path::to_str),
+        Some("t.json")
+    );
+    let o = parse_args(&args(&["--reference", "a", "--second", "b", "--out", "c"])).unwrap();
+    assert_eq!(o.delta_from, None);
+}
+
+/// A pair whose only position is confident (gap 2): gap_shift is zero, the other spreads not.
+fn confident_pair(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (a, b) = (dir.join("long"), dir.join("long-second"));
+    for (d, teacher) in [(&a, None), (&b, Some(0.0625))] {
+        std::fs::create_dir_all(d).unwrap();
+        let manifest = json!({"model": "m", "revision": "r", "eos_token_ids": [2], "new_tokens": 1, "attention_implementation": "sdpa"});
+        std::fs::write(d.join("manifest.json"), manifest.to_string()).unwrap();
+        let top = top20(&[(10, -0.1), (11, -2.1)]);
+        let mut file =
+            json!({"id": "p", "input_ids": [1], "greedy_ids": [10], "top_logprobs": [top]});
+        if let Some(shift) = teacher {
+            // Both top ids move together: the gap stays, top-1 moves by `shift`.
+            let moved: Vec<(u32, f64)> = top
+                .iter()
+                .enumerate()
+                .map(|(i, &(id, lp))| (id, if i < 2 { lp + shift } else { lp }))
+                .collect();
+            file["teacher_forced"] =
+                json!({"ids": [10], "top_logprobs": [top], "reference_top_logprobs": [moved]});
+        }
+        std::fs::write(d.join("p.json"), file.to_string()).unwrap();
+    }
+    (a, b)
+}
+
+/// A lender: a tolerances file in `dir` with its reference folder beside it, whose manifest names
+/// `model`/`revision`. `edit` changes the file's JSON before it is written.
+fn lender(
+    dir: &Path,
+    name: &str,
+    model: &str,
+    revision: &str,
+    edit: impl Fn(&mut Value),
+) -> std::path::PathBuf {
+    let reference = format!("{name}-ref");
+    std::fs::create_dir_all(dir.join(&reference)).unwrap();
+    let manifest = json!({"model": model, "revision": revision, "eos_token_ids": [2], "new_tokens": 1, "attention_implementation": "eager"});
+    std::fs::write(
+        dir.join(&reference).join("manifest.json"),
+        manifest.to_string(),
+    )
+    .unwrap();
+    let mut doc = json!({"reference": reference, "delta": 1.0, "uncertain_gap": 1.0, "plausible_logprob": -10.0});
+    edit(&mut doc);
+    let path = dir.join(format!("{name}.json"));
+    std::fs::write(&path, doc.to_string()).unwrap();
+    path
+}
+
+fn lend(a: &Path, b: &Path, out: &Path, from: &Path) -> Result<String, String> {
+    derive(
+        &Options {
+            reference: a.to_path_buf(),
+            second: b.to_path_buf(),
+            out: out.to_path_buf(),
+            delta_from: Some(from.to_path_buf()),
+        },
+        "2026-12-06",
+    )
+}
+
+#[test]
+fn delta_from_lends_a_checked_delta_and_records_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = confident_pair(tmp.path());
+    let out = tmp.path().join("tol-long.json");
+    // Without the flag the zero gap_shift is refused, as before.
+    let err = derive(
+        &Options {
+            reference: a.clone(),
+            second: b.clone(),
+            out: out.clone(),
+            delta_from: None,
+        },
+        "2026-12-06",
+    )
+    .unwrap_err();
+    assert!(err.contains("gap_shift"), "{err}");
+    let donor = lender(tmp.path(), "standard", "m", "r", |_| {});
+    lend(&a, &b, &out, &donor).unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(v["delta"], 1.0);
+    assert_eq!(v["spread"]["gap_shift"], 0.0);
+    assert_eq!(v["epsilon"], 0.125);
+    assert_eq!(v["delta_from"]["file"], "standard.json");
+    assert_eq!(v["delta_from"]["reference"], "standard-ref");
+    let sha = v["delta_from"]["sha256"].as_str().unwrap();
+    assert_eq!(sha.len(), 64);
+    assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[test]
+fn delta_from_refused_when_a_position_is_uncertain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let donor = lender(tmp.path(), "standard", "m", "r", |_| {});
+    // An uncertain position (gap 0.5) whose gap moves: gap_shift measured, flag refused.
+    let (c, d) = (tmp.path().join("ref"), tmp.path().join("ref-sdpa"));
+    write(&c, "eager", None);
+    write(&d, "sdpa", Some((0.0625, 0.0)));
+    let err = lend(&c, &d, &tmp.path().join("t1.json"), &donor).unwrap_err();
+    assert!(err.contains("no uncertain position"), "{err}");
+    // An uncertain position whose gap does not move (gap_shift 0): still refused, the zero
+    // spread is not hidden by a lent delta.
+    let (e, f) = (tmp.path().join("ref2"), tmp.path().join("ref2-sdpa"));
+    write(&e, "eager", None);
+    write(&f, "sdpa", Some((0.0625, 0.0625)));
+    let err = lend(&e, &f, &tmp.path().join("t2.json"), &donor).unwrap_err();
+    assert!(err.contains("the first reference has 1"), "{err}");
+    assert!(!tmp.path().join("t2.json").exists());
+}
+
+#[test]
+fn delta_from_refuses_a_bad_lender() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = confident_pair(tmp.path());
+    let cases: Vec<(std::path::PathBuf, &str)> = vec![
+        (
+            lender(tmp.path(), "no-delta", "m", "r", |d| {
+                d.as_object_mut().unwrap().remove("delta");
+            }),
+            "no positive delta",
+        ),
+        (
+            lender(tmp.path(), "neg-delta", "m", "r", |d| {
+                d["delta"] = json!(-1.0)
+            }),
+            "no positive delta",
+        ),
+        (
+            lender(tmp.path(), "lent", "m", "r", |d| {
+                d["delta_from"] = json!({"file": "x.json"})
+            }),
+            "itself lent",
+        ),
+        (
+            lender(tmp.path(), "gap", "m", "r", |d| {
+                d["uncertain_gap"] = json!(0.5)
+            }),
+            "other thresholds",
+        ),
+        (
+            lender(tmp.path(), "plausible", "m", "r", |d| {
+                d["plausible_logprob"] = json!(-5.0)
+            }),
+            "other thresholds",
+        ),
+        (
+            lender(tmp.path(), "other-rev", "m", "s", |_| {}),
+            "not m at r",
+        ),
+        (
+            lender(tmp.path(), "other-model", "n", "r", |_| {}),
+            "not m at r",
+        ),
+        (
+            lender(tmp.path(), "no-ref", "m", "r", |d| {
+                d["reference"] = json!("missing")
+            }),
+            "its reference",
+        ),
+        (
+            lender(tmp.path(), "escape", "m", "r", |d| {
+                d["reference"] = json!("../x")
+            }),
+            "no reference folder name",
+        ),
+    ];
+    for (i, (file, says)) in cases.iter().enumerate() {
+        let out = tmp.path().join(format!("out-{i}.json"));
+        let err = lend(&a, &b, &out, file).unwrap_err();
+        assert!(err.contains(says), "{}: {err}", file.display());
+        assert!(!out.exists());
+    }
+    let err = lend(
+        &a,
+        &b,
+        &tmp.path().join("out-x.json"),
+        &tmp.path().join("absent.json"),
+    )
+    .unwrap_err();
+    assert!(err.contains("absent.json"), "{err}");
+}
+
+#[test]
 fn parses_the_three_flags() {
     let o = parse_args(&args(&["--reference", "a", "--second", "b", "--out", "c"])).unwrap();
     assert_eq!(
@@ -82,6 +286,7 @@ fn derives_and_refuses_to_overwrite() {
         reference: a.clone(),
         second: b.clone(),
         out: out.clone(),
+        delta_from: None,
     };
     derive(&options, "2026-12-02").unwrap();
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
@@ -116,6 +321,7 @@ fn a_zero_spread_writes_nothing() {
             reference: a,
             second: b,
             out: out.clone(),
+            delta_from: None,
         },
         "2026-12-02",
     )

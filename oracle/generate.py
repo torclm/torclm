@@ -3,6 +3,8 @@
     python generate.py --model <snapshot folder> --out <new folder> [--attention eager|sdpa]
                        [--teacher-forced-from <oracle folder>] [--reruns 2]
                        [--dump-hidden <prompt id> --dump-dir <folder>]
+                       [--hf-overrides <json>]
+                       [--long-prompts <file> --sdpa-backend flash|efficient]
 
 For each conversation in prompts.json it renders the chat template, tokenizes, decodes 64 tokens
 greedily and records the top-20 log-probabilities at every generated position. `manifest.json`
@@ -17,18 +19,37 @@ run's free decoding.
 Everything is run `--reruns` times (default 2); the output is written only if the runs are
 identical, bit for bit.
 
+`--hf-overrides '{"rope_parameters": {"rope_type": "yarn", "factor": 4.0,
+"original_max_position_embeddings": 32768}, "max_position_embeddings": 131072}'` changes the
+model's configuration before loading, with the spelling `torclm serve` and vLLM take: only YaRN
+RoPE settings and `max_position_embeddings` are accepted (see `parse_overrides`).
+
+`--long-prompts <file> --sdpa-backend flash|efficient` is the long-prompt mode: the prompts come
+from that file (made by `long_prompts.py`) instead of prompts.json, and attention is PyTorch's
+fused SDPA restricted to one backend with `torch.nn.attention.sdpa_kernel`, so nothing falls back
+to another kernel. Eager attention cannot run there (its score matrix grows with the square of
+the prompt), so the two references are the two backends, the second teacher-forced from the
+first. It needs `--attention sdpa`. A prompt that does not leave room for the generated tokens
+within the model's positions (40,960 for Qwen3 without `--hf-overrides`) is refused.
+
 `--dump-hidden <prompt id> --dump-dir <folder>` writes `hidden-<id>.safetensors` with the
 embeddings and the output of each decoder layer over the prompt's tokens (BF16,
 `[tokens, hidden size]`), for finding the layer where an implementation departs. The dump is a
 scratch file: keep it outside the repository and never commit it.
 """
-import argparse, datetime, hashlib, json, os, re, shutil, subprocess, sys
+import argparse, contextlib, datetime, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 # Deterministic cuBLAS needs this before the first CUDA call.
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 NEW_TOKENS, TOP_K = 64, 20
+
+# What --hf-overrides accepts: the keys `torclm serve --hf-overrides` implements, nothing else.
+OVERRIDE_KEYS = ("rope_parameters", "rope_scaling", "max_position_embeddings")
+ROPE_KEYS = ("rope_type", "factor", "original_max_position_embeddings", "rope_theta")
+MAX_YARN_FACTOR = 4.0
+SDPA_BACKENDS = {"flash": "FLASH_ATTENTION", "efficient": "EFFICIENT_ATTENTION"}
 
 
 def sha256(path):
@@ -51,6 +72,92 @@ def hub_id(model):
     return "/".join(name) if len(name) <= 2 and all(name) else None
 
 
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def parse_overrides(text):
+    """`--hf-overrides` JSON to `{"rope_parameters": {...}[, "max_position_embeddings": n]}`.
+
+    Accepted: `rope_parameters` (or its older name `rope_scaling`, not both) with `rope_type`
+    "yarn", `factor` in (1, 4], `original_max_position_embeddings` and optionally `rope_theta`
+    (checked against the model's at load); `max_position_embeddings` at most
+    `original_max_position_embeddings x factor`. Any other key is refused by name. Raises
+    ValueError with the reason."""
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"not JSON: {e}") from None
+    if not isinstance(doc, dict):
+        raise ValueError("must be a JSON object")
+    unknown = sorted(set(doc) - set(OVERRIDE_KEYS))
+    if unknown:
+        raise ValueError(f"unsupported key {unknown[0]!r} (accepted: {', '.join(OVERRIDE_KEYS)})")
+    if "rope_parameters" in doc and "rope_scaling" in doc:
+        raise ValueError("give rope_parameters or rope_scaling, not both")
+    rope = doc.get("rope_parameters", doc.get("rope_scaling"))
+    if rope is None:
+        raise ValueError("needs rope_parameters")
+    if not isinstance(rope, dict):
+        raise ValueError("rope_parameters must be a JSON object")
+    unknown = sorted(set(rope) - set(ROPE_KEYS))
+    if unknown:
+        raise ValueError(f"unsupported rope_parameters key {unknown[0]!r} (accepted: {', '.join(ROPE_KEYS)})")
+    if rope.get("rope_type") != "yarn":
+        raise ValueError('rope_parameters.rope_type must be "yarn"')
+    factor = rope.get("factor")
+    if not _is_number(factor) or not 1.0 < factor <= MAX_YARN_FACTOR:
+        raise ValueError(f"rope_parameters.factor must be a number in (1, {MAX_YARN_FACTOR:g}]")
+    original = rope.get("original_max_position_embeddings")
+    if not isinstance(original, int) or isinstance(original, bool) or original < 1:
+        raise ValueError("rope_parameters.original_max_position_embeddings must be a positive integer")
+    out_rope = {"rope_type": "yarn", "factor": float(factor),
+                "original_max_position_embeddings": original}
+    if "rope_theta" in rope:
+        if not _is_number(rope["rope_theta"]) or rope["rope_theta"] <= 0:
+            raise ValueError("rope_parameters.rope_theta must be a positive number")
+        out_rope["rope_theta"] = rope["rope_theta"]
+    out = {"rope_parameters": out_rope}
+    if "max_position_embeddings" in doc:
+        n = doc["max_position_embeddings"]
+        if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= original * factor:
+            raise ValueError("max_position_embeddings must be a positive integer, at most "
+                             "original_max_position_embeddings x factor")
+        out["max_position_embeddings"] = n
+    return out
+
+
+def load_config(model_path, overrides):
+    """The model's configuration with `overrides` (from `parse_overrides`) applied, or as it is."""
+    from transformers import AutoConfig
+    config = AutoConfig.from_pretrained(model_path)
+    if overrides is None:
+        return config
+    rope = dict(overrides["rope_parameters"])
+    theta = config.rope_parameters["rope_theta"]
+    if rope.setdefault("rope_theta", theta) != theta:
+        sys.exit(f"--hf-overrides: rope_theta {rope['rope_theta']} is not the model's {theta}")
+    config.rope_parameters = {**config.rope_parameters, **rope}
+    if "max_position_embeddings" in overrides:
+        config.max_position_embeddings = overrides["max_position_embeddings"]
+    return config
+
+
+def rope_facts(model, overrides):
+    """What the loaded model's RoPE is, checked against the override (YaRN's attention factor is
+    0.1 ln(factor) + 1); recorded in the manifest."""
+    import math
+    rotary = model.model.rotary_emb
+    facts = {"rope_type": rotary.rope_type, "attention_scaling": rotary.attention_scaling,
+             "inv_freq_dtype": str(rotary.inv_freq.dtype).replace("torch.", "")}
+    if overrides is not None:
+        factor = overrides["rope_parameters"]["factor"]
+        if rotary.rope_type != "yarn" or facts["inv_freq_dtype"] != "float32" or not math.isclose(
+                rotary.attention_scaling, 0.1 * math.log(factor) + 1.0, rel_tol=1e-12):
+            sys.exit(f"--hf-overrides did not take: {facts}")
+    return facts
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True, help="snapshot folder: .../snapshots/<revision>")
@@ -63,11 +170,28 @@ def parse_args(argv=None):
                     help="how many times everything is run; the runs must be identical")
     ap.add_argument("--dump-hidden", metavar="PROMPT_ID", help="dump the hidden states of one prompt")
     ap.add_argument("--dump-dir", metavar="DIR", help="folder for the hidden-state dump")
+    ap.add_argument("--hf-overrides", metavar="JSON",
+                    help="YaRN RoPE settings applied to the model's configuration before loading")
+    ap.add_argument("--long-prompts", metavar="FILE",
+                    help="prompts file made by long_prompts.py, instead of prompts.json")
+    ap.add_argument("--sdpa-backend", choices=sorted(SDPA_BACKENDS),
+                    help="the only SDPA backend allowed (long-prompt mode)")
     args = ap.parse_args(argv)
     if args.reruns < 1:
         ap.error("--reruns must be at least 1")
     if bool(args.dump_hidden) != bool(args.dump_dir):
         ap.error("--dump-hidden and --dump-dir go together")
+    if args.hf_overrides is not None:
+        try:
+            args.hf_overrides = parse_overrides(args.hf_overrides)
+        except ValueError as e:
+            ap.error(f"--hf-overrides: {e}")
+    if bool(args.long_prompts) != bool(args.sdpa_backend):
+        ap.error("--long-prompts and --sdpa-backend go together")
+    if args.sdpa_backend and args.attention != "sdpa":
+        ap.error("--sdpa-backend needs --attention sdpa")
+    if args.long_prompts and args.dump_hidden:
+        ap.error("--dump-hidden reads prompts.json, not --long-prompts")
     return args
 
 
@@ -125,6 +249,9 @@ def run_all(torch, model, tok, prompts, refs, eos):
             p["messages"], tools=o["tools"], add_generation_prompt=o["add_generation_prompt"],
             enable_thinking=o["enable_thinking"], tokenize=False)
         ids = tok(text, add_special_tokens=False, return_tensors="pt").input_ids.to("cuda")
+        if ids.shape[1] + NEW_TOKENS > model.config.max_position_embeddings:
+            sys.exit(f"{p['id']}: {ids.shape[1]} prompt tokens + {NEW_TOKENS} do not fit in the "
+                     f"model's {model.config.max_position_embeddings} positions")
         new, top = free_run(torch, model, ids)
         assert len(new) == NEW_TOKENS or new[-1] in eos, (p["id"], len(new))
         result = {"id": p["id"], "messages": p["messages"], "options": o, "text": text,
@@ -136,7 +263,8 @@ def run_all(torch, model, tok, prompts, refs, eos):
                 sys.exit(f"{p['id']}: the prompt's token ids differ from the reference's")
             result["teacher_forced"] = teacher_forced(torch, model, ids, ref)
         results.append(result)
-        print(p["id"], len(ids[0]), "prompt tokens,", len(new), "generated", flush=True)
+        print(p["id"], len(ids[0]), "prompt tokens,", len(new), "generated, peak",
+              f"{torch.cuda.max_memory_allocated() / 2**30:.1f} GiB allocated", flush=True)
     return results
 
 
@@ -190,7 +318,8 @@ def main():
         if p.exists():
             sys.exit(f"{p} exists: oracles are never overwritten; write a new folder")
     here = Path(__file__).resolve().parent
-    prompts = json.loads((here / "prompts.json").read_text(encoding="utf-8"))
+    prompts_path = Path(args.long_prompts) if args.long_prompts else here / "prompts.json"
+    prompts = json.loads(prompts_path.read_text(encoding="utf-8"))
     if args.dump_hidden and args.dump_hidden not in [p["id"] for p in prompts]:
         sys.exit(f"--dump-hidden: no prompt '{args.dump_hidden}'")
 
@@ -200,6 +329,12 @@ def main():
         ref_manifest = json.loads((ref_dir / "manifest.json").read_text(encoding="utf-8"))
         if ref_manifest["revision"] != revision:
             sys.exit("--teacher-forced-from is a reference for another revision")
+        if ref_manifest.get("hf_overrides") != args.hf_overrides:
+            sys.exit("--teacher-forced-from was made with other --hf-overrides")
+        if ref_manifest["prompts_json_sha256"] != sha256(prompts_path):
+            sys.exit("--teacher-forced-from was made from another prompts file")
+        if args.sdpa_backend and ref_manifest.get("sdpa_backend") in (None, args.sdpa_backend):
+            sys.exit("--teacher-forced-from: the long-prompt pair needs two different SDPA backends")
         refs = {p["id"]: json.loads((ref_dir / f"{p['id']}.json").read_text(encoding="utf-8"))
                 for p in prompts}
 
@@ -208,8 +343,22 @@ def main():
     torch.use_deterministic_algorithms(True)
     torch.backends.cudnn.benchmark = False
     tok = AutoTokenizer.from_pretrained(Path(args.model))
+    config = load_config(Path(args.model), args.hf_overrides)
     model = AutoModelForCausalLM.from_pretrained(
-        Path(args.model), dtype=torch.bfloat16, attn_implementation=args.attention).to("cuda").eval()
+        Path(args.model), config=config, dtype=torch.bfloat16,
+        attn_implementation=args.attention).to("cuda").eval()
+    rope = rope_facts(model, args.hf_overrides)
+    attention = contextlib.nullcontext  # a new context for each run: sdpa_kernel's is single-use
+    if args.sdpa_backend:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        from transformers.integrations import sdpa_attention
+        # The memory-efficient backend has no grouped-query attention (`enable_gqa`), so both
+        # backends take transformers' other path: keys and values repeated per query head for
+        # prompt rows, query heads packed per key/value head for one-row steps. Same code, only
+        # the kernel differs.
+        sdpa_attention.use_gqa_in_sdpa = lambda *_args, **_kwargs: False
+        backend = getattr(SDPBackend, SDPA_BACKENDS[args.sdpa_backend])
+        attention = lambda: sdpa_kernel([backend])
     eos = model.generation_config.eos_token_id
     eos = set(eos if isinstance(eos, list) else [eos])
 
@@ -218,7 +367,8 @@ def main():
         runs = []
         for k in range(args.reruns):
             print(f"run {k + 1} of {args.reruns}", flush=True)
-            runs.append(run_all(torch, model, tok, prompts, refs, eos))
+            with attention():
+                runs.append(run_all(torch, model, tok, prompts, refs, eos))
         for k, later in enumerate(runs[1:], start=2):
             for a, b in zip(runs[0], later):
                 if a != b:
@@ -245,15 +395,26 @@ def main():
             "image_base": os.environ.get("TORCLM_ORACLE_BASE_IMAGE", "unknown"),
             "date": datetime.date.today().isoformat(),
             "generate_py_sha256": sha256(__file__),
-            "prompts_json_sha256": sha256(here / "prompts.json"),
+            "prompts_json_sha256": sha256(prompts_path),
             "reruns": args.reruns, "reruns_identical": True if args.reruns > 1 else None,
         }
+        # Only with the new options, so the manifests made without them keep their shape.
+        if args.hf_overrides is not None:
+            manifest["hf_overrides"] = args.hf_overrides
+        if args.hf_overrides is not None or args.long_prompts:
+            manifest["rope"] = rope
+        if args.long_prompts:
+            manifest["prompts_file"] = prompts_path.name
+            manifest["sdpa_backend"] = args.sdpa_backend
+            manifest["sdpa_gqa"] = "repeat_kv for prompt rows, pack_gqa for one-row steps"
         if ref_manifest is not None:
             manifest["teacher_forced_from"] = {
                 "folder": Path(args.teacher_forced_from).name,
                 "attention_implementation": ref_manifest["attention_implementation"],
                 "generate_py_sha256": ref_manifest["generate_py_sha256"],
             }
+            if "sdpa_backend" in ref_manifest:
+                manifest["teacher_forced_from"]["sdpa_backend"] = ref_manifest["sdpa_backend"]
         (tmp / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         os.rename(tmp, out)  # the only moment the result appears
     except BaseException:

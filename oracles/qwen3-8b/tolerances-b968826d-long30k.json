@@ -1,0 +1,36 @@
+{
+  "reference": "b968826d9c46dd6066d109eabc6255188de91218-long30k-flash",
+  "second_reference": "b968826d9c46dd6066d109eabc6255188de91218-long30k-efficient",
+  "multiplier": 2,
+  "spread": {
+    "gap_shift": 0.0,
+    "top1": 0.16072604060173035,
+    "mean_abs": 0.11305629494913164,
+    "nll": 0.001735377018637685,
+    "nll_corpus": 0.001735377018637685
+  },
+  "delta": 1.0000001788139343,
+  "epsilon": 0.3214520812034607,
+  "epsilon_mean": 0.22611258989826327,
+  "epsilon_nll": 0.00347075403727537,
+  "epsilon_nll_corpus": 0.00347075403727537,
+  "uncertain_gap": 1.0,
+  "plausible_logprob": -10.0,
+  "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
+  "free_run_consequences": [
+    {
+      "prompt": "long-plain-30k",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    }
+  ],
+  "date": "2026-12-06",
+  "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
+  "delta_from": {
+    "file": "tolerances-b968826d.json",
+    "sha256": "86833d247eb2d246ec2dc34aaa79384ab5b5fdca0b6ddbc697a91441052f53bf",
+    "reference": "b968826d9c46dd6066d109eabc6255188de91218",
+    "reason": "the first reference has no uncertain position (every gap is at least uncertain_gap), so delta cannot be measured from this pair; it comes from that file, derived for the same model and revision with the same thresholds and a measured delta; every other tolerance is twice this pair's spread"
+  }
+}
