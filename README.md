@@ -14,20 +14,20 @@ Speed, measured on a DGX Spark with receipts (0.1.0's release checks, `torclm se
 
 | What | Measured | Target |
 | --- | --- | --- |
-| First token of a 4,000-token prompt (engine / over HTTP) | 1.54 / 1.55 s | ≤ 3 s |
+| First token of a 4,000-token prompt (engine / over HTTP) | 1.55 / 1.55 s, 1.56 / 1.56 s | ≤ 3 s |
 | Prefix cache: first token of a 27,538-token prompt with tool definitions, cold | 34.1 s | |
 | Prefix cache: the next turn, 495 / 998 tokens added (27,520 tokens found) | 1.30 / 2.35 s | ≤ 3 s |
-| Decode, one request, short prompt | 14.3 tokens/s | ≥ 14 |
-| Decode, one request, at 4K context | 14.0 tokens/s | ≥ 12 |
-| Decode, 4 requests at 1K context, in total | 55 tokens/s | ≥ 45 |
-| Decode, 8 requests at 1K context, in total (information) | 101 tokens/s | |
+| Decode, one request, short prompt | 14.2, 14.1 tokens/s | ≥ 14 |
+| Decode, one request, at 4K context | 13.8, 13.8 tokens/s | ≥ 12 |
+| Decode, 4 requests at 1K context, in total | 54.4, 54.4 tokens/s | ≥ 45 |
+| Decode, 8 requests at 1K context, in total (information) | 102, 102 tokens/s | |
 | Long contexts (YaRN on): first token of a 32,166 / 63,252 / 119,880-token prompt, cold | 45 s / 2.7 min / 9.1 min | |
 | Long contexts (YaRN on): the next turn, about 1,000 tokens added, at those depths | 2.5 / 4.6 / 8.4 s | |
 | Long contexts (YaRN on): decode at a 127,000-token context | 6.3 tokens/s | |
 
-The long-context rows are the median of 5 runs at 32,166 tokens, of 3 at 63,252 and a single run at 119,880 (each takes minutes; the warm turns are the median of 5). The prefix-cache and long-context rows are measured over HTTP on `torclm serve`'s request line, on a conversation built from public text ([serving](docs/serving.md#the-prefix-cache); the long-context rows [there too](docs/serving.md#long-contexts-yarn): YaRN is off unless asked for, costs nothing measurable on short prompts, and a cold long prompt is slow until tensor-core attention in M4, which is why the prefix cache matters). One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 20 to 21 % of that speed. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+The long-context rows are the median of 5 runs at 32,166 tokens, of 3 at 63,252 and a single run at 119,880 (each takes minutes; the warm turns are the median of 5). The prefix-cache and long-context rows are measured over HTTP on `torclm serve`'s request line, on a conversation built from public text ([serving](docs/serving.md#the-prefix-cache); the long-context rows [there too](docs/serving.md#long-contexts-yarn): YaRN is off unless asked for, costs nothing measurable on short prompts, and a cold long prompt is slow until tensor-core attention in M4, which is why the prefix cache matters). One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 18 to 21 % of that speed (18 % in this run). Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
-The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means). Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.3 measured above with a receipt.
+The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means). Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.2 measured above with a receipt.
 
 | Checkpoint | Level of checking | Decode, one request |
 | --- | --- | --- |

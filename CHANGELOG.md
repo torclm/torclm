@@ -24,7 +24,7 @@ The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points f
   - A client that goes away (a tab closed, `curl` killed, a timeout) stops costing anything within one step.
   - Sampling with temperature, top-k, top-p, `presence_penalty`, `frequency_penalty` and a seed, defaulting to the checkpoint's `generation_config.json` (temperature 0.6, top-k 20, top-p 0.95); temperature 0 is greedy. The penalties follow OpenAI's definition as vLLM reads it (subtracted from the logits of the ids already generated in this reply, the prompt not counted), in [−2, 2], 0 by default and then bit for bit without effect; never read from `generation_config.json`.
   - Stop strings (up to 4 of 256 bytes) found on the text wherever the tokens cut it and never shown, even in part; characters split over several tokens (Chinese, emoji) are held back until whole.
-  - `--reproducible`: a reply that is bit-identical whatever runs beside it, at a cost of about 20 % of decode speed.
+  - `--reproducible`: a reply that is bit-identical whatever runs beside it, at a cost of 18 to 21 % of decode speed.
   - **Output cap**: `--override-generation-config '{"max_new_tokens": N}'`, vLLM's option, is the limit of a request that sets none and the most any request gets; a request's limit is the smallest of its `max_completion_tokens` (else `max_tokens`), the cap and the context left, clamped silently, and a reply that reaches it ends `length`. The same option replaces the sampling defaults (`temperature`, `top_p`, `top_k`, `presence_penalty`, `frequency_penalty`); any other key is refused, naming it.
   - A prompt that leaves no position for a reply is refused in OpenAI's form, HTTP 400 with `code: "context_length_exceeded"`, plain or streamed, so clients that compact a conversation and retry on that error (OpenCode, for one) can.
   - Refusals before anything reaches the engine: an OpenAI-shaped 400 naming the field and the numbers for every parameter it cannot honour, 401 without the key when one is set, 403 for a foreign `Host` header, 413 for a body over 2 MiB, 415 for a POST that is not JSON.
@@ -52,17 +52,17 @@ The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points f
 
 ### Checked
 
-Measured on a DGX Spark with Qwen3-8B and `torclm serve`'s defaults, median of 5 runs, on the release's code (commit 781c11b; the one later commit of the release changes only these figures in this changelog, the README, the roadmap and the Qwen3 note); receipts in the release pull request:
+Measured on a DGX Spark with Qwen3-8B and `torclm serve`'s defaults, median of 5 runs, on the release's code (commit 43bcf35; the one later commit of the release changes only figures from these checks, in this changelog, the README, the roadmap, the Qwen3 note and the serving note); receipts in the release pull request:
 
 | What | Measured (two passes) | Target |
 | --- | --- | --- |
-| First token of a 4,000-token prompt, in the engine / over HTTP | 1.55 / 1.55 s, 1.54 / 1.54 s | ≤ 3 s |
-| Decode, one request, short prompt | 14.21, 14.21 tokens/s | ≥ 14 |
-| Decode, one request, at 4K context | 13.88, 13.90 tokens/s | ≥ 12 |
-| Decode, 4 requests at 1K context, in total | 54.76, 54.87 tokens/s | ≥ 45 |
-| Decode, 8 requests at 1K context, in total (information) | 102.7, 102.6 tokens/s | |
+| First token of a 4,000-token prompt, in the engine / over HTTP | 1.55 / 1.55 s, 1.56 / 1.56 s | ≤ 3 s |
+| Decode, one request, short prompt | 14.16, 14.14 tokens/s | ≥ 14 |
+| Decode, one request, at 4K context | 13.82, 13.82 tokens/s | ≥ 12 |
+| Decode, 4 requests at 1K context, in total | 54.43, 54.36 tokens/s | ≥ 45 |
+| Decode, 8 requests at 1K context, in total (information) | 102.0, 102.1 tokens/s | |
 
-Decode is measured on the engine core, an upper bound for `torclm serve`; the first token also over HTTP. `--reproducible` costs 20 to 21 % of decode speed.
+Decode is measured on the engine core, an upper bound for `torclm serve`; the first token also over HTTP. `--reproducible` costs 18 % of decode speed in this run (18 to 21 % over the release's checks).
 
 Measured over HTTP on `torclm serve`'s request line, on conversations built from public text with 23 tool definitions, thinking off, no CI job running ([serving](docs/serving.md#the-prefix-cache) has the method and the receipts):
 
