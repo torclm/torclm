@@ -10,4 +10,4 @@ COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.txt \
  && ! pip check | grep -E 'transformers|huggingface|typer|hf-xet|shellingham|annotated-doc'
 WORKDIR /oracle
-COPY generate.py prompts.json /oracle/
+COPY generate.py prompts.json long_prompts.py rope_table.py /oracle/

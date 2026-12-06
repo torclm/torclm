@@ -1,4 +1,4 @@
-//! `cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file>`
+//! `cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file> [--delta-from <file>]`
 //!
 //! Derives the oracle tolerances from two references and writes them down: twice the largest
 //! difference between the second reference's teacher-forced scores and the first reference's
@@ -8,6 +8,15 @@
 //! derived, plus the corpus-level NLL clause (a near-tie width above 0.125 is recorded with what it
 //! does to each free run). If any fails, or a spread is zero, nothing is written. An existing
 //! `--out` is never overwritten.
+//!
+//! One exception to "a spread is zero": δ, the near-tie width, is measured only at uncertain
+//! positions (a reference gap below 1 nat). A set of prompts with none (the long YaRN prompts,
+//! whose answers are all confident) gives a `gap_shift` of zero and nothing to measure δ from.
+//! For such a set only, `--delta-from <tolerances file>` takes δ from another set's file of the
+//! same model, recorded as `delta_from` in the output; every other tolerance is still twice this
+//! pair's own spread, and the flag is refused when `gap_shift` is not zero. δ then acts only
+//! where the reference's gap is at least 1 nat and below δ (a gap of exactly 1.0, common with
+//! BF16 logits, is not uncertain but is below a δ of 1.0000002).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,8 +29,7 @@ use torclm_oracle::{
     spread, teacher_forced, tolerances,
 };
 
-const USAGE: &str =
-    "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file>";
+const USAGE: &str = "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file> [--delta-from <tolerances file>]";
 
 /// A near-tie width above this makes position 0 of the three-turn oracle (gap 0.125) a near-tie,
 /// which ends its free run before it starts. The owner lifted the stop at this value (decision
@@ -37,11 +45,13 @@ pub struct Options {
     pub second: PathBuf,
     /// The file to write; it must not exist.
     pub out: PathBuf,
+    /// A tolerances file to take δ from, only when this pair has no uncertain position.
+    pub delta_from: Option<PathBuf>,
 }
 
 /// Parses the arguments after `oracle-tolerances`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
-    let (mut reference, mut second, mut out) = (None, None, None);
+    let (mut reference, mut second, mut out, mut delta_from) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it
@@ -51,6 +61,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--reference" => reference = Some(PathBuf::from(value)),
             "--second" => second = Some(PathBuf::from(value)),
             "--out" => out = Some(PathBuf::from(value)),
+            "--delta-from" => delta_from = Some(PathBuf::from(value)),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
@@ -59,6 +70,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             reference,
             second,
             out,
+            delta_from,
         }),
         _ => Err(USAGE.to_string()),
     }
@@ -106,7 +118,26 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     let (_, first) = read_dir(&options.reference).map_err(|e| e.to_string())?;
     let (_, second) = read_dir(&options.second).map_err(|e| e.to_string())?;
     let measured = spread(&first, &second).map_err(|e| e.to_string())?;
-    let tol = tolerances(&measured).map_err(|e| e.to_string())?;
+    let (tol, delta_from) = match (&options.delta_from, measured.gap_shift == 0.0) {
+        (None, _) => (tolerances(&measured).map_err(|e| e.to_string())?, None),
+        (Some(_), false) => {
+            return Err(format!(
+                "--delta-from is only for a pair with no uncertain position; this one measured gap_shift {}",
+                measured.gap_shift
+            ));
+        }
+        (Some(file), true) => {
+            let delta = borrowed_delta(file)?;
+            // Twice the other spreads; δ from the file (half of it stands in for gap_shift).
+            let mut tol = tolerances(&torclm_oracle::Spread {
+                gap_shift: delta / 2.0,
+                ..measured
+            })
+            .map_err(|e| e.to_string())?;
+            tol.delta = delta;
+            (tol, Some(folder_or_file_name(file)))
+        }
+    };
     let mut lines = vec![
         format!(
             "spread: gap_shift {} top1 {} mean_abs {} nll {} nll_corpus {}",
@@ -164,14 +195,20 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             broken.join("\n  ")
         ));
     }
-    if tol.delta > DELTA_NOTE {
+    if let Some(name) = &delta_from {
+        lines.push(format!(
+            "delta {} from {name}: no uncertain position in this pair (gap_shift 0)",
+            tol.delta
+        ));
+    }
+    if tol.delta > DELTA_NOTE && delta_from.is_none() {
         lines.push(format!(
             "NOTE: delta {} > {DELTA_NOTE}: the three-turn oracle's position 0 (gap 0.125) is a near-tie; see free_run_consequences",
             tol.delta
         ));
     }
 
-    let doc = json!({
+    let mut doc = json!({
         "reference": folder_name(&options.reference),
         "second_reference": folder_name(&options.second),
         "multiplier": 2,
@@ -191,6 +228,12 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         "date": date,
         "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
     });
+    if let Some(name) = delta_from {
+        doc["delta_from"] = json!({
+            "file": name,
+            "reason": "this pair has no uncertain position (every reference gap is at least uncertain_gap), so gap_shift is zero and delta cannot be measured from it; delta comes from that file, every other tolerance is twice this pair's spread",
+        });
+    }
     let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -200,6 +243,23 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     lines.push(format!("wrote {}", options.out.display()));
     Ok(lines.join("\n"))
+}
+
+/// δ from a tolerances file written by this task.
+fn borrowed_delta(file: &Path) -> Result<f64, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let doc: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    match doc.get("delta").and_then(serde_json::Value::as_f64) {
+        Some(d) if d > 0.0 && d.is_finite() => Ok(d),
+        _ => Err(format!("{}: no positive delta", file.display())),
+    }
+}
+
+fn folder_or_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// The UTC date `YYYY-MM-DD` of a Unix time (days since 1970 to a civil date, after Howard
