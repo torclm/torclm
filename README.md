@@ -70,6 +70,28 @@ curl -sN http://127.0.0.1:8000/v1/chat/completions \
 
 How to build and run it is in [CONTRIBUTING.md](CONTRIBUTING.md#the-torclm-command); how a request travels through the server and the engine, in [docs/serving.md](docs/serving.md).
 
+## Run with Docker
+
+The image `ghcr.io/torclm/torclm` holds the release's binary and nothing else. The GPU driver (580 or newer) and the NVIDIA Container Toolkit come from the host, and DGX OS ships both. Download the model once with `hf download Qwen/Qwen3-8B`, then:
+
+```sh
+export TORCLM_API_KEY=<a long random key>
+docker run --rm --gpus all \
+  -e TORCLM_API_KEY -e HF_HUB_CACHE=/hf/hub \
+  -v "$HOME/.cache/huggingface/hub:/hf/hub:ro" \
+  -p 127.0.0.1:8000:8000 \
+  ghcr.io/torclm/torclm:0.1.0 \
+  serve --model Qwen/Qwen3-8B --offline --host 0.0.0.0
+```
+
+- The whole hub folder is mounted, read-only, because a snapshot's files are links into the cache's `blobs/`. `--offline` keeps the server from trying to download into it.
+- `--host 0.0.0.0` listens inside the container, and `-p 127.0.0.1:8000:8000` keeps the port on this machine. Write `-p 8000:8000` to serve a trusted local network.
+- `docker stop` ends the server cleanly.
+- `ghcr.io/torclm/torclm:0.1.0-ubuntu24.04` is the same binary on Ubuntu 24.04, with a shell.
+- To pin one exact build, use its digest: `ghcr.io/torclm/torclm@sha256:…`.
+
+The tags, and how to check an image's provenance, are in [serving](docs/serving.md#the-container-image).
+
 ## How it is built
 
 AI agents write the code. A human maintainer directs the work and reviews it. "Designed for humans" is a requirement, not a slogan: each subsystem has a short note in plain words ([GPU runtime](docs/gpu-runtime.md), [checkpoints](docs/checkpoints.md), [tokenizer and template](docs/tokenizer-and-template.md), [checks](docs/checks.md), [kernels](docs/kernels.md), [Qwen3](docs/qwen3.md), [serving](docs/serving.md)), each milestone ends with a walkthrough a person can follow, and a slower, readable reference path stays beside every fast kernel.

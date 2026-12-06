@@ -245,6 +245,47 @@ torclm serve --model Qwen/Qwen3-8B --host 0.0.0.0 --port 8000
 - The rest of the engine reads the snapshot folder as any other. The served name is the hub id (`--served-model-name` overrides it), so clients ask for `"model": "Qwen/Qwen3-8B"`; a folder given by path that is a snapshot inside a Hugging Face cache (`.../models--Qwen--Qwen3-8B/snapshots/<commit>`) gets the same name, judged from the path alone, instead of the commit hash.
 - HTTPS uses rustls with the operating system's root certificates (on Linux, `SSL_CERT_FILE` and `SSL_CERT_DIR` point at other ones). **Proxies are not supported in 0.1.0**: `HTTPS_PROXY` and the like are ignored, so a machine that reaches the internet only through a proxy downloads with `hf download` and runs TorcLM on the cache. `HF_ENDPOINT` must not hold a user name or password (refused), and a token sent to an `http://` endpoint is warned about.
 
+## The container image
+
+Each release is also an image, `ghcr.io/torclm/torclm`, built by `.github/workflows/image.yml` from the release's archive, never from source. The workflow checks the archive's SHA-256 against the release's `SHA256SUMS` first, and `docker/Dockerfile` checks it again. The image holds the `torclm` binary in `/usr/local/bin` and the archive's `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES.html` in `/usr/share/doc/torclm/`. It runs as uid 65532 and its entry point is `torclm`, with no default command or model. There is no CUDA toolkit in it: the binary loads `libcuda.so.1` from the host's driver (580 or newer), which the NVIDIA Container Toolkit (`--gpus all`) mounts in. DGX OS ships the driver and the Toolkit, set up.
+
+Two flavours, with the same binary:
+
+| Flavour | Base (pinned by digest) | Exact tag | Moving tags, final releases only |
+| --- | --- | --- | --- |
+| default | `gcr.io/distroless/cc-debian13:nonroot`, no shell | `<version>`, for example `0.1.0` | `<major.minor>` (`0.1`), `latest` |
+| Ubuntu | `ubuntu:24.04`, with a shell and the same CA certificates as the default | `<version>-ubuntu24.04` | `<major.minor>-ubuntu24.04`, `latest-ubuntu24.04` |
+
+- An exact tag is never overwritten: the workflow stops if it already exists.
+- A prerelease, such as `0.2.0-rc1`, gets its exact tag only. The moving tags never go backwards: `latest` points at the highest final release, and `<major.minor>` at the highest release of its line. A `0.1.6` published after `0.2.0` moves `0.1`, not `latest`.
+- To pin one build for good, use its digest, `ghcr.io/torclm/torclm@sha256:…`, which the workflow's summary prints.
+- Each image carries a signed build-provenance attestation and a signed SBOM (SPDX), both from GitHub's `actions/attest`. The tags are added only after both attestations exist. To check where an image came from, and that this repository's image workflow signed it:
+
+  ```sh
+  gh attestation verify oci://ghcr.io/torclm/torclm:0.1.0 -R torclm/torclm \
+    --signer-workflow torclm/torclm/.github/workflows/image.yml
+  ```
+
+- The SBOM lists the base image's operating-system packages, not the Rust crates compiled into `torclm`: those, with their licences, are in `/usr/share/doc/torclm/THIRD-PARTY-LICENSES.html`.
+- The image's `org.opencontainers.image.revision` label is the commit the release tag names. `torclm --version` names the commit the binary was built from, which can be the release pull request's head: a different commit with the same tree (0.1.0: tag `c51ab31`, binary `f9fadf2`).
+
+The model comes from the Hugging Face cache on the host, mounted read-only. Mount the whole `hub` folder, not one snapshot: a snapshot's files are links into `blobs/`, and they break when the snapshot folder is mounted alone. Point `HF_HUB_CACHE` at the mount and pass `--offline`, since a read-only cache cannot take a download:
+
+```sh
+export TORCLM_API_KEY=<a long random key>
+docker run --rm --gpus all \
+  -e TORCLM_API_KEY -e HF_HUB_CACHE=/hf/hub \
+  -v "$HOME/.cache/huggingface/hub:/hf/hub:ro" \
+  -p 127.0.0.1:8000:8000 \
+  ghcr.io/torclm/torclm:0.1.0 \
+  serve --model Qwen/Qwen3-8B --offline --host 0.0.0.0
+```
+
+- Mount the `hub` folder rather than all of `HF_HOME`: the login's token lives in `HF_HOME/token` and the server does not need it for a cached model. A gated model is fetched with `hf download` on the host first.
+- `--host 0.0.0.0` is needed inside the container. The `-p` mapping decides who reaches it: `127.0.0.1:8000:8000` keeps it on this machine, and `8000:8000` opens it to the network, where the key matters ([Exposure and the key](#exposure-and-the-key)).
+- `docker stop` sends SIGTERM, and the server finishes cleanly with exit code 0. Logs go to `docker logs`, under the same rules as [Logs](#logs).
+- `torclm check` runs the same way: `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.1.0 check`.
+
 ## Trying it
 
 With the `kernels` build and the model folder mounted read-only (see [CONTRIBUTING](../CONTRIBUTING.md#trying-torclm-serve)):
