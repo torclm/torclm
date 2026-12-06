@@ -218,8 +218,9 @@ enum Command {
         gpu_memory_utilization: Option<f64>,
         /// Generation defaults as a JSON object, as in vLLM: `max_new_tokens` (the reply limit of
         /// a request that sets none, and the most any request gets; clamped silently, the reply
-        /// ends with `length`), and `temperature`, `top_p`, `top_k` (they replace the values of
-        /// `generation_config.json`; a request's own values still win). Any other key is refused.
+        /// ends with `length`), and `temperature`, `top_p`, `top_k`, `presence_penalty`,
+        /// `frequency_penalty` (they replace the sampling defaults; a request's own values still
+        /// win). Any other key is refused.
         #[arg(long, value_name = "JSON", value_parser = generation_override_arg)]
         override_generation_config: Option<GenerationOverride>,
         #[command(flatten)]

@@ -165,6 +165,23 @@ mod tests {
         assert!(error.message().contains("--max-model-len 40960"));
     }
 
+    /// The smaller pools the docs suggest (`CONTRIBUTING.md`, the family's notes) start at the
+    /// default context of 40,960 tokens, and the pool given with a shorter context does too.
+    #[test]
+    fn the_documented_smaller_pools_hold_their_context() {
+        // A 32B model: 64 layers, 8 key/value heads of 128, keys and values in BF16.
+        const BYTES_PER_TOKEN_32B: u64 = 262_144;
+        let tokens = kv_pool_tokens(6 * GIB, BYTES_PER_TOKEN_8B, 40_960, PoolSource::Bytes);
+        assert_eq!(tokens.unwrap(), 43_680);
+        let tokens = kv_pool_tokens(10 * GIB, BYTES_PER_TOKEN_32B, 40_960, PoolSource::Bytes);
+        assert_eq!(tokens.unwrap(), 40_960);
+        let tokens = kv_pool_tokens(4 * GIB, BYTES_PER_TOKEN_32B, 16_384, PoolSource::Bytes);
+        assert_eq!(tokens.unwrap(), 16_384);
+        // The values the docs gave before: refused at the default context.
+        assert!(kv_pool_tokens(5 * GIB, BYTES_PER_TOKEN_8B, 40_960, PoolSource::Bytes).is_err());
+        assert!(kv_pool_tokens(4 * GIB, BYTES_PER_TOKEN_32B, 40_960, PoolSource::Bytes).is_err());
+    }
+
     #[test]
     fn a_fraction_of_the_memory_less_weights_and_workspace_is_the_pool() {
         // 120 GiB total, 0.5: a 60 GiB budget; 16 GiB of weights and 1 GiB of workspace.
