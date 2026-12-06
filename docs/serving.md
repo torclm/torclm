@@ -100,6 +100,16 @@ A conversation's next turn, or an agent's next call, starts with what the last p
 
 **What a client sees.** `usage.prompt_tokens_details.cached_tokens`, OpenAI's field, in the JSON reply and in the streamed usage chunk, always present: the prompt tokens taken from the cache at the request's first admission (0 with the cache off, or for a miss). The request log line says `cached=<tokens>`, and start-up prints `prefix cache: on, blocks of 16`. A name never leaves the engine: no hash is logged, printed or sent. `torclm chat` uses the cache too (one conversation is exactly the case it is for); its timing line adds `(N from the prefix cache)`.
 
+**What it buys, measured.** A harness-shaped conversation, built from public text: a system prompt of about 23,300 tokens (this repository's documentation as reference material) with 23 OpenAI-style tool definitions, 27,538 prompt tokens in all, then a second turn that adds a fixed assistant message and a user message. Each run starts from its own `cache_salt`, so turn 1 is cold. `torclm serve` at its defaults, Qwen3-8B (`b968826d9c46dd6066d109eabc6255188de91218`), thinking off, one token asked for so the reply measures the first token, time from the request's arrival to its first token (the `ttft_ms` of the request line), median of 5 runs after a warm-up, on a DGX Spark with no CI job running, built from `64fc820` (tree manifest `ab3ea424844e841890237ef238c126bb3cbce1cacd11ef82909dc50ee0275060`):
+
+| Turn | Prompt tokens | `cached_tokens` | First token |
+| --- | --- | --- | --- |
+| 1, cold | 27,538 | 0 | 34.1 s |
+| 2, 495 tokens added | 28,033 | 27,520 | 1.30 s |
+| 2, 998 tokens added | 28,536 | 27,520 | 2.35 s |
+
+The 27,520 tokens are all but the last 18 of turn 1's prompt (the last, partial block, and the start of the assistant turn that the next prompt renders differently), found; what is computed is those 18 tokens plus what the turn adds, at 2.3 to 2.5 ms a token at this depth. The target, a second turn answered in 3 s or less when it adds up to 1,000 tokens, is met. One request still decodes at 14.2 tokens/s on a short prompt (the request lines' `tok_s`; the cache changes nothing there). Measured through the request log with the client inside the server's container, so the numbers hold no network.
+
 **Answers do not change.** Under `--reproducible` a request that found its prefix in the cache answers bit for bit as it does from an empty cache (E9); by default it is held to the oracle rule against that answer, as batching is (E10), since in the default mode a block's bits depend on the shape of the step that computed it. The pool's accounting is checked after a pressure run (E11), and on the CPU a property test over random workloads checks after every operation that a request reads only K and V computed after its own prefix ([checks](checks.md)).
 
 **One tenant.** TorcLM serves one person and their agents, behind one key, so one request reusing another's blocks is what is wanted. In a server shared by people who must not learn about each other it is not: a client can tell whether someone else recently sent a given prefix by timing its own first token, or by reading `cached_tokens` (cache-timing attacks on shared prefix caches are documented).
