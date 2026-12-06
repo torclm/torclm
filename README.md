@@ -27,17 +27,7 @@ Speed, measured on a DGX Spark with receipts (0.1.0's release checks, `torclm se
 
 The long-context rows are the median of 5 runs at 32,166 tokens, of 3 at 63,252 and a single run at 119,880 (each takes minutes; the warm turns are the median of 5). The prefix-cache and long-context rows are measured over HTTP on `torclm serve`'s request line, on a conversation built from public text ([serving](docs/serving.md#the-prefix-cache); the long-context rows [there too](docs/serving.md#long-contexts-yarn): YaRN is off unless asked for, costs nothing measurable on short prompts, and a cold long prompt is slow until tensor-core attention in M4, which is why the prefix cache matters). One request decodes at about 70 ms a token, against a floor of about 60 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling of about 250 GB/s. `--reproducible` costs 18 to 21 % of that speed (18 % in this run). Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
-The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means). Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.2 measured above with a receipt.
-
-| Checkpoint | Level of checking | Decode, one request |
-| --- | --- | --- |
-| Qwen3-8B | checked against `transformers`, alone and batched; the model the engine is tuned on | 13.8 tokens/s |
-| Qwen3-4B | checked against `transformers`, alone and batched, under its own tolerances, looser than 8B's (top-1 bound 0.62 against 0.27) | 25 tokens/s |
-| Qwen3-0.6B, 1.7B | runs: loads, answers, calls tools | 119, 54 tokens/s |
-| Qwen3-4B-Instruct-2507 | runs: loads, answers, calls tools | 25 tokens/s |
-| Qwen3-14B, 32B | runs: loads, answers, calls tools | 7.8, 3.4 tokens/s |
-
-Honest limits of what is built: reasoning (`reasoning_content`) and tool calls (`tool_calls`) are parsed from the model's text, but nothing constrains what the model writes, so a malformed call stays text, and `tool_choice: "required"` or a named function (calls valid by construction, through grammars) comes in M6; the prefix cache (on by default) reuses a conversation's earlier prompt blocks but assumes one tenant, and recomputes the latest reply with the next turn; one model family, Qwen3 (the sizes and how far each is checked are above); sampling runs on the CPU, with temperature, top-k, top-p, presence and frequency penalties and a seed, and no logprobs.
+Honest limits of what is built (the models and how far each is checked are in [Supported models](#supported-models)): reasoning (`reasoning_content`) and tool calls (`tool_calls`) are parsed from the model's text, but nothing constrains what the model writes, so a malformed call stays text, and `tool_choice: "required"` or a named function (calls valid by construction, through grammars) comes in M6; the prefix cache (on by default) reuses a conversation's earlier prompt blocks but assumes one tenant, and recomputes the latest reply with the next turn; one model family, Qwen3 (the sizes and how far each is checked are in [Supported models](#supported-models)); sampling runs on the CPU, with temperature, top-k, top-p, presence and frequency penalties and a seed, and no logprobs.
 
 ## Install
 
@@ -110,6 +100,21 @@ curl -sN http://127.0.0.1:8000/v1/chat/completions \
 **The other commands.** `torclm` also checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`) and talks with a model in the terminal (`torclm chat --model <folder or hub id>`: one turn a line, the reply streamed; `--no-think`, `--max-model-len`, `--max-tokens`, `--temperature`, `--seed`). With Docker, `torclm check` runs as `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.1.0 check`.
 
 **Options.** `--model` takes a folder or a hub id, see [serving](docs/serving.md#the-model-a-folder-or-a-hub-id). `--override-generation-config '{"max_new_tokens": N}'` caps every reply, see [the output cap](docs/serving.md#the-output-cap). The server has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy, see [exposure and the key](docs/serving.md#exposure-and-the-key). [docs/serving.md](docs/serving.md) has every option, [long contexts with YaRN](docs/serving.md#long-contexts-yarn) and [the prefix cache](docs/serving.md#the-prefix-cache), and says how a request travels through the server and the engine.
+
+## Supported models
+
+Only the Qwen3 family is supported in 0.1.0 (the next models are listed in [What it will be](#what-it-will-be)). Two levels: **checked against `transformers`** means the output matches Hugging Face `transformers`, alone and batched, under tolerances committed before the check (8B and 4B); **runs** means it loads, answers and calls tools, with no comparison yet. [Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means. Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.2 in the speed table in [Status](#status), which comes with a receipt.
+
+| Checkpoint | Level of checking | Decode, one request |
+| --- | --- | --- |
+| Qwen3-8B | checked against `transformers`, alone and batched; the model the engine is tuned on | 13.8 tokens/s |
+| Qwen3-4B | checked against `transformers`, alone and batched, under its own tolerances, looser than 8B's (top-1 bound 0.62 against 0.27) | 25 tokens/s |
+| Qwen3-0.6B, 1.7B | runs: loads, answers, calls tools | 119, 54 tokens/s |
+| Qwen3-4B-Instruct-2507 | runs: loads, answers, calls tools | 25 tokens/s |
+| Qwen3-14B, 32B | runs: loads, answers, calls tools | 7.8, 3.4 tokens/s |
+
+
+Qwen3-8B also serves long contexts with YaRN, turned on with `--hf-overrides`: see [long contexts](docs/serving.md#long-contexts-yarn) for the option, the cost and the measurements.
 
 ## What it will be
 
