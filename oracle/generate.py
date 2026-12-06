@@ -401,6 +401,7 @@ def main():
         # Only with the new options, so the manifests made without them keep their shape.
         if args.hf_overrides is not None:
             manifest["hf_overrides"] = args.hf_overrides
+        if args.hf_overrides is not None or args.long_prompts:
             manifest["rope"] = rope
         if args.long_prompts:
             manifest["prompts_file"] = prompts_path.name

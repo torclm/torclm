@@ -65,7 +65,11 @@ oracle-tolerances`, see `docs/checks.md`).
 - The YaRN manifests (`-yarn4*`) and the RoPE table's manifest name `generate.py` as committed in
   "oracle: a new SDPA backend context for each rerun"; the later change (long prompts allowed
   without `--hf-overrides`, the position check) does not touch what those runs compute. The
-  `-long30k` manifests name the current file.
+  `-long30k` manifests name `generate.py` as committed in "oracle: long prompts without YaRN,
+  and one plain 30K prompt". Since then, a long-prompt run also records its `rope` (type,
+  attention factor, frequency dtype) without `--hf-overrides`. The `-long30k` runs predate this:
+  they used the checkpoint's own RoPE (`rope_type` default, θ 1,000,000, attention factor 1),
+  since their manifests have no `hf_overrides`.
 - The manifest's `model` is the hub id read from the snapshot path (`models--<owner>--<name>`),
   so `--model` must be a Hugging Face cache snapshot. The Qwen3-8B manifests predate this and
   name their `generate.py` by its earlier hashes; the Qwen3-4B ones were made with this version.
@@ -111,8 +115,9 @@ before TorcLM runs any forward pass with YaRN.
   30,000 tokens (29,888) the same way, with thinking on, for Qwen3-8B as it is (no
   `--hf-overrides`, within its 40,960 positions); its pair is the same two SDPA backends
   (`<revision>-long30k-flash`, `<revision>-long30k-efficient`). Eager does not fit at 30K
-  either. `generate.py` refuses a prompt that does not leave room for 64 ids within the
-  model's positions.
+  either. Its 64 ids are thinking text that stops before the answer: they check reasoning over a
+  long context, not retrieval. `generate.py` refuses a prompt that does not leave room for 64 ids
+  within the model's positions.
 - **The RoPE table.** `rope_table.py` loads the model with YaRN at factors 2.0 and 4.0 the way
   `generate.py` does and calls its own rotary module on positions 0 to 131,071 on the GPU, as the
   forward pass does: `cos` and `sin` in FP32 times the attention factor, rounded to BF16.
@@ -153,8 +158,11 @@ python rope_table.py --model <snapshot> --out <folder outside the repository>
 tokens PyTorch's peak allocation was 43.4 GiB (weights, a 17.5 GB cache, activations). The
 long tolerances: `cargo xtask oracle-tolerances --reference <…-long-flash> --second
 <…-long-efficient> --out tolerances-<rev8>-yarn4-long.json --delta-from
-tolerances-<rev8>-yarn4.json` (the long answers have no uncertain position to measure δ from;
-see `docs/checks.md`).
+tolerances-<rev8>-yarn4.json`. The long answers have no uncertain position to measure δ from.
+`--delta-from` is accepted only for such a pair, from a file of the same model and revision
+with the same thresholds and a measured δ, and records that file's name, SHA-256 and reference.
+The other four tolerances are still twice the pair's own spread (`docs/checks.md`). The 30K
+pair takes δ from `tolerances-<rev8>.json` the same way.
 
 For the second reference, run it again with `--attention sdpa --teacher-forced-from
 /out/<model>/<revision> --out /out/<model>/<revision>-sdpa`, then derive the tolerances with
