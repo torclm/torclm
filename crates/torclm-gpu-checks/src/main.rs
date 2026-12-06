@@ -109,6 +109,7 @@ fn main() -> ExitCode {
         }
         match check(&gpu, &inputs) {
             Ok(CheckOutcome::Pass) => println!("PASS {name}"),
+            Ok(CheckOutcome::PassWith(detail)) => println!("PASS {name}: {detail}"),
             Ok(CheckOutcome::Skip(why)) => println!("INFO {name} skipped: {why}"),
             Err(detail) => {
                 failed = true;

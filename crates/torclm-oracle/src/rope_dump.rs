@@ -92,16 +92,6 @@ impl RopeDump {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The table whose `hf_overrides` are `overrides` (as JSON values), checked and read.
-    pub fn find(&self, overrides: &Value, head_dim: usize) -> Result<RopeDumpTable, String> {
-        let entry = self
-            .entries()
-            .iter()
-            .find(|e| &e["hf_overrides"] == overrides)
-            .ok_or_else(|| format!("the dump has no table made with {overrides}"))?;
-        self.read(entry, head_dim)
-    }
-
     /// Reads the table of `entry` (one of [`RopeDump::entries`]), refusing a file whose SHA-256
     /// is not the manifest's or whose tensors are not BF16 `[positions, head_dim]`.
     pub fn read(&self, entry: &Value, head_dim: usize) -> Result<RopeDumpTable, String> {

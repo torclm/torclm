@@ -210,10 +210,24 @@ pub fn check_set(
                 .rope_theta()
                 .ok_or("the family does not say its RoPE base")?;
             let dump = RopeDump::open(reference)?;
+            if model_dir.file_name().and_then(|n| n.to_str()) != Some(dump.revision()) {
+                return Err(format!(
+                    "the RoPE dump was made for revision {}, not for the model folder given",
+                    dump.revision()
+                ));
+            }
             // The references' own table must be in the dump; the frequencies are found over
             // every table of it together, as the table check finds them.
             let overrides_json = manifest.hf_overrides.clone().unwrap_or_default();
-            dump.find(&overrides_json, shape.head_dim)?;
+            if !dump
+                .entries()
+                .iter()
+                .any(|e| e["hf_overrides"] == overrides_json)
+            {
+                return Err(format!(
+                    "the RoPE dump has no table made with {overrides_json}"
+                ));
+            }
             let mut tables = Vec::new();
             for entry in dump.entries() {
                 let o = HfOverrides::parse(&entry["hf_overrides"].to_string())?;
@@ -243,6 +257,15 @@ pub fn check_set(
                     m.differ_with_reference,
                     tables.len()
                 );
+            }
+            // The table check's rule: one FP32 step at most, or the inputs are not the ones it
+            // accepts.
+            if let Some(m) = matches.iter().find(|m| m.steps.abs() > 1) {
+                return Err(format!(
+                    "the reference's RoPE frequency at pair {} is {} FP32 steps from ours; the \
+                     table check accepts one at most",
+                    m.pair, m.steps
+                ));
             }
             let freqs: Vec<f32> = matches.iter().map(|m| m.reference).collect();
             let equal = || base()?.with_rope_pos_freqs(&freqs).map_err(text);

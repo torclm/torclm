@@ -130,10 +130,11 @@ pub trait Family {
         None
     }
 
-    /// For checks only: this family with its RoPE table built from `pos_freqs` (each pair's
+    /// For checks only, outside the serving interface: this family with its RoPE table built from `pos_freqs` (each pair's
     /// `theta^(2i / head_dim)`) instead of the correctly rounded ones, so a comparison with a
     /// reference implementation can run on that implementation's own frequencies. Refused by a
     /// family that does not offer it.
+    #[doc(hidden)]
     fn with_rope_pos_freqs(&self, _pos_freqs: &[f32]) -> Result<Box<dyn Family>, ModelError> {
         Err(ModelError::Config {
             field: "rope frequencies".to_string(),

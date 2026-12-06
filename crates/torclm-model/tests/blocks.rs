@@ -111,7 +111,7 @@ fn other_blocks_name_the_short_buffer() {
 
 #[test]
 fn rope_table_values() {
-    let table = rope_table(1e6, 128, None, None, 2);
+    let table = rope_table(1e6, 128, None, 2);
     assert_eq!(table.len(), 2 * 128);
     // Position 0: cos 1, sin 0 for every i.
     for i in 0..64 {
@@ -129,7 +129,7 @@ fn rope_table_values() {
 /// values of the same `f32` angles).
 #[test]
 fn rope_table_equals_the_reference() {
-    let ours = rope_table(1e6, 128, None, None, 40_960);
+    let ours = rope_table(1e6, 128, None, 40_960);
     let positions = [0usize, 1, 1206, 40_959];
     let want = torclm_reference::ops::rope_table(128, 1e6, &positions);
     for (n, &position) in positions.iter().enumerate() {

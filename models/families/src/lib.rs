@@ -87,6 +87,8 @@ pub struct CheckInputs<'a> {
 pub enum CheckOutcome {
     /// It ran and passed.
     Pass,
+    /// It ran and passed; the line says what it counted (printed after `PASS name:`).
+    PassWith(String),
     /// It could not run here (an input was not given); the reason is printed.
     Skip(String),
 }
@@ -143,8 +145,9 @@ fn qwen3_yarn_rope_table(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome
             "needs --model-dir and --rope-reference".to_string(),
         ));
     };
-    torclm_qwen3::yarn_check::yarn_table_matches_transformers(gpu, model_dir, reference)?;
-    Ok(CheckOutcome::Pass)
+    let summary =
+        torclm_qwen3::yarn_check::yarn_table_matches_transformers(gpu, model_dir, reference)?;
+    Ok(CheckOutcome::PassWith(summary))
 }
 
 fn qwen3_tiny_forward(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {

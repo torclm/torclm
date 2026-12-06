@@ -29,7 +29,7 @@ use torclm_model::rope::{rope_table, upload_rope_table};
 use torclm_model::{HfOverrides, read_config};
 use torclm_oracle::RopeDump;
 use torclm_reference::ops::rope_inv_freq_of;
-use torclm_reference::ops::{rope_values, rope_values_from};
+use torclm_reference::ops::{Yarn, rope_values, rope_values_from};
 use torclm_reference::rope_match::{
     CUDA_COS_SIN_STEPS, OtherTable, bf16_bits, reference_pos_freqs, steps_to_reach,
 };
@@ -109,14 +109,65 @@ fn differing(
     out
 }
 
+/// One table's values against the reference's, built from the reference's frequencies
+/// `pos_freqs` (steps 2 and 3 of the rule): the exact ties, the values a `cos` or `sin` within
+/// [`CUDA_COS_SIN_STEPS`] of ours explains (with the steps), and the others, which fail.
+struct Classified {
+    ties: Vec<Value>,
+    within: Vec<(Value, i32)>,
+    others: Vec<Value>,
+}
+
+/// Classifies every value of `cos` and `sin` (`positions x head_dim`, the pairs in the first
+/// half) against the table built from `pos_freqs`.
+fn classify(
+    head_dim: usize,
+    theta: f64,
+    yarn: Option<&Yarn>,
+    pos_freqs: &[f32],
+    cos: &[u16],
+    sin: &[u16],
+    positions: usize,
+) -> Classified {
+    let all: Vec<usize> = (0..positions).collect();
+    let values = rope_values_from(head_dim, theta, yarn, pos_freqs, &all);
+    let m = yarn.map(|y| y.attention_factor() as f32);
+    let raw = |v: &Value| {
+        let inv = rope_inv_freq_of(v.pair, head_dim, theta, yarn, pos_freqs[v.pair]);
+        let angle = v.position as f32 * inv;
+        if v.part == "cos" {
+            angle.cos()
+        } else {
+            angle.sin()
+        }
+    };
+    let mut out = Classified {
+        ties: Vec::new(),
+        within: Vec::new(),
+        others: Vec::new(),
+    };
+    for v in differing(&values, cos, sin, positions, head_dim) {
+        if v.steps_from_halfway() == 0 && bf16_bits(v.ours).abs_diff(v.theirs) == 1 {
+            out.ties.push(v);
+        } else {
+            match steps_to_reach(raw(&v), m, v.theirs, CUDA_COS_SIN_STEPS) {
+                Some(k) => out.within.push((v, k)),
+                None => out.others.push(v),
+            }
+        }
+    }
+    out
+}
+
 /// The engine's YaRN RoPE table against the dump in `reference`, for the checkpoint in
-/// `model_dir`. Prints the accepted frequencies, the values they explain and every tie; `Err`
-/// when anything else differs.
+/// `model_dir`. Prints the accepted frequencies, the values they explain, every tie and every
+/// accepted `cos`/`sin`; returns the counts for the PASS line, or `Err` when anything else
+/// differs.
 pub fn yarn_table_matches_transformers(
     gpu: &Gpu,
     model_dir: &Path,
     reference: &Path,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let dump = RopeDump::open(reference)?;
     if model_dir.file_name().and_then(|n| n.to_str()) != Some(dump.revision()) {
         return Err(format!(
@@ -153,11 +204,11 @@ pub fn yarn_table_matches_transformers(
         // The device copy the engine reads is the host table, bit for bit, over the positions
         // it serves.
         let served = c.positions();
-        let device = upload_rope_table(gpu, c.rope_theta, hd, Some(&yarn), None, served)
+        let device = upload_rope_table(gpu, c.rope_theta, hd, Some(&yarn), served)
             .map_err(text)?
             .to_host_vec(gpu.stream())
             .map_err(text)?;
-        let host = rope_table(c.rope_theta, hd, Some(&yarn), None, served);
+        let host = rope_table(c.rope_theta, hd, Some(&yarn), served);
         if device.len() != host.len()
             || device
                 .iter()
@@ -213,6 +264,20 @@ pub fn yarn_table_matches_transformers(
             )),
         }
     }
+    let mut summary = vec![format!(
+        "{} accepted frequenc{} (pairs {:?})",
+        matches.iter().filter(|m| m.steps.abs() == 1).count(),
+        if matches.iter().filter(|m| m.steps.abs() == 1).count() == 1 {
+            "y"
+        } else {
+            "ies"
+        },
+        matches
+            .iter()
+            .filter(|m| m.steps.abs() == 1)
+            .map(|m| m.pair)
+            .collect::<Vec<_>>()
+    )];
     let accepted: Vec<usize> = matches
         .iter()
         .filter(|m| m.steps.abs() == 1)
@@ -238,30 +303,17 @@ pub fn yarn_table_matches_transformers(
                 v.line()
             );
         }
-        let values = rope_values_from(hd, theta, Some(yarn), &reference_freqs, &all);
-        let left = differing(&values, cos, sin, positions, hd);
-        let (ties, rest): (Vec<&Value>, Vec<&Value>) = left.iter().partition(|v| {
-            v.steps_from_halfway() == 0 && bf16_bits(v.ours).abs_diff(v.theirs) == 1
-        });
-        // 3. The rest: within CUDA's documented `cosf`/`sinf` error of a value that gives the
-        // reference's BF16 value, or a failure.
-        let m = Some(yarn.attention_factor() as f32);
-        let raw = |v: &Value| {
-            let inv = rope_inv_freq_of(v.pair, hd, theta, Some(yarn), reference_freqs[v.pair]);
-            let angle = v.position as f32 * inv;
-            if v.part == "cos" {
-                angle.cos()
-            } else {
-                angle.sin()
-            }
-        };
-        let (mut within, mut others) = (Vec::new(), Vec::new());
-        for v in rest {
-            match steps_to_reach(raw(v), m, v.theirs, CUDA_COS_SIN_STEPS) {
-                Some(k) => within.push((v, k)),
-                None => others.push(v),
-            }
-        }
+        let Classified {
+            ties,
+            within,
+            others,
+        } = classify(hd, theta, Some(yarn), &reference_freqs, cos, sin, positions);
+        let left = ties.len() + within.len() + others.len();
+        summary.push(format!(
+            "factor {f}: {} ties, {} cos/sin within {CUDA_COS_SIN_STEPS} steps",
+            ties.len(),
+            within.len()
+        ));
         println!(
             "INFO yarn rope table factor {f}: {served} positions served (the device copy is the \
              host table); against transformers over {positions} positions x {half} pairs x cos, \
@@ -269,7 +321,7 @@ pub fn yarn_table_matches_transformers(
              exact BF16 halfway ties, {} within {CUDA_COS_SIN_STEPS} FP32 steps of the \
              reference's cos or sin, {} otherwise",
             engine.len(),
-            left.len(),
+            left,
             ties.len(),
             within.len(),
             others.len()
@@ -307,8 +359,69 @@ pub fn yarn_table_matches_transformers(
         }
     }
     if failures.is_empty() {
-        Ok(())
+        Ok(summary.join("; "))
     } else {
         Err(failures.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use torclm_reference::ops::rope_pos_freqs;
+
+    /// A dump made from our own table, in the reference's layout (pairs repeated).
+    fn dump(head_dim: usize, values: &[f32]) -> (Vec<u16>, Vec<u16>) {
+        let half = head_dim / 2;
+        let (mut cos, mut sin) = (Vec::new(), Vec::new());
+        for row in values.chunks(head_dim) {
+            for _ in 0..2 {
+                cos.extend(row[..half].iter().map(|&v| bf16_bits(v)));
+                sin.extend(row[half..].iter().map(|&v| bf16_bits(v)));
+            }
+        }
+        (cos, sin)
+    }
+
+    #[test]
+    fn ties_near_values_and_far_values_are_classified() {
+        let (hd, theta, positions) = (128, 1e6, 4096);
+        let freqs = rope_pos_freqs(hd, theta);
+        let all: Vec<usize> = (0..positions).collect();
+        let values = rope_values_from(hd, theta, None, &freqs, &all);
+        let (mut cos, sin) = dump(hd, &values);
+        let half = hd / 2;
+        // The `cos` of position p, pair i, and its index in the dump.
+        let cos_at = |p: usize, i: usize| (values[p * hd + i], p * hd + i);
+        let find = |want: &dyn Fn(f32) -> bool| {
+            (0..positions)
+                .flat_map(|p| (0..half).map(move |i| (p, i)))
+                .find(|&(p, i)| want(cos_at(p, i).0))
+                .map(|(p, i)| cos_at(p, i))
+                .expect("a value of that kind in the table")
+        };
+        let from_halfway = |v: f32| i64::from(v.to_bits() & 0xffff) - 0x8000;
+        // The other BF16 neighbour of the halfway point next to `v`.
+        let other = |v: f32| {
+            let low = (v.to_bits() >> 16) as u16;
+            if bf16_bits(v) == low { low + 1 } else { low }
+        };
+        let (tie, tie_at) = find(&|v| from_halfway(v) == 0 && v > 0.0);
+        let (near, near_at) = find(&|v| from_halfway(v).abs() == 1 && v > 0.0);
+        let (far, far_at) = find(&|v| from_halfway(v).abs() > 4096 && v > 0.0);
+        // One step of a value next to the halfway point reaches the other side.
+        assert!(steps_to_reach(near, None, other(near), CUDA_COS_SIN_STEPS).is_some());
+        cos[tie_at] = other(tie);
+        cos[near_at] = other(near);
+        let clean = classify(hd, theta, None, &freqs, &cos, &sin, positions);
+        assert_eq!(
+            (clean.ties.len(), clean.within.len(), clean.others.len()),
+            (1, 1, 0)
+        );
+        // A value far from any halfway point fails.
+        cos[far_at] = other(far);
+        let failed = classify(hd, theta, None, &freqs, &cos, &sin, positions);
+        assert_eq!(failed.others.len(), 1);
+        assert_eq!(failed.others[0].ours.to_bits(), far.to_bits());
     }
 }

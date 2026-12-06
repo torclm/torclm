@@ -24,7 +24,7 @@ use torclm_kernels::Bf16;
 use torclm_model::blocks::{
     add, attention, embed, gather_logit_rows, linear, lm_head, rms_norm, rope_and_store, swiglu,
 };
-use torclm_model::rope::upload_rope_table;
+use torclm_model::rope::{upload_rope_table, upload_rope_table_from_pos_freqs};
 use torclm_model::{Forward, ModelError, ModelShape, Run, StepBatch, WeightMap};
 
 use crate::{EMBED, FINAL_NORM, LM_HEAD, LayerTensors, Qwen3Config};
@@ -68,14 +68,23 @@ impl Qwen3Forward {
             } else {
                 region(&LM_HEAD.to_string())?
             },
-            rope_table: upload_rope_table(
-                gpu,
-                c.rope_theta,
-                c.head_dim,
-                c.yarn().as_ref(),
-                c.rope_pos_freqs.as_deref(),
-                c.positions(),
-            )?,
+            rope_table: match c.given_rope_pos_freqs() {
+                None => upload_rope_table(
+                    gpu,
+                    c.rope_theta,
+                    c.head_dim,
+                    c.yarn().as_ref(),
+                    c.positions(),
+                )?,
+                Some(pos_freqs) => upload_rope_table_from_pos_freqs(
+                    gpu,
+                    c.rope_theta,
+                    c.head_dim,
+                    c.yarn().as_ref(),
+                    pos_freqs,
+                    c.positions(),
+                )?,
+            },
         })
     }
 
