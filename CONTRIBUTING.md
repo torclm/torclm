@@ -144,3 +144,25 @@ The reply streams as server-sent events (`data: {...}` lines, then `data: [DONE]
 ### Profiling
 
 Nsight Systems needs one more capability in the container, so it has its own flag: `mkdir -p target/nsys && toolchain/run.sh --gpu --profile --no-network nsys profile --trace=cuda-sw -o target/nsys/run <binary>`. Keep `--trace=cuda-sw`: on a GB10 the default hardware tracing has been seen to drop kernels launched after the program had been idle on the GPU for several seconds (`Number of incomplete CUPTI events dropped` in the report's diagnostics), and software tracing did not. Profile files stay under `target/`.
+
+## Making a release
+
+A release is a signed tag on `main`, its notes (the version's entry in `CHANGELOG.md`, in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format) and one archive, `torclm-<version>-aarch64-linux-sm_121a.tar.gz`, with its `SHA256SUMS`. The archive holds the `torclm` binary (its kernels compiled in), `LICENSE`, `NOTICE`, `CHANGELOG.md` and `THIRD-PARTY-LICENSES.html`. Before it, on the release's code: the full GPU checks with the model, the oracles and the tolerances, the speed checks, compute-sanitizer over every kernel module ([checks](docs/checks.md#compute-sanitizer)), `cargo deny check`, and gitleaks over the whole history. Then, on the GPU machine, in the tree `cargo xtask gpu-checks` has just sent and verified (it has no `.git`, so the commit is passed in: `torclm --version` prints it; a build without `TORCLM_COMMIT`, or with it empty, such as a plain `cargo build` or a build from a source archive, prints "commit unknown" by design):
+
+```
+toolchain/run.sh cargo fetch --locked
+toolchain/run.sh --no-network env CARGO_NET_OFFLINE=true TORCLM_COMMIT=<full commit id> \
+  cargo oxide build --arch sm_121a --materialize-cubin -- --release --locked -p torclm-cli --features kernels
+TORCLM_TOOLCHAIN_IMAGE=torclm-toolchain:full toolchain/run.sh --no-network cargo about generate --frozen --fail \
+  -m crates/torclm-cli/Cargo.toml --features kernels -o target/THIRD-PARTY-LICENSES.html about.hbs
+```
+
+`cargo about` (pinned in the `full` image) lists the licence of every crate linked into the binary from the crates' own files (`about.toml` accepts the same licences as `deny.toml`, and clarifies crates that compile C code under another licence, such as `onig_sys`'s Oniguruma). The archive is put together so that the same inputs give the same bytes, with `<dir>` named `torclm-<version>-aarch64-linux-sm_121a` and holding the five files:
+
+```
+tar --sort=name --owner=0 --group=0 --numeric-owner --mode=go-w --mtime=@<commit time> -cf - <dir> \
+  | gzip -n -9 > <dir>.tar.gz
+sha256sum <dir>.tar.gz > SHA256SUMS
+```
+
+with `<commit time>` from `git log -1 --format=%ct <commit>`. The archive is then smoke-tested in a fresh container with no network: `torclm --version`, `torclm check`, and `torclm serve` answering one streamed and one plain request. Nothing is published before the maintainer's go.

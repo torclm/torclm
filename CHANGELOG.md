@@ -1,0 +1,99 @@
+# Changelog
+
+Every release of TorcLM, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change the command line and the API.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-06
+
+The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points for the book, not releases): `torclm serve` answers OpenAI's Chat Completions with Qwen3-8B, and other Qwen3 sizes, on a DGX Spark, for one person and a few agents at once, with every kernel written in Rust: a prefix cache answers a coding agent's next turn in seconds, and YaRN takes Qwen3-8B to 131,072 positions. Pre-alpha: it works, it is checked, and it is young.
+
+### Runs on
+
+- One NVIDIA GPU of compute capability 12.1 (the DGX Spark's GB10), aarch64 Linux, a driver for CUDA 13.0 or newer (R580). The archive's `torclm` binary carries its kernels, compiled ahead of time for `sm_121a`: nothing is compiled at run time.
+- One model family, Qwen3, in BF16: the dense checkpoints with heads of 128, each at the level of checking it has reached ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions and the memory each needs):
+  - [`Qwen/Qwen3-8B`](https://huggingface.co/Qwen/Qwen3-8B) at revision `b968826d9c46dd6066d109eabc6255188de91218`: checked against Hugging Face `transformers`, alone and batched; the model the engine is tuned on, and the only one with speed targets.
+  - [`Qwen/Qwen3-4B`](https://huggingface.co/Qwen/Qwen3-4B) at revision `1cfa9a7208912126459214e8b04321603b3df60c`: checked against `transformers`, alone and batched, under its own tolerances, looser than 8B's (each model is held to what its own two references measured).
+  - `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-4B-Instruct-2507`, `Qwen/Qwen3-14B`, `Qwen/Qwen3-32B`: run (they load, answer plain and streamed, and call tools), without a comparison against a reference.
+
+### Added
+
+- `torclm serve <folder or hub id>` (or `--model`): OpenAI Chat Completions on `http://127.0.0.1:8000/v1/chat/completions`, as one JSON reply or streamed as server-sent events, with `/v1/models`, `GET /v1/models/{model}` (the served model, or a 404 `model_not_found`) and `/health`.
+  - Requests share every GPU step (continuous batching, up to 8 running, steps of up to 2,048 rows); a long prompt is cut into chunks of 512 rows while others run, so the others keep talking.
+  - A paged KV cache (blocks of 16 tokens, a pool of 18 GiB by default: 131,072 tokens for Qwen3-8B). More work than memory means waiting, or preemption and recompute of the last admitted request, never a refusal for load and never a deadlock.
+  - A client that goes away (a tab closed, `curl` killed, a timeout) stops costing anything within one step.
+  - Sampling with temperature, top-k, top-p, `presence_penalty`, `frequency_penalty` and a seed, defaulting to the checkpoint's `generation_config.json` (temperature 0.6, top-k 20, top-p 0.95); temperature 0 is greedy. The penalties follow OpenAI's definition as vLLM reads it (subtracted from the logits of the ids already generated in this reply, the prompt not counted), in [−2, 2], 0 by default and then bit for bit without effect; never read from `generation_config.json`.
+  - Stop strings (up to 4 of 256 bytes) found on the text wherever the tokens cut it and never shown, even in part; characters split over several tokens (Chinese, emoji) are held back until whole.
+  - `--reproducible`: a reply that is bit-identical whatever runs beside it, at a cost of 18 to 21 % of decode speed.
+  - **Output cap**: `--override-generation-config '{"max_new_tokens": N}'`, vLLM's option, is the limit of a request that sets none and the most any request gets; a request's limit is the smallest of its `max_completion_tokens` (else `max_tokens`), the cap and the context left, clamped silently, and a reply that reaches it ends `length`. The same option replaces the sampling defaults (`temperature`, `top_p`, `top_k`, `presence_penalty`, `frequency_penalty`); any other key is refused, naming it.
+  - A prompt that leaves no position for a reply is refused in OpenAI's form, HTTP 400 with `code: "context_length_exceeded"`, plain or streamed, so clients that compact a conversation and retry on that error (OpenCode, for one) can.
+  - Refusals before anything reaches the engine: an OpenAI-shaped 400 naming the field and the numbers for every parameter it cannot honour, 401 without the key when one is set, 403 for a foreign `Host` header, 413 for a body over 2 MiB, 415 for a POST that is not JSON.
+- **A prefix cache**, on by default (vLLM's design and flags: `--no-enable-prefix-caching` turns it off): the K and V of a prompt's full blocks of 16 tokens stay in the pool after a request ends, named by a SHA-256 chain over every token before them (its root names the checkpoint, the RoPE settings and the mode), and the next request with the same start takes them instead of computing them again; least recently used blocks are evicted, no extra memory. `usage.prompt_tokens_details.cached_tokens` in every reply, `cached=<tokens>` in the request log line, `prefix cache: on, blocks of 16` at start-up; `torclm chat` uses it too. vLLM's per-request `cache_salt` (a string of at most 128 characters, never logged or echoed) keeps clients' blocks apart. It assumes one tenant: a client can tell from timing or `cached_tokens` whether someone recently sent a prefix.
+- **Long contexts with YaRN**: `--hf-overrides` with vLLM's Qwen3 recipe (`rope_parameters` of type `yarn`, a factor in (1, 4], `original_max_position_embeddings` 32768) serves up to 131,072 positions with `--max-model-len 131072`. Off unless asked for, and without it nothing changes, bit for bit; only the RoPE table changes, no kernel. Any other key, a `config.json` that turns YaRN on itself, and checkpoints outside what the checks cover (one that declares more than 40,960 positions natively, a factor of 1.25 or less, another `rope_theta`) are refused with the reason. A `--max-model-len` past 40,960 without it is refused, and the message prints the override to add.
+- **vLLM's option names** for `serve`, `chat` and `inspect`, so a command written for `vllm serve` reads the same way: the model as a positional argument or `--model`, `--max-model-len` (`128k` is 128,000, `128K` 131,072; `auto` and `-1` the default), `--kv-cache-memory-bytes` (`18Gi` by default), `--gpu-memory-utilization`, `--max-num-seqs`, `--max-num-batched-tokens`, `--long-prefill-token-threshold`, `--api-key` (beside `TORCLM_API_KEY`), `--hf-overrides`, `--override-generation-config`, the prefix cache's flags. Options that change nothing here (`--enable-auto-tool-choice`, `--tool-call-parser hermes`, `--reasoning-parser qwen3`, `--trust-remote-code`, and `--dtype`, `--tensor-parallel-size`, `--kv-cache-dtype`, `--block-size`, `--enable-chunked-prefill`, `--enforce-eager` at the values TorcLM uses) are accepted with one start-up line saying so, so a pasted command starts; any other value is refused. The default context is the model's served positions (40,960 for Qwen3). The earlier names (`--context`, `--kv-tokens`, `--max-running`, `--step-rows`, `--prefill-cap`, `--model-dir`) are refused.
+- **Reasoning and tool calls** parsed from Qwen3's reply, plain and streamed:
+  - The reasoning between `<think>` and `</think>` goes to `message.reasoning_content` (`delta.reasoning_content` when streamed), never to `content`; the tags are never shown. A reply cut inside its reasoning keeps it as reasoning; with `chat_template_kwargs.enable_thinking: false` the reply is plain content.
+  - When the request has `tools`, each `<tool_call>` whose body is a JSON object with a string `name` and an object `arguments` becomes an entry of `message.tool_calls` (`{"id": "call_…", "type": "function", "function": {"name", "arguments"}}`, the arguments as a JSON string), in the order written; `finish_reason` is `tool_calls` and `content` is `null` when nothing else is left. Streamed, a call is held until its closing tag and sent as one delta carrying the whole call.
+  - Nothing constrains what the model writes: a call that is not valid JSON, has the wrong shape or is cut by the end of the reply stays in `content` as the model wrote it, and the reply ends `stop` or `length` as usual.
+  - The request's log line gains `tool_calls=<n>`: a count, never a name, an argument or any text.
+- **Tied embeddings**: checkpoints whose head is the embedding table (`tie_word_embeddings`, no `lm_head.weight`: Qwen3-0.6B, 1.7B and 4B) load and run; a GPU check with planted faults covers it.
+- **Positions capped at 40,960** without YaRN: a checkpoint that declares a longer context (the 2507 variants declare 262,144) loads and is served at most 40,960 positions, and says so at start-up.
+- `torclm chat --model <folder or hub id>`: a conversation in the terminal, one turn a line, through the same engine.
+- **A model by folder or by Hugging Face hub id** (`torclm serve Qwen/Qwen3-8B`), for `serve`, `chat`, `inspect`, `load` and `tokenize`:
+  - The Hugging Face cache comes first, the same folder `hf download` fills (`HF_HUB_CACHE`, `HF_HOME`, `~/.cache/huggingface/hub`), so a model downloaded once is shared with the Hugging Face tools; a complete snapshot is used with no network call at all. `--revision` picks a branch, a tag or a commit.
+  - Otherwise TorcLM downloads into that cache itself: only an allow-list of files (the configuration, tokenizer and template files and the top-level `*.safetensors`; never pickles, code or subfolders), the free space checked first, each file checked against the hub's size and, for the large ones, its SHA-256, under the Hugging Face CLI's own locks; an interrupted download resumes and never looks complete.
+  - `--offline` (or `HF_HUB_OFFLINE=1`): the cache only, and a clear error naming `hf download` when the model is missing.
+  - A gated or private model takes a token from `HF_TOKEN` or the Hugging Face CLI's login file; it goes to the hub's own address only and is never printed or logged.
+  - The served name is the hub id (`"model": "Qwen/Qwen3-8B"`; `--served-model-name` overrides it), also for a folder given by path that is a snapshot inside a Hugging Face cache (`.../models--Qwen--Qwen3-8B/snapshots/<commit>`), instead of its commit hash.
+- **Logs** on standard error, one line each with a UTC timestamp: start-up progress (the model's resolution, the memory plan, the weights by tenths with their speed, `ready in`), then one line per request with its id, status, token counts (with the prompt tokens taken from the prefix cache), time to first token, duration, decode speed and finish reason. Never a prompt, a reply, a key or an error message. `--log-level error|warn|info|debug|trace` (default `info`); `RUST_LOG`, in the `tracing` filter syntax, wins over it.
+- `torclm check`, `torclm inspect`, `torclm load`, `torclm tokenize`: is this machine supported and how fast does it stream memory; what a checkpoint holds and whether it fits; load it and check it against its files; how a conversation is tokenized.
+- `torclm --version` prints the release and the commit it was built from.
+- Kernels, all in Rust (cuda-oxide): a tensor-core BF16 GEMM for prompts, a GEMV for decode, paged attention for prefill and for decode (split at fixed 512-position boundaries), RMSNorm, RoPE, SwiGLU, embedding, residual add. Each is checked against a float64 CPU reference with planted faults, and the ones with shared memory or `cp.async` pass compute-sanitizer.
+
+### Checked
+
+Measured on a DGX Spark with Qwen3-8B and `torclm serve`'s defaults, median of 5 runs, on the release's code (commit 43bcf35 of the release pull request; since then the release was rebased on #56, which changes only docs, a help text and a unit test, and its last two commits change only figures from these checks and this memory line, in this changelog, the README, the roadmap, the Qwen3 note and the serving note); receipts in the release pull request:
+
+| What | Measured (two passes) | Target |
+| --- | --- | --- |
+| First token of a 4,000-token prompt, in the engine / over HTTP | 1.55 / 1.55 s, 1.56 / 1.56 s | ≤ 3 s |
+| Decode, one request, short prompt | 14.16, 14.14 tokens/s | ≥ 14 |
+| Decode, one request, at 4K context | 13.82, 13.82 tokens/s | ≥ 12 |
+| Decode, 4 requests at 1K context, in total | 54.43, 54.36 tokens/s | ≥ 45 |
+| Decode, 8 requests at 1K context, in total (information) | 102.0, 102.1 tokens/s | |
+
+Decode is measured on the engine core, an upper bound for `torclm serve`; the first token also over HTTP. `--reproducible` costs 18 % of decode speed in this run (18 to 21 % over the release's checks).
+
+Measured over HTTP on `torclm serve`'s request line, on conversations built from public text with 23 tool definitions, thinking off, no CI job running ([serving](docs/serving.md#the-prefix-cache) has the method and the receipts):
+
+| What | Measured |
+| --- | --- |
+| Prefix cache: first token of a 27,538-token prompt, cold / the next turn with 495 and 998 tokens added (27,520 found in the cache; target ≤ 3 s) | 34.1 s / 1.30 and 2.35 s (median of 5, commit `64fc820`) |
+| YaRN, factor 4: first token of a 32,166 / 63,252 / 119,880-token prompt, cold | 45.4 s / 159 s / 545 s (median of 5, of 3, one run; commit `bb61de8`) |
+| YaRN: the next turn, about 1,000 tokens added, at those depths | 2.45 / 4.57 / 8.44 s (median of 5) |
+| YaRN: decode at a 127,000-token context | 6.3 tokens/s |
+| YaRN on short prompts: first token of a 3,982-token prompt, on / off; decode, one request | 1.525 / 1.538 s; 14.2 tokens/s either way |
+
+- Qwen3-8B, the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass: all 8 prompts pass, alone; corpus NLL difference 0.000910 against a tolerance of 0.0025825. The corpus tolerance is now twice the **standard error** of the difference between the two references, not twice the difference itself (the owner's decision of 6 December 2026: per-prompt differences of opposite signs cancelled in the corpus figure and made one set's limit eight times tighter than its per-prompt spreads). The `-v2` tolerance files apply it to every reference set, each naming the file it supersedes, kept unchanged; for this set the limit got tighter (0.0043854 before); for the YaRN standard set, whose references' per-prompt differences cancelled that way, it got looser (0.00055134 before, a limit the engine had failed); the other four tolerances of every set are unchanged. [Checks](docs/checks.md#the-oracle-comparison-rule-cratestorclm-oracle) has every set's old and new limits.
+- The eleven engine equality tests pass (batched against solo, companions, preemption and resume, cancellation, pressure, determinism, and for the prefix cache: a warm request bit for bit its cold run in the reproducible mode, within the rule by default, the pool's accounting after pressure; E1 in both modes, E4 and E9 in the reproducible mode, the others in the default mode). Every run starts from an empty cache.
+- With YaRN (factor 4), against references made with the same override and committed before TorcLM ran YaRN: the RoPE table against transformers' value by value (a frequency one FP32 step from the reference's and last-bit `cos`/`sin` differences within CUDA's documented 2-ulp bound are accepted and listed, on the owner's decision; none further), the eight standard prompts (corpus NLL difference 0.000648 against 0.0024952), three prompts of 39,614 to 118,473 tokens (largest top-1 difference 0.0205 against 0.041757; judged on the reference's own RoPE frequencies, the engine's correctly rounded table reported beside it), and the attention kernels at 65,536 and 131,072 keys. Without YaRN, one 29,888-token prompt passes too (corpus 0.000692 against 0.0034708).
+- Qwen3-4B, under its own references and tolerances, committed before TorcLM ran it: the comparison passes (corpus NLL difference 0.003521 against 0.0066792) and so do the eight engine equality tests, at commit `b240176`.
+
+### Limits
+
+Honest limits of 0.1.0:
+
+- **Tool calls are parsed, not guaranteed valid**: nothing constrains what the model writes, so a malformed call stays text. `tool_choice: "required"`, a named function and calls valid by construction (grammars) come in M6; until then they are a 400.
+- **The prefix cache assumes one tenant**: `cache_salt` keeps clients' blocks apart, nothing more; the latest reply is computed again with the next turn.
+- **Long prompts are slow to start until M4**: prefill attention is still a CUDA-core kernel, quadratic in the context, so a cold prompt takes about 45 s at 32,000 tokens and 9 minutes at 120,000; the prefix cache makes the next turns fast (8.4 s for about 1,000 tokens added at 120,000). Decode at 127,000 tokens of context runs at 6.3 tokens/s.
+- **One model family**, Qwen3: 8B and 4B checked against `transformers`, the 0.6B, 1.7B, 4B-Instruct-2507, 14B and 32B checkpoints run without a comparison against a reference (a subtle error in their numbers could still pass); only 8B is tuned and has speed targets. Qwen3-4B-Thinking-2507 has not been run.
+- **Sampling on the CPU**: no logprobs, no structured output. With top-k off and top-p below 1 a row sorts every id, about 9 ms that every request's step waits for (the GPU sampler comes in M4).
+- **Memory**: for Qwen3-8B the defaults (context 40,960 tokens per request; pool 18 GiB, 131,072 tokens; 8 running) need about 36 GB, and so does one request of 131,072 tokens with YaRN (it fills the default pool; a second one waits); `--kv-cache-memory-bytes 6Gi` (43,680 tokens, the pool must hold one request of `--max-model-len`) needs about 23 GB. Qwen3-32B needs about 85 GB with the defaults, about 77 GB with `--kv-cache-memory-bytes 10Gi` (40,960 tokens), about 70 GB with `--max-model-len 16384 --kv-cache-memory-bytes 4Gi`.
+- **Exposure**: it listens on `127.0.0.1` unless `--host` says otherwise; an optional bearer key (`TORCLM_API_KEY`); no CORS; prompts and completions are never logged.
+- **Server limits**: bodies of at most 2 MiB; at most 128 connections open at once, `/health` included (more wait to be accepted); parsing, rendering and tokenizing for at most one request per CPU thread at once (more wait for a turn); a waiting stream gets an SSE comment every 15 seconds.
+- **No per-connection timeouts**: beyond a trusted network, put it behind a reverse proxy with timeouts and TLS.
+- **No proxy support for hub downloads**: `HTTPS_PROXY` and the like are ignored; behind a proxy, download with `hf download` and run TorcLM on the cache (`--offline`).
+- **No packages**: one archive for aarch64 Linux, `sm_121a`; other machines build from source.
+
+[Unreleased]: https://github.com/torclm/torclm/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/torclm/torclm/releases/tag/v0.1.0
