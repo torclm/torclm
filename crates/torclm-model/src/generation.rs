@@ -223,7 +223,8 @@ impl GenerationOverride {
 
     /// The sampling defaults once the override replaces the checkpoint's: each key given wins;
     /// the others keep the checkpoint's value, or the neutral one (temperature 1, top-k off,
-    /// top-p 1, no penalty) when the checkpoint recommends no sampling. No sampling key: `base` unchanged.
+    /// top-p 1, no penalty) when the checkpoint recommends no sampling. No sampling key: `base`
+    /// unchanged.
     pub fn apply(&self, base: Option<SamplingDefaults>) -> Option<SamplingDefaults> {
         if !self.sets_sampling() {
             return base;
