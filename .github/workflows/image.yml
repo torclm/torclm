@@ -24,7 +24,7 @@ name: image
 # Four jobs, each with only what it needs:
 #   resolve  reads the release (read-only);
 #   build    checks the archive and pushes both flavours by digest, untagged (packages: write);
-#   sbom     runs Syft, pinned by digest, in a container with no token and no runner environment,
+#   sbom     runs Syft, pinned by digest, in a container with no runner environment, only the job's read-only registry token (packages: read),
 #            on each digest (read-only: third-party code runs here, never in a job that can push
 #            or sign);
 #   publish  attests each digest with GitHub's actions/attest, then decides the moving tags and
