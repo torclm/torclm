@@ -162,3 +162,16 @@ async fn a_prompt_that_leaves_no_room_for_one_token_is_refused_too() {
     let app = capped(tokens + 1, None);
     assert_eq!(run(&app, ask(json!({}))).await, (1, "length".into()));
 }
+
+#[tokio::test]
+async fn a_prompt_that_fits_the_context_but_not_the_pool_names_the_pool() {
+    // A context of 256 tokens over a pool of 2 blocks (32 tokens).
+    let model = torclm_engine::testing::PagedFake::new(VOCAB, 256, 2, 64);
+    let app = router(state(engine(model, 64), |_| {}));
+    let long = LONG.repeat(2);
+    let tokens = prompt_of(&[("user", long.as_str())]).len();
+    assert!((32..256).contains(&tokens), "{tokens}");
+    let (status, reply) = call_json(&app, post(&json!({"messages": [user(&long)]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_context_error(&reply["error"], 32, tokens);
+}

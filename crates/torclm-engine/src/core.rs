@@ -169,8 +169,10 @@ impl<S: Step> EngineCore<S> {
         if options.sampling.top_k >= vocab {
             options.sampling.top_k = 0;
         }
-        // A number, not a size: nothing is allocated from it. Past the bound, the context stops
-        // the request first (and says so: `ContextFull`, not `MaxTokens`).
+        // A number, not a size: nothing is allocated from it. A caller that sends no limit, or
+        // one past the bound, has the context stop the request first (`ContextFull`, not
+        // `MaxTokens`); the server sends the exact limit, so it gets `MaxTokens` (both are
+        // `length` in the API).
         options.max_tokens = options.max_tokens.map(|m| m.min(self.limits.bound()));
         let prompt_len = prompt.len();
         if options.max_tokens == Some(0) {

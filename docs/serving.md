@@ -29,7 +29,7 @@ A reply's token limit is computed in one place from four numbers: the request's 
 
 The cap is `--override-generation-config '{"max_new_tokens": N}'`, as in vLLM: the limit of a request that sets none, and the most any request gets. Clamping is silent (a request asking for more than the cap, or than the context leaves, is not refused: harnesses send a fixed `max_tokens` whatever the prompt length), and a reply that reaches the limit ends with `finish_reason: "length"`. There is no cap unless one is set; when there is, start-up prints one line on standard error (`output cap: N tokens per reply`). `torclm chat` keeps its own `--max-tokens`.
 
-A prompt that leaves no position for a reply (as long as the context, or longer) is refused before anything runs, streamed or not, in OpenAI's form, so that clients that compact their conversation and retry on this error (OpenCode, for one) can: HTTP 400 with
+A prompt that leaves no position for a reply is refused (a prompt must be shorter than the context) before anything runs, streamed or not, in OpenAI's form, so that clients that compact their conversation and retry on this error (OpenCode, for one) can: HTTP 400 with
 
 ```json
 {"error": {"message": "This model's maximum context length is 40960 tokens. However, your messages resulted in 41500 tokens. Please reduce the length of the messages.", "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}

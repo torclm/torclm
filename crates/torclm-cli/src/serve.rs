@@ -180,10 +180,16 @@ pub fn print_started(started: &Started, context: usize) {
     println!("ready in {:.1} s", started.seconds);
 }
 
-fn print_sampling(defaults: Option<&SamplingDefaults>) {
+fn print_sampling(defaults: Option<&SamplingDefaults>, overridden: bool) {
+    // The wording is the one it always had unless a sampling key replaces the checkpoint's.
+    let source = if overridden {
+        "generation_config.json, replaced in part by --override-generation-config"
+    } else {
+        "generation_config.json"
+    };
     match defaults {
         Some(d) => println!(
-            "sampling defaults (generation_config.json, --override-generation-config): temperature {}, top-k {}, top-p {}",
+            "sampling defaults ({source}): temperature {}, top-k {}, top-p {}",
             d.temperature, d.top_k, d.top_p
         ),
         None => println!("sampling defaults: none (greedy unless a request asks)"),
@@ -315,7 +321,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     if let Some(note) = &options.vllm_note {
         println!("{note}");
     }
-    print_sampling(defaults.as_ref());
+    let g = &options.generation_override;
+    let sampling_overridden = g.temperature.is_some() || g.top_p.is_some() || g.top_k.is_some();
+    print_sampling(defaults.as_ref(), sampling_overridden);
     if let Some(cap) = options.generation_override.max_new_tokens {
         eprintln!("{}", output_cap_line(cap));
     }
