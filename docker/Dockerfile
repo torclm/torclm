@@ -15,7 +15,8 @@
 # `ubuntu24.04` (Ubuntu 24.04, with a shell). Both run as uid 65532 and hold the binary only: no
 # CUDA toolkit, since the binary loads libcuda.so.1 from the host driver at run time, through the
 # NVIDIA Container Toolkit (`docker run --gpus all`). Nothing is downloaded but the two base
-# images, each pinned by digest (the multi-architecture index).
+# images, each pinned by digest (the multi-architecture index). The bases are ARGs used in
+# `FROM ${...}`, which Dependabot's docker updater does not follow: their digests are bumped by hand.
 
 ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea
 ARG UBUNTU_IMAGE=ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
@@ -46,6 +47,9 @@ FROM ${UBUNTU_IMAGE} AS ubuntu24.04
 # The same user as distroless's `nonroot`, so a mounted cache reads the same way on both flavours.
 RUN groupadd --gid 65532 nonroot \
  && useradd --uid 65532 --gid 65532 --create-home --home-dir /home/nonroot --shell /bin/bash nonroot
+# The base has no CA certificates, and the hub client (rustls) reads the system's: take the bundle
+# of the pinned distroless base, so both flavours trust the same roots, with no package download.
+COPY --from=distroless /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 # The flavour's stage above.
 # hadolint ignore=DL3006

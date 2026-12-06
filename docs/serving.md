@@ -251,15 +251,23 @@ Each release is also an image, `ghcr.io/torclm/torclm`, built by `.github/workfl
 
 Two flavours, with the same binary:
 
-| Flavour | Base (pinned by digest) | Exact tag | Moving tags, releases only |
+| Flavour | Base (pinned by digest) | Exact tag | Moving tags, final releases only |
 | --- | --- | --- | --- |
 | default | `gcr.io/distroless/cc-debian13:nonroot`, no shell | `<version>`, for example `0.1.0` | `<major.minor>` (`0.1`), `latest` |
-| Ubuntu | `ubuntu:24.04`, with a shell | `<version>-ubuntu24.04` | `<major.minor>-ubuntu24.04`, `latest-ubuntu24.04` |
+| Ubuntu | `ubuntu:24.04`, with a shell and the same CA certificates as the default | `<version>-ubuntu24.04` | `<major.minor>-ubuntu24.04`, `latest-ubuntu24.04` |
 
 - An exact tag is never overwritten: the workflow stops if it already exists.
-- A prerelease, such as `0.2.0-rc1`, gets its exact tag only. The moving tags follow the newest release.
+- A prerelease, such as `0.2.0-rc1`, gets its exact tag only. The moving tags never go backwards: `latest` points at the highest final release, and `<major.minor>` at the highest release of its line. A `0.1.6` published after `0.2.0` moves `0.1`, not `latest`.
 - To pin one build for good, use its digest, `ghcr.io/torclm/torclm@sha256:…`, which the workflow's summary prints.
-- Each image carries a signed build-provenance attestation and an SBOM (SPDX), both from GitHub's `actions/attest`. To check where an image came from: `gh attestation verify oci://ghcr.io/torclm/torclm:0.1.0 -R torclm/torclm`.
+- Each image carries a signed build-provenance attestation and a signed SBOM (SPDX), both from GitHub's `actions/attest`. The tags are added only after both attestations exist. To check where an image came from, and that this repository's image workflow signed it:
+
+  ```sh
+  gh attestation verify oci://ghcr.io/torclm/torclm:0.1.0 -R torclm/torclm \
+    --signer-workflow torclm/torclm/.github/workflows/image.yml
+  ```
+
+- The SBOM lists the base image's operating-system packages, not the Rust crates compiled into `torclm`: those, with their licences, are in `/usr/share/doc/torclm/THIRD-PARTY-LICENSES.html`.
+- The image's `org.opencontainers.image.revision` label is the commit the release tag names. `torclm --version` names the commit the binary was built from, which can be the release pull request's head: a different commit with the same tree (0.1.0: tag `c51ab31`, binary `f9fadf2`).
 
 The model comes from the Hugging Face cache on the host, mounted read-only. Mount the whole `hub` folder, not one snapshot: a snapshot's files are links into `blobs/`, and they break when the snapshot folder is mounted alone. Point `HF_HUB_CACHE` at the mount and pass `--offline`, since a read-only cache cannot take a download:
 

@@ -1,7 +1,7 @@
 name: image
 
 # Builds the container image ghcr.io/torclm/torclm from a published release's archive (never from
-# source), in two flavours, and pushes it with an SBOM and a signed build-provenance attestation.
+# source), in two flavours, and publishes it with an SBOM and signed attestations.
 #
 # It runs when a release is published, or by hand (workflow_dispatch) for a release tag already
 # published, for example a release made before this workflow existed. Never on pull requests: this
@@ -9,12 +9,25 @@ name: image
 #
 # Tags (owner, 6 December 2026). Exact tags are never overwritten: the run fails if one exists.
 #
-#   | Flavour     | Exact                     | Moving, non-prereleases only                     |
+#   | Flavour     | Exact                     | Moving, final releases only                      |
 #   | distroless  | <version>                 | <major.minor>, latest                            |
 #   | ubuntu24.04 | <version>-ubuntu24.04     | <major.minor>-ubuntu24.04, latest-ubuntu24.04    |
 #
-# Moving tags never go backwards: `latest` follows the release GitHub marks Latest, `<major.minor>`
-# the highest release of its line.
+# Moving tags never go backwards: `latest` goes to the highest final release, `<major.minor>` to the
+# highest of its line. A release published later with a lower version gets its exact tags only.
+#
+# Four jobs, each with only what it needs:
+#   resolve  reads the release (read-only);
+#   build    checks the archive and pushes both flavours by digest, untagged (packages: write);
+#   sbom     runs Syft on each digest (read-only: third-party code fetched at run time runs here,
+#            never in a job that can push or sign);
+#   publish  attests each digest with GitHub's actions/attest, then adds the tags, last.
+#
+# A failed run leaves at most untagged image versions, never a tag without its attestations, so
+# re-running it (all jobs, or the failed ones) is safe: the exact tags do not exist yet. Untagged
+# versions left by a failed run are harmless; delete them in the package's settings if wanted.
+# Only a failure in the tagging step itself, after one tag of a flavour was written, needs a look:
+# the run then stops at the exact-tag guard, and the package settings show which tags exist.
 
 on:
   release:
@@ -37,7 +50,7 @@ env:
   IMAGE: ghcr.io/torclm/torclm
 
 jobs:
-  # Which release, which version, whether moving tags apply, and the commit the tag names.
+  # Which release, which version, which moving tags apply, and the commit the tag names.
   resolve:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
@@ -68,19 +81,17 @@ jobs:
             echo "::error::release ${TAG} is a draft: an image is built from a published release only"
             exit 1
           fi
-          # Moving tags only for a release that is neither marked a prerelease nor versioned as one,
-          # and never backwards: `latest` only for the release GitHub marks Latest, `<major.minor>`
-          # only for the highest published release of that line (a rebuilt 0.1.4 after 0.1.5 keeps
-          # its exact tag only).
+          # Moving tags only for a final release (neither marked a prerelease nor versioned as
+          # one), and never backwards: `latest` only for the highest final release, `<major.minor>`
+          # only for the highest of its line (a 0.1.6 published after 0.2.0 gets `0.1`, not
+          # `latest`; a rebuilt 0.1.4 after 0.1.5 gets its exact tags only).
           latest=false minor_tag=false
           if [[ "${prerelease}" == false && "${version}" != *-* ]]; then
-            if [[ "$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)" == "${TAG}" ]]; then
-              latest=true
-            fi
-            highest="$(gh release list -R "${GITHUB_REPOSITORY}" --exclude-drafts --exclude-pre-releases \
+            finals="$(gh release list -R "${GITHUB_REPOSITORY}" --exclude-drafts --exclude-pre-releases \
               --limit 1000 --json tagName --jq '.[].tagName' \
-              | awk -v line="v${minor}." 'index($0, line) == 1 && $0 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/' \
-              | sort -V | tail -n 1)"
+              | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V)"
+            if [[ "$(tail -n 1 <<< "${finals}")" == "${TAG}" ]]; then latest=true; fi
+            highest="$(awk -v line="v${minor}." 'index($0, line) == 1' <<< "${finals}" | tail -n 1)"
             if [[ "${highest}" == "${TAG}" ]]; then minor_tag=true; fi
           fi
           # The commit the tag names (an annotated tag is peeled to its commit).
@@ -95,27 +106,21 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
           echo "release ${TAG}: version ${version}, commit ${revision}, latest: ${latest}, ${minor}: ${minor_tag}"
 
-  image:
+  # Both flavours, pushed by digest with no tag: nothing is visible under a tag yet.
+  build:
     needs: resolve
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write # push to ghcr.io
-      id-token: write # Sigstore certificate for the attestations
-      attestations: write # store the attestations
-    strategy:
-      fail-fast: false # a flavour already pushed is not cancelled halfway
-      matrix:
-        flavour: [distroless, ubuntu24.04]
+      packages: write # push the untagged images
+    outputs:
+      digest-distroless: ${{ steps.distroless.outputs.digest }}
+      digest-ubuntu: ${{ steps.ubuntu.outputs.digest }}
     env:
       TAG: ${{ needs.resolve.outputs.tag }}
       VERSION: ${{ needs.resolve.outputs.version }}
-      MINOR: ${{ needs.resolve.outputs.minor }}
-      LATEST: ${{ needs.resolve.outputs.latest }}
-      MINOR_TAG: ${{ needs.resolve.outputs.minor-tag }}
       REVISION: ${{ needs.resolve.outputs.revision }}
-      FLAVOUR: ${{ matrix.flavour }}
     steps:
       # The Dockerfile of the ref the workflow runs from: the release tag, or the branch chosen for a
       # dispatch.
@@ -147,20 +152,9 @@ jobs:
           echo "ARCHIVE_SHA256=${sha}" >> "${GITHUB_ENV}"
           echo "CONTEXT=${ctx}" >> "${GITHUB_ENV}"
 
-      - name: Name the tags
-        run: |
-          set -euo pipefail
-          suffix=""
-          if [[ "${FLAVOUR}" != distroless ]]; then suffix="-${FLAVOUR}"; fi
-          exact="${IMAGE}:${VERSION}${suffix}"
-          tags="${exact}"
-          if [[ "${MINOR_TAG}" == true ]]; then tags="${tags},${IMAGE}:${MINOR}${suffix}"; fi
-          if [[ "${LATEST}" == true ]]; then tags="${tags},${IMAGE}:latest${suffix}"; fi
-          echo "EXACT=${exact}" >> "${GITHUB_ENV}"
-          echo "TAGS=${tags}" >> "${GITHUB_ENV}"
-          echo "tags: ${tags}"
-
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -168,53 +162,149 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # An exact tag names one build forever. "not found" lets the run go on; any other failure
-      # (network, permissions) stops it, so an exact tag is never overwritten by accident.
-      - name: Refuse to overwrite the exact tag
+      # Fail fast when the version was already published. publish checks again before tagging.
+      - name: Refuse to overwrite an exact tag
         run: |
           set -euo pipefail
-          if out="$(docker buildx imagetools inspect "${EXACT}" 2>&1)"; then
-            echo "::error::${EXACT} already exists: exact tags are never overwritten"
-            exit 1
-          fi
-          if ! grep -qiE 'not found|manifest unknown' <<< "${out}"; then
-            echo "::error::could not tell whether ${EXACT} exists: ${out}"
-            exit 1
-          fi
-          echo "${EXACT} does not exist yet"
+          for exact in "${IMAGE}:${VERSION}" "${IMAGE}:${VERSION}-ubuntu24.04"; do
+            if out="$(docker buildx imagetools inspect "${exact}" 2>&1)"; then
+              echo "::error::${exact} already exists: exact tags are never overwritten"
+              exit 1
+            fi
+            if ! grep -qE 'manifest unknown|name unknown|: not found$' <<< "${out}"; then
+              echo "::error::could not tell whether ${exact} exists: ${out}"
+              exit 1
+            fi
+            echo "${exact} does not exist yet"
+          done
 
       # No BuildKit SBOM or provenance: the SBOM scanner would pull an extra image during the build,
-      # and BuildKit's provenance is unsigned. Both come below, signed, through actions/attest.
-      - id: build
+      # and BuildKit's provenance is unsigned. Both come later, signed, through actions/attest.
+      - id: distroless
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ env.CONTEXT }}
           file: docker/Dockerfile
           platforms: linux/arm64
           build-args: |
-            FLAVOUR=${{ env.FLAVOUR }}
+            FLAVOUR=distroless
             VERSION=${{ env.VERSION }}
             ARCHIVE_SHA256=${{ env.ARCHIVE_SHA256 }}
             REVISION=${{ env.REVISION }}
-          tags: ${{ env.TAGS }}
-          push: true
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
           sbom: false
 
-      - name: SBOM of the pushed image (SPDX)
+      - id: ubuntu
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ env.CONTEXT }}
+          file: docker/Dockerfile
+          platforms: linux/arm64
+          build-args: |
+            FLAVOUR=ubuntu24.04
+            VERSION=${{ env.VERSION }}
+            ARCHIVE_SHA256=${{ env.ARCHIVE_SHA256 }}
+            REVISION=${{ env.REVISION }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          sbom: false
+
+  # Third-party code (anchore/sbom-action downloads Syft at run time) runs here, with a read-only
+  # token: it can neither push nor sign.
+  sbom:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read # pull the untagged image, private until the package is made public
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavour: distroless
+            digest: ${{ needs.build.outputs.digest-distroless }}
+          - flavour: ubuntu24.04
+            digest: ${{ needs.build.outputs.digest-ubuntu }}
+    steps:
+      - name: SBOM of the image (SPDX)
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          image: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          image: ${{ env.IMAGE }}@${{ matrix.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
           format: spdx-json
-          output-file: ${{ runner.temp }}/sbom-${{ matrix.flavour }}.spdx.json
-          artifact-name: sbom-${{ matrix.flavour }}.spdx.json
+          output-file: ${{ runner.temp }}/sbom.spdx.json
+          upload-artifact: false
           upload-release-assets: false # the release's assets are the owner's
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ matrix.flavour }}
+          path: ${{ runner.temp }}/sbom.spdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # GitHub's own actions only: attest each digest, then add the tags, last.
+  publish:
+    needs: [resolve, build, sbom]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write # attestations pushed to the registry, then the tags
+      id-token: write # Sigstore certificate for the attestations
+      attestations: write # store the attestations
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavour: distroless
+            suffix: ""
+            digest: ${{ needs.build.outputs.digest-distroless }}
+          - flavour: ubuntu24.04
+            suffix: "-ubuntu24.04"
+            digest: ${{ needs.build.outputs.digest-ubuntu }}
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      MINOR: ${{ needs.resolve.outputs.minor }}
+      LATEST: ${{ needs.resolve.outputs.latest }}
+      MINOR_TAG: ${{ needs.resolve.outputs.minor-tag }}
+      REVISION: ${{ needs.resolve.outputs.revision }}
+      FLAVOUR: ${{ matrix.flavour }}
+      SUFFIX: ${{ matrix.suffix }}
+      DIGEST: ${{ matrix.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-${{ matrix.flavour }}
+          path: ${{ runner.temp }}/sbom
+
+      # The SBOM came from the read-only job: check it is an SPDX document of this very digest.
+      - name: Check the SBOM
+        run: |
+          set -euo pipefail
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no digest from the build job"
+            exit 1
+          fi
+          sbom="${RUNNER_TEMP}/sbom/sbom.spdx.json"
+          jq -e --arg d "${DIGEST#sha256:}" \
+            '(.spdxVersion | startswith("SPDX-")) and (tostring | contains($d))' "${sbom}" >/dev/null
+          echo "SBOM=${sbom}" >> "${GITHUB_ENV}"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Attest the build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ matrix.digest }}
           push-to-registry: true
           create-storage-record: false
 
@@ -222,20 +312,45 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          sbom-path: ${{ runner.temp }}/sbom-${{ matrix.flavour }}.spdx.json
+          subject-digest: ${{ matrix.digest }}
+          sbom-path: ${{ env.SBOM }}
           push-to-registry: true
           create-storage-record: false
 
-      - name: Report
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+      # Last: the exact tag is checked again, then every tag points at the attested digest. A
+      # single source with --prefer-index=false is copied as it is, so the tag's digest is the
+      # digest the attestations name; the check below makes sure.
+      - name: Tag the image
         run: |
+          set -euo pipefail
+          exact="${IMAGE}:${VERSION}${SUFFIX}"
+          if out="$(docker buildx imagetools inspect "${exact}" 2>&1)"; then
+            echo "::error::${exact} already exists: exact tags are never overwritten"
+            exit 1
+          fi
+          if ! grep -qE 'manifest unknown|name unknown|: not found$' <<< "${out}"; then
+            echo "::error::could not tell whether ${exact} exists: ${out}"
+            exit 1
+          fi
+          tags=("${exact}")
+          if [[ "${MINOR_TAG}" == true ]]; then tags+=("${IMAGE}:${MINOR}${SUFFIX}"); fi
+          if [[ "${LATEST}" == true ]]; then tags+=("${IMAGE}:latest${SUFFIX}"); fi
+          args=()
+          for t in "${tags[@]}"; do args+=(-t "${t}"); done
+          docker buildx imagetools create --prefer-index=false "${args[@]}" "${IMAGE}@${DIGEST}"
+          for t in "${tags[@]}"; do
+            got="$(docker buildx imagetools inspect "${t}" --format '{{json .Manifest}}' | jq -r .digest)"
+            if [[ "${got}" != "${DIGEST}" ]]; then
+              echo "::error::${t} points at ${got}, not the attested ${DIGEST}"
+              exit 1
+            fi
+            echo "${t} -> ${DIGEST}"
+          done
           {
             echo "### ${FLAVOUR}"
             echo
             echo "- digest: \`${IMAGE}@${DIGEST}\`"
-            echo "- tags: \`${TAGS//,/\`, \`}\`"
-            echo "- archive sha256: \`${ARCHIVE_SHA256}\`, commit \`${REVISION}\`"
-            echo "- verify: \`gh attestation verify oci://${IMAGE}@${DIGEST} -R ${GITHUB_REPOSITORY}\`"
+            for t in "${tags[@]}"; do echo "- tag: \`${t}\`"; done
+            echo "- commit: \`${REVISION}\`"
+            echo "- verify: \`gh attestation verify oci://${IMAGE}@${DIGEST} -R ${GITHUB_REPOSITORY} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/image.yml\`"
           } >> "${GITHUB_STEP_SUMMARY}"
