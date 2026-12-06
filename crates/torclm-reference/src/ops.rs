@@ -68,22 +68,186 @@ pub fn rms_norm(x: &[f64], width: usize, weight: &[f64], eps: f64) -> Vec<f64> {
 /// `powf`, `cos` and `sin` here are the platform's, which may differ from torch's by an FP32
 /// ulp, rarely enough to change a BF16 value.
 pub fn rope_table(head_dim: usize, theta: f64, positions: &[usize]) -> Vec<f64> {
+    rope_table_with(head_dim, theta, None, positions)
+}
+
+/// YaRN, the RoPE scaling that serves a context `factor` times longer than the one a model was
+/// pretrained at (`original_positions`), with the defaults of the reference implementation:
+/// `beta_fast` 32, `beta_slow` 1, a truncated correction range, and the attention factor
+/// `0.1 ln(factor) + 1`. See [`rope_table_with`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Yarn {
+    /// How many times longer the served context is; greater than 1.
+    pub factor: f64,
+    /// The positions the model was pretrained at (`original_max_position_embeddings`).
+    pub original_positions: usize,
+}
+
+/// YaRN's `beta_fast`: frequencies that turn more than this many times over the original
+/// context keep their value.
+pub const YARN_BETA_FAST: f64 = 32.0;
+/// YaRN's `beta_slow`: frequencies that turn fewer than this many times over the original
+/// context are divided by the factor.
+pub const YARN_BETA_SLOW: f64 = 1.0;
+
+impl Yarn {
+    /// The attention factor that multiplies every `cos` and `sin`, `0.1 ln(factor) + 1` in
+    /// float64 (1.1386 at factor 4): scores grow by its square.
+    pub fn attention_factor(&self) -> f64 {
+        if self.factor <= 1.0 {
+            return 1.0;
+        }
+        0.1 * self.factor.ln() + 1.0
+    }
+
+    /// The correction range `(low, high)` over the `head_dim / 2` frequency pairs, in float64 then
+    /// truncated (`floor`, `ceil`) and clamped to `0..=head_dim - 1`: pairs below `low` keep their
+    /// frequency, pairs from `high` on are divided by the factor, the ones between are blended.
+    /// For a head of 128, `theta` 1,000,000 and 32,768 original positions: `(23, 40)`.
+    pub fn correction_range(&self, head_dim: usize, theta: f64) -> (f64, f64) {
+        let dim = head_dim as f64;
+        let original = self.original_positions as f64;
+        let correction_dim = |rotations: f64| {
+            (dim * (original / (rotations * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * theta.ln())
+        };
+        let low = correction_dim(YARN_BETA_FAST).floor();
+        let high = correction_dim(YARN_BETA_SLOW).ceil();
+        (low.max(0.0), high.min(dim - 1.0))
+    }
+
+    /// The `head_dim / 2` YaRN frequencies, in FP32 in the reference implementation's order:
+    /// `pos_freqs = theta^(2i / head_dim)`, `extrapolation = 1 / pos_freqs`, `interpolation =
+    /// 1 / (factor * pos_freqs)`, the ramp `clamp((i - low) / (high - low), 0, 1)`, `e = 1 -
+    /// ramp`, and `interpolation * (1 - e) + extrapolation * e`, each operation rounded to FP32
+    /// (no fused multiply-add). Every float64 scalar of the source (`factor`, `low`, `high - low`)
+    /// enters the FP32 arithmetic rounded to FP32, as a scalar operand of an FP32 tensor does.
+    pub fn inv_freq(&self, head_dim: usize, theta: f64) -> Vec<f32> {
+        let pos_freqs = rope_pos_freqs(head_dim, theta);
+        (0..head_dim / 2)
+            .map(|i| self.inv_freq_of(i, head_dim, theta, pos_freqs[i]))
+            .collect()
+    }
+
+    /// The YaRN frequency of pair `i` from its `pos_freq` (`theta^(2i / head_dim)`), as
+    /// [`Yarn::inv_freq`] computes it: the blend depends on that one value and on constants.
+    pub fn inv_freq_of(&self, i: usize, head_dim: usize, theta: f64, pos_freq: f32) -> f32 {
+        let (low, high) = self.correction_range(head_dim, theta);
+        // The source's guard against a zero-width ramp.
+        let high = if low == high { high + 0.001 } else { high };
+        let (low32, width32, factor32) = (low as f32, (high - low) as f32, self.factor as f32);
+        let extrapolation = 1.0 / pos_freq;
+        let interpolation = 1.0 / (factor32 * pos_freq);
+        let ramp = ((i as f32 - low32) / width32).clamp(0.0, 1.0);
+        let e = 1.0 - ramp;
+        interpolation * (1.0 - e) + extrapolation * e
+    }
+}
+
+/// The `head_dim / 2` values `theta^(2i / head_dim)` of every RoPE table: the exponent in FP32,
+/// then the platform's FP32 `powf`, which is correctly rounded here (the owner's decision of 6
+/// December 2026: the engine keeps correctly rounded frequencies; transformers' FP32 `pow`, as observed
+/// can be one FP32 step away, which the table check accepts and lists).
+pub fn rope_pos_freqs(head_dim: usize, theta: f64) -> Vec<f32> {
+    (0..head_dim / 2)
+        .map(|i| (theta as f32).powf((2 * i) as f32 / head_dim as f32))
+        .collect()
+}
+
+/// The frequency of pair `i` used for the angles, from its `pos_freq`: `1 / pos_freq`, or with
+/// YaRN [`Yarn::inv_freq_of`].
+pub fn rope_inv_freq_of(
+    i: usize,
+    head_dim: usize,
+    theta: f64,
+    yarn: Option<&Yarn>,
+    pos_freq: f32,
+) -> f32 {
+    match yarn {
+        None => 1.0 / pos_freq,
+        Some(y) => y.inv_freq_of(i, head_dim, theta, pos_freq),
+    }
+}
+
+/// [`rope_table`] with an optional YaRN scaling, before the rounding to BF16: the FP32 values
+/// `cos(angle) * m` and `sin(angle) * m` (`m` the attention factor rounded to FP32, 1 without
+/// YaRN, when the product is skipped). The table's values are these rounded to BF16; a check that
+/// compares the table with another implementation's reads them to tell an exact BF16 halfway tie
+/// (an FP32 value exactly between two BF16 values, where the last bit of `cos` decides) from a
+/// real difference.
+pub fn rope_values(
+    head_dim: usize,
+    theta: f64,
+    yarn: Option<&Yarn>,
+    positions: &[usize],
+) -> Vec<f32> {
+    rope_values_from(
+        head_dim,
+        theta,
+        yarn,
+        &rope_pos_freqs(head_dim, theta),
+        positions,
+    )
+}
+
+/// [`rope_values`] from given `pos_freqs` (`theta^(2i / head_dim)` for each pair) instead of
+/// [`rope_pos_freqs`]: for a check that runs the engine on a reference implementation's own
+/// frequencies. Everything after the `pow` is the same arithmetic.
+pub fn rope_values_from(
+    head_dim: usize,
+    theta: f64,
+    yarn: Option<&Yarn>,
+    pos_freqs: &[f32],
+    positions: &[usize],
+) -> Vec<f32> {
     assert!(head_dim >= 2 && head_dim.is_multiple_of(2));
-    let half = head_dim / 2;
-    let inv_freq: Vec<f32> = (0..half)
-        .map(|i| {
-            let exponent = (2 * i) as f32 / head_dim as f32;
-            1.0 / (theta as f32).powf(exponent)
-        })
+    assert_eq!(pos_freqs.len(), head_dim / 2, "one pos_freq per pair");
+    let inv_freq: Vec<f32> = pos_freqs
+        .iter()
+        .enumerate()
+        .map(|(i, &pf)| rope_inv_freq_of(i, head_dim, theta, yarn, pf))
         .collect();
-    let narrow = |v: f32| round(f64::from(v));
-    let mut table = Vec::with_capacity(positions.len() * head_dim);
+    let scale = yarn.map(|y| y.attention_factor() as f32);
+    let scaled = |v: f32| scale.map_or(v, |m| v * m);
+    let mut values = Vec::with_capacity(positions.len() * head_dim);
     for &position in positions {
         let angles: Vec<f32> = inv_freq.iter().map(|f| position as f32 * f).collect();
-        table.extend(angles.iter().map(|a| narrow(a.cos())));
-        table.extend(angles.iter().map(|a| narrow(a.sin())));
+        values.extend(angles.iter().map(|a| scaled(a.cos())));
+        values.extend(angles.iter().map(|a| scaled(a.sin())));
     }
-    table
+    values
+}
+
+/// [`rope_table`] with an optional YaRN scaling: [`rope_values`] rounded to BF16. Without YaRN it
+/// is [`rope_table`], value for value.
+///
+/// YaRN follows the reference implementation's `_compute_yarn_parameters` (the frequencies,
+/// [`Yarn::inv_freq`]) and its rotary module (`cos` and `sin` of the FP32 angle times the
+/// attention factor in FP32, then BF16): see "The RoPE table" in `docs/kernels.md` for the pinned
+/// source.
+pub fn rope_table_with(
+    head_dim: usize,
+    theta: f64,
+    yarn: Option<&Yarn>,
+    positions: &[usize],
+) -> Vec<f64> {
+    rope_values(head_dim, theta, yarn, positions)
+        .into_iter()
+        .map(|v| round(f64::from(v)))
+        .collect()
+}
+
+/// [`rope_table_with`] from given `pos_freqs` ([`rope_values_from`]).
+pub fn rope_table_from(
+    head_dim: usize,
+    theta: f64,
+    yarn: Option<&Yarn>,
+    pos_freqs: &[f32],
+    positions: &[usize],
+) -> Vec<f64> {
+    rope_values_from(head_dim, theta, yarn, pos_freqs, positions)
+        .into_iter()
+        .map(|v| round(f64::from(v)))
+        .collect()
 }
 
 /// Rotary embedding (rotate-half pairing: element `i` with `i + head_dim / 2`) of `x`, laid out

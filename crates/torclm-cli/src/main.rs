@@ -38,8 +38,8 @@ use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
 use crate::options::{
-    AUTO_LEN, ModelArg, PrefixCaching, VllmOnly, fraction_arg, generation_override_arg,
-    kv_bytes_arg, max_model_len_arg, positive_arg,
+    AUTO_LEN, HfOverridesArg, ModelArg, PrefixCaching, VllmOnly, fraction_arg,
+    generation_override_arg, kv_bytes_arg, max_model_len_arg, positive_arg,
 };
 use torclm_model::generation::GenerationOverride;
 
@@ -115,6 +115,8 @@ enum Command {
         /// 128k, 128K; default 4096).
         #[arg(long, default_value_t = inspect::DEFAULT_CONTEXT, value_parser = max_model_len_arg, allow_negative_numbers = true)]
         max_model_len: usize,
+        #[command(flatten)]
+        hf_overrides: HfOverridesArg,
     },
     /// Load a checkpoint onto the GPU and check three tensors against the files.
     Load {
@@ -170,6 +172,8 @@ enum Command {
         seed: Option<u64>,
         #[command(flatten)]
         prefix_caching: PrefixCaching,
+        #[command(flatten)]
+        hf_overrides: HfOverridesArg,
     },
     /// Serve the model over HTTP: OpenAI's Chat Completions (`/v1/chat/completions`), with
     /// `/v1/models` and `/health`.
@@ -218,6 +222,8 @@ enum Command {
         /// `generation_config.json`; a request's own values still win). Any other key is refused.
         #[arg(long, value_name = "JSON", value_parser = generation_override_arg)]
         override_generation_config: Option<GenerationOverride>,
+        #[command(flatten)]
+        hf_overrides: HfOverridesArg,
         /// Requests running at once; the others wait.
         #[arg(long, default_value_t = 8, value_parser = positive_arg)]
         max_num_seqs: usize,
@@ -283,10 +289,16 @@ fn run(command: Command) -> Result<(), CliError> {
             model: value,
             hub,
             max_model_len,
+            hf_overrides,
         } => {
             let config = Config::from_env()?;
             let model = model(&value, &hub, &config.hub)?;
-            inspect::run(&model.dir, or_default(max_model_len), &config)
+            inspect::run(
+                &model.dir,
+                or_default(max_model_len),
+                &hf_overrides.get(),
+                &config,
+            )
         }
         Command::Load { model: value, hub } => {
             let config = Config::from_env()?;
@@ -319,6 +331,7 @@ fn run(command: Command) -> Result<(), CliError> {
             temperature,
             seed,
             prefix_caching,
+            hf_overrides,
         } => {
             let config = Config::from_env()?;
             let model = model(value.value(), &hub, &config.hub)?;
@@ -331,6 +344,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     temperature,
                     seed,
                     prefix_caching: prefix_caching.on(),
+                    hf_overrides: hf_overrides.get(),
                 },
                 &config,
             )
@@ -347,6 +361,7 @@ fn run(command: Command) -> Result<(), CliError> {
             kv_cache_memory_bytes,
             gpu_memory_utilization,
             override_generation_config,
+            hf_overrides,
             max_num_seqs,
             max_num_batched_tokens,
             long_prefill_token_threshold,
@@ -371,6 +386,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     kv_cache_memory_bytes,
                     gpu_memory_utilization,
                     generation_override: override_generation_config.unwrap_or_default(),
+                    hf_overrides: hf_overrides.get(),
                     max_num_seqs,
                     max_num_batched_tokens,
                     long_prefill_token_threshold,

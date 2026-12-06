@@ -9,6 +9,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 use torclm_cache::{BlockHash, RootParts};
+use torclm_model::Yarn;
 
 use crate::EngineError;
 
@@ -18,6 +19,19 @@ pub const KV_DTYPE: &str = "bf16";
 /// The RoPE settings of a checkpoint served as its configuration says (no YaRN), as the root
 /// spells them. A YaRN override gives another spelling, so its blocks never mix with these.
 pub const ROPE_AS_CONFIGURED: &str = "rope as configured";
+
+/// The RoPE settings as the root spells them: [`ROPE_AS_CONFIGURED`] without YaRN, otherwise
+/// YaRN's factor and original positions (which fix its frequencies and attention factor). Two
+/// YaRN factors, or YaRN and none, never share a block.
+pub fn rope_settings(yarn: Option<&Yarn>) -> String {
+    match yarn {
+        None => ROPE_AS_CONFIGURED.to_string(),
+        Some(y) => format!(
+            "yarn factor {:?} original positions {}",
+            y.factor, y.original_positions
+        ),
+    }
+}
 
 /// What names the checkpoint in `dir`: the folder as given and the SHA-256 of its
 /// `config.json`. A model fetched from the hub is its cache snapshot,
@@ -41,7 +55,7 @@ pub fn checkpoint_name(dir: &Path) -> Result<String, EngineError> {
 }
 
 /// The chain root for `checkpoint` ([`checkpoint_name`]) served with the RoPE settings `rope`
-/// ([`ROPE_AS_CONFIGURED`] without an override), BF16 KV, in the reproducible mode or not.
+/// ([`rope_settings`]), BF16 KV, in the reproducible mode or not.
 pub fn prefix_root(checkpoint: &str, rope: &str, reproducible: bool) -> BlockHash {
     BlockHash::root(&RootParts {
         checkpoint,

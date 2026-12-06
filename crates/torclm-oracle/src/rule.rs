@@ -34,8 +34,10 @@
 //! even when the ids it has match: [`FreeRun::LengthMismatch`] says so (a `Fail` carries one
 //! candidate id and cannot).
 //!
-//! The tolerances δ, ε, ε̄_mean, ε̄_nll, ε_nll_corpus are twice the spread between two correct references (see
-//! [`crate::tolerances`]). The top-k overlap idea is credited in `CREDITS.md`.
+//! The tolerances δ, ε, ε̄_mean, ε̄_nll are twice the spread between two correct references;
+//! ε_nll_corpus is twice the standard error of the two references' corpus NLL difference
+//! ([`corpus_nll_standard_error`]; the owner's decision of 6 December 2026, "a corpus limit that
+//! cannot shrink by cancellation"). See [`crate::tolerances`]. The top-k overlap idea is credited in `CREDITS.md`.
 
 use crate::files::{OracleFile, PositionScores};
 use crate::tolerances::Tolerances;
@@ -354,6 +356,32 @@ pub fn corpus_nll_diff(reference: &[OracleFile], candidate: &[&[PositionScores]]
         }
     }
     ((nll_ref - nll_cand) / n as f64).abs()
+}
+
+/// The standard error of the corpus NLL difference ([`corpus_nll_diff`]) between `reference` and
+/// `candidate`, prompt by prompt: with `S_i` the sum over prompt `i`'s positions of
+/// (−log-probability of the reference's greedy id, candidate minus reference) and `N` the
+/// positions of all prompts, `sqrt(Σ S_i²) / N`. Clause (f)'s value is `|Σ S_i| / N`, a
+/// token-weighted mean of the per-prompt differences; this is the standard error of that mean
+/// with the prompts as the independent units and no centering (the expected difference between
+/// two correct implementations is zero), so per-prompt differences of opposite signs add up here
+/// instead of cancelling. With equal prompt lengths `n` over `k` prompts it is
+/// `sqrt(Σ d_i² / k) / sqrt(k)`, `d_i` the per-prompt mean differences.
+pub fn corpus_nll_standard_error(reference: &[OracleFile], candidate: &[&[PositionScores]]) -> f64 {
+    let (mut squares, mut n) = (0.0_f64, 0_usize);
+    for (r, scores) in reference.iter().zip(candidate) {
+        let mut sum = 0.0_f64;
+        for (i, (top, c)) in r.top_logprobs.iter().zip(*scores).enumerate() {
+            let at = top
+                .iter()
+                .position(|&(id, _)| id == r.greedy_ids[i])
+                .unwrap_or(0);
+            sum += top[at].1 - c.of_reference_top[at];
+            n += 1;
+        }
+        squares += sum * sum;
+    }
+    squares.sqrt() / n as f64
 }
 
 /// Clause (f): the corpus-level NLL difference must be within `tol.epsilon_nll_corpus`. Returns

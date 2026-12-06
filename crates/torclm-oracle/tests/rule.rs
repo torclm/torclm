@@ -226,12 +226,14 @@ fn teacher_forced_clauses_d_and_e_are_per_prompt() {
 
 #[test]
 fn tolerances_are_twice_the_spread() {
+    // ε_nll_corpus is twice the standard error, not twice the (possibly cancelled) corpus value.
     let t = tolerances(&Spread {
         gap_shift: 0.0625,
         top1: 0.125,
         mean_abs: 0.01,
         nll: 0.003,
-        nll_corpus: 0.004,
+        nll_corpus: 0.0001,
+        nll_corpus_standard_error: 0.004,
     })
     .unwrap();
     assert_eq!(
@@ -254,6 +256,7 @@ fn zero_spread_is_refused() {
         mean_abs: 0.01,
         nll: 0.003,
         nll_corpus: 0.004,
+        nll_corpus_standard_error: 0.002,
     })
     .unwrap_err();
     assert!(matches!(err, OracleError::ZeroSpread { metric } if metric == "top1"));
@@ -361,8 +364,25 @@ fn the_committed_second_reference_and_tolerances_hold_together() {
     let measured = spread(&first, &second).unwrap();
     let derived = tolerances(&measured).unwrap();
     // The committed file is what this data derives: nothing was edited by hand.
-    let written = read_tolerances_for(
+    // The 2 December file's corpus limit was twice the corpus difference; every other value is
+    // what this data derives.
+    let old = read_tolerances_for(
         &committed("tolerances-b968826d.json"),
+        &committed(rev),
+        &first_manifest,
+        &first,
+    )
+    .unwrap();
+    assert_eq!(old.epsilon_nll_corpus, 2.0 * measured.nll_corpus);
+    assert_eq!(
+        torclm_oracle::Tolerances {
+            epsilon_nll_corpus: derived.epsilon_nll_corpus,
+            ..old
+        },
+        derived
+    );
+    let written = read_tolerances_for(
+        &committed("tolerances-b968826d-v2.json"),
         &committed(rev),
         &first_manifest,
         &first,
@@ -423,6 +443,37 @@ fn corpus_nll_pools_all_positions() {
         ..tight
     };
     assert!(corpus_nll(&files, &scores, &loose).is_ok());
+}
+
+#[test]
+fn the_corpus_standard_error_does_not_cancel() {
+    // Two prompts of 2 positions: the candidate is 0.3 worse over the first prompt and 0.3
+    // better over the second. The corpus difference cancels to 0; its standard error is
+    // sqrt(0.3² + 0.3²) / 4.
+    let a = reference(&[10, 11], &[2.0, 2.0], &[]);
+    let b = reference(&[12, 13], &[2.0, 2.0], &[]);
+    let shifted = |f: &OracleFile, by: f64| -> Vec<PositionScores> {
+        f.top_logprobs
+            .iter()
+            .enumerate()
+            .map(|(i, top)| {
+                let mut of_reference_top: Vec<f64> = top.iter().map(|t| t.1).collect();
+                if i == 0 {
+                    of_reference_top[0] += by;
+                }
+                PositionScores {
+                    top: top.clone(),
+                    of_reference_top,
+                }
+            })
+            .collect()
+    };
+    let (ca, cb) = (shifted(&a, -0.3), shifted(&b, 0.3));
+    let files = [a, b];
+    let scores: Vec<&[PositionScores]> = vec![&ca, &cb];
+    assert!(corpus_nll_diff(&files, &scores).abs() < 1e-12);
+    let se = torclm_oracle::corpus_nll_standard_error(&files, &scores);
+    assert!((se - (0.18f64).sqrt() / 4.0).abs() < 1e-12, "{se}");
 }
 
 #[test]

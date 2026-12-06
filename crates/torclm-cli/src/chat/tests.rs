@@ -197,6 +197,7 @@ fn options() -> Options {
         temperature: None,
         seed: None,
         prefix_caching: true,
+        hf_overrides: torclm_model::HfOverrides::default(),
     }
 }
 

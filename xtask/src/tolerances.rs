@@ -22,6 +22,14 @@
 //! spread. δ acts only where a reference gap is below δ; with no uncertain position that is a gap
 //! in [1, δ), such as a gap of exactly 1.0 under a δ of 1.0000002, where the lending set's rule
 //! already treats it as a near-tie.
+//!
+//! ε_nll_corpus is twice the standard error of the corpus NLL difference between the two
+//! references (`torclm_oracle::corpus_nll_standard_error`), not twice the difference itself,
+//! which shrank when the prompts' differences cancelled (the owner's decision of 6 December
+//! 2026). A file derived after TorcLM was compared with its references names the file it
+//! replaces and why: `--supersedes <old tolerances file> --reason <text>`, both or neither. The
+//! old file must be one derived for the same reference; it stays as it is, and the new file
+//! records its name, SHA-256 and ε_nll_corpus.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,7 +43,7 @@ use torclm_oracle::{
     spread, teacher_forced, tolerances,
 };
 
-const USAGE: &str = "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file> [--delta-from <tolerances file>]";
+const USAGE: &str = "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file> [--delta-from <tolerances file>] [--supersedes <tolerances file> --reason <text>]";
 
 /// A near-tie width above this makes position 0 of the three-turn oracle (gap 0.125) a near-tie,
 /// which ends its free run before it starts. The owner lifted the stop at this value (decision
@@ -53,11 +61,15 @@ pub struct Options {
     pub out: PathBuf,
     /// A tolerances file to take δ from, only when this pair has no uncertain position.
     pub delta_from: Option<PathBuf>,
+    /// The tolerances file this one replaces, for a file derived after TorcLM was compared with
+    /// these references, with the reason (`--reason`, required with it).
+    pub supersedes: Option<(PathBuf, String)>,
 }
 
 /// Parses the arguments after `oracle-tolerances`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let (mut reference, mut second, mut out, mut delta_from) = (None, None, None, None);
+    let (mut supersedes, mut reason) = (None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it
@@ -68,15 +80,27 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--second" => second = Some(PathBuf::from(value)),
             "--out" => out = Some(PathBuf::from(value)),
             "--delta-from" => delta_from = Some(PathBuf::from(value)),
+            "--supersedes" => supersedes = Some(PathBuf::from(value)),
+            "--reason" => reason = Some(value.clone()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
+    let supersedes = match (supersedes, reason) {
+        (Some(file), Some(reason)) if !reason.trim().is_empty() => Some((file, reason)),
+        (None, None) => None,
+        _ => {
+            return Err(format!(
+                "--supersedes and a non-empty --reason go together\n{USAGE}"
+            ));
+        }
+    };
     match (reference, second, out) {
         (Some(reference), Some(second), Some(out)) => Ok(Options {
             reference,
             second,
             out,
             delta_from,
+            supersedes,
         }),
         _ => Err(USAGE.to_string()),
     }
@@ -145,10 +169,19 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             (tol, Some(lender))
         }
     };
+    let replaced = match &options.supersedes {
+        Some((file, reason)) => Some(replaced(file, reason, &folder_name(&options.reference))?),
+        None => None,
+    };
     let mut lines = vec![
         format!(
-            "spread: gap_shift {} top1 {} mean_abs {} nll {} nll_corpus {}",
-            measured.gap_shift, measured.top1, measured.mean_abs, measured.nll, measured.nll_corpus
+            "spread: gap_shift {} top1 {} mean_abs {} nll {} nll_corpus {} nll_corpus_standard_error {}",
+            measured.gap_shift,
+            measured.top1,
+            measured.mean_abs,
+            measured.nll,
+            measured.nll_corpus,
+            measured.nll_corpus_standard_error
         ),
         format!(
             "tolerances: delta {} epsilon {} epsilon_mean {} epsilon_nll {} epsilon_nll_corpus {}",
@@ -222,7 +255,9 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         "spread": {
             "gap_shift": measured.gap_shift, "top1": measured.top1,
             "mean_abs": measured.mean_abs, "nll": measured.nll, "nll_corpus": measured.nll_corpus,
+            "nll_corpus_standard_error": measured.nll_corpus_standard_error,
         },
+        "corpus_limit": "epsilon_nll_corpus is twice the standard error of the corpus NLL difference between the two references: sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference, N the positions of all prompts (the token-weighted mean clause (f) compares); the engine's numbers play no part",
         "delta": tol.delta,
         "epsilon": tol.epsilon,
         "epsilon_mean": tol.epsilon_mean,
@@ -235,6 +270,21 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         "date": date,
         "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
     });
+    if let Some(old) = replaced {
+        lines.push(format!(
+            "supersedes {} (sha256 {}): epsilon_nll_corpus {} -> {}",
+            old.file, old.sha256, old.epsilon_nll_corpus, tol.epsilon_nll_corpus
+        ));
+        doc["rule"] = json!(
+            "derived after TorcLM had been compared with these references, for the reason given; never loosened without a stated reason; a change is a new file saying why"
+        );
+        doc["supersedes"] = json!({
+            "file": old.file,
+            "sha256": old.sha256,
+            "epsilon_nll_corpus": old.epsilon_nll_corpus,
+        });
+        doc["reason"] = json!(old.reason);
+    }
     if let Some(lender) = delta_from {
         doc["delta_from"] = json!({
             "file": lender.file,
@@ -252,6 +302,37 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     lines.push(format!("wrote {}", options.out.display()));
     Ok(lines.join("\n"))
+}
+
+/// The tolerances file a new one replaces, checked.
+struct Replaced {
+    file: String,
+    sha256: String,
+    epsilon_nll_corpus: f64,
+    reason: String,
+}
+
+/// Reads the `--supersedes` file: one derived for the reference folder `reference`.
+fn replaced(file: &Path, reason: &str, reference: &str) -> Result<Replaced, String> {
+    let at = |m: String| format!("--supersedes {}: {m}", file.display());
+    let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|e| at(e.to_string()))?;
+    if doc.get("reference").and_then(Value::as_str) != Some(reference) {
+        return Err(at(format!("not derived for the reference {reference}")));
+    }
+    let epsilon_nll_corpus = doc
+        .get("epsilon_nll_corpus")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| at("no epsilon_nll_corpus".into()))?;
+    Ok(Replaced {
+        file: file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        epsilon_nll_corpus,
+        reason: reason.to_string(),
+    })
 }
 
 /// The positions of the first reference whose top-1/top-2 gap is below [`UNCERTAIN_GAP`].

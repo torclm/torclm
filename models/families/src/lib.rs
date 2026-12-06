@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde_json::Value;
 use torclm_gpu::Gpu;
-use torclm_model::{Family, FamilyEntry, ModelError, read_config};
+use torclm_model::{Family, FamilyEntry, HfOverrides, ModelError, read_config};
 
 /// The name vLLM's `--reasoning-parser` gives to the reasoning format of the supported family.
 /// `torclm serve` accepts that option at this value only (it always parses the reasoning), so
@@ -28,8 +28,15 @@ pub fn supported() -> Vec<String> {
 }
 
 /// Opens the model folder `dir` as the family its `config.json` names in `architectures`
-/// (the family then reads the rest of the file, refusing what it does not implement).
+/// (the family then reads the rest of the file, refusing what it does not implement), as its
+/// configuration says.
 pub fn open(dir: &Path) -> Result<Box<dyn Family>, ModelError> {
+    open_with(dir, &HfOverrides::default())
+}
+
+/// [`open`] with `--hf-overrides` applied to the configuration (the family refuses what it does
+/// not implement, and a `rope_theta` that is not the model's).
+pub fn open_with(dir: &Path, overrides: &HfOverrides) -> Result<Box<dyn Family>, ModelError> {
     let found = architectures(&read_config(dir)?)?;
     let entry = FAMILIES
         .iter()
@@ -38,7 +45,7 @@ pub fn open(dir: &Path) -> Result<Box<dyn Family>, ModelError> {
             found: found.clone(),
             supported: supported(),
         })?;
-    (entry.open)(dir)
+    (entry.open)(dir, overrides)
 }
 
 /// The `architectures` list of a `config.json`: a list of strings, refused otherwise.
@@ -70,6 +77,9 @@ pub struct CheckInputs<'a> {
     pub oracle_dir: Option<&'a Path>,
     /// Where a check may write temporary files.
     pub scratch: &'a Path,
+    /// A folder of RoPE tables dumped from the reference implementation (`--rope-reference`),
+    /// if given.
+    pub rope_reference: Option<&'a Path>,
 }
 
 /// A self-check's result when it did not fail.
@@ -77,6 +87,8 @@ pub struct CheckInputs<'a> {
 pub enum CheckOutcome {
     /// It ran and passed.
     Pass,
+    /// It ran and passed; the line says what it counted (printed after `PASS name:`).
+    PassWith(String),
     /// It could not run here (an input was not given); the reason is printed.
     Skip(String),
 }
@@ -96,7 +108,46 @@ pub fn self_checks() -> Vec<FamilyCheck> {
             qwen3_tiny_forward_tied,
         ),
         ("qwen3_layer_matches_cpu", qwen3_layer),
+        ("qwen3_layer_matches_cpu_yarn", qwen3_layer_yarn),
+        (
+            "qwen3_yarn_rope_table_matches_transformers",
+            qwen3_yarn_rope_table,
+        ),
     ]
+}
+
+/// The layer check with YaRN: the overrides and the prompt of the YaRN references beside the
+/// standard folder (`<oracle-dir>-yarn4`), skipped when there are none.
+fn qwen3_layer_yarn(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {
+    let (Some(model_dir), Some(oracle_dir)) = (inputs.model_dir, inputs.oracle_dir) else {
+        return Ok(CheckOutcome::Skip(
+            "needs --model-dir and --oracle-dir".to_string(),
+        ));
+    };
+    let mut name = oracle_dir.as_os_str().to_owned();
+    name.push("-yarn4");
+    let yarn_dir = std::path::PathBuf::from(name);
+    if !yarn_dir.is_dir() {
+        return Ok(CheckOutcome::Skip(format!("no {}", yarn_dir.display())));
+    }
+    let (manifest, _) = torclm_oracle::read_dir(&yarn_dir).map_err(|e| e.to_string())?;
+    let overrides = manifest
+        .hf_overrides
+        .ok_or("the YaRN references record no hf_overrides")?;
+    let overrides = HfOverrides::parse(&overrides.to_string())?;
+    torclm_qwen3::checks::layer_matches_cpu_with(gpu, model_dir, &yarn_dir, &overrides)?;
+    Ok(CheckOutcome::Pass)
+}
+
+fn qwen3_yarn_rope_table(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {
+    let (Some(model_dir), Some(reference)) = (inputs.model_dir, inputs.rope_reference) else {
+        return Ok(CheckOutcome::Skip(
+            "needs --model-dir and --rope-reference".to_string(),
+        ));
+    };
+    let summary =
+        torclm_qwen3::yarn_check::yarn_table_matches_transformers(gpu, model_dir, reference)?;
+    Ok(CheckOutcome::PassWith(summary))
 }
 
 fn qwen3_tiny_forward(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {

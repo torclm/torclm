@@ -2033,6 +2033,7 @@ dependencies = [
  "tempfile",
  "torclm-gpu",
  "torclm-model",
+ "torclm-oracle",
  "torclm-qwen3",
 ]
 
@@ -2101,8 +2102,10 @@ dependencies = [
 name = "torclm-oracle"
 version = "0.0.0"
 dependencies = [
+ "safetensors",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
 ]

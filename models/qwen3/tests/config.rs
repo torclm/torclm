@@ -205,3 +205,189 @@ fn config_refuses_missing_and_malformed_numbers() {
         Err(ModelError::Config { .. })
     ));
 }
+
+/// vLLM's Qwen3 long-context recipe, as `--hf-overrides` gives it.
+const RECIPE: &str = r#"{"max_position_embeddings":131072,"rope_parameters":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768}}"#;
+
+fn overrides(text: &str) -> torclm_model::HfOverrides {
+    torclm_model::HfOverrides::parse(text).unwrap()
+}
+
+#[test]
+fn yarn_comes_from_the_overrides_and_moves_the_positions() {
+    let plain = Qwen3Config::parse(FIXTURE).unwrap();
+    assert_eq!(plain.yarn(), None);
+    assert_eq!(
+        Qwen3Config::parse_with(FIXTURE, &torclm_model::HfOverrides::default()).unwrap(),
+        plain,
+        "no overrides: the configuration as it is"
+    );
+    let four = Qwen3Config::parse_with(FIXTURE, &overrides(RECIPE)).unwrap();
+    let yarn = four.yarn().unwrap();
+    assert_eq!((yarn.factor, yarn.original_positions), (4.0, 32_768));
+    assert_eq!(four.positions(), 131_072);
+    assert_eq!(four.shape().max_positions, 131_072);
+    assert_eq!(
+        four.max_position_embeddings, 40_960,
+        "the checkpoint's own value"
+    );
+    assert!(
+        four.positions_note()
+            .unwrap()
+            .contains("131072 with YaRN (factor 4")
+    );
+    // Factor 2 without max_position_embeddings: 32,768 x 2, not capped by the model's 40,960.
+    let two = Qwen3Config::parse_with(
+        FIXTURE,
+        &overrides(r#"{"rope_scaling":{"rope_type":"yarn","factor":2.0,"original_max_position_embeddings":32768}}"#),
+    )
+    .unwrap();
+    assert_eq!(two.positions(), 65_536);
+    // A shorter overridden max_position_embeddings caps them.
+    let capped = Qwen3Config::parse_with(
+        FIXTURE,
+        &overrides(r#"{"rope_parameters":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768},"max_position_embeddings":100000}"#),
+    )
+    .unwrap();
+    assert_eq!(capped.positions(), 100_000);
+    // The YaRN table is the configuration's.
+    let positions = [0usize, 1, 131_071];
+    assert_eq!(
+        four.rope_table(&positions),
+        torclm_reference::ops::rope_table_with(128, 1e6, Some(&yarn), &positions)
+    );
+    assert_eq!(
+        plain.rope_table(&positions),
+        torclm_reference::ops::rope_table(128, 1e6, &positions)
+    );
+}
+
+#[test]
+fn the_overrides_rope_theta_must_be_the_models() {
+    let same = r#"{"rope_parameters":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768,"rope_theta":1000000}}"#;
+    assert!(Qwen3Config::parse_with(FIXTURE, &overrides(same)).is_ok());
+    let other = same.replace("1000000", "10000");
+    match Qwen3Config::parse_with(FIXTURE, &overrides(&other)) {
+        Err(ModelError::Config { field, detail }) => {
+            assert!(field.contains("rope_theta"), "{field}");
+            assert!(detail.contains("1000000"), "{detail}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn yarn_in_config_json_is_refused_with_the_way_to_turn_it_on() {
+    let json = with(
+        "rope_scaling",
+        json!({"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}),
+    );
+    match Qwen3Config::parse(&json) {
+        Err(ModelError::Config { field, detail }) => {
+            assert_eq!(field, "rope_scaling");
+            assert!(detail.contains("--hf-overrides"), "{detail}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_longer_context_is_never_given_yarn_but_the_hint_says_how() {
+    let plain = Qwen3Config::parse(FIXTURE).unwrap();
+    assert_eq!(plain.context_hint(40_960), None, "served without YaRN");
+    let hint = plain.context_hint(131_072).unwrap();
+    assert!(
+        hint.contains(r#"--hf-overrides '{"rope_parameters":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768},"max_position_embeddings":131072}'"#),
+        "{hint}"
+    );
+    // The hint parses as the overrides it names.
+    let json = hint.split('\'').nth(1).unwrap();
+    let served = Qwen3Config::parse_with(FIXTURE, &overrides(json)).unwrap();
+    assert_eq!(served.positions(), 131_072);
+    // The smallest whole factor that reaches the context.
+    assert!(
+        plain
+            .context_hint(50_000)
+            .unwrap()
+            .contains(r#""factor":2.0"#)
+    );
+    // Past 131,072 no override helps; with YaRN on, none is proposed.
+    assert_eq!(plain.context_hint(131_073), None);
+    let four = Qwen3Config::parse_with(FIXTURE, &overrides(RECIPE)).unwrap();
+    assert_eq!(four.context_hint(200_000), None);
+}
+
+#[test]
+fn given_rope_frequencies_are_for_checks_and_checked() {
+    let c = Qwen3Config::parse_with(FIXTURE, &overrides(RECIPE)).unwrap();
+    assert_eq!(c.given_rope_pos_freqs(), None);
+    let mut freqs = torclm_reference::ops::rope_pos_freqs(128, 1e6);
+    assert_eq!(
+        c.with_rope_pos_freqs(&freqs)
+            .unwrap()
+            .rope_table(&[0, 131_071]),
+        c.rope_table(&[0, 131_071]),
+        "our own frequencies: the same table"
+    );
+    freqs[37] = f32::from_bits(freqs[37].to_bits() - 1);
+    let given = c.with_rope_pos_freqs(&freqs).unwrap();
+    // One FP32 step of one frequency flips a few hundred BF16 values over 131,072 positions.
+    let far: Vec<usize> = (0..131_072).collect();
+    assert_ne!(given.rope_table(&far), c.rope_table(&far));
+    assert!(c.with_rope_pos_freqs(&freqs[..63]).is_err());
+}
+
+#[test]
+fn yarn_outside_what_the_checks_cover_is_refused() {
+    let yarn = |original: u64, factor: f64| {
+        overrides(&format!(
+            r#"{{"rope_parameters":{{"rope_type":"yarn","factor":{factor},"original_max_position_embeddings":{original}}}}}"#
+        ))
+    };
+    let refused =
+        |json: &str, o: &torclm_model::HfOverrides, says: &str| match Qwen3Config::parse_with(
+            json, o,
+        ) {
+            Err(ModelError::Config { field, detail }) => {
+                assert!(
+                    field.contains(says) || detail.contains(says),
+                    "{field}: {detail}"
+                );
+            }
+            other => panic!("expected a refusal naming {says}, got {other:?}"),
+        };
+    // Another original length: the table is checked from 32,768 only.
+    refused(
+        FIXTURE,
+        &yarn(40_960, 4.0),
+        "original_max_position_embeddings",
+    );
+    refused(FIXTURE, &yarn(8_192, 2.0), "32768");
+    // A factor that serves no more than the positions served without YaRN.
+    refused(FIXTURE, &yarn(32_768, 1.1), "no more than the 40960");
+    refused(FIXTURE, &yarn(32_768, 1.25), "no more than the 40960");
+    assert_eq!(
+        Qwen3Config::parse_with(FIXTURE, &yarn(32_768, 1.5))
+            .unwrap()
+            .positions(),
+        49_152
+    );
+    // A checkpoint pretrained otherwise (Qwen3-4B 2507: 262,144 positions, θ 5,000,000): no
+    // YaRN, and no hint proposing it.
+    let native = with("max_position_embeddings", json!(262_144));
+    refused(&native, &yarn(32_768, 4.0), "natively");
+    assert_eq!(
+        Qwen3Config::parse(&native).unwrap().context_hint(100_000),
+        None
+    );
+    let mut other_theta = fixture();
+    other_theta["rope_theta"] = json!(5_000_000.0);
+    let other_theta = other_theta.to_string();
+    refused(&other_theta, &yarn(32_768, 4.0), "rope_theta");
+    assert_eq!(
+        Qwen3Config::parse(&other_theta)
+            .unwrap()
+            .context_hint(100_000),
+        None
+    );
+}

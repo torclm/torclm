@@ -161,8 +161,14 @@ long tolerances: `cargo xtask oracle-tolerances --reference <…-long-flash> --s
 tolerances-<rev8>-yarn4.json`. The long answers have no uncertain position to measure δ from.
 `--delta-from` is accepted only for such a pair, from a file of the same model and revision
 with the same thresholds and a measured δ, and records that file's name, SHA-256 and reference.
-The other four tolerances are still twice the pair's own spread (`docs/checks.md`). The 30K
-pair takes δ from `tolerances-<rev8>.json` the same way.
+The other tolerances are still the pair's own (`docs/checks.md`). The 30K pair takes δ from
+`tolerances-<rev8>.json` the same way.
+
+Since 6 December 2026, ε_nll_corpus is twice the standard error of the pair's corpus NLL
+difference rather than twice the difference (`docs/checks.md` § The oracle comparison rule).
+The files in use are the `-v2` ones (`tolerances-<rev8>-v2.json`, `-v2-yarn4`,
+`-v2-yarn4-long`, `-v2-long30k`), each derived with `--supersedes <earlier file> --reason
+<why>`; the earlier files stay as they were.
 
 For the second reference, run it again with `--attention sdpa --teacher-forced-from
 /out/<model>/<revision> --out /out/<model>/<revision>-sdpa`, then derive the tolerances with

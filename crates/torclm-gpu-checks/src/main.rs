@@ -95,10 +95,12 @@ fn main() -> ExitCode {
     // printed with `family_` first, so `--only family` selects them all.
     let model_dir = arg_value("--model-dir");
     let oracle_dir = arg_value("--oracle-dir");
+    let rope_reference = arg_value("--rope-reference");
     let inputs = CheckInputs {
         model_dir: model_dir.as_deref().map(Path::new),
         oracle_dir: oracle_dir.as_deref().map(Path::new),
         scratch: &scratch,
+        rope_reference: rope_reference.as_deref().map(Path::new),
     };
     for (name, check) in torclm_families::self_checks() {
         let name = format!("{FAMILY_PREFIX}{name}");
@@ -107,6 +109,7 @@ fn main() -> ExitCode {
         }
         match check(&gpu, &inputs) {
             Ok(CheckOutcome::Pass) => println!("PASS {name}"),
+            Ok(CheckOutcome::PassWith(detail)) => println!("PASS {name}: {detail}"),
             Ok(CheckOutcome::Skip(why)) => println!("INFO {name} skipped: {why}"),
             Err(detail) => {
                 failed = true;
@@ -134,6 +137,53 @@ fn main() -> ExitCode {
                 }
             }
             (.., why) => println!("INFO {ORACLE_MATCH} skipped: {}", why.unwrap_or_default()),
+        }
+    }
+    // The other sets of references, beside the standard one: YaRN, and the long prompts (those
+    // only when `--only` names them).
+    for set in oracle_match::SETS {
+        let wanted = if set.long {
+            speed_selected(only.as_deref(), set.name)
+        } else {
+            selected(set.name)
+        };
+        if !wanted {
+            continue;
+        }
+        let missing = oracle_match::missing_inputs(
+            model_dir.as_deref(),
+            oracle_dir.as_deref(),
+            tolerances.as_deref(),
+        );
+        let (Some(model), Some(oracles), Some(tol), None) =
+            (&model_dir, &oracle_dir, &tolerances, missing.clone())
+        else {
+            println!("INFO {} skipped: {}", set.name, missing.unwrap_or_default());
+            continue;
+        };
+        let (folder, tol) = set.paths(oracles, tol);
+        if !folder.is_dir() {
+            println!(
+                "INFO {} skipped: no reference folder {}",
+                set.name,
+                folder.display()
+            );
+            continue;
+        }
+        match oracle_match::check_set(
+            &gpu,
+            set.name,
+            Path::new(model),
+            &folder,
+            &tol,
+            set.long,
+            rope_reference.as_deref().map(Path::new),
+        ) {
+            Ok(()) => println!("PASS {}", set.name),
+            Err(detail) => {
+                failed = true;
+                println!("FAIL {}: {detail}", set.name);
+            }
         }
     }
     // The engine thread on the real model: the oracle prompts at once.
@@ -248,8 +298,8 @@ const HIDDEN_REPORT: &str = "hidden_states_report";
 /// What the model families' checks are named with, before their own names.
 const FAMILY_PREFIX: &str = "family_";
 
-/// Whether the speed check `name` runs: only when `--only` gives a prefix of its name (a full
-/// run stays short).
+/// Whether the check `name` that runs only on request (the speed checks, the long-prompt
+/// reference sets) runs: only when `--only` gives a prefix of its name (a full run stays short).
 fn speed_selected(only: Option<&str>, name: &str) -> bool {
     only.is_some_and(|prefix| name.starts_with(prefix))
 }
@@ -268,13 +318,15 @@ fn any_check_matches(prefix: &str) -> bool {
     names_match(prefix, &names)
 }
 
-/// True when one of `names`, or a check that needs inputs (load, oracle match, engine smoke,
-/// the engine equality checks, the speed checks, hidden-state report), starts with `prefix`.
+/// True when one of `names`, or a check that needs inputs (load, oracle match and the other
+/// reference sets, engine smoke, the engine equality checks, the speed checks, hidden-state
+/// report), starts with `prefix`.
 fn names_match(prefix: &str, names: &[&str]) -> bool {
     names
         .iter()
         .copied()
         .chain([LOAD_CHECK, ORACLE_MATCH, ENGINE_SMOKE, HIDDEN_REPORT])
+        .chain(oracle_match::SETS.iter().map(|set| set.name))
         .any(|name| name.starts_with(prefix))
         || engine_equality::names().any(|name| name.starts_with(prefix))
         || speed::names().any(|name| name.starts_with(prefix))
@@ -319,6 +371,8 @@ mod tests {
         assert!(names_match("arena_", &names));
         assert!(names_match("load_", &names), "the load check counts");
         assert!(names_match("oracle", &names), "the oracle match counts");
+        assert!(names_match("yarn_oracle", &names), "the YaRN set counts");
+        assert!(names_match("long_oracle_30k", &names), "a long set counts");
         assert!(names_match("engine_", &names), "the engine smoke counts");
         assert!(
             names_match("hidden", &names),

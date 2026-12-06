@@ -13,7 +13,7 @@ The family reads the sizes from `config.json`, so every dense Qwen3 checkpoint t
 | `Qwen/Qwen3-4B` | `1cfa9a72` | tied | **checked against transformers**: the oracle comparison passes (corpus NLL difference 0.003521, tolerance 0.0066792) and so do the engine equality tests E1-E8, under its own, looser tolerances (below) | 8.04 GB | 25 tokens/s |
 | `Qwen/Qwen3-4B-Instruct-2507` | `cdbee75f` | tied | runs: loads (40,960 of its 262,144 positions), answers, calls tools | 8.04 GB | 25 tokens/s |
 | `Qwen/Qwen3-4B-Thinking-2507` | | tied | not run yet | | |
-| `Qwen/Qwen3-8B` | `b968826d` | untied | **checked against transformers**: the oracle comparison passes (corpus NLL difference 0.000910, tolerance 0.0043854), alone and batched (E1-E8); the model the engine is tuned on | 16.38 GB | 13.8 tokens/s |
+| `Qwen/Qwen3-8B` | `b968826d` | untied | **checked against transformers**: the oracle comparison passes (corpus NLL difference 0.000910, tolerance 0.0025825 since the corpus limit's method of 6 December, 0.0043854 before), alone and batched (E1-E8); the model the engine is tuned on | 16.38 GB | 13.8 tokens/s |
 | `Qwen/Qwen3-14B` | `40c06982` | untied | runs: loads, answers, calls tools | 29.54 GB | 7.8 tokens/s |
 | `Qwen/Qwen3-32B` | `9216db57` | untied | runs: loads, answers, calls tools | 65.52 GB | 3.4 tokens/s |
 
@@ -41,11 +41,11 @@ The core of the engine names no model. The registry in `models/families` reads `
 | `vocab_size` | 151,936 | Embedding rows and logits; must match both tensors |
 | `rms_norm_eps` | 1e-6 | Every RMSNorm, the per-head ones included |
 | `rope_theta` | 1,000,000 | The RoPE base; if `rope_parameters` also gives one, the two must agree |
-| `max_position_embeddings` | 40,960 | The longest context. The engine serves at most 40,960 positions: a model that declares more (Qwen3-4B 2507 declares 262,144, with `rope_theta` 5,000,000, which is used as given) loads and is capped at 40,960, everywhere positions size something (the RoPE table, built for every served position at load; the attention scratch; the context a request may use; the memory plan). `torclm inspect` and the `serve` start-up print `positions: 40960 of the model's 262144` when the cap applies. A model that declares fewer keeps its own value |
+| `max_position_embeddings` | 40,960 | The longest context. The engine serves at most 40,960 positions: a model that declares more (Qwen3-4B 2507 declares 262,144, with `rope_theta` 5,000,000, which is used as given) loads and is capped at 40,960, everywhere positions size something (the RoPE table, built for every served position at load; the attention scratch; the context a request may use; the memory plan). `torclm inspect` and the `serve` start-up print `positions: 40960 of the model's 262144` when the cap applies. A model that declares fewer keeps its own value. With YaRN (`--hf-overrides`, [serving](serving.md#long-contexts-yarn)) the positions are `original_max_position_embeddings × factor` (131,072 at factor 4 from 32,768), at most an overridden `max_position_embeddings` and 131,072, and the start-up line says `positions: 131072 with YaRN (factor 4, from 32768 original positions; --hf-overrides)` |
 
 `tie_word_embeddings` is read, not refused: `false` or absent (Qwen3-8B, 14B, 32B) gives the head its own tensor, `lm_head.weight`; `true` (Qwen3-0.6B, 1.7B, 4B) makes the embedding table the head.
 
-Refused unless they have the one value implemented (absent means the Qwen3 default, which is that value): `rope_scaling` (only `null`; no YaRN), `use_sliding_window` (`false`), `attention_bias` (`false`), `hidden_act` (`silu`), `torch_dtype` and `dtype` (`bfloat16`).
+Refused unless they have the one value implemented (absent means the Qwen3 default, which is that value): `rope_scaling` (only `null`: YaRN is turned on with `--hf-overrides`, never by `config.json`, and a scaled `rope_parameters` is refused the same way), `use_sliding_window` (`false`), `attention_bias` (`false`), `hidden_act` (`silu`), `torch_dtype` and `dtype` (`bfloat16`).
 
 ## The weights
 

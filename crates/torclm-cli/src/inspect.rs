@@ -7,7 +7,7 @@ use std::path::Path;
 
 use torclm_gpu::{ALIGNMENT, MemoryPlan, MemoryRequest, mem_available_bytes, plan};
 use torclm_model::plan::{check_context, run_request};
-use torclm_model::{Checkpoint, Family, LoadError, ModelError};
+use torclm_model::{Checkpoint, Family, HfOverrides, LoadError, ModelError};
 
 use crate::config::Config;
 use crate::error::CliError;
@@ -34,6 +34,7 @@ impl RunSizing {
         ckpt: &Checkpoint,
         context: usize,
     ) -> Result<RunSizing, CliError> {
+        check_model_len(family, context)?;
         let ckpt = &family.loadable(ckpt)?;
         RunSizing::new(
             ckpt.device_bytes(),
@@ -90,11 +91,29 @@ impl RunSizing {
     }
 }
 
-/// The family of the model in `dir`, or `None` (with the reason) when no family claims it: an
-/// architecture nobody implements, or no `config.json` to read it from. Any other refusal of
-/// the configuration is an error.
-pub fn known_family(dir: &Path) -> Result<Result<Box<dyn Family>, String>, CliError> {
-    match torclm_families::open(dir) {
+/// Refuses a `--max-model-len` the model does not serve (exit 64), with the `--hf-overrides`
+/// that would serve it when there is one (YaRN is never turned on by itself).
+pub fn check_model_len(family: &dyn Family, context: usize) -> Result<(), CliError> {
+    check_context(family.shape(), context).map_err(|_| {
+        let mut message = format!(
+            "--max-model-len {context}: the model supports 1 to {} tokens",
+            family.shape().max_positions
+        );
+        if let Some(hint) = family.context_hint(context) {
+            message = format!("{message}; {hint}");
+        }
+        CliError::Usage(message)
+    })
+}
+
+/// The family of the model in `dir` with `overrides`, or `None` (with the reason) when no
+/// family claims it: an architecture nobody implements, or no `config.json` to read it from.
+/// Any other refusal of the configuration is an error.
+pub fn known_family(
+    dir: &Path,
+    overrides: &HfOverrides,
+) -> Result<Result<Box<dyn Family>, String>, CliError> {
+    match torclm_families::open_with(dir, overrides) {
         Ok(family) => Ok(Ok(family)),
         Err(
             e @ (ModelError::UnsupportedArchitecture { .. }
@@ -158,10 +177,15 @@ pub fn report(
 }
 
 /// Runs the command: prints the report; fails with exit code 2 if the run does not fit.
-pub fn run(dir: &Path, context: usize, config: &Config) -> Result<(), CliError> {
+pub fn run(
+    dir: &Path,
+    context: usize,
+    overrides: &HfOverrides,
+    config: &Config,
+) -> Result<(), CliError> {
     let ckpt = Checkpoint::open(dir)?;
     let available = mem_available_bytes()?;
-    let sizing = match known_family(dir)? {
+    let sizing = match known_family(dir, overrides)? {
         Ok(family) => {
             let sizing = RunSizing::of(&*family, &ckpt, context)?;
             if let Some(note) = family.position_note() {

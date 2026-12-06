@@ -51,12 +51,11 @@ use torclm_gpu::{Arena, DEFAULT_HOST_RESERVE_BYTES, Gpu, mem_available_bytes, pl
 use torclm_kernels::registry::Kernels;
 use torclm_model::plan::run_request;
 use torclm_model::{
-    Checkpoint, Family, Forward, KvCache, RequestId, Row, RowKind, Run, StepBatch, Workspace, load,
-    read_config,
+    Checkpoint, Family, Forward, HfOverrides, KvCache, RequestId, Row, RowKind, Run, StepBatch,
+    Workspace, load, read_config,
 };
 use torclm_reference::bf16;
 use torclm_reference::compare::{Mismatch, compare};
-use torclm_reference::ops::rope_table;
 
 use crate::reference::{LayerParts, LayerWeightsF64, ModelWeightsF64, layer_f64_parts, logits_f64};
 use crate::weights::read_f64;
@@ -83,9 +82,14 @@ struct Loaded {
 impl Loaded {
     /// Opens the checkpoint in `dir`, checks it against its configuration and plans weights,
     /// KV cache and workspace for `context` tokens, all before allocating; then loads and binds.
-    fn open(gpu: &Gpu, dir: &Path, context: usize) -> Result<Loaded, String> {
-        let family =
-            Qwen3::new(Qwen3Config::parse(&read_config(dir).map_err(text)?).map_err(text)?);
+    fn open(
+        gpu: &Gpu,
+        dir: &Path,
+        context: usize,
+        overrides: &HfOverrides,
+    ) -> Result<Loaded, String> {
+        let json = read_config(dir).map_err(text)?;
+        let family = Qwen3::new(Qwen3Config::parse_with(&json, overrides).map_err(text)?);
         let ckpt = Checkpoint::open(dir).map_err(text)?;
         let ckpt = family.loadable(&ckpt).map_err(text)?;
         let spec = family.state_spec();
@@ -353,7 +357,7 @@ fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
         .tempdir_in(scratch)
         .map_err(text)?;
     write_tiny_model(dir.path(), &tiny_config(tied))?;
-    let mut loaded = Loaded::open(gpu, dir.path(), CONTEXT)?;
+    let mut loaded = Loaded::open(gpu, dir.path(), CONTEXT, &HfOverrides::default())?;
     if loaded.ckpt.tensors.contains_key(LM_HEAD) == tied {
         return Err(format!(
             "the tiny checkpoint {} lm_head.weight",
@@ -371,7 +375,7 @@ fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
     got.extend(loaded.step(gpu, &batch(&tokens[8..9], 8, vec![0])?)?);
 
     let weights = read_model_f64(&c, &loaded.ckpt)?;
-    let table = rope_table(c.head_dim, c.rope_theta, &(0..=10).collect::<Vec<_>>());
+    let table = c.rope_table(&(0..=10).collect::<Vec<_>>());
     let reference = |weights: &ModelWeightsF64, first: u32| {
         let positions: Vec<u32> = (first..first + 9).collect();
         logits_f64(&c, weights, &tokens, &positions, &table, &[6, 7, 8])
@@ -447,6 +451,18 @@ const ORACLE_PROMPT: &str = "01-one-line";
 /// position + 1, and the reference with query heads 0 and 4 (different key/value groups)
 /// swapped, must each fail on both layers.
 pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Result<(), String> {
+    layer_matches_cpu_with(gpu, model_dir, oracle_dir, &HfOverrides::default())
+}
+
+/// [`layer_matches_cpu`] with `--hf-overrides` (YaRN): the GPU and the float64 layer both read
+/// the YaRN table, so its larger `cos` and `sin` (times the attention factor) go through every
+/// rounding of the layer.
+pub fn layer_matches_cpu_with(
+    gpu: &Gpu,
+    model_dir: &Path,
+    oracle_dir: &Path,
+    overrides: &HfOverrides,
+) -> Result<(), String> {
     const CONTEXT: usize = 64;
     let (_, prompts) = torclm_oracle::read_dir(oracle_dir).map_err(text)?;
     let prompt = prompts
@@ -456,7 +472,7 @@ pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Resu
     let tokens = &prompt.input_ids;
     let rows = tokens.len();
 
-    let mut loaded = Loaded::open(gpu, model_dir, CONTEXT)?;
+    let mut loaded = Loaded::open(gpu, model_dir, CONTEXT, overrides)?;
     let c = loaded.family.config().clone();
     let last = c.num_hidden_layers - 1;
     let step = batch(tokens, 0, Vec::new())?;
@@ -484,7 +500,7 @@ pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Resu
     let ckpt = loaded.ckpt.clone();
     drop(loaded); // the GPU's part is done: free its memory before the CPU's
 
-    let table = rope_table(c.head_dim, c.rope_theta, &(0..=rows).collect::<Vec<_>>());
+    let table = c.rope_table(&(0..=rows).collect::<Vec<_>>());
     let positions: Vec<u32> = (0..rows as u32).collect();
     let shifted: Vec<u32> = positions.iter().map(|p| p + 1).collect();
     // Query heads 0 and `group` (the first head of the second key/value group) trade places.

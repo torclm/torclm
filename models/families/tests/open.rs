@@ -71,3 +71,27 @@ fn families_open_refuses_a_config_without_architectures() {
         Err(ModelError::Load(_))
     ));
 }
+
+#[test]
+fn families_open_with_overrides_turns_yarn_on() {
+    let config = include_str!("../../qwen3/tests/fixtures/config.json");
+    let dir = folder(config);
+    let plain = torclm_families::open(dir.path()).unwrap();
+    assert_eq!(plain.shape().max_positions, 40_960);
+    assert!(plain.yarn().is_none());
+    assert!(
+        plain
+            .context_hint(131_072)
+            .unwrap()
+            .contains("--hf-overrides")
+    );
+    let recipe = torclm_model::HfOverrides::parse(
+        r#"{"max_position_embeddings":131072,"rope_parameters":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768}}"#,
+    )
+    .unwrap();
+    let yarn = torclm_families::open_with(dir.path(), &recipe).unwrap();
+    assert_eq!(yarn.shape().max_positions, 131_072);
+    assert_eq!(yarn.yarn().unwrap().factor, 4.0);
+    assert!(yarn.position_note().unwrap().contains("YaRN"));
+    assert_eq!(yarn.context_hint(200_000), None);
+}

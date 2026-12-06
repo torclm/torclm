@@ -7,6 +7,7 @@
 //! thing or the value is the neutral one ([`VllmOnly`]); anything else is an unknown option.
 
 use clap::Args;
+use torclm_model::HfOverrides;
 use torclm_model::generation::GenerationOverride;
 
 /// vLLM's human-readable integers (`vllm/utils/argparse_utils.py`, `human_readable_int`): a
@@ -249,6 +250,30 @@ fn block_size_arg(text: &str) -> Result<String, String> {
 /// `top_p` and `top_k` (vLLM's option); any other key is refused by name.
 pub fn generation_override_arg(text: &str) -> Result<GenerationOverride, String> {
     GenerationOverride::parse(text)
+}
+
+/// `--hf-overrides`, vLLM's way of changing a model's configuration: here YaRN only.
+#[derive(Args, Debug, Clone, Copy, Default, PartialEq)]
+pub struct HfOverridesArg {
+    /// Changes to the model's configuration, a JSON object as in vLLM; YaRN only: for example
+    /// `{"rope_parameters": {"rope_type": "yarn", "factor": 4.0,
+    /// "original_max_position_embeddings": 32768}, "max_position_embeddings": 131072}` serves
+    /// 131,072 positions. YaRN changes every position, short prompts included, so it is off
+    /// unless given here. Any other key is refused.
+    #[arg(long, value_name = "JSON", value_parser = hf_overrides_arg)]
+    hf_overrides: Option<HfOverrides>,
+}
+
+impl HfOverridesArg {
+    /// The overrides given (none by default).
+    pub fn get(&self) -> HfOverrides {
+        self.hf_overrides.unwrap_or_default()
+    }
+}
+
+/// An `--hf-overrides` value ([`HfOverrides::parse`]): any key but YaRN's is refused by name.
+pub fn hf_overrides_arg(text: &str) -> Result<HfOverrides, String> {
+    HfOverrides::parse(text)
 }
 
 /// The start-up line (standard error) naming the output cap.

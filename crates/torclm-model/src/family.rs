@@ -14,7 +14,8 @@ use torclm_gpu::{Arena, Gpu};
 use torclm_kernels::registry::Kernels;
 
 use crate::{
-    Checkpoint, KvCache, LoadError, ModelError, StateSpec, StepBatch, WeightMap, Workspace,
+    Checkpoint, HfOverrides, KvCache, LoadError, ModelError, StateSpec, StepBatch, WeightMap,
+    Workspace, Yarn,
 };
 
 /// The numbers a family reads from its configuration.
@@ -110,6 +111,37 @@ pub trait Family {
         None
     }
 
+    /// YaRN's settings when `--hf-overrides` turned it on (`None`: the RoPE as configured). They
+    /// change every key the model computes, so they name the prefix cache's root.
+    fn yarn(&self) -> Option<Yarn> {
+        None
+    }
+
+    /// For a context longer than the model serves, the `--hf-overrides` that would serve it, as
+    /// a sentence to append to the refusal; `None` when no override can (or YaRN is already on).
+    /// YaRN is never turned on by itself.
+    fn context_hint(&self, _context: usize) -> Option<String> {
+        None
+    }
+
+    /// The RoPE base (`rope_theta`), for a check that compares the RoPE table with another
+    /// implementation's; `None` for a family that does not say.
+    fn rope_theta(&self) -> Option<f64> {
+        None
+    }
+
+    /// For checks only, outside the serving interface: this family with its RoPE table built from `pos_freqs` (each pair's
+    /// `theta^(2i / head_dim)`) instead of the correctly rounded ones, so a comparison with a
+    /// reference implementation can run on that implementation's own frequencies. Refused by a
+    /// family that does not offer it.
+    #[doc(hidden)]
+    fn with_rope_pos_freqs(&self, _pos_freqs: &[f32]) -> Result<Box<dyn Family>, ModelError> {
+        Err(ModelError::Config {
+            field: "rope frequencies".to_string(),
+            detail: "this family does not take given RoPE frequencies".to_string(),
+        })
+    }
+
     /// The output head is the embedding table (tied embeddings): the checkpoint has no tensor of
     /// its own for it and the table is loaded, and counted in the memory plan, once.
     fn tied_embeddings(&self) -> bool {
@@ -135,15 +167,19 @@ pub trait Family {
     fn bind(&self, gpu: &Gpu, weights: &WeightMap) -> Result<Box<dyn Forward>, ModelError>;
 }
 
+/// How a family opens a model folder: its configuration, with the overrides applied.
+pub type OpenFamily = fn(&Path, &HfOverrides) -> Result<Box<dyn Family>, ModelError>;
+
 /// How a family announces itself: the `architectures` of a `config.json` it handles, and how to
-/// open a model folder as that family.
+/// open a model folder as that family, with the `--hf-overrides` given (refused when the family
+/// does not implement them).
 pub struct FamilyEntry {
     /// The family's name.
     pub name: &'static str,
     /// The `architectures` values (of `config.json`) it handles.
     pub architectures: &'static [&'static str],
-    /// Reads the folder's configuration into a family.
-    pub open: fn(&Path) -> Result<Box<dyn Family>, ModelError>,
+    /// Reads the folder's configuration, with the overrides applied, into a family.
+    pub open: OpenFamily,
 }
 
 /// The largest `config.json` read. Real ones are about a kilobyte.

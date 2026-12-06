@@ -13,7 +13,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::files::{OracleError, OracleFile, PositionScores};
-use crate::rule::{PLAUSIBLE_LOGPROB, UNCERTAIN_GAP, corpus_nll_diff};
+use crate::rule::{PLAUSIBLE_LOGPROB, UNCERTAIN_GAP, corpus_nll_diff, corpus_nll_standard_error};
 
 /// The measured spread between two references (the unit is natural-log probability).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,8 +27,12 @@ pub struct Spread {
     pub mean_abs: f64,
     /// Largest clause (e) value over prompts.
     pub nll: f64,
-    /// The clause (f) value: the NLL difference over all positions of all prompts together.
+    /// The clause (f) value: the NLL difference over all positions of all prompts together
+    /// (recorded; ε_nll_corpus comes from the next).
     pub nll_corpus: f64,
+    /// The standard error of the clause (f) value ([`corpus_nll_standard_error`]): ε_nll_corpus
+    /// is twice it.
+    pub nll_corpus_standard_error: f64,
 }
 
 /// The tolerances of the rule (see [`crate::rule`]).
@@ -63,6 +67,7 @@ pub fn spread(reference: &[OracleFile], second: &[OracleFile]) -> Result<Spread,
         mean_abs: 0.0,
         nll: 0.0,
         nll_corpus: 0.0,
+        nll_corpus_standard_error: 0.0,
     };
     for (r, s) in reference.iter().zip(second) {
         if r.id != s.id || r.input_ids != s.input_ids {
@@ -130,10 +135,13 @@ pub fn spread(reference: &[OracleFile], second: &[OracleFile]) -> Result<Spread,
         .filter_map(|s| s.teacher_forced.as_ref().map(|t| t.scores.as_slice()))
         .collect();
     out.nll_corpus = corpus_nll_diff(reference, &scores);
+    out.nll_corpus_standard_error = corpus_nll_standard_error(reference, &scores);
     Ok(out)
 }
 
-/// Twice each spread. A spread of exactly zero is refused: it would make the tolerance a demand
+/// Twice each spread, and for ε_nll_corpus twice the standard error of the corpus difference
+/// (the owner's decision of 6 December 2026: twice the signed corpus difference shrank when the
+/// prompts' differences cancelled). A spread of exactly zero is refused: it would make the tolerance a demand
 /// for bit-identical results, which is not what the two references showed.
 pub fn tolerances(spread: &Spread) -> Result<Tolerances, OracleError> {
     let twice = |value: f64, metric: &'static str| {
@@ -148,7 +156,10 @@ pub fn tolerances(spread: &Spread) -> Result<Tolerances, OracleError> {
         epsilon: twice(spread.top1, "top1")?,
         epsilon_mean: twice(spread.mean_abs, "mean_abs")?,
         epsilon_nll: twice(spread.nll, "nll")?,
-        epsilon_nll_corpus: twice(spread.nll_corpus, "nll_corpus")?,
+        epsilon_nll_corpus: twice(
+            spread.nll_corpus_standard_error,
+            "nll_corpus_standard_error",
+        )?,
     })
 }
 
@@ -186,7 +197,7 @@ struct Consequence {
 
 /// Reads the tolerances in `path` for the oracle folder `oracle_dir` (read as `manifest` and
 /// `files`), refusing a file derived for another reference: its `reference` must be the folder's
-/// name and the manifest's revision, its `uncertain_gap` and `plausible_logprob` the code's
+/// name and the manifest's revision (or the revision, `-` and a set's name: `<revision>-yarn4`), its `uncertain_gap` and `plausible_logprob` the code's
 /// [`UNCERTAIN_GAP`] and [`PLAUSIBLE_LOGPROB`], and its prompts (`free_run_consequences`, in
 /// order) the folder's prompt ids. A comparison cannot then run against a subset of the prompts,
 /// or with tolerances measured on other outputs.
@@ -241,7 +252,13 @@ fn check_derived_for(
             "derived for the reference `{reference}`, not for the oracle folder `{folder}`"
         ));
     }
-    if manifest.revision != reference {
+    // The standard set's folder is the revision; another set of the same revision (YaRN, the
+    // long prompts) is the revision, a `-` and the set's name.
+    let of_revision = reference == manifest.revision
+        || reference
+            .strip_prefix(manifest.revision.as_str())
+            .is_some_and(|set| set.len() > 1 && set.starts_with('-'));
+    if !of_revision {
         return Err(format!(
             "derived for the reference `{reference}`, but the oracle manifest's revision is `{}`",
             manifest.revision
@@ -280,5 +297,45 @@ mod tests {
         let (manifest, files) = crate::read_dir(&dir).unwrap();
         let checked = read_tolerances_for(&file, &dir, &manifest, &files).unwrap();
         assert_eq!(checked, read_tolerances(&file).unwrap());
+    }
+
+    #[test]
+    fn the_other_sets_of_a_revision_are_read_too() {
+        let rev = "b968826d9c46dd6066d109eabc6255188de91218";
+        for (set, tolerances) in [
+            ("", "-v2"),
+            ("-yarn4", "-yarn4"),
+            ("-yarn4", "-v2-yarn4"),
+            ("-yarn4-long-flash", "-yarn4-long"),
+            ("-yarn4-long-flash", "-v2-yarn4-long"),
+            ("-long30k-flash", "-long30k"),
+            ("-long30k-flash", "-v2-long30k"),
+        ] {
+            let dir = committed(&format!("{rev}{set}"));
+            let file = committed(&format!("tolerances-b968826d{tolerances}.json"));
+            let (manifest, files) = crate::read_dir(&dir).unwrap();
+            let checked = read_tolerances_for(&file, &dir, &manifest, &files).unwrap();
+            assert_eq!(checked, read_tolerances(&file).unwrap(), "{set}");
+        }
+    }
+
+    #[test]
+    fn a_set_of_another_revision_is_refused() {
+        let manifest = crate::Manifest {
+            model: "m".into(),
+            revision: "abc".into(),
+            eos_token_ids: vec![],
+            new_tokens: 1,
+            attention: "eager".into(),
+            hf_overrides: None,
+        };
+        let dir = Path::new("x/abd-yarn4");
+        assert!(check_derived_for("abd-yarn4", &[], dir, &manifest, &[]).is_err());
+        let dir = Path::new("x/abc-");
+        assert!(check_derived_for("abc-", &[], dir, &manifest, &[]).is_err());
+        let dir = Path::new("x/abcd");
+        assert!(check_derived_for("abcd", &[], dir, &manifest, &[]).is_err());
+        let dir = Path::new("x/abc-yarn4");
+        assert!(check_derived_for("abc-yarn4", &[], dir, &manifest, &[]).is_ok());
     }
 }

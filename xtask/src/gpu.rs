@@ -143,11 +143,14 @@ pub struct Options {
     /// A hidden-state dump of the transformers reference (`--hidden-reference`), a file on the
     /// machine inside a mounted folder, for the layer-by-layer report.
     pub hidden_reference: Option<String>,
+    /// A folder of RoPE tables dumped from the reference implementation (`--rope-reference`), on
+    /// the machine inside a mounted folder, for the YaRN table check.
+    pub rope_reference: Option<String>,
 }
 
 const USAGE: &str = "usage: cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--remote-dir <dir>] \
      [--mount-ro <dir>]... [--model-dir <dir>] [--oracle-dir <repository folder>] [--tolerances <repository file>] \
-     [--hidden-reference <file inside a mount>] [--only <prefix>]";
+     [--hidden-reference <file inside a mount>] [--rope-reference <folder inside a mount>] [--only <prefix>]";
 
 /// Parses the arguments after `gpu-checks`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -160,6 +163,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut oracle_dir = None;
     let mut tolerances = None;
     let mut hidden_reference = None;
+    let mut rope_reference = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || {
@@ -177,6 +181,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--oracle-dir" => oracle_dir = Some(value()?),
             "--tolerances" => tolerances = Some(value()?),
             "--hidden-reference" => hidden_reference = Some(value()?),
+            "--rope-reference" => rope_reference = Some(value()?),
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -195,6 +200,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     }
     if let Some(file) = &hidden_reference {
         check_mounted("--hidden-reference", file, &mounts)?;
+    }
+    if let Some(dir) = &rope_reference {
+        check_mounted("--rope-reference", dir, &mounts)?;
     }
     if let Some(file) = &tolerances {
         check_repository_folder("--tolerances", file)?;
@@ -222,6 +230,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         oracle_dir,
         tolerances,
         hidden_reference,
+        rope_reference,
     })
 }
 
@@ -393,6 +402,7 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
         ("--oracle-dir", &options.oracle_dir),
         ("--tolerances", &options.tolerances),
         ("--hidden-reference", &options.hidden_reference),
+        ("--rope-reference", &options.rope_reference),
     ] {
         if let Some(value) = value {
             model += &format!(" {flag} {}", quote(value));

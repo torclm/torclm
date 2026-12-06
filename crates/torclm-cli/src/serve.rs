@@ -13,19 +13,20 @@ use std::time::Instant;
 use torclm_cache::BLOCK_SIZE;
 use torclm_cache::BlockHash;
 use torclm_engine::{
-    EngineConfig, EngineHandle, ROPE_AS_CONFIGURED, Session, SessionOptions, checkpoint_name,
-    prefix_root, spawn,
+    EngineConfig, EngineHandle, Session, SessionOptions, checkpoint_name, prefix_root,
+    rope_settings, spawn,
 };
 use torclm_gpu::{Gpu, MemoryPlan, mem_total_bytes};
 use torclm_model::generation::{GenerationOverride, SamplingDefaults, eos_ids, sampling_defaults};
-use torclm_model::plan::{check_context, serve_request};
-use torclm_model::{Checkpoint, LoadStats, ModelShape};
+use torclm_model::plan::serve_request;
+use torclm_model::{Checkpoint, HfOverrides, LoadStats, ModelShape, Yarn};
 use torclm_server::{AppState, ServerConfig, TextSide, served_name};
 use tracing::{info, warn};
 
 use crate::config::{API_KEY_VARIABLE, Config};
 use crate::error::CliError;
 use crate::fmt::size;
+use crate::inspect::check_model_len;
 use crate::logging::log_open;
 use crate::options::{output_cap_line, prefix_cache_line};
 use crate::pool::{kv_pool_tokens, pool_bytes};
@@ -52,6 +53,8 @@ pub struct Options {
     pub gpu_memory_utilization: Option<f64>,
     /// `--override-generation-config`: the output cap and the sampling defaults it replaces.
     pub generation_override: GenerationOverride,
+    /// `--hf-overrides` (YaRN), none by default.
+    pub hf_overrides: HfOverrides,
     /// Requests running at once.
     pub max_num_seqs: usize,
     /// Rows one step computes at most.
@@ -89,23 +92,19 @@ pub struct Started {
     pub seconds: f64,
 }
 
-/// Checks `context` against the model in `dir` (exit 64 when out of range), then starts the
-/// engine thread over that model: the device and the session are opened on the thread, the GPU's
-/// only owner. Blocks until the model is loaded: call it outside any async runtime.
+/// Checks `context` against the model in `dir` with `overrides` (exit 64 when out of range),
+/// then starts the engine thread over that model: the device and the session are opened on the
+/// thread, the GPU's only owner. Blocks until the model is loaded: call it outside any async
+/// runtime.
 pub fn start_engine(
     dir: &Path,
+    overrides: &HfOverrides,
     session: SessionOptions,
     config: EngineConfig,
 ) -> Result<Started, CliError> {
-    let family = torclm_families::open(dir)?;
+    let family = torclm_families::open_with(dir, overrides)?;
     let position_note = family.position_note();
-    check_context(family.shape(), session.context).map_err(|_| {
-        CliError::Usage(format!(
-            "--max-model-len {}: the model supports 1 to {} tokens",
-            session.context,
-            family.shape().max_positions
-        ))
-    })?;
+    check_model_len(&*family, session.context)?;
     session
         .check()
         .map_err(|e| CliError::Usage(e.to_string()))?;
@@ -115,11 +114,12 @@ pub fn start_engine(
     let started = Instant::now();
     info!(folder = %dir.display(), "opening model");
     let dir: PathBuf = dir.to_path_buf();
+    let overrides = *overrides;
     let (facts_tx, facts_rx) = std::sync::mpsc::channel();
     let engine = spawn(config, move |inbox| {
         // The device and the model live on the engine thread only.
         let gpu = Gpu::open(0)?;
-        let family = torclm_families::open(&dir)?;
+        let family = torclm_families::open_with(&dir, &overrides)?;
         let shape = *family.shape();
         let session = Session::open_with(&gpu, &dir, family, &session, &mut log_open())?;
         let _ = facts_tx.send((
@@ -196,11 +196,12 @@ fn print_sampling(defaults: Option<&SamplingDefaults>, overridden: bool) {
     }
 }
 
-/// The prefix cache's chain root for the checkpoint in `dir` served as configured, in the given
-/// mode (`None` when the cache is off). A hash of local facts (the folder, its `config.json`):
-/// never printed.
+/// The prefix cache's chain root for the checkpoint in `dir` served with `yarn` (or the RoPE as
+/// configured), in the given mode (`None` when the cache is off). A hash of local facts (the
+/// folder, its `config.json`): never printed.
 pub fn prefix_cache(
     dir: &Path,
+    yarn: Option<&Yarn>,
     on: bool,
     reproducible: bool,
 ) -> Result<Option<BlockHash>, CliError> {
@@ -210,7 +211,7 @@ pub fn prefix_cache(
     let checkpoint = checkpoint_name(dir)?;
     Ok(Some(prefix_root(
         &checkpoint,
-        ROPE_AS_CONFIGURED,
+        &rope_settings(yarn),
         reproducible,
     )))
 }
@@ -241,17 +242,13 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     }
     let (api_key, key_source) = resolve_api_key(options.api_key.as_deref(), config)?;
     // The model's numbers decide the default context and the pool's tokens.
-    let family = torclm_families::open(dir)?;
+    let family = torclm_families::open_with(dir, &options.hf_overrides)?;
     let max_model_len = options
         .max_model_len
         .unwrap_or(family.shape().max_positions);
     // The model's own limit first: the pool cannot help a length the model does not serve.
-    check_context(family.shape(), max_model_len).map_err(|_| {
-        CliError::Usage(format!(
-            "--max-model-len {max_model_len}: the model supports 1 to {} tokens",
-            family.shape().max_positions
-        ))
-    })?;
+    check_model_len(&*family, max_model_len)?;
+    let yarn = family.yarn();
     let spec = family.state_spec();
     let bytes_per_token = spec.bytes_per_token();
     let pool = match (
@@ -279,7 +276,12 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         max_running: options.max_num_seqs,
         step_rows: options.max_num_batched_tokens,
         prefill_cap: options.long_prefill_token_threshold,
-        prefix_cache: prefix_cache(dir, options.prefix_caching, options.reproducible)?,
+        prefix_cache: prefix_cache(
+            dir,
+            yarn.as_ref(),
+            options.prefix_caching,
+            options.reproducible,
+        )?,
         ..EngineConfig::default()
     };
     let session = SessionOptions {
@@ -299,7 +301,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         .map_err(|e| CliError::failed(format!("cannot listen on {address}: {e}")))?;
     let address = listener.local_addr().unwrap_or(address);
 
-    let started = start_engine(dir, session, engine_config)?;
+    let started = start_engine(dir, &options.hf_overrides, session, engine_config)?;
     print_started(&started, max_model_len);
     println!(
         "limits: context {} tokens per request, {} running, steps of {} rows, prompt chunks of \

@@ -23,7 +23,7 @@ use torclm_engine::{
 };
 use torclm_gpu::mem_available_bytes;
 use torclm_model::generation::{SamplingDefaults, eos_ids, sampling_defaults};
-use torclm_model::{Checkpoint, ModelShape};
+use torclm_model::{Checkpoint, HfOverrides, ModelShape};
 use torclm_server::{Ending, Outcome, PromptError, Reply, TextSide};
 
 use crate::config::Config;
@@ -47,6 +47,8 @@ pub struct Options {
     pub seed: Option<u64>,
     /// The prefix cache (`--enable-prefix-caching`, the default).
     pub prefix_caching: bool,
+    /// `--hf-overrides` (YaRN), none by default.
+    pub hf_overrides: HfOverrides,
 }
 
 /// The text side of a model folder: how a conversation becomes ids and ids become text.
@@ -102,7 +104,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         return Err(CliError::Unsupported(NO_KERNELS.to_string()));
     }
     // Refused before the load, with the hint, when the context does not fit.
-    let family = torclm_families::open(dir)?;
+    let family = torclm_families::open_with(dir, &options.hf_overrides)?;
     let tied = family.tied_embeddings();
     RunSizing::of(&*family, &Checkpoint::open(dir)?, options.context)?
         .plan(mem_available_bytes()?, config.host_reserve_bytes)?;
@@ -115,10 +117,15 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         max_running: 1,
         step_rows: options.context,
         prefill_cap: options.context,
-        prefix_cache: prefix_cache(dir, options.prefix_caching, session.reproducible)?,
+        prefix_cache: prefix_cache(
+            dir,
+            family.yarn().as_ref(),
+            options.prefix_caching,
+            session.reproducible,
+        )?,
         ..EngineConfig::default()
     };
-    let started = start_engine(dir, session, engine)?;
+    let started = start_engine(dir, &options.hf_overrides, session, engine)?;
     print_started(&started, options.context);
     println!("{}", prefix_cache_line(options.prefix_caching));
     let stdin = std::io::stdin();

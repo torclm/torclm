@@ -12,6 +12,7 @@
 mod bench;
 mod decode;
 mod edges;
+mod long;
 mod prefill;
 
 use torclm_gpu::Gpu;
@@ -44,6 +45,10 @@ pub fn all() -> Vec<Check> {
         (
             "attention_decode_batch_invariance",
             decode::attention_decode_batch_invariance,
+        ),
+        (
+            "attention_long_contexts_match_cpu",
+            long::attention_long_contexts_match_cpu,
         ),
         ("attention_fast_small", edges::attention_fast_small),
         (
