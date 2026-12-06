@@ -4,11 +4,11 @@
 
 # TorcLM
 
-**Tokens On Rust and CUDA, for language models.** A Rust and CUDA inference engine for local AI on DGX Spark. Built by AIs, designed for humans.
+**Tokens On Rust and CUDA, for language models.** A Rust and CUDA inference engine for local AI on DGX Spark.
 
 ## Status
 
-Pre-alpha. Milestone M3, serving, is done; its release is 0.1.0 ([changelog](CHANGELOG.md)). `torclm serve` loads Qwen3-8B once and answers OpenAI's Chat Completions API, streamed or not, for one person and a few agents at once: requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, a client that goes away stops costing anything within one step, and requests beyond capacity wait instead of being refused. Answers are held to the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, alone and batched, and a `--reproducible` mode makes a reply bit-identical whatever runs beside it ([checks](docs/checks.md), [serving](docs/serving.md)). Release 0.1.0 is one archive for the DGX Spark (aarch64 Linux, `sm_121a`): the `torclm` binary with its kernels compiled in, `LICENSE`, `NOTICE`, the changelog and the third-party licences, with its `SHA256SUMS`, on the [releases page](https://github.com/torclm/torclm/releases); or build it from source.
+Pre-alpha. Milestone M3, serving, is done; its release is 0.1.0 ([changelog](CHANGELOG.md)). `torclm serve` loads Qwen3-8B once and answers OpenAI's Chat Completions API, streamed or not, for one person and a few agents at once: requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, a client that goes away stops costing anything within one step, and requests beyond capacity wait instead of being refused. Answers are held to the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, alone and batched, and a `--reproducible` mode makes a reply bit-identical whatever runs beside it ([checks](docs/checks.md), [serving](docs/serving.md)). Release 0.1.0 is one archive for the DGX Spark (aarch64 Linux, `sm_121a`): the `torclm` binary with its kernels compiled in, `LICENSE`, `NOTICE`, the changelog and the third-party licences, with its `SHA256SUMS`, on the [releases page](https://github.com/torclm/torclm/releases), and a container image (see [Install](#install)).
 
 Speed, measured on a DGX Spark with receipts (0.1.0's release checks, `torclm serve`'s defaults, median of 5 runs, two passes; decode is measured on the engine core, an upper bound for `torclm serve`, and the first token also over HTTP):
 
@@ -39,40 +39,42 @@ The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) ha
 
 Honest limits of what is built: reasoning (`reasoning_content`) and tool calls (`tool_calls`) are parsed from the model's text, but nothing constrains what the model writes, so a malformed call stays text, and `tool_choice: "required"` or a named function (calls valid by construction, through grammars) comes in M6; the prefix cache (on by default) reuses a conversation's earlier prompt blocks but assumes one tenant, and recomputes the latest reply with the next turn; one model family, Qwen3 (the sizes and how far each is checked are above); sampling runs on the CPU, with temperature, top-k, top-p, presence and frequency penalties and a seed, and no logprobs.
 
-## What it will be
+## Install
 
-An engine that runs a language model on one machine, kernels included, written in Rust first (CUDA C++ only by documented exception). It is meant for one person and a few coding agents: one to about eight requests at a time, with extra requests waiting rather than refused.
+Three ways, shortest first. All need a DGX Spark or another GB10 machine (compute capability 12.1, aarch64 Linux) and an NVIDIA driver 580 or newer (CUDA 13.0); DGX OS ships the driver.
 
-- The whole model lives in unified memory. No offloading of layers or experts to the CPU or to SSD.
-- Models come one at a time, in this order: Qwen3-8B, Qwen3.8-27B, Inkling 2 Mini. More after 1.0.
-- The APIs agents already speak: OpenAI Chat Completions and Responses, Anthropic Messages, with streaming, tool calls and structured output.
-- Every model has an exact path at checkpoint precision. Each lossy shortcut is a named switch with a measured quality cost, and `--exact` turns them all off.
-
-The plan is in [docs/design.md](docs/design.md).
-
-## The command
-
-`torclm` checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`: one turn a line, the reply streamed; `--no-think`, `--max-model-len`, `--max-tokens`, `--temperature`, `--seed`) and serves it (`torclm serve --model <folder or hub id>`, for example `--model Qwen/Qwen3-8B`, taken from the Hugging Face cache or downloaded into it, see [serving](docs/serving.md#the-model-a-folder-or-a-hub-id): OpenAI Chat Completions on `http://127.0.0.1:8000/v1`, loopback only unless `--host` says otherwise, an optional key in `TORCLM_API_KEY`; `--override-generation-config '{"max_new_tokens": N}'` caps every reply, see [the output cap](docs/serving.md#the-output-cap); it has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy, see [serving](docs/serving.md#exposure-and-the-key)). To serve Qwen3-8B to a trusted local network, with a key:
+**Container image.** The host also needs the NVIDIA Container Toolkit, which DGX OS ships too.
 
 ```sh
-export TORCLM_API_KEY=<a long random key>
-torclm serve --model Qwen/Qwen3-8B --host 0.0.0.0 --port 8000
+docker pull ghcr.io/torclm/torclm:0.1.0
 ```
 
-The model comes from the Hugging Face cache (`~/.cache/huggingface/hub`, shared with `hf download`) or is downloaded into it once; `--offline` uses the cache only. Once `serve` says it is listening:
+The image holds the release's binary and nothing else. There are two flavours of it, with the same binary:
+
+| Tag | What it is |
+| --- | --- |
+| `0.1.0`, `0.1`, `latest` | on a distroless base, no shell |
+| `0.1.0-ubuntu24.04`, `0.1-ubuntu24.04`, `latest-ubuntu24.04` | on Ubuntu 24.04, with a shell |
+
+An exact tag such as `0.1.0` is never overwritten. To pin one build, use its digest: `ghcr.io/torclm/torclm@sha256:…`. The tags, the digests and how to check an image's provenance are in [serving](docs/serving.md#the-container-image).
+
+**Release archive.** Download `torclm-0.1.0-aarch64-linux-sm_121a.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/torclm/torclm/releases/tag/v0.1.0), then:
 
 ```sh
-curl -sN http://127.0.0.1:8000/v1/chat/completions \
-  -H "Authorization: Bearer $TORCLM_API_KEY" \
-  -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"stream":true}'
+sha256sum -c SHA256SUMS
+tar xzf torclm-0.1.0-aarch64-linux-sm_121a.tar.gz
+./torclm-0.1.0-aarch64-linux-sm_121a/torclm check
 ```
 
-How to build and run it is in [CONTRIBUTING.md](CONTRIBUTING.md#the-torclm-command); how a request travels through the server and the engine, in [docs/serving.md](docs/serving.md).
+The archive holds the `torclm` binary (its kernels compiled in for `sm_121a`), `LICENSE`, `NOTICE`, the changelog and the third-party licences. The binary links only the system C libraries (glibc 2.34 or newer) and loads the NVIDIA driver at run time. `torclm check` says whether a machine qualifies.
 
-## Run with Docker
+**From source.** [CONTRIBUTING.md](CONTRIBUTING.md#the-torclm-command) says how to build and run it.
 
-The image `ghcr.io/torclm/torclm` holds the release's binary and nothing else. The GPU driver (580 or newer) and the NVIDIA Container Toolkit come from the host, and DGX OS ships both. Download the model once with `hf download Qwen/Qwen3-8B`, then:
+## Run
+
+Serve Qwen3-8B, then ask it something. The model comes from the Hugging Face cache (`~/.cache/huggingface/hub`, shared with `hf download`). With the binary, a model that is not there is downloaded into it once, and `--offline` uses the cache only. Download it first with `hf download Qwen/Qwen3-8B` if you like.
+
+**With Docker.** The whole hub folder is mounted, read-only, because a snapshot's files are links into the cache's `blobs/`. A read-only cache cannot take a download, so the model must be there already, and `--offline` keeps the server from trying.
 
 ```sh
 export TORCLM_API_KEY=<a long random key>
@@ -84,13 +86,41 @@ docker run --rm --gpus all \
   serve --model Qwen/Qwen3-8B --offline --host 0.0.0.0
 ```
 
-- The whole hub folder is mounted, read-only, because a snapshot's files are links into the cache's `blobs/`. `--offline` keeps the server from trying to download into it.
 - `--host 0.0.0.0` listens inside the container, and `-p 127.0.0.1:8000:8000` keeps the port on this machine. Write `-p 8000:8000` to serve a trusted local network.
 - `docker stop` ends the server cleanly.
-- `ghcr.io/torclm/torclm:0.1.0-ubuntu24.04` is the same binary on Ubuntu 24.04, with a shell.
-- To pin one exact build, use its digest: `ghcr.io/torclm/torclm@sha256:…`.
 
-The tags, and how to check an image's provenance, are in [serving](docs/serving.md#the-container-image).
+**With the archive's binary.** The server listens on `127.0.0.1` only, unless `--host` says otherwise: add `--host 0.0.0.0` to serve a trusted local network.
+
+```sh
+export TORCLM_API_KEY=<a long random key>
+./torclm serve --model Qwen/Qwen3-8B --port 8000
+```
+
+**Ask it something.** Once `serve` says it is listening:
+
+```sh
+curl -sN http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer $TORCLM_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"stream":true}'
+```
+
+**Connect a client.** Any OpenAI-compatible client, such as OpenCode, works with the base URL `http://127.0.0.1:8000/v1`, the key in `TORCLM_API_KEY` and the model name `Qwen/Qwen3-8B`.
+
+**The other commands.** `torclm` also checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`) and talks with a model in the terminal (`torclm chat --model <folder or hub id>`: one turn a line, the reply streamed; `--no-think`, `--max-model-len`, `--max-tokens`, `--temperature`, `--seed`). With Docker, `torclm check` runs as `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.1.0 check`.
+
+**Options.** `--model` takes a folder or a hub id, see [serving](docs/serving.md#the-model-a-folder-or-a-hub-id). `--override-generation-config '{"max_new_tokens": N}'` caps every reply, see [the output cap](docs/serving.md#the-output-cap). The server has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy, see [exposure and the key](docs/serving.md#exposure-and-the-key). [docs/serving.md](docs/serving.md) has every option, [long contexts with YaRN](docs/serving.md#long-contexts-yarn) and [the prefix cache](docs/serving.md#the-prefix-cache), and says how a request travels through the server and the engine.
+
+## What it will be
+
+An engine that runs a language model on one machine, kernels included, written in Rust first (CUDA C++ only by documented exception). It is meant for one person and a few coding agents: one to about eight requests at a time, with extra requests waiting rather than refused.
+
+- The whole model lives in unified memory. No offloading of layers or experts to the CPU or to SSD.
+- Models come one at a time, in this order: Qwen3-8B, Qwen3.8-27B, Inkling 2 Mini. More after 1.0.
+- The APIs agents already speak: OpenAI Chat Completions and Responses, Anthropic Messages, with streaming, tool calls and structured output.
+- Every model has an exact path at checkpoint precision. Each lossy shortcut is a named switch with a measured quality cost, and `--exact` turns them all off.
+
+The plan is in [docs/design.md](docs/design.md).
 
 ## How it is built
 
@@ -114,7 +144,7 @@ Nothing else is a target: no other GPUs, no Windows, no WSL2.
 
 Kernels are compiled ahead of time for `sm_121a`. Nothing is compiled from PTX on your machine.
 
-## Toolchain honesty
+## Toolchain
 
 The kernels are written in Rust with NVIDIA's [cuda-oxide](https://github.com/NVIDIA/cuda-rust), which depends on unstable compiler internals. That is why the build sets `RUSTC_BOOTSTRAP=1`: it lets a stable Rust compiler use features that are normally nightly-only. It is not a fully supported way to build Rust, and a compiler update can break it.
 
