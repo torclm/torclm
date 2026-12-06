@@ -24,7 +24,7 @@ use torclm_engine::{EngineHandle, Event};
 use torclm_model::RequestId;
 
 use crate::ids::new_call_id;
-use crate::reply::{Ending, Outcome, Reply};
+use crate::reply::{Ending, Outcome, Reply, finish_word};
 use crate::request_log::RequestLog;
 
 /// Cancels the request in the engine when dropped, unless disarmed (the request ended).
@@ -194,8 +194,12 @@ impl ReplyStream {
                 }
                 self.out.push_back(SseEvent::default().data("[DONE]"));
                 self.log.tool_calls(self.calls_sent);
-                self.log
-                    .ended(ending.word(), 200, prompt_tokens, completion_tokens);
+                self.log.ended(
+                    finish_word(ending, finish),
+                    200,
+                    prompt_tokens,
+                    completion_tokens,
+                );
                 self.ended = true;
             }
             Outcome::Failed {

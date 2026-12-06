@@ -275,6 +275,22 @@ impl ApiErrorBody {
         Self::new(400, "invalid_request_error", message.into(), param, None)
     }
 
+    /// 400, OpenAI's refusal of a prompt longer than the context (`context_length_exceeded`):
+    /// clients such as OpenCode compact their conversation and retry only on this code or its
+    /// phrasing, so the words are OpenAI's. `max` is the served context, `tokens` the prompt's.
+    pub fn context_length_exceeded(max: usize, tokens: usize) -> Self {
+        Self::new(
+            400,
+            "invalid_request_error",
+            format!(
+                "This model's maximum context length is {max} tokens. However, your messages \
+                 resulted in {tokens} tokens. Please reduce the length of the messages."
+            ),
+            Some("messages"),
+            Some("context_length_exceeded"),
+        )
+    }
+
     /// 401: no key, or the wrong one.
     pub fn invalid_api_key() -> Self {
         Self::new(

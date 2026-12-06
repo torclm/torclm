@@ -25,7 +25,8 @@ use crate::auth::{AllowedHosts, KeyDigest, require_host, require_key};
 use crate::error::{HttpError, json, sampling_refused};
 use crate::ids::{new_call_id, new_chat_id};
 use crate::limit::with_permit;
-use crate::reply::{Outcome, Reply};
+use crate::reply::{Outcome, Reply, finish_word};
+use crate::reply_limit::reply_limit;
 use crate::request_log::{Logged, RequestLog, access_log};
 use crate::stream::{CancelOnDrop, ChunkHeader, ReplyStream};
 use crate::{AppState, PromptError, TextSide, unix_seconds};
@@ -175,7 +176,12 @@ async fn admit(
 
     // Every field set here, none from a default: a client's request is never greedy by accident.
     let options = RequestOptions {
-        max_tokens: kept.max_tokens,
+        max_tokens: Some(reply_limit(
+            kept.max_tokens,
+            state.config.max_new_tokens,
+            state.engine.limits().bound(),
+            prompt_tokens,
+        )),
         stop_ids: state.eos.clone(),
         sampling: kept.sampling,
         top_logprobs: 0,
@@ -284,7 +290,12 @@ async fn whole(
                     torclm_api::FinishReason::ToolCalls
                 };
                 log.tool_calls(message.tool_calls.len());
-                log.ended(ending.word(), 200, prompt_tokens, completion_tokens);
+                log.ended(
+                    finish_word(ending, finish),
+                    200,
+                    prompt_tokens,
+                    completion_tokens,
+                );
                 let body = ChatCompletion::new(
                     header.id,
                     header.created,

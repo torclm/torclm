@@ -34,6 +34,7 @@ mod error;
 mod ids;
 mod limit;
 mod reply;
+mod reply_limit;
 mod request_log;
 mod routes;
 mod stream;
@@ -93,6 +94,9 @@ pub struct ServerConfig {
     /// Host names a request's `Host` header may carry besides the loopback names and addresses
     /// and [`host`](ServerConfig::host) (a name the machine is reached by, `--allowed-host`).
     pub allowed_hosts: Vec<String>,
+    /// The output cap (`--override-generation-config`'s `max_new_tokens`): the reply limit of a
+    /// request that sets none, and the most any request gets. `None`: no cap.
+    pub max_new_tokens: Option<usize>,
 }
 
 impl ServerConfig {
@@ -109,6 +113,7 @@ impl ServerConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             prompt_workers: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
             allowed_hosts: Vec::new(),
+            max_new_tokens: None,
         }
     }
 }
@@ -125,6 +130,7 @@ impl fmt::Debug for ServerConfig {
             .field("max_connections", &self.max_connections)
             .field("prompt_workers", &self.prompt_workers)
             .field("allowed_hosts", &self.allowed_hosts)
+            .field("max_new_tokens", &self.max_new_tokens)
             .finish()
     }
 }

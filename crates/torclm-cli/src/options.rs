@@ -7,6 +7,7 @@
 //! thing or the value is the neutral one ([`VllmOnly`]); anything else is an unknown option.
 
 use clap::Args;
+use torclm_model::generation::GenerationOverride;
 
 /// vLLM's human-readable integers (`vllm/utils/argparse_utils.py`, `human_readable_int`): a
 /// plain number, or a number with a suffix. A lowercase `k`, `m`, `g`, `t` is decimal (`1k` is
@@ -242,6 +243,17 @@ fn tensor_parallel_arg(text: &str) -> Result<String, String> {
 
 fn block_size_arg(text: &str) -> Result<String, String> {
     only("--block-size", &["16"])(text)
+}
+
+/// An `--override-generation-config` value: a JSON object with `max_new_tokens`, `temperature`,
+/// `top_p` and `top_k` (vLLM's option); any other key is refused by name.
+pub fn generation_override_arg(text: &str) -> Result<GenerationOverride, String> {
+    GenerationOverride::parse(text)
+}
+
+/// The start-up line (standard error) naming the output cap.
+pub fn output_cap_line(cap: usize) -> String {
+    format!("output cap: {cap} tokens per reply (--override-generation-config max_new_tokens)")
 }
 
 /// A `--gpu-memory-utilization` value: a fraction in (0, 1] of the machine's memory.
