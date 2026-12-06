@@ -23,11 +23,12 @@ name: image
 #            never in a job that can push or sign);
 #   publish  attests each digest with GitHub's actions/attest, then adds the tags, last.
 #
-# A failed run leaves at most untagged image versions, never a tag without its attestations, so
-# re-running it (all jobs, or the failed ones) is safe: the exact tags do not exist yet. Untagged
-# versions left by a failed run are harmless; delete them in the package's settings if wanted.
-# Only a failure in the tagging step itself, after one tag of a flavour was written, needs a look:
-# the run then stops at the exact-tag guard, and the package settings show which tags exist.
+# A failed run never leaves a tag without its attestations. To recover, use "Re-run failed jobs":
+# the jobs that passed keep their digests and SBOM artifacts (kept 7 days). Do not re-run all jobs
+# once either flavour was tagged: build's exact-tag guard then stops the run. Untagged versions
+# left by a failed run are harmless; delete them in the package's settings if wanted. A failure
+# inside the tagging step, after one tag of a flavour was written, needs a look: its re-run stops
+# at the exact-tag guard, and the package settings show which tags exist.
 
 on:
   release:
