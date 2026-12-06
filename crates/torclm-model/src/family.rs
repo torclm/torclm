@@ -124,6 +124,23 @@ pub trait Family {
         None
     }
 
+    /// The RoPE base (`rope_theta`), for a check that compares the RoPE table with another
+    /// implementation's; `None` for a family that does not say.
+    fn rope_theta(&self) -> Option<f64> {
+        None
+    }
+
+    /// For checks only: this family with its RoPE table built from `pos_freqs` (each pair's
+    /// `theta^(2i / head_dim)`) instead of the correctly rounded ones, so a comparison with a
+    /// reference implementation can run on that implementation's own frequencies. Refused by a
+    /// family that does not offer it.
+    fn with_rope_pos_freqs(&self, _pos_freqs: &[f32]) -> Result<Box<dyn Family>, ModelError> {
+        Err(ModelError::Config {
+            field: "rope frequencies".to_string(),
+            detail: "this family does not take given RoPE frequencies".to_string(),
+        })
+    }
+
     /// The output head is the embedding table (tied embeddings): the checkpoint has no tensor of
     /// its own for it and the table is loaded, and counted in the memory plan, once.
     fn tied_embeddings(&self) -> bool {

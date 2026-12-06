@@ -12,7 +12,6 @@ publish.workspace = true
 cuda-core.workspace = true
 safetensors.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 torclm-gpu = { path = "../../crates/torclm-gpu" }
 torclm-kernels = { path = "../../crates/torclm-kernels" }

@@ -122,20 +122,49 @@ impl Yarn {
     /// (no fused multiply-add). Every float64 scalar of the source (`factor`, `low`, `high - low`)
     /// enters the FP32 arithmetic rounded to FP32, as a scalar operand of an FP32 tensor does.
     pub fn inv_freq(&self, head_dim: usize, theta: f64) -> Vec<f32> {
+        let pos_freqs = rope_pos_freqs(head_dim, theta);
+        (0..head_dim / 2)
+            .map(|i| self.inv_freq_of(i, head_dim, theta, pos_freqs[i]))
+            .collect()
+    }
+
+    /// The YaRN frequency of pair `i` from its `pos_freq` (`theta^(2i / head_dim)`), as
+    /// [`Yarn::inv_freq`] computes it: the blend depends on that one value and on constants.
+    pub fn inv_freq_of(&self, i: usize, head_dim: usize, theta: f64, pos_freq: f32) -> f32 {
         let (low, high) = self.correction_range(head_dim, theta);
         // The source's guard against a zero-width ramp.
         let high = if low == high { high + 0.001 } else { high };
         let (low32, width32, factor32) = (low as f32, (high - low) as f32, self.factor as f32);
-        (0..head_dim / 2)
-            .map(|i| {
-                let pos_freq = (theta as f32).powf((2 * i) as f32 / head_dim as f32);
-                let extrapolation = 1.0 / pos_freq;
-                let interpolation = 1.0 / (factor32 * pos_freq);
-                let ramp = ((i as f32 - low32) / width32).clamp(0.0, 1.0);
-                let e = 1.0 - ramp;
-                interpolation * (1.0 - e) + extrapolation * e
-            })
-            .collect()
+        let extrapolation = 1.0 / pos_freq;
+        let interpolation = 1.0 / (factor32 * pos_freq);
+        let ramp = ((i as f32 - low32) / width32).clamp(0.0, 1.0);
+        let e = 1.0 - ramp;
+        interpolation * (1.0 - e) + extrapolation * e
+    }
+}
+
+/// The `head_dim / 2` values `theta^(2i / head_dim)` of every RoPE table: the exponent in FP32,
+/// then the platform's FP32 `powf`, which is correctly rounded here (the owner's decision of 6
+/// December 2026: the engine keeps correctly rounded frequencies; PyTorch's vectorized FP32 `pow`
+/// can be one FP32 step away, which the table check accepts and lists).
+pub fn rope_pos_freqs(head_dim: usize, theta: f64) -> Vec<f32> {
+    (0..head_dim / 2)
+        .map(|i| (theta as f32).powf((2 * i) as f32 / head_dim as f32))
+        .collect()
+}
+
+/// The frequency of pair `i` used for the angles, from its `pos_freq`: `1 / pos_freq`, or with
+/// YaRN [`Yarn::inv_freq_of`].
+pub fn rope_inv_freq_of(
+    i: usize,
+    head_dim: usize,
+    theta: f64,
+    yarn: Option<&Yarn>,
+    pos_freq: f32,
+) -> f32 {
+    match yarn {
+        None => 1.0 / pos_freq,
+        Some(y) => y.inv_freq_of(i, head_dim, theta, pos_freq),
     }
 }
 
@@ -151,16 +180,32 @@ pub fn rope_values(
     yarn: Option<&Yarn>,
     positions: &[usize],
 ) -> Vec<f32> {
+    rope_values_from(
+        head_dim,
+        theta,
+        yarn,
+        &rope_pos_freqs(head_dim, theta),
+        positions,
+    )
+}
+
+/// [`rope_values`] from given `pos_freqs` (`theta^(2i / head_dim)` for each pair) instead of
+/// [`rope_pos_freqs`]: for a check that runs the engine on a reference implementation's own
+/// frequencies. Everything after the `pow` is the same arithmetic.
+pub fn rope_values_from(
+    head_dim: usize,
+    theta: f64,
+    yarn: Option<&Yarn>,
+    pos_freqs: &[f32],
+    positions: &[usize],
+) -> Vec<f32> {
     assert!(head_dim >= 2 && head_dim.is_multiple_of(2));
-    let inv_freq: Vec<f32> = match yarn {
-        None => (0..head_dim / 2)
-            .map(|i| {
-                let exponent = (2 * i) as f32 / head_dim as f32;
-                1.0 / (theta as f32).powf(exponent)
-            })
-            .collect(),
-        Some(yarn) => yarn.inv_freq(head_dim, theta),
-    };
+    assert_eq!(pos_freqs.len(), head_dim / 2, "one pos_freq per pair");
+    let inv_freq: Vec<f32> = pos_freqs
+        .iter()
+        .enumerate()
+        .map(|(i, &pf)| rope_inv_freq_of(i, head_dim, theta, yarn, pf))
+        .collect();
     let scale = yarn.map(|y| y.attention_factor() as f32);
     let scaled = |v: f32| scale.map_or(v, |m| v * m);
     let mut values = Vec::with_capacity(positions.len() * head_dim);
@@ -186,6 +231,20 @@ pub fn rope_table_with(
     positions: &[usize],
 ) -> Vec<f64> {
     rope_values(head_dim, theta, yarn, positions)
+        .into_iter()
+        .map(|v| round(f64::from(v)))
+        .collect()
+}
+
+/// [`rope_table_with`] from given `pos_freqs` ([`rope_values_from`]).
+pub fn rope_table_from(
+    head_dim: usize,
+    theta: f64,
+    yarn: Option<&Yarn>,
+    pos_freqs: &[f32],
+    positions: &[usize],
+) -> Vec<f64> {
+    rope_values_from(head_dim, theta, yarn, pos_freqs, positions)
         .into_iter()
         .map(|v| round(f64::from(v)))
         .collect()

@@ -494,3 +494,27 @@ fn yarn_table_is_the_values_times_the_attention_factor_in_bf16() {
         assert_eq!(row[64 + i].to_bits(), (angle.sin() * m).to_bits());
     }
 }
+
+#[test]
+fn rope_tables_from_given_frequencies() {
+    let positions = [0usize, 1, 9_999, 131_071];
+    let own = ops::rope_pos_freqs(128, 1e6);
+    for yarn in [None, Some(&YARN4)] {
+        // Our own frequencies give the table as it is.
+        assert_eq!(
+            ops::rope_table_from(128, 1e6, yarn, &own, &positions),
+            ops::rope_table_with(128, 1e6, yarn, &positions)
+        );
+        // Another frequency at pair 37 changes that pair only.
+        let mut other = own.clone();
+        other[37] = f32::from_bits(own[37].to_bits() - 1);
+        let a = ops::rope_values_from(128, 1e6, yarn, &own, &positions);
+        let b = ops::rope_values_from(128, 1e6, yarn, &other, &positions);
+        for (k, (x, y)) in a.iter().zip(&b).enumerate() {
+            if k % 64 != 37 {
+                assert_eq!(x.to_bits(), y.to_bits(), "value {k}");
+            }
+        }
+        assert_ne!(a, b);
+    }
+}

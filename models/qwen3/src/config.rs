@@ -36,6 +36,11 @@ pub struct Qwen3Config {
     pub tie_word_embeddings: bool,
     /// `--hf-overrides` (YaRN), checked against this configuration; empty unless given.
     pub hf_overrides: HfOverrides,
+    /// For checks only, never from the command line: the RoPE `pos_freq` of each pair
+    /// (`theta^(2i / head_dim)`) to build the table from instead of the correctly rounded ones,
+    /// so the engine can run on a reference implementation's own frequencies
+    /// ([`Qwen3Config::with_rope_pos_freqs`]). `None` everywhere else.
+    pub rope_pos_freqs: Option<Vec<f32>>,
 }
 
 /// The one head size the attention kernel serves.
@@ -102,6 +107,7 @@ impl Qwen3Config {
             max_position_embeddings: c.count("max_position_embeddings")?,
             tie_word_embeddings: c.flag("tie_word_embeddings")?,
             hf_overrides: HfOverrides::default(),
+            rope_pos_freqs: None,
         };
 
         // Options with one implemented value. Absent means the Qwen3 default, which is that value.
@@ -150,6 +156,21 @@ impl Qwen3Config {
             .unwrap_or(self.max_position_embeddings.min(MAX_POSITIONS))
     }
 
+    /// The configuration with the table built from `pos_freqs` (one per pair) instead of the
+    /// computed ones: the check-only path of [`Qwen3Config::rope_pos_freqs`].
+    pub fn with_rope_pos_freqs(&self, pos_freqs: &[f32]) -> Result<Qwen3Config, ModelError> {
+        if pos_freqs.len() != self.head_dim / 2 {
+            return Err(refuse(
+                "rope frequencies",
+                format!("{} given for {} pairs", pos_freqs.len(), self.head_dim / 2),
+            ));
+        }
+        Ok(Qwen3Config {
+            rope_pos_freqs: Some(pos_freqs.to_vec()),
+            ..self.clone()
+        })
+    }
+
     /// YaRN's settings, when `--hf-overrides` gave them.
     pub fn yarn(&self) -> Option<Yarn> {
         self.hf_overrides.yarn
@@ -158,10 +179,12 @@ impl Qwen3Config {
     /// The RoPE table's values (float64, BF16-exact) for `positions`: the reference's one
     /// definition with this configuration's `rope_theta`, head size and YaRN.
     pub fn rope_table(&self, positions: &[usize]) -> Vec<f64> {
-        torclm_reference::ops::rope_table_with(
+        let own = torclm_reference::ops::rope_pos_freqs(self.head_dim, self.rope_theta);
+        torclm_reference::ops::rope_table_from(
             self.head_dim,
             self.rope_theta,
             self.yarn().as_ref(),
+            self.rope_pos_freqs.as_deref().unwrap_or(&own),
             positions,
         )
     }

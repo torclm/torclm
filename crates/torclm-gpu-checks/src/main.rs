@@ -169,7 +169,15 @@ fn main() -> ExitCode {
             );
             continue;
         }
-        match oracle_match::check_set(&gpu, set.name, Path::new(model), &folder, &tol, set.long) {
+        match oracle_match::check_set(
+            &gpu,
+            set.name,
+            Path::new(model),
+            &folder,
+            &tol,
+            set.long,
+            rope_reference.as_deref().map(Path::new),
+        ) {
             Ok(()) => println!("PASS {}", set.name),
             Err(detail) => {
                 failed = true;

@@ -99,6 +99,16 @@ impl Family for Qwen3 {
         self.config.context_hint(context)
     }
 
+    fn rope_theta(&self) -> Option<f64> {
+        Some(self.config.rope_theta)
+    }
+
+    fn with_rope_pos_freqs(&self, pos_freqs: &[f32]) -> Result<Box<dyn Family>, ModelError> {
+        Ok(Box::new(Qwen3::new(
+            self.config.with_rope_pos_freqs(pos_freqs)?,
+        )))
+    }
+
     fn tied_embeddings(&self) -> bool {
         self.config.tie_word_embeddings
     }

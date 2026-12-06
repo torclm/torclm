@@ -106,11 +106,35 @@ pub fn self_checks() -> Vec<FamilyCheck> {
             qwen3_tiny_forward_tied,
         ),
         ("qwen3_layer_matches_cpu", qwen3_layer),
+        ("qwen3_layer_matches_cpu_yarn", qwen3_layer_yarn),
         (
             "qwen3_yarn_rope_table_matches_transformers",
             qwen3_yarn_rope_table,
         ),
     ]
+}
+
+/// The layer check with YaRN: the overrides and the prompt of the YaRN references beside the
+/// standard folder (`<oracle-dir>-yarn4`), skipped when there are none.
+fn qwen3_layer_yarn(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {
+    let (Some(model_dir), Some(oracle_dir)) = (inputs.model_dir, inputs.oracle_dir) else {
+        return Ok(CheckOutcome::Skip(
+            "needs --model-dir and --oracle-dir".to_string(),
+        ));
+    };
+    let mut name = oracle_dir.as_os_str().to_owned();
+    name.push("-yarn4");
+    let yarn_dir = std::path::PathBuf::from(name);
+    if !yarn_dir.is_dir() {
+        return Ok(CheckOutcome::Skip(format!("no {}", yarn_dir.display())));
+    }
+    let (manifest, _) = torclm_oracle::read_dir(&yarn_dir).map_err(|e| e.to_string())?;
+    let overrides = manifest
+        .hf_overrides
+        .ok_or("the YaRN references record no hf_overrides")?;
+    let overrides = HfOverrides::parse(&overrides.to_string())?;
+    torclm_qwen3::checks::layer_matches_cpu_with(gpu, model_dir, &yarn_dir, &overrides)?;
+    Ok(CheckOutcome::Pass)
 }
 
 fn qwen3_yarn_rope_table(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {

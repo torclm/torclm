@@ -316,3 +316,23 @@ fn a_longer_context_is_never_given_yarn_but_the_hint_says_how() {
     let four = Qwen3Config::parse_with(FIXTURE, &overrides(RECIPE)).unwrap();
     assert_eq!(four.context_hint(200_000), None);
 }
+
+#[test]
+fn given_rope_frequencies_are_for_checks_and_checked() {
+    let c = Qwen3Config::parse_with(FIXTURE, &overrides(RECIPE)).unwrap();
+    assert_eq!(c.rope_pos_freqs, None);
+    let mut freqs = torclm_reference::ops::rope_pos_freqs(128, 1e6);
+    assert_eq!(
+        c.with_rope_pos_freqs(&freqs)
+            .unwrap()
+            .rope_table(&[0, 131_071]),
+        c.rope_table(&[0, 131_071]),
+        "our own frequencies: the same table"
+    );
+    freqs[37] = f32::from_bits(freqs[37].to_bits() - 1);
+    let given = c.with_rope_pos_freqs(&freqs).unwrap();
+    // One FP32 step of one frequency flips a few hundred BF16 values over 131,072 positions.
+    let far: Vec<usize> = (0..131_072).collect();
+    assert_ne!(given.rope_table(&far), c.rope_table(&far));
+    assert!(c.with_rope_pos_freqs(&freqs[..63]).is_err());
+}

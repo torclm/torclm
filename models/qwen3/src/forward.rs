@@ -73,6 +73,7 @@ impl Qwen3Forward {
                 c.rope_theta,
                 c.head_dim,
                 c.yarn().as_ref(),
+                c.rope_pos_freqs.as_deref(),
                 c.positions(),
             )?,
         })

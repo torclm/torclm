@@ -15,14 +15,18 @@
 //! geometry is sized from their prompts ([`Geometry::long`]).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use torclm_engine::{GenerateOptions, Generated, Session, SessionOptions, generate, score};
-use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu};
-use torclm_model::HfOverrides;
-use torclm_oracle::{
-    FreeRun, Manifest, OracleFile, PositionScores, corpus_nll, free_run, read_dir,
-    read_tolerances_for, teacher_forced,
+use torclm_engine::{
+    EngineError, GenerateOptions, Generated, Session, SessionOptions, generate, score,
 };
+use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu};
+use torclm_model::{Family, HfOverrides};
+use torclm_oracle::{
+    FreeRun, Manifest, OracleFile, PositionScores, RopeDump, Tolerances, corpus_nll, free_run,
+    read_dir, read_tolerances_for, teacher_forced,
+};
+use torclm_reference::rope_match::{OtherTable, reference_pos_freqs};
 
 /// The context cap of a request (the engine's M2 default).
 const CONTEXT: usize = 4096;
@@ -147,6 +151,7 @@ pub fn check(
         oracle_dir,
         tolerances,
         false,
+        None,
     )
 }
 
@@ -160,6 +165,7 @@ pub fn check_set(
     oracle_dir: &Path,
     tolerances: &Path,
     long: bool,
+    rope_reference: Option<&Path>,
 ) -> Result<(), String> {
     let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
     let tol = read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
@@ -185,7 +191,139 @@ pub fn check_set(
         tol.epsilon_nll,
         tol.epsilon_nll_corpus
     );
-    let family = torclm_families::open_with(model_dir, &overrides).map_err(text)?;
+    let base = || torclm_families::open_with(model_dir, &overrides).map_err(text);
+    let failures = match (long, overrides.yarn) {
+        (true, Some(yarn)) => {
+            // The owner's decision of 6 December ("RoPE frequencies stay correctly rounded"):
+            // the verdict compares on equal inputs, the engine built from the reference's own
+            // RoPE frequencies; the run with the engine's own table is reported alongside.
+            let Some(reference) = rope_reference else {
+                return Err(
+                    "a long set with YaRN is judged on the reference's own RoPE \
+                            frequencies: needs --rope-reference"
+                        .to_string(),
+                );
+            };
+            let family = base()?;
+            let shape = *family.shape();
+            let theta = family
+                .rope_theta()
+                .ok_or("the family does not say its RoPE base")?;
+            let dump = RopeDump::open(reference)?;
+            let overrides_json = manifest.hf_overrides.clone().unwrap_or_default();
+            let table = dump.find(&overrides_json, shape.head_dim)?;
+            let other = OtherTable {
+                cos: &table.cos,
+                sin: &table.sin,
+                positions: table.positions,
+            };
+            let matches = reference_pos_freqs(shape.head_dim, theta, Some(&yarn), &other, 3);
+            for m in matches.iter().filter(|m| m.steps != 0) {
+                println!(
+                    "INFO {name}: the reference's RoPE frequency at pair {} is {:+} FP32 step(s) \
+                     from ours ({:#010x} against {:#010x}; {} values differ with ours, {} with \
+                     it, in {})",
+                    m.pair,
+                    m.steps,
+                    m.reference.to_bits(),
+                    m.ours.to_bits(),
+                    m.differ_with_ours,
+                    m.differ_with_reference,
+                    table.file
+                );
+            }
+            let freqs: Vec<f32> = matches.iter().map(|m| m.reference).collect();
+            let equal = || base()?.with_rope_pos_freqs(&freqs).map_err(text);
+            println!("INFO {name}: the verdict, on the reference's RoPE frequencies");
+            let failures = compare(
+                gpu,
+                name,
+                model_dir,
+                &equal,
+                geometry,
+                &manifest,
+                &references,
+                &tol,
+            )?;
+            println!("INFO {name}: for information, the same with the engine's own RoPE table");
+            let own = compare(
+                gpu,
+                name,
+                model_dir,
+                &base,
+                geometry,
+                &manifest,
+                &references,
+                &tol,
+            )?;
+            println!(
+                "INFO {name} with the engine's own table: {}",
+                if own.is_empty() {
+                    "passes".to_string()
+                } else {
+                    format!("would fail: {}", own.join("; "))
+                }
+            );
+            failures
+        }
+        _ => compare(
+            gpu,
+            name,
+            model_dir,
+            &base,
+            geometry,
+            &manifest,
+            &references,
+            &tol,
+        )?,
+    };
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// How long a load waits for the memory of a session just dropped to come back (cuda-core frees
+/// with `cuMemFreeAsync`).
+const MEMORY_WAIT: Duration = Duration::from_secs(120);
+
+/// Opens a session over the family `make_family` gives, after synchronizing the device; a plan
+/// refused for memory is retried, re-reading `/proc/meminfo`, for up to [`MEMORY_WAIT`].
+fn open_session<'g>(
+    gpu: &'g Gpu,
+    model_dir: &Path,
+    make_family: &dyn Fn() -> Result<Box<dyn Family>, String>,
+    options: &SessionOptions,
+) -> Result<Session<'g>, String> {
+    gpu.context().synchronize().map_err(text)?;
+    gpu.stream().synchronize().map_err(text)?;
+    let started = Instant::now();
+    loop {
+        match Session::open(gpu, model_dir, make_family()?, options) {
+            Ok(session) => return Ok(session),
+            Err(EngineError::Plan(e)) if started.elapsed() < MEMORY_WAIT => {
+                println!("INFO oracle: waiting for freed memory ({e})");
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Err(e) => return Err(text(e)),
+        }
+    }
+}
+
+/// The comparison itself, over a session of the family `make_family` gives; returns every
+/// prompt and clause that failed.
+#[allow(clippy::too_many_arguments)]
+fn compare(
+    gpu: &Gpu,
+    name: &str,
+    model_dir: &Path,
+    make_family: &dyn Fn() -> Result<Box<dyn Family>, String>,
+    geometry: Geometry,
+    manifest: &Manifest,
+    references: &[OracleFile],
+    tol: &Tolerances,
+) -> Result<Vec<String>, String> {
     // Standard: one step holds a whole prompt (step rows = the context cap), as in M2, so the
     // steps have the references' shape; the pool is the checks' 32,768 slots, each request at
     // the identity table. Long: the prompt in chunks (see `LONG_STEP_ROWS`).
@@ -201,7 +339,7 @@ pub fn check_set(
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
     };
-    let mut session = Session::open(gpu, model_dir, family, &options).map_err(text)?;
+    let mut session = open_session(gpu, model_dir, make_family, &options)?;
     let weight_bytes = session.load_stats().bytes;
     let (kv_tokens, step_rows) = session.geometry();
     println!(
@@ -230,7 +368,7 @@ pub fn check_set(
 
     let mut failures = Vec::new();
     let mut all_scores: Vec<Vec<PositionScores>> = Vec::new();
-    for reference in &references {
+    for reference in references {
         let free = generate(
             &mut session,
             &reference.input_ids,
@@ -260,7 +398,7 @@ pub fn check_set(
             &reference_top,
         )
         .map_err(|e| format!("{}: teacher-forced run: {e}", reference.id))?;
-        let forced_line = match teacher_forced(reference, &scores, &tol) {
+        let forced_line = match teacher_forced(reference, &scores, tol) {
             Ok(r) => format!(
                 "max |Δtop1| {:.4} (ε {:.4}), mean {:.4} (ε̄_mean {:.4}), NLL diff {:.5} \
                  (ε̄_nll {:.5}), near ties at {:?}",
@@ -300,7 +438,7 @@ pub fn check_set(
         );
     }
     let slices: Vec<&[PositionScores]> = all_scores.iter().map(Vec::as_slice).collect();
-    match corpus_nll(&references, &slices, &tol) {
+    match corpus_nll(references, &slices, tol) {
         Ok(value) => println!(
             "INFO oracle corpus: NLL diff {value:.6} (ε_nll_corpus {:.6}) over {} positions",
             tol.epsilon_nll_corpus,
@@ -311,11 +449,7 @@ pub fn check_set(
             failures.push(format!("corpus: {e}"));
         }
     }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
+    Ok(failures)
 }
 
 /// The free run in words: what was compared and where it stopped.

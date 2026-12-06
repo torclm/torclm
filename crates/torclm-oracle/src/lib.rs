@@ -7,15 +7,18 @@
 //! - [`rule`]: the comparison rule ([`free_run`], [`teacher_forced`]); its doc comment is the
 //!   rule, and `docs/checks.md` repeats it;
 //! - [`tolerances`]: the tolerances, derived from the gap between two references and written
-//!   down before TorcLM runs a forward pass ([`spread`], [`tolerances()`]).
+//!   down before TorcLM runs a forward pass ([`spread`], [`tolerances()`]);
+//! - [`rope_dump`]: the RoPE tables dumped from the reference implementation ([`RopeDump`]).
 //!
 //! Nothing here touches a GPU.
 
 pub mod files;
+pub mod rope_dump;
 pub mod rule;
 pub mod tolerances;
 
 pub use files::{Manifest, OracleError, OracleFile, PositionScores, TeacherForced, read_dir};
+pub use rope_dump::{RopeDump, RopeDumpTable};
 pub use rule::{
     FreeRun, PLAUSIBLE_LOGPROB, TeacherForcedFailure, TeacherForcedReport, UNCERTAIN_GAP,
     corpus_nll, corpus_nll_diff, free_run, gap, teacher_forced, tied_set,
