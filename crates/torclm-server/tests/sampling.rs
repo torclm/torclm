@@ -15,6 +15,8 @@ fn both(field: &str, value: Value) -> (bool, bool) {
         temperature: request.temperature,
         top_k: request.top_k,
         top_p: request.top_p,
+        presence_penalty: request.presence_penalty.map(|p| p as f32),
+        frequency_penalty: request.frequency_penalty.map(|p| p as f32),
         seed: None,
     };
     let api = validate(request).is_ok();
@@ -39,6 +41,14 @@ fn validate_and_resolve_agree_on_every_boundary() {
         ("top_k", json!(-1), true),
         ("top_k", json!(0), true),
         ("top_k", json!(20), true),
+        ("presence_penalty", json!(-2), true),
+        ("presence_penalty", json!(2.0), true),
+        ("presence_penalty", json!(2.0001), false),
+        ("presence_penalty", json!(-2.0001), false),
+        ("frequency_penalty", json!(-2), true),
+        ("frequency_penalty", json!(2), true),
+        ("frequency_penalty", json!(2.5), false),
+        ("frequency_penalty", json!(-2.5), false),
     ];
     for (field, value, accepted) in table {
         let (api, engine) = both(field, value.clone());

@@ -1,9 +1,11 @@
 //! The keyed CPU sampler: Philox known answers, the exponential race, the filters, resolution.
 
+use std::collections::HashMap;
 use torclm_engine::EngineError;
 use torclm_engine::greedy::argmax_lowest_id;
 use torclm_engine::philox::{philox4x32_10, uniform, unit_from_bits};
-use torclm_engine::sample::{Sampling, SamplingRequest, sample};
+
+use torclm_engine::sample::{Sampling, SamplingRequest, apply_penalties, sample};
 use torclm_model::generation::SamplingDefaults;
 
 fn sampling(temperature: f32, top_k: usize, top_p: f32, seed: u64) -> Sampling {
@@ -11,6 +13,8 @@ fn sampling(temperature: f32, top_k: usize, top_p: f32, seed: u64) -> Sampling {
         temperature,
         top_k,
         top_p,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
         seed,
     }
 }
@@ -168,6 +172,8 @@ fn resolve_prefers_request_then_checkpoint() {
         temperature: 0.6,
         top_k: 20,
         top_p: 0.95,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
     };
     // Nothing at all: greedy.
     let none = SamplingRequest::default();
@@ -183,6 +189,8 @@ fn resolve_prefers_request_then_checkpoint() {
         temperature: Some(1.0),
         top_k: Some(-1),
         top_p: None,
+        presence_penalty: None,
+        frequency_penalty: None,
         seed: Some(42),
     };
     let s = Sampling::resolve(&req, Some(&defaults), 5).unwrap();
@@ -298,5 +306,107 @@ fn measure_row_cost() {
         }
         let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(reps);
         println!("{label}: {us:.0} us per row of {n} logits");
+    }
+}
+
+fn penalized(presence: f32, frequency: f32) -> Sampling {
+    Sampling {
+        presence_penalty: presence,
+        frequency_penalty: frequency,
+        ..sampling(0.6, 20, 0.95, 7)
+    }
+}
+
+#[test]
+fn presence_once_and_frequency_per_occurrence() {
+    let mut row = vec![0.0_f32; 8];
+    // Id 2 generated three times, id 5 once, the others never (a prompt id is not in the map).
+    let counts = HashMap::from([(2_u32, 3_u32), (5, 1)]);
+    apply_penalties(&mut row, &penalized(0.5, 0.25), &counts);
+    assert_eq!(row[2], -(0.25 * 3.0) - 0.5);
+    assert_eq!(row[5], -0.25 - 0.5);
+    for id in [0, 1, 3, 4, 6, 7] {
+        assert_eq!(row[id], 0.0, "id {id}");
+    }
+    // Each alone, and negative values raise the logit.
+    let mut row = vec![1.0_f32; 8];
+    apply_penalties(&mut row, &penalized(1.0, 0.0), &counts);
+    assert_eq!((row[2], row[5], row[0]), (0.0, 0.0, 1.0));
+    let mut row = vec![1.0_f32; 8];
+    apply_penalties(&mut row, &penalized(0.0, -0.5), &counts);
+    assert_eq!((row[2], row[5], row[0]), (2.5, 1.5, 1.0));
+    // An id past the row is ignored.
+    let mut row = vec![1.0_f32; 2];
+    apply_penalties(&mut row, &penalized(1.0, 1.0), &HashMap::from([(9, 1)]));
+    assert_eq!(row, vec![1.0, 1.0]);
+}
+
+#[test]
+fn penalties_of_zero_leave_the_row_and_the_draw_bit_identical() {
+    let row: Vec<f32> = (0..500).map(|i| ((i * 37) % 101) as f32 / 10.0).collect();
+    let counts = HashMap::from([(3_u32, 2_u32), (40, 1)]);
+    let s = penalized(0.0, 0.0);
+    assert!(!s.penalized());
+    let mut copy = row.clone();
+    apply_penalties(&mut copy, &s, &counts);
+    let same = row
+        .iter()
+        .zip(&copy)
+        .all(|(a, b)| a.to_bits() == b.to_bits());
+    assert!(same);
+    for p in 0..50 {
+        assert_eq!(
+            sample(&row, &s, p).unwrap(),
+            sample(&row, &sampling(0.6, 20, 0.95, 7), p).unwrap()
+        );
+    }
+}
+
+#[test]
+fn the_greedy_path_applies_the_penalties_before_the_argmax() {
+    let row = [0.0_f32, 3.0, 2.5, 0.0];
+    let counts = HashMap::from([(1_u32, 1_u32)]);
+    let s = Sampling {
+        temperature: 0.0,
+        ..penalized(1.0, 0.0)
+    };
+    assert_eq!(sample(&row, &s, 0).unwrap(), 1);
+    let mut penalized_row = row;
+    apply_penalties(&mut penalized_row, &s, &counts);
+    assert_eq!(sample(&penalized_row, &s, 0).unwrap(), 2);
+}
+
+#[test]
+fn resolve_takes_and_checks_the_penalties() {
+    let ask = |presence, frequency| SamplingRequest {
+        presence_penalty: presence,
+        frequency_penalty: frequency,
+        ..SamplingRequest::default()
+    };
+    let s = Sampling::resolve(&ask(Some(-2.0), Some(2.0)), None, 0).unwrap();
+    assert_eq!((s.presence_penalty, s.frequency_penalty), (-2.0, 2.0));
+    let none = Sampling::resolve(&ask(None, None), None, 0).unwrap();
+    assert_eq!((none.presence_penalty, none.frequency_penalty), (0.0, 0.0));
+    // The checkpoint-side defaults (the override), the request wins.
+    let defaults = SamplingDefaults {
+        temperature: 0.6,
+        top_k: 20,
+        top_p: 0.95,
+        presence_penalty: 1.5,
+        frequency_penalty: 0.5,
+    };
+    let s = Sampling::resolve(&ask(None, Some(0.0)), Some(&defaults), 0).unwrap();
+    assert_eq!((s.presence_penalty, s.frequency_penalty), (1.5, 0.0));
+    for (presence, frequency, field) in [
+        (Some(2.01), None, "presence_penalty"),
+        (Some(-2.01), None, "presence_penalty"),
+        (Some(f32::NAN), None, "presence_penalty"),
+        (None, Some(f32::INFINITY), "frequency_penalty"),
+        (None, Some(-3.0), "frequency_penalty"),
+    ] {
+        match Sampling::resolve(&ask(presence, frequency), None, 0).unwrap_err() {
+            EngineError::Sampling { field: got, .. } => assert_eq!(got, field),
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -45,6 +45,8 @@ pub fn sampled(max_tokens: Option<usize>, seed: u64) -> RequestOptions {
             temperature: 0.6,
             top_k: 0,
             top_p: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed,
         },
         ..RequestOptions::default()

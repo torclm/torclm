@@ -32,7 +32,7 @@ The Qwen3 checkpoints it runs ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs) ha
 | Qwen3-4B-Instruct-2507 | runs: loads, answers, calls tools | 25 tokens/s |
 | Qwen3-14B, 32B | runs: loads, answers, calls tools | 7.8, 3.4 tokens/s |
 
-Honest limits of what is built: reasoning (`reasoning_content`) and tool calls (`tool_calls`) are parsed from the model's text, but nothing constrains what the model writes, so a malformed call stays text, and `tool_choice: "required"` or a named function (calls valid by construction, through grammars) comes in M6; the prefix cache (on by default) reuses a conversation's earlier prompt blocks but assumes one tenant, and recomputes the latest reply with the next turn; one model family, Qwen3 (the sizes and how far each is checked are above); sampling runs on the CPU, with temperature, top-k, top-p and a seed, and no logprobs or penalties.
+Honest limits of what is built: reasoning (`reasoning_content`) and tool calls (`tool_calls`) are parsed from the model's text, but nothing constrains what the model writes, so a malformed call stays text, and `tool_choice: "required"` or a named function (calls valid by construction, through grammars) comes in M6; the prefix cache (on by default) reuses a conversation's earlier prompt blocks but assumes one tenant, and recomputes the latest reply with the next turn; one model family, Qwen3 (the sizes and how far each is checked are above); sampling runs on the CPU, with temperature, top-k, top-p, presence and frequency penalties and a seed, and no logprobs.
 
 ## What it will be
 

@@ -63,6 +63,11 @@ pub struct SamplingDefaults {
     pub top_k: usize,
     /// Nucleus mass.
     pub top_p: f32,
+    /// OpenAI's presence penalty, in `[-2, 2]`; 0 is off. Never in `generation_config.json`: only
+    /// `--override-generation-config` sets it.
+    pub presence_penalty: f32,
+    /// OpenAI's frequency penalty, in `[-2, 2]`; 0 is off. Set like the presence penalty.
+    pub frequency_penalty: f32,
 }
 
 /// The checkpoint's sampling defaults from `generation_config.json`: `None` when the file is
@@ -121,10 +126,12 @@ pub fn sampling_defaults(dir: &Path) -> Result<Option<SamplingDefaults>, ModelEr
         temperature,
         top_k,
         top_p,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
     }))
 }
 
-/// What `--override-generation-config` sets (vLLM's option, four keys): the reply cap and the
+/// What `--override-generation-config` sets (vLLM's option, six keys): the reply cap and the
 /// sampling defaults. The sampling keys replace the values of `generation_config.json`; a
 /// request's own values still win over both.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -137,10 +144,14 @@ pub struct GenerationOverride {
     pub top_p: Option<f32>,
     /// `top_k`; 0 is off.
     pub top_k: Option<usize>,
+    /// `presence_penalty`, in [-2, 2].
+    pub presence_penalty: Option<f32>,
+    /// `frequency_penalty`, in [-2, 2].
+    pub frequency_penalty: Option<f32>,
 }
 
 impl GenerationOverride {
-    /// Reads a JSON object. Any key other than the four is refused by name, a value out of range
+    /// Reads a JSON object. Any key other than the six is refused by name, a value out of range
     /// is refused naming its key.
     pub fn parse(text: &str) -> Result<GenerationOverride, String> {
         let json: serde_json::Value =
@@ -188,10 +199,21 @@ impl GenerationOverride {
                             })?,
                     );
                 }
+                "presence_penalty" | "frequency_penalty" => {
+                    let p = value
+                        .as_f64()
+                        .filter(|p| (-2.0..=2.0).contains(p))
+                        .ok_or_else(|| format!("{key} holds {value}, not a number in [-2, 2]"))?;
+                    if key == "presence_penalty" {
+                        out.presence_penalty = Some(p as f32);
+                    } else {
+                        out.frequency_penalty = Some(p as f32);
+                    }
+                }
                 other => {
                     return Err(format!(
                         "`{other}` is not supported; the keys are max_new_tokens, temperature, \
-                         top_p and top_k"
+                         top_p, top_k, presence_penalty and frequency_penalty"
                     ));
                 }
             }
@@ -201,21 +223,39 @@ impl GenerationOverride {
 
     /// The sampling defaults once the override replaces the checkpoint's: each key given wins;
     /// the others keep the checkpoint's value, or the neutral one (temperature 1, top-k off,
-    /// top-p 1) when the checkpoint recommends no sampling. No sampling key: `base` unchanged.
+    /// top-p 1, no penalty) when the checkpoint recommends no sampling. No sampling key: `base`
+    /// unchanged.
     pub fn apply(&self, base: Option<SamplingDefaults>) -> Option<SamplingDefaults> {
-        if self.temperature.is_none() && self.top_p.is_none() && self.top_k.is_none() {
+        if !self.sets_sampling() {
             return base;
         }
+        // A penalty alone over a checkpoint that recommends nothing stays greedy (temperature 0):
+        // it must not turn sampling on.
+        let only_penalties =
+            self.temperature.is_none() && self.top_p.is_none() && self.top_k.is_none();
         let base = base.unwrap_or(SamplingDefaults {
-            temperature: 1.0,
+            temperature: if only_penalties { 0.0 } else { 1.0 },
             top_k: 0,
             top_p: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
         });
         Some(SamplingDefaults {
             temperature: self.temperature.unwrap_or(base.temperature),
             top_k: self.top_k.unwrap_or(base.top_k),
             top_p: self.top_p.unwrap_or(base.top_p),
+            presence_penalty: self.presence_penalty.unwrap_or(base.presence_penalty),
+            frequency_penalty: self.frequency_penalty.unwrap_or(base.frequency_penalty),
         })
+    }
+
+    /// Whether any sampling key (not the reply cap) is given.
+    pub fn sets_sampling(&self) -> bool {
+        self.temperature.is_some()
+            || self.top_p.is_some()
+            || self.top_k.is_some()
+            || self.presence_penalty.is_some()
+            || self.frequency_penalty.is_some()
     }
 }
 
@@ -224,7 +264,7 @@ mod override_tests {
     use super::*;
 
     #[test]
-    fn the_four_keys_parse() {
+    fn the_keys_parse() {
         let o = GenerationOverride::parse(
             r#"{"max_new_tokens": 100, "temperature": 0.5, "top_p": 0.9, "top_k": 20}"#,
         )
@@ -241,12 +281,7 @@ mod override_tests {
 
     #[test]
     fn another_key_is_refused_by_name() {
-        for key in [
-            "presence_penalty",
-            "frequency_penalty",
-            "repetition_penalty",
-            "seed",
-        ] {
+        for key in ["repetition_penalty", "seed"] {
             let error = GenerationOverride::parse(&format!(r#"{{"{key}": 1}}"#)).unwrap_err();
             assert!(error.contains(key), "{error}");
         }
@@ -273,6 +308,8 @@ mod override_tests {
             temperature: 0.6,
             top_k: 20,
             top_p: 0.95,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
         });
         let o = GenerationOverride::parse(r#"{"temperature": 0.2}"#).unwrap();
         let got = o.apply(base).unwrap();
@@ -290,5 +327,46 @@ mod override_tests {
             .apply(None)
             .unwrap();
         assert_eq!((got.temperature, got.top_k, got.top_p), (1.0, 3, 1.0));
+    }
+
+    #[test]
+    fn the_penalty_keys_parse_apply_and_are_range_checked() {
+        let o = GenerationOverride::parse(r#"{"presence_penalty": 1.5, "frequency_penalty": -2}"#)
+            .unwrap();
+        assert_eq!(
+            (o.presence_penalty, o.frequency_penalty),
+            (Some(1.5), Some(-2.0))
+        );
+        assert!(o.sets_sampling());
+        assert!(
+            !GenerationOverride::parse(r#"{"max_new_tokens": 1}"#)
+                .unwrap()
+                .sets_sampling()
+        );
+        for text in [
+            r#"{"presence_penalty": 2.5}"#,
+            r#"{"presence_penalty": -2.01}"#,
+            r#"{"frequency_penalty": 3}"#,
+            r#"{"frequency_penalty": "1"}"#,
+            r#"{"presence_penalty": null}"#,
+        ] {
+            let error = GenerationOverride::parse(text).unwrap_err();
+            assert!(error.contains("_penalty"), "{error}");
+        }
+        // Over the checkpoint's defaults: the penalties are added, the rest kept.
+        let base = Some(SamplingDefaults {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+        });
+        let got = o.apply(base).unwrap();
+        assert_eq!((got.temperature, got.top_k, got.top_p), (0.6, 20, 0.95));
+        assert_eq!((got.presence_penalty, got.frequency_penalty), (1.5, -2.0));
+        // Over a checkpoint that recommends nothing: still greedy.
+        let got = o.apply(None).unwrap();
+        assert_eq!(got.temperature, 0.0);
+        assert_eq!(got.presence_penalty, 1.5);
     }
 }

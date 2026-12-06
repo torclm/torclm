@@ -63,9 +63,9 @@ pub struct ChatRequest {
     pub response_format: Option<Value>,
     /// Accepted empty only.
     pub logit_bias: Option<BTreeMap<String, Value>>,
-    /// Accepted at 0 only.
+    /// In `[-2, 2]`.
     pub presence_penalty: Option<f64>,
-    /// Accepted at 0 only.
+    /// In `[-2, 2]`.
     pub frequency_penalty: Option<f64>,
     /// Accepted and ignored.
     pub user: Option<Value>,
