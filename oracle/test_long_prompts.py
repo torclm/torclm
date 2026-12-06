@@ -25,7 +25,7 @@ def words(text):
     return len(text.split())
 
 
-def template(text):
+def template(text, options=None):
     return words(text) + 5  # a stand-in for the chat template's own tokens
 
 
@@ -83,12 +83,22 @@ class Build(unittest.TestCase):
         two, _ = lp.build(files, [], template, words)
         self.assertEqual(one, two)
         self.assertEqual([p["id"] for p in one], ["long-1-40k", "long-2-64k", "long-3-120k"])
-        for p, (_, target, first, _) in zip(one, lp.PROMPTS):
+        for p, (_, target, first, *_) in zip(one, lp.PROMPTS):
             self.assertEqual(set(p), {"id", "messages", "options", "source"})
             self.assertEqual(p["options"], lp.OPTIONS)
             self.assertEqual(p["source"]["first_file"], first)
             self.assertLessEqual(p["source"]["prompt_tokens"], target)
             self.assertGreater(p["source"]["prompt_tokens"], target - 1100)
+
+
+    def test_plain_set(self):
+        files = {f: "word " * 50 for f in ("Cargo.toml", "README.md")}
+        files.update({f"src/{i:03}.rs": "tok " * 1000 for i in range(40)})
+        (p,), _ = lp.build(files, [], template, words, which=lp.SETS["plain"])
+        self.assertEqual(p["id"], "long-plain-30k")
+        self.assertEqual(p["options"]["enable_thinking"], True)
+        self.assertEqual(p["source"]["first_file"], "Cargo.toml")
+        self.assertLessEqual(p["source"]["prompt_tokens"], 30_000)
 
 
 if __name__ == "__main__":

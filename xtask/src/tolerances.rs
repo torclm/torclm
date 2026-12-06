@@ -14,8 +14,9 @@
 //! whose answers are all confident) gives a `gap_shift` of zero and nothing to measure δ from.
 //! For such a set only, `--delta-from <tolerances file>` takes δ from another set's file of the
 //! same model, recorded as `delta_from` in the output; every other tolerance is still twice this
-//! pair's own spread, and the flag is refused when `gap_shift` is not zero. δ then decides
-//! nothing on these prompts: a position is a near-tie only where the reference's gap is below δ.
+//! pair's own spread, and the flag is refused when `gap_shift` is not zero. δ then acts only
+//! where the reference's gap is at least 1 nat and below δ (a gap of exactly 1.0, common with
+//! BF16 logits, is not uncertain but is below a δ of 1.0000002).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
