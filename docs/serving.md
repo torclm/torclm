@@ -158,6 +158,23 @@ The calibration's hard rule: a local engine is not a public service by accident.
 - **No per-connection timeouts.** A client may keep a connection open, or send its headers slowly, for as long as it likes; the connection cap bounds how many it holds, but enough slow clients can hold them all. On a trusted network that is acceptable; beyond one, put `torclm serve` behind a reverse proxy that has timeouts (and TLS). A stream that waits (queued or preempted) sends an SSE comment every 15 seconds, so a proxy's idle timeout does not cut it.
 - **Logs**: one line per request on standard error ([Logs](#logs)). Never a prompt, a completion, a key, or an error message (a message can quote the client's values).
 
+## Long contexts: YaRN
+
+Qwen3 serves 40,960 positions as it is. It reaches 131,072 with YaRN, a change of the RoPE frequencies (Qwen's model card, "Processing Long Texts"). TorcLM turns it on the way vLLM does, with `--hf-overrides` (vLLM no longer takes `--rope-scaling`), and vLLM's own Qwen3 long-context recipe works unchanged:
+
+```
+torclm serve Qwen/Qwen3-8B --max-model-len 131072 \
+  --hf-overrides '{"rope_parameters": {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}, "max_position_embeddings": 131072}'
+```
+
+- **Off unless asked for.** YaRN is static: it changes every position, short prompts included, so it is never turned on by itself. A `--max-model-len` past 40,960 without it is refused, and the message prints the `--hf-overrides` to add. Without the option nothing changes, bit for bit: the RoPE table, the answers, the memory.
+- **What is accepted.** `rope_parameters` (or its older name `rope_scaling`, not both) with `rope_type` `"yarn"`, a `factor` in (1, 4] and `original_max_position_embeddings`; `rope_theta`, if given, must be the model's; YaRN's tuning keys (`beta_fast`, `beta_slow`, `truncate`, `mscale`, `attention_factor`) only at their defaults (32, 1, true, 1, `0.1 ln(factor) + 1`), the values that are checked. `max_position_embeddings` may be given, at most `original × factor`. Any other key is refused, naming it: forwarding an option the forward pass does not compute would give plausible but wrong text. A `config.json` that turns YaRN on itself is refused with the same pointer.
+- **The factor is the operator's.** The positions served are `original_max_position_embeddings × factor`, at most an overridden `max_position_embeddings` and 131,072. Qwen's card advises a factor fitted to the context the application needs (2.0 for 65,536 tokens) rather than always 4.0. The start-up line says it: `positions: 131072 with YaRN (factor 4, from 32768 original positions; --hf-overrides)`.
+- **What changes.** Only the RoPE table, built on the host at load ([kernels](kernels.md#the-rope-table)): the YaRN frequencies, and every `cos` and `sin` multiplied by YaRN's attention factor. No kernel changes. The table (32 MiB at 131,072 positions) and the decode attention's scratch grow with the positions and are counted by the memory plan; one full-length request's KV is 19.3 GB, which is the whole default pool (18 GiB): a second long request waits, or preempts.
+- **The prefix cache.** The RoPE settings name the chain's root, so blocks computed with YaRN, or at another factor, are never shared with blocks computed without it.
+- **How it is checked** ([checks](checks.md#long-contexts-and-yarn)): the table against the one transformers computes, value by value; the model's outputs against references made with the same override, on the eight standard prompts and on three prompts of 39,614 to 118,473 tokens; the attention kernels at 65,536 and 131,072 keys.
+- **Speed, said plainly.** Prefill attention is still M3's CUDA-core kernel, quadratic in the context: a cold 118,000-token prompt takes about ten minutes. The prefix cache is what makes a long conversation usable (each turn computes only what is new).
+
 ## Options
 
 `torclm serve`, `chat` and `inspect` use vLLM's option names where the meaning is the same, so a command written for `vllm serve` is read the same way. The old names (`--context`, `--kv-tokens`, `--max-running`, `--step-rows`, `--prefill-cap`, `--model-dir`) were renamed before the first release and are refused.
@@ -173,6 +190,7 @@ The calibration's hard rule: a local engine is not a public service by accident.
 | `--max-model-len` | the model's served positions (40,960 for Qwen3) | tokens one request holds, prompt and reply; `128k` is 128,000 and `128K` is 131,072; `auto` and `-1` mean the default, as in vLLM; a length over the model's positions is refused first |
 | `--kv-cache-memory-bytes` | `18Gi` | bytes of the KV pool, `18G` and `18Gi` alike; at least one request of `--max-model-len` must fit. Wins over `--gpu-memory-utilization` (one start-up line says the fraction is ignored), as in vLLM |
 | `--gpu-memory-utilization` | not set | a fraction in (0, 1] of the machine's total memory (`MemTotal`) this server may use for weights, KV pool and workspace; the pool is what is left, refused with the numbers when nothing is. Without it and without `--kv-cache-memory-bytes` the pool is a fixed 18 GiB |
+| `--hf-overrides` | none | vLLM's option, a JSON object changing the model's configuration; TorcLM implements YaRN only ([long contexts](#long-contexts-yarn)), and any other key is refused, naming it |
 | `--override-generation-config` | none | vLLM's option, a JSON object of four keys: `max_new_tokens` (the [output cap](#the-output-cap)), and `temperature`, `top_p`, `top_k`, which replace the sampling defaults of `generation_config.json` (a request's own values still win). Any other key is refused, naming it; for example `'{"max_new_tokens": 4096, "temperature": 0.7}'` |
 | `--max-num-seqs` | 8 | requests running at once |
 | `--max-num-batched-tokens` | 2,048 | rows one step computes at most |
@@ -181,7 +199,7 @@ The calibration's hard rule: a local engine is not a public service by accident.
 | `--enable-prefix-caching`, `--no-enable-prefix-caching` | on | the [prefix cache](#the-prefix-cache), vLLM's flags (the last one given wins) |
 | `--log-level` | `info` | accepted anywhere on the line |
 
-`chat` and `inspect` take `--max-model-len` (default 4,096 there, also for `auto` and `-1`); `chat` takes the prefix cache's flags too (on by default).
+`chat` and `inspect` take `--max-model-len` (default 4,096 there, also for `auto` and `-1`) and `--hf-overrides`; `chat` takes the prefix cache's flags too (on by default).
 
 Some vLLM options are accepted so a pasted command still starts, and one start-up line says they have no effect: `--enable-auto-tool-choice`, `--tool-call-parser hermes`, `--reasoning-parser qwen3` (TorcLM always parses Qwen3's tool calls and reasoning), `--trust-remote-code` (TorcLM never runs code from a checkpoint), and, at the value TorcLM already uses and no other, `--dtype auto|bfloat16`, `--tensor-parallel-size 1`, `--kv-cache-dtype auto`, `--block-size 16`, `--enable-chunked-prefill`, `--enforce-eager`. Any other option is unknown.
 

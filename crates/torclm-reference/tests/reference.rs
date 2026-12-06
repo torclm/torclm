@@ -391,3 +391,106 @@ fn attention_uses_the_scale_it_is_given() {
         assert_eq!(got.max_abs_score_terms, [2.0 * scale]);
     }
 }
+
+/// The table without YaRN, as it was defined before YaRN existed: FP32 `inv_freq`, FP32 angle,
+/// FP32 `cos` and `sin`, then BF16. `rope_table_with(.., None, ..)` must give it value for value.
+fn pre_yarn_table(head_dim: usize, theta: f64, positions: &[usize]) -> Vec<f64> {
+    let inv_freq: Vec<f32> = (0..head_dim / 2)
+        .map(|i| 1.0 / (theta as f32).powf((2 * i) as f32 / head_dim as f32))
+        .collect();
+    let mut table = Vec::new();
+    for &p in positions {
+        let angles: Vec<f32> = inv_freq.iter().map(|f| p as f32 * f).collect();
+        table.extend(angles.iter().map(|a| bf16::round(f64::from(a.cos()))));
+        table.extend(angles.iter().map(|a| bf16::round(f64::from(a.sin()))));
+    }
+    table
+}
+
+#[test]
+fn rope_table_without_yarn_is_unchanged() {
+    let positions: Vec<usize> = (0..40_960).step_by(7).chain([40_959]).collect();
+    let want = pre_yarn_table(128, 1_000_000.0, &positions);
+    for got in [
+        ops::rope_table(128, 1_000_000.0, &positions),
+        ops::rope_table_with(128, 1_000_000.0, None, &positions),
+    ] {
+        assert_eq!(got.len(), want.len());
+        assert!(
+            got.iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "the table without YaRN changed"
+        );
+    }
+}
+
+const YARN4: ops::Yarn = ops::Yarn {
+    factor: 4.0,
+    original_positions: 32_768,
+};
+
+#[test]
+fn yarn_correction_range_and_attention_factor() {
+    // floor(23.6) and ceil(39.65) for a head of 128, theta 1e6, 32,768 original positions.
+    assert_eq!(YARN4.correction_range(128, 1e6), (23.0, 40.0));
+    assert_eq!(YARN4.attention_factor(), 0.1 * 4f64.ln() + 1.0);
+    assert!((YARN4.attention_factor() - 1.138_629_436_111_989).abs() < 1e-15);
+    let two = ops::Yarn {
+        factor: 2.0,
+        ..YARN4
+    };
+    assert!((two.attention_factor() - 1.069_314_718_055_994_5).abs() < 1e-15);
+}
+
+#[test]
+fn yarn_frequencies_keep_the_fast_pairs_and_divide_the_slow_ones() {
+    let plain: Vec<f32> = (0..64)
+        .map(|i| 1.0 / 1e6f32.powf((2 * i) as f32 / 128.0))
+        .collect();
+    let yarn = YARN4.inv_freq(128, 1e6);
+    for i in 0..23 {
+        assert_eq!(
+            yarn[i].to_bits(),
+            plain[i].to_bits(),
+            "pair {i} keeps its frequency"
+        );
+    }
+    for i in 40..64 {
+        // 1 / (4 p) is (1 / p) / 4 exactly: a power of two.
+        assert_eq!(
+            yarn[i].to_bits(),
+            (plain[i] / 4.0).to_bits(),
+            "pair {i} is divided"
+        );
+    }
+    for i in 24..40 {
+        assert!(
+            yarn[i] < plain[i] && yarn[i] > plain[i] / 4.0,
+            "pair {i} is blended"
+        );
+    }
+}
+
+#[test]
+fn yarn_table_is_the_values_times_the_attention_factor_in_bf16() {
+    let positions = [0usize, 1, 32_767, 131_071];
+    let values = ops::rope_values(128, 1e6, Some(&YARN4), &positions);
+    let table = ops::rope_table_with(128, 1e6, Some(&YARN4), &positions);
+    let m = YARN4.attention_factor() as f32;
+    // Position 0: cos is the attention factor, sin is 0.
+    assert_eq!(values[0], m);
+    assert_eq!(values[64], 0.0);
+    for (v, t) in values.iter().zip(&table) {
+        assert_eq!(bf16::round(f64::from(*v)), *t);
+    }
+    // The angles are the YaRN frequencies times the position, in FP32.
+    let inv = YARN4.inv_freq(128, 1e6);
+    let p = 131_071usize;
+    let row = &values[3 * 128..][..128];
+    for i in 0..64 {
+        let angle = p as f32 * inv[i];
+        assert_eq!(row[i].to_bits(), (angle.cos() * m).to_bits());
+        assert_eq!(row[64 + i].to_bits(), (angle.sin() * m).to_bits());
+    }
+}

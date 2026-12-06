@@ -51,6 +51,7 @@ fn options_are_read() {
             oracle_dir: None,
             tolerances: None,
             hidden_reference: None,
+            rope_reference: None,
         }
     );
 }
@@ -390,6 +391,7 @@ fn quoting_survives_a_single_quote() {
         oracle_dir: None,
         tolerances: None,
         hidden_reference: None,
+        rope_reference: None,
     };
     assert!(lock_script(&o).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
@@ -518,6 +520,7 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         oracle_dir: None,
         tolerances: None,
         hidden_reference: None,
+        rope_reference: None,
     };
     let script = remote_script(&o, &manifest());
     assert_eq!(
@@ -670,6 +673,7 @@ fn options() -> Options {
         oracle_dir: None,
         tolerances: None,
         hidden_reference: None,
+        rope_reference: None,
     }
 }
 
@@ -1203,6 +1207,47 @@ fn hidden_reference_must_be_inside_a_mount_and_is_passed_to_both_passes() {
                 "--mount-ro",
                 mounts,
                 "--hidden-reference",
+                bad
+            ]))
+            .is_err(),
+            "`{bad}` was accepted"
+        );
+    }
+}
+
+#[test]
+fn rope_reference_must_be_inside_a_mount_and_is_passed_to_both_passes() {
+    let dir = "~/rope/model-rev";
+    let o = parse_args(&args(&[
+        "--host",
+        "h",
+        "--mount-ro",
+        "~/rope",
+        "--rope-reference",
+        dir,
+    ]))
+    .unwrap();
+    assert_eq!(o.rope_reference.as_deref(), Some(dir));
+    let script = remote_script(&o, &manifest());
+    assert_eq!(
+        script
+            .matches("--rope-reference \"$HOME\"/'rope/model-rev'")
+            .count(),
+        2,
+        "{script}"
+    );
+    for (bad, mount) in [
+        (dir, "~/elsewhere"),
+        ("~/.ssh/x", "~/rope"),
+        ("rel/x", "~/rope"),
+    ] {
+        assert!(
+            parse_args(&args(&[
+                "--host",
+                "h",
+                "--mount-ro",
+                mount,
+                "--rope-reference",
                 bad
             ]))
             .is_err(),

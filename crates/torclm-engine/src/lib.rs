@@ -36,7 +36,7 @@ pub use events::{EngineStats, Event, FinishReason, Health, Limits, RequestOption
 pub use generate::{
     GenerateOptions, Generated, SCORED_TOP, Step, StopReason, generate, position_scores, score,
 };
-pub use prefix::{KV_DTYPE, ROPE_AS_CONFIGURED, checkpoint_name, prefix_root};
+pub use prefix::{KV_DTYPE, ROPE_AS_CONFIGURED, checkpoint_name, prefix_root, rope_settings};
 pub use request::{Queue, Seq};
 pub use sample::{Sampling, SamplingRequest, fallback_seed, sample};
 pub use scheduler::{Plan, PlanEntry, build_batch, schedule};

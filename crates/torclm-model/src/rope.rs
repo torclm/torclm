@@ -7,16 +7,18 @@
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::Bf16;
+use torclm_reference::ops::Yarn;
 
 /// For each of `positions` positions, `head_dim / 2` values of `cos` and then as many of `sin`,
-/// BF16: `inv_freq[i] = 1 / theta^(2i / head_dim)` and `freq = pos * inv_freq`, both in `f32`;
-/// the `cos` and `sin` of that `f32` value, rounded to BF16. Row `p` starts at `p * head_dim`,
-/// the layout `RopeKernels::apply_and_store` reads. Panics unless `head_dim` is even and
-/// positive.
-pub fn rope_table(theta: f64, head_dim: usize, positions: usize) -> Vec<Bf16> {
+/// BF16: `inv_freq[i] = 1 / theta^(2i / head_dim)` (with YaRN, its blended frequencies) and
+/// `freq = pos * inv_freq`, both in `f32`; the `cos` and `sin` of that `f32` value (with YaRN,
+/// times its attention factor in `f32`), rounded to BF16. Row `p` starts at `p * head_dim`, the
+/// layout `RopeKernels::apply_and_store` reads. Without YaRN the table is the one it always was.
+/// Panics unless `head_dim` is even and positive.
+pub fn rope_table(theta: f64, head_dim: usize, yarn: Option<&Yarn>, positions: usize) -> Vec<Bf16> {
     let all: Vec<usize> = (0..positions).collect();
     // The reference values are BF16-exact, so the conversion to `f32` and then `Bf16` is exact.
-    torclm_reference::ops::rope_table(head_dim, theta, &all)
+    torclm_reference::ops::rope_table_with(head_dim, theta, yarn, &all)
         .into_iter()
         .map(|v| Bf16::from_f32(v as f32))
         .collect()
@@ -36,8 +38,9 @@ pub fn upload_rope_table(
     gpu: &Gpu,
     theta: f64,
     head_dim: usize,
+    yarn: Option<&Yarn>,
     positions: usize,
 ) -> Result<DeviceBuffer<Bf16>, GpuError> {
-    DeviceBuffer::from_host(gpu.stream(), &rope_table(theta, head_dim, positions))
+    DeviceBuffer::from_host(gpu.stream(), &rope_table(theta, head_dim, yarn, positions))
         .map_err(GpuError::driver("uploading the RoPE table"))
 }

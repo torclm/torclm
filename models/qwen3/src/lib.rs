@@ -8,6 +8,7 @@
 //! - [`reference`]: the same layer in float64 on the CPU, which the GPU is checked against.
 //! - [`checks`]: the family's GPU self-checks (a tiny random model, and one layer of the real
 //!   weights), run by `torclm-gpu-checks`.
+//! - [`yarn_check`]: the YaRN RoPE table against the reference implementation's dump.
 //!
 //! The per-head `q_norm` and `k_norm` are what set Qwen3 apart from a Llama-style layer, and why
 //! the family writes its own forward pass.
@@ -17,13 +18,14 @@ pub mod config;
 pub mod forward;
 pub mod reference;
 pub mod weights;
+pub mod yarn_check;
 
 use std::path::Path;
 
 use torclm_gpu::Gpu;
 use torclm_model::{
-    Checkpoint, Dtype, Family, FamilyEntry, Forward, LayerState, ModelError, ModelShape, StateSpec,
-    WeightMap, read_config,
+    Checkpoint, Dtype, Family, FamilyEntry, Forward, HfOverrides, LayerState, ModelError,
+    ModelShape, StateSpec, WeightMap, Yarn, read_config,
 };
 
 pub use config::Qwen3Config;
@@ -37,9 +39,10 @@ pub const FAMILY: FamilyEntry = FamilyEntry {
     open,
 };
 
-/// Reads `config.json` in `dir` (refusing what is not implemented) into the family.
-fn open(dir: &Path) -> Result<Box<dyn Family>, ModelError> {
-    let config = Qwen3Config::parse(&read_config(dir)?)?;
+/// Reads `config.json` in `dir` (refusing what is not implemented), with `--hf-overrides`
+/// applied, into the family.
+fn open(dir: &Path, overrides: &HfOverrides) -> Result<Box<dyn Family>, ModelError> {
+    let config = Qwen3Config::parse_with(&read_config(dir)?, overrides)?;
     Ok(Box::new(Qwen3::new(config)))
 }
 
@@ -86,6 +89,14 @@ impl Family for Qwen3 {
 
     fn position_note(&self) -> Option<String> {
         self.config.positions_note()
+    }
+
+    fn yarn(&self) -> Option<Yarn> {
+        self.config.yarn()
+    }
+
+    fn context_hint(&self, context: usize) -> Option<String> {
+        self.config.context_hint(context)
     }
 
     fn tied_embeddings(&self) -> bool {

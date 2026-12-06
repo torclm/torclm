@@ -51,6 +51,10 @@ pub struct Manifest {
     /// Attention implementation of the run (`eager` or `sdpa`).
     #[serde(rename = "attention_implementation")]
     pub attention: String,
+    /// The `--hf-overrides` the references were made with (YaRN), absent for the model as
+    /// configured: the engine must run with the same to be compared with them.
+    #[serde(default)]
+    pub hf_overrides: Option<serde_json::Value>,
 }
 
 /// What a candidate gives at one generated position of a teacher-forced run.

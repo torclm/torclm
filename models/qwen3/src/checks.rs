@@ -56,7 +56,6 @@ use torclm_model::{
 };
 use torclm_reference::bf16;
 use torclm_reference::compare::{Mismatch, compare};
-use torclm_reference::ops::rope_table;
 
 use crate::reference::{LayerParts, LayerWeightsF64, ModelWeightsF64, layer_f64_parts, logits_f64};
 use crate::weights::read_f64;
@@ -371,7 +370,7 @@ fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
     got.extend(loaded.step(gpu, &batch(&tokens[8..9], 8, vec![0])?)?);
 
     let weights = read_model_f64(&c, &loaded.ckpt)?;
-    let table = rope_table(c.head_dim, c.rope_theta, &(0..=10).collect::<Vec<_>>());
+    let table = c.rope_table(&(0..=10).collect::<Vec<_>>());
     let reference = |weights: &ModelWeightsF64, first: u32| {
         let positions: Vec<u32> = (first..first + 9).collect();
         logits_f64(&c, weights, &tokens, &positions, &table, &[6, 7, 8])
@@ -484,7 +483,7 @@ pub fn layer_matches_cpu(gpu: &Gpu, model_dir: &Path, oracle_dir: &Path) -> Resu
     let ckpt = loaded.ckpt.clone();
     drop(loaded); // the GPU's part is done: free its memory before the CPU's
 
-    let table = rope_table(c.head_dim, c.rope_theta, &(0..=rows).collect::<Vec<_>>());
+    let table = c.rope_table(&(0..=rows).collect::<Vec<_>>());
     let positions: Vec<u32> = (0..rows as u32).collect();
     let shifted: Vec<u32> = positions.iter().map(|p| p + 1).collect();
     // Query heads 0 and `group` (the first head of the second key/value group) trade places.

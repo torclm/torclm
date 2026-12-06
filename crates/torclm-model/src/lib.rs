@@ -20,6 +20,7 @@ mod error;
 mod family;
 pub mod generation;
 mod load;
+mod overrides;
 pub mod plan;
 pub mod rope;
 mod state;
@@ -30,7 +31,7 @@ pub use batch::{
     BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, SeqBlocks, StepBatch, Tables,
 };
 pub use device_batch::{BatchLayout, DeviceBatch, PromptRun};
-pub use family::{Family, FamilyEntry, Forward, ModelShape, Run, forward, read_config};
+pub use family::{Family, FamilyEntry, Forward, ModelShape, OpenFamily, Run, forward, read_config};
 pub use state::{KvCache, LayerKv, LayerKvMut, LayerState, StateSpec};
 pub use workspace::{INDEX_WORDS_PER_ROW, Workspace};
 
@@ -38,3 +39,6 @@ pub use checkpoint::{Checkpoint, Dtype, TensorInfo};
 pub use error::{LoadError, ModelError};
 pub use load::{LoadStats, WeightMap, load, load_with_progress};
 pub use verify::verify_tensor;
+
+pub use overrides::{HfOverrides, MAX_YARN_FACTOR, MAX_YARN_POSITIONS};
+pub use torclm_reference::ops::Yarn;

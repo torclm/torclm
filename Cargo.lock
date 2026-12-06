@@ -2114,6 +2114,7 @@ dependencies = [
  "cuda-core",
  "safetensors",
  "serde_json",
+ "sha2",
  "tempfile",
  "torclm-gpu",
  "torclm-kernels",

@@ -6,7 +6,7 @@
 //! biases) gives plausible but wrong text, the worst kind of failure.
 
 use serde_json::{Map, Value};
-use torclm_model::{ModelError, ModelShape};
+use torclm_model::{HfOverrides, ModelError, ModelShape, Yarn};
 
 /// The values of `config.json` the forward pass uses.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,17 +34,23 @@ pub struct Qwen3Config {
     /// The output head is the embedding table (`tie_word_embeddings`; Qwen3-0.6B, 1.7B and 4B):
     /// the checkpoint has no `lm_head.weight` and the head reads `model.embed_tokens.weight`.
     pub tie_word_embeddings: bool,
+    /// `--hf-overrides` (YaRN), checked against this configuration; empty unless given.
+    pub hf_overrides: HfOverrides,
 }
 
 /// The one head size the attention kernel serves.
 const HEAD_DIM: usize = 128;
 
-/// The most positions served: those of the checkpoint this engine is checked with. A model that
-/// declares more (Qwen3-4B 2507: 262,144) is served up to this number, not refused. The RoPE
-/// table is built at `bind` for every served position (10 MiB at this cap) and sized by the
-/// memory plan, so the cap keeps it small; a longer context needs a RoPE scaling, which is
-/// refused anyway.
+/// The most positions served without YaRN: those of the checkpoint this engine is checked with.
+/// A model that declares more (Qwen3-4B 2507: 262,144) is served up to this number, not refused.
+/// The RoPE table is built at `bind` for every served position (10 MiB at this cap) and sized by
+/// the memory plan, so the cap keeps it small. A longer context needs YaRN, which only
+/// `--hf-overrides` turns on.
 pub const MAX_POSITIONS: usize = 40_960;
+
+/// The context Qwen3 was pretrained at, YaRN's `original_max_position_embeddings` (Qwen's model
+/// card, "Processing Long Texts"): what the hint of a refused long context proposes.
+pub const YARN_ORIGINAL_POSITIONS: usize = 32_768;
 
 fn refuse(field: &str, detail: impl Into<String>) -> ModelError {
     ModelError::Config {
@@ -54,8 +60,25 @@ fn refuse(field: &str, detail: impl Into<String>) -> ModelError {
 }
 
 impl Qwen3Config {
+    /// [`Qwen3Config::parse`], then `--hf-overrides` applied: YaRN's settings, with a
+    /// `rope_theta`, if given, that must be the model's.
+    pub fn parse_with(json: &str, overrides: &HfOverrides) -> Result<Qwen3Config, ModelError> {
+        let mut config = Qwen3Config::parse(json)?;
+        if let Some(theta) = overrides.rope_theta
+            && theta != config.rope_theta
+        {
+            return Err(refuse(
+                "--hf-overrides rope_theta",
+                format!("{theta}, but the model's is {}", config.rope_theta),
+            ));
+        }
+        config.hf_overrides = *overrides;
+        Ok(config)
+    }
+
     /// Reads `config.json` and refuses anything the forward pass in this crate would not compute
-    /// exactly: a RoPE scaling, a sliding window, a layer that is not full attention,
+    /// exactly: a RoPE scaling (YaRN comes from `--hf-overrides` only, [`Qwen3Config::parse_with`]),
+    /// a sliding window, a layer that is not full attention,
     /// attention biases, a dtype other than BF16, an activation other than SiLU,
     /// query heads that do not divide into the key/value heads, a head size other than 128.
     pub fn parse(json: &str) -> Result<Qwen3Config, ModelError> {
@@ -78,10 +101,19 @@ impl Qwen3Config {
             rope_theta: rope_theta(&c)?,
             max_position_embeddings: c.count("max_position_embeddings")?,
             tie_word_embeddings: c.flag("tie_word_embeddings")?,
+            hf_overrides: HfOverrides::default(),
         };
 
         // Options with one implemented value. Absent means the Qwen3 default, which is that value.
-        c.null_or_absent("rope_scaling")?;
+        if let Some(value) = c.get("rope_scaling") {
+            return Err(refuse(
+                "rope_scaling",
+                format!(
+                    "{value}; this engine reads only `null` here: YaRN is turned on with \
+                     `--hf-overrides` (see docs/serving.md)"
+                ),
+            ));
+        }
         c.flag_false("use_sliding_window")?;
         c.flag_false("attention_bias")?;
         c.string_is("hidden_act", "silu")?;
@@ -107,21 +139,71 @@ impl Qwen3Config {
         }
     }
 
-    /// The positions the engine serves: the model's `max_position_embeddings`, at most
-    /// [`MAX_POSITIONS`]. Everything that is sized by positions (the RoPE table, the attention
-    /// scratch, the context a request may use, the memory plan) takes this number.
+    /// The positions the engine serves: without YaRN, the model's `max_position_embeddings`, at
+    /// most [`MAX_POSITIONS`]; with YaRN, `original_max_position_embeddings x factor`, at most an
+    /// overridden `max_position_embeddings` and 131,072 ([`HfOverrides::yarn_positions`]).
+    /// Everything that is sized by positions (the RoPE table, the attention scratch, the context
+    /// a request may use, the memory plan) takes this number.
     pub fn positions(&self) -> usize {
-        self.max_position_embeddings.min(MAX_POSITIONS)
+        self.hf_overrides
+            .yarn_positions()
+            .unwrap_or(self.max_position_embeddings.min(MAX_POSITIONS))
     }
 
-    /// A line for `inspect` and `serve` when the model declares more positions than the engine
-    /// serves; `None` when it serves them all.
+    /// YaRN's settings, when `--hf-overrides` gave them.
+    pub fn yarn(&self) -> Option<Yarn> {
+        self.hf_overrides.yarn
+    }
+
+    /// The RoPE table's values (float64, BF16-exact) for `positions`: the reference's one
+    /// definition with this configuration's `rope_theta`, head size and YaRN.
+    pub fn rope_table(&self, positions: &[usize]) -> Vec<f64> {
+        torclm_reference::ops::rope_table_with(
+            self.head_dim,
+            self.rope_theta,
+            self.yarn().as_ref(),
+            positions,
+        )
+    }
+
+    /// A line for `inspect` and `serve` when YaRN is on, or when the model declares more positions
+    /// than the engine serves; `None` otherwise.
     pub fn positions_note(&self) -> Option<String> {
+        if let Some(yarn) = self.yarn() {
+            return Some(format!(
+                "positions: {} with YaRN (factor {}, from {} original positions; --hf-overrides)",
+                self.positions(),
+                yarn.factor,
+                yarn.original_positions
+            ));
+        }
         (self.max_position_embeddings > MAX_POSITIONS).then(|| {
             format!(
                 "positions: {} of the model's {}",
                 self.positions(),
                 self.max_position_embeddings
+            )
+        })
+    }
+
+    /// For a context longer than the positions served without YaRN, the `--hf-overrides` that
+    /// serves it: YaRN from [`YARN_ORIGINAL_POSITIONS`] at the smallest whole factor that
+    /// reaches it (Qwen's card: a factor fitted to the context the application needs). `None`
+    /// when YaRN is already on, or when no factor up to 4 reaches the context.
+    pub fn context_hint(&self, context: usize) -> Option<String> {
+        if self.yarn().is_some() || context <= self.positions() {
+            return None;
+        }
+        let factor = context.div_ceil(YARN_ORIGINAL_POSITIONS);
+        let positions = factor * YARN_ORIGINAL_POSITIONS;
+        (factor as f64 <= torclm_model::MAX_YARN_FACTOR).then(|| {
+            format!(
+                "contexts past {} need YaRN, which is off unless asked for; to serve up to \
+                 {positions} tokens, add --hf-overrides '{{\"rope_parameters\":{{\"rope_type\":\
+                 \"yarn\",\"factor\":{factor}.0,\"original_max_position_embeddings\":\
+                 {YARN_ORIGINAL_POSITIONS}}},\"max_position_embeddings\":{positions}}}' (YaRN \
+                 changes every position, short prompts included)",
+                self.positions()
             )
         })
     }
@@ -179,7 +261,8 @@ fn rope_theta(c: &Fields<'_>) -> Result<f64, ModelError> {
         return Err(refuse(
             "rope_parameters",
             format!(
-                "{}: only the default RoPE (`rope_type` \"default\", no scaling) is implemented",
+                "{}: only the default RoPE (`rope_type` \"default\", no scaling) is read here; \
+                 YaRN is turned on with `--hf-overrides`",
                 Value::Object(parameters.clone())
             ),
         ));
@@ -256,17 +339,6 @@ impl Fields<'_> {
             .as_f64()
             .filter(|x| x.is_finite() && *x > 0.0)
             .ok_or_else(|| refuse(field, format!("{value}, not a positive number")))
-    }
-
-    /// Absent or `null` (the option is off).
-    fn null_or_absent(&self, field: &str) -> Result<(), ModelError> {
-        match self.get(field) {
-            None => Ok(()),
-            Some(value) => Err(refuse(
-                field,
-                format!("{value}; this engine implements only `null`"),
-            )),
-        }
     }
 
     /// Absent or `false` is `false`, `true` is `true`; anything else is refused.
