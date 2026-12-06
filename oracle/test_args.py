@@ -93,6 +93,11 @@ class LongPromptMode(unittest.TestCase):
                                                          "--teacher-forced-from", "r"])
         self.assertEqual((b.sdpa_backend, b.teacher_forced_from), ("efficient", "r"))
 
+    def test_long_prompts_without_yarn(self):
+        a = generate.parse_args(self.base + ["--attention", "sdpa", "--long-prompts", "p.json",
+                                             "--sdpa-backend", "efficient"])
+        self.assertEqual((a.hf_overrides, a.sdpa_backend), (None, "efficient"))
+
     def test_yarn_on_the_standard_prompts(self):
         a = generate.parse_args(self.base + ["--hf-overrides", YARN])
         self.assertEqual((a.attention, a.long_prompts, a.sdpa_backend), ("eager", None, None))
@@ -104,8 +109,6 @@ class LongPromptMode(unittest.TestCase):
         self.rejected(["--sdpa-backend", "math"], "invalid choice")
         self.rejected(["--hf-overrides", YARN, "--long-prompts", "p.json", "--sdpa-backend", "flash"],
                       "needs --attention sdpa")
-        self.rejected(["--attention", "sdpa", "--long-prompts", "p.json", "--sdpa-backend", "flash"],
-                      "needs --hf-overrides")
         self.rejected(self.long + ["--sdpa-backend", "flash", "--dump-hidden", "01-one-line",
                                    "--dump-dir", "d"], "--dump-hidden reads prompts.json")
 

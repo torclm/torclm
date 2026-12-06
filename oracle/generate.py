@@ -29,8 +29,8 @@ from that file (made by `long_prompts.py`) instead of prompts.json, and attentio
 fused SDPA restricted to one backend with `torch.nn.attention.sdpa_kernel`, so nothing falls back
 to another kernel. Eager attention cannot run there (its score matrix grows with the square of
 the prompt), so the two references are the two backends, the second teacher-forced from the
-first. It needs `--attention sdpa` and `--hf-overrides` (the long prompts go past the 40,960
-positions Qwen3 has without YaRN).
+first. It needs `--attention sdpa`. A prompt that does not leave room for the generated tokens
+within the model's positions (40,960 for Qwen3 without `--hf-overrides`) is refused.
 
 `--dump-hidden <prompt id> --dump-dir <folder>` writes `hidden-<id>.safetensors` with the
 embeddings and the output of each decoder layer over the prompt's tokens (BF16,
@@ -190,8 +190,6 @@ def parse_args(argv=None):
         ap.error("--long-prompts and --sdpa-backend go together")
     if args.sdpa_backend and args.attention != "sdpa":
         ap.error("--sdpa-backend needs --attention sdpa")
-    if args.long_prompts and args.hf_overrides is None:
-        ap.error("--long-prompts needs --hf-overrides (the long prompts go past 40,960 positions)")
     if args.long_prompts and args.dump_hidden:
         ap.error("--dump-hidden reads prompts.json, not --long-prompts")
     return args
@@ -251,6 +249,9 @@ def run_all(torch, model, tok, prompts, refs, eos):
             p["messages"], tools=o["tools"], add_generation_prompt=o["add_generation_prompt"],
             enable_thinking=o["enable_thinking"], tokenize=False)
         ids = tok(text, add_special_tokens=False, return_tensors="pt").input_ids.to("cuda")
+        if ids.shape[1] + NEW_TOKENS > model.config.max_position_embeddings:
+            sys.exit(f"{p['id']}: {ids.shape[1]} prompt tokens + {NEW_TOKENS} do not fit in the "
+                     f"model's {model.config.max_position_embeddings} positions")
         new, top = free_run(torch, model, ids)
         assert len(new) == NEW_TOKENS or new[-1] in eos, (p["id"], len(new))
         result = {"id": p["id"], "messages": p["messages"], "options": o, "text": text,
