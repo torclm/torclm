@@ -193,7 +193,7 @@ pub fn check_set(
     );
     let base = || torclm_families::open_with(model_dir, &overrides).map_err(text);
     let failures = match (long, overrides.yarn) {
-        (true, Some(yarn)) => {
+        (true, Some(_)) => {
             // The owner's decision of 6 December ("RoPE frequencies stay correctly rounded"):
             // the verdict compares on equal inputs, the engine built from the reference's own
             // RoPE frequencies; the run with the engine's own table is reported alongside.
@@ -210,26 +210,38 @@ pub fn check_set(
                 .rope_theta()
                 .ok_or("the family does not say its RoPE base")?;
             let dump = RopeDump::open(reference)?;
+            // The references' own table must be in the dump; the frequencies are found over
+            // every table of it together, as the table check finds them.
             let overrides_json = manifest.hf_overrides.clone().unwrap_or_default();
-            let table = dump.find(&overrides_json, shape.head_dim)?;
-            let other = OtherTable {
-                cos: &table.cos,
-                sin: &table.sin,
-                positions: table.positions,
-            };
-            let matches = reference_pos_freqs(shape.head_dim, theta, Some(&yarn), &other, 3);
+            dump.find(&overrides_json, shape.head_dim)?;
+            let mut tables = Vec::new();
+            for entry in dump.entries() {
+                let o = HfOverrides::parse(&entry["hf_overrides"].to_string())?;
+                let y = o.yarn.ok_or("a dump table without YaRN")?;
+                tables.push((y, dump.read(entry, shape.head_dim)?));
+            }
+            let others: Vec<OtherTable<'_>> = tables
+                .iter()
+                .map(|(y, t)| OtherTable {
+                    yarn: Some(y),
+                    cos: &t.cos,
+                    sin: &t.sin,
+                    positions: t.positions,
+                })
+                .collect();
+            let matches = reference_pos_freqs(shape.head_dim, theta, &others, 3);
             for m in matches.iter().filter(|m| m.steps != 0) {
                 println!(
                     "INFO {name}: the reference's RoPE frequency at pair {} is {:+} FP32 step(s) \
                      from ours ({:#010x} against {:#010x}; {} values differ with ours, {} with \
-                     it, in {})",
+                     it, over the dump's {} tables)",
                     m.pair,
                     m.steps,
                     m.reference.to_bits(),
                     m.ours.to_bits(),
                     m.differ_with_ours,
                     m.differ_with_reference,
-                    table.file
+                    tables.len()
                 );
             }
             let freqs: Vec<f32> = matches.iter().map(|m| m.reference).collect();

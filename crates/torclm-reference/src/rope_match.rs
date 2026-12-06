@@ -48,6 +48,8 @@ pub struct PairMatch {
 /// column `i`, and the same for `sin` (the reference implementation's `[position][head_dim]`
 /// tables, whose second half repeats the first, fit as they are).
 pub struct OtherTable<'a> {
+    /// The YaRN it was built with (`None`: plain RoPE).
+    pub yarn: Option<&'a Yarn>,
     /// `cos`, BF16 bits, `positions x head_dim`.
     pub cos: &'a [u16],
     /// `sin`, BF16 bits, `positions x head_dim`.
@@ -56,27 +58,34 @@ pub struct OtherTable<'a> {
     pub positions: usize,
 }
 
-/// For each pair, the `pos_freq` within `search` FP32 steps of ours that best explains `other`
-/// (see the module documentation). Pairs are independent: pair `i`'s values depend on its own
+/// For each pair, the `pos_freq` within `search` FP32 steps of ours that best explains the
+/// `others` tables together (see the module documentation). `theta^(2i / d)` comes before any
+/// scaling, so one value per pair must explain every table of the same base and head size (a
+/// dump at several YaRN factors): counting over all of them keeps a single last-bit flip of one
+/// table from passing for a frequency. Pairs are independent: pair `i`'s values depend on its own
 /// `pos_freq` and on constants only.
 pub fn reference_pos_freqs(
     head_dim: usize,
     theta: f64,
-    yarn: Option<&Yarn>,
-    other: &OtherTable<'_>,
+    others: &[OtherTable<'_>],
     search: i32,
 ) -> Vec<PairMatch> {
     let ours = ops::rope_pos_freqs(head_dim, theta);
-    let m = yarn.map(|y| y.attention_factor() as f32);
-    let scaled = |v: f32| m.map_or(v, |m| v * m);
     let differing = |i: usize, pos_freq: f32| {
-        let inv = ops::rope_inv_freq_of(i, head_dim, theta, yarn, pos_freq);
-        (0..other.positions)
-            .map(|p| {
-                let angle = p as f32 * inv;
-                let at = p * head_dim + i;
-                usize::from(bf16_bits(scaled(angle.cos())) != other.cos[at])
-                    + usize::from(bf16_bits(scaled(angle.sin())) != other.sin[at])
+        others
+            .iter()
+            .map(|other| {
+                let m = other.yarn.map(|y| y.attention_factor() as f32);
+                let scaled = |v: f32| m.map_or(v, |m| v * m);
+                let inv = ops::rope_inv_freq_of(i, head_dim, theta, other.yarn, pos_freq);
+                (0..other.positions)
+                    .map(|p| {
+                        let angle = p as f32 * inv;
+                        let at = p * head_dim + i;
+                        usize::from(bf16_bits(scaled(angle.cos())) != other.cos[at])
+                            + usize::from(bf16_bits(scaled(angle.sin())) != other.sin[at])
+                    })
+                    .sum::<usize>()
             })
             .sum::<usize>()
     };
@@ -147,11 +156,12 @@ mod tests {
             theirs[6] = step_from(ours[6], -2);
             let (cos, sin) = table(head_dim, theta, yarn, &theirs, positions);
             let other = OtherTable {
+                yarn,
                 cos: &cos,
                 sin: &sin,
                 positions,
             };
-            let found = reference_pos_freqs(head_dim, theta, yarn, &other, 3);
+            let found = reference_pos_freqs(head_dim, theta, &[other], 3);
             for m in &found {
                 let want = match m.pair {
                     5 => 1,
@@ -166,12 +176,13 @@ mod tests {
             // The same table built from our frequencies: nothing to find.
             let (cos, sin) = table(head_dim, theta, yarn, &ours, positions);
             let other = OtherTable {
+                yarn,
                 cos: &cos,
                 sin: &sin,
                 positions,
             };
             assert!(
-                reference_pos_freqs(head_dim, theta, yarn, &other, 3)
+                reference_pos_freqs(head_dim, theta, &[other], 3)
                     .iter()
                     .all(|m| m.steps == 0 && m.differ_with_ours == 0)
             );
@@ -185,5 +196,67 @@ mod tests {
         // 1 + 2^-8 is halfway between two BF16 values: ties to even, down to 1.
         assert_eq!(bf16_bits(1.0 + 1.0 / 256.0), 0x3f80);
         assert_eq!(bf16_bits(1.0 + 3.0 / 256.0), 0x3f82);
+    }
+}
+
+#[cfg(test)]
+mod joint {
+    use super::*;
+
+    /// A table built from `pos_freqs` with `yarn`, in the layout of [`OtherTable`].
+    fn bits(
+        yarn: &Yarn,
+        pos_freqs: &[f32],
+        head_dim: usize,
+        positions: usize,
+    ) -> (Vec<u16>, Vec<u16>) {
+        let all: Vec<usize> = (0..positions).collect();
+        let v = ops::rope_values_from(head_dim, 10_000.0, Some(yarn), pos_freqs, &all);
+        let half = head_dim / 2;
+        let (mut c, mut s) = (Vec::new(), Vec::new());
+        for row in v.chunks(head_dim) {
+            for _ in 0..2 {
+                c.extend(row[..half].iter().map(|&x| bf16_bits(x)));
+                s.extend(row[half..].iter().map(|&x| bf16_bits(x)));
+            }
+        }
+        (c, s)
+    }
+
+    #[test]
+    fn one_frequency_explains_every_table() {
+        let (head_dim, theta, positions) = (16, 10_000.0, 8192);
+        let two = Yarn {
+            factor: 2.0,
+            original_positions: 1024,
+        };
+        let four = Yarn {
+            factor: 4.0,
+            original_positions: 1024,
+        };
+        let ours = ops::rope_pos_freqs(head_dim, theta);
+        let mut theirs = ours.clone();
+        theirs[3] = step_from(ours[3], 1);
+        let ((c2, s2), (c4, s4)) = (
+            bits(&two, &theirs, head_dim, positions),
+            bits(&four, &theirs, head_dim, positions),
+        );
+        let tables = [
+            OtherTable {
+                yarn: Some(&two),
+                cos: &c2,
+                sin: &s2,
+                positions,
+            },
+            OtherTable {
+                yarn: Some(&four),
+                cos: &c4,
+                sin: &s4,
+                positions,
+            },
+        ];
+        let found = reference_pos_freqs(head_dim, theta, &tables, 3);
+        assert!(found.iter().all(|m| m.steps == i32::from(m.pair == 3)));
+        assert_eq!(found[3].differ_with_reference, 0);
     }
 }

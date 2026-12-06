@@ -125,32 +125,32 @@ pub fn yarn_table_matches_transformers(
     );
     let json = read_config(model_dir).map_err(text)?;
     let mut failures = Vec::new();
+    // Every table first: the reference's frequencies are found over all of them together.
+    let mut loaded = Vec::new();
     for entry in dump.entries() {
         let overrides = HfOverrides::parse(&entry["hf_overrides"].to_string())?;
         let c = Qwen3Config::parse_with(&json, &overrides).map_err(text)?;
         let yarn = c.yarn().ok_or("the table's overrides give no YaRN")?;
-        let (hd, theta, f) = (c.head_dim, c.rope_theta, yarn.factor);
-        let table = dump.read(entry, hd)?;
-        let (cos, sin) = (&table.cos, &table.sin);
+        let table = dump.read(entry, c.head_dim)?;
+        let (hd, half) = (c.head_dim, c.head_dim / 2);
         // transformers repeats the frequencies (`cat(freqs, freqs)`): both halves agree.
-        let half = hd / 2;
         let halves_differ = (0..positions * hd).any(|k| {
             let (p, col) = (k / hd, k % hd);
             col >= half
-                && (cos[k] != cos[p * hd + col - half] || sin[k] != sin[p * hd + col - half])
+                && (table.cos[k] != table.cos[p * hd + col - half]
+                    || table.sin[k] != table.sin[p * hd + col - half])
         });
         if halves_differ {
             return Err(format!("{}: the two halves differ", table.file));
         }
-
-        // The device copy the engine reads is the host table, bit for bit, over the positions it
-        // serves.
+        // The device copy the engine reads is the host table, bit for bit, over the positions
+        // it serves.
         let served = c.positions();
-        let device = upload_rope_table(gpu, theta, hd, Some(&yarn), None, served)
+        let device = upload_rope_table(gpu, c.rope_theta, hd, Some(&yarn), None, served)
             .map_err(text)?
             .to_host_vec(gpu.stream())
             .map_err(text)?;
-        let host = rope_table(theta, hd, Some(&yarn), None, served);
+        let host = rope_table(c.rope_theta, hd, Some(&yarn), None, served);
         if device.len() != host.len()
             || device
                 .iter()
@@ -158,63 +158,80 @@ pub fn yarn_table_matches_transformers(
                 .any(|(d, h)| d.to_bits() != h.to_bits())
         {
             return Err(format!(
-                "factor {f}: the device table differs from the host's"
+                "factor {}: the device table differs from the host's",
+                yarn.factor
             ));
         }
-
-        // 1. The reference's frequencies.
-        let other = OtherTable {
-            cos,
-            sin,
+        loaded.push((c, yarn, table));
+    }
+    let Some((first, ..)) = loaded.first() else {
+        return Err("the dump holds no table".to_string());
+    };
+    let (hd, theta, half) = (first.head_dim, first.rope_theta, first.head_dim / 2);
+    let others: Vec<OtherTable<'_>> = loaded
+        .iter()
+        .map(|(_, yarn, t)| OtherTable {
+            yarn: Some(yarn),
+            cos: &t.cos,
+            sin: &t.sin,
             positions,
-        };
-        let matches = reference_pos_freqs(hd, theta, Some(&yarn), &other, SEARCH);
-        let all: Vec<usize> = (0..positions).collect();
+        })
+        .collect();
+
+    // 1. The reference's frequencies, one per pair for every table.
+    let matches = reference_pos_freqs(hd, theta, &others, SEARCH);
+    let reference_freqs: Vec<f32> = matches.iter().map(|m| m.reference).collect();
+    for m in &matches {
+        match m.steps.abs() {
+            0 => {}
+            1 => println!(
+                "INFO yarn rope table accepted frequency: pair {}: the reference's theta^(2i/d) \
+                 is {:e} ({:#010x}), {:+} FP32 step from the correctly rounded {:e} ({:#010x}); \
+                 over the {} tables, {} of the pair's values differ with ours, {} with the \
+                 reference's",
+                m.pair,
+                m.reference,
+                m.reference.to_bits(),
+                m.steps,
+                m.ours,
+                m.ours.to_bits(),
+                loaded.len(),
+                m.differ_with_ours,
+                m.differ_with_reference
+            ),
+            _ => failures.push(format!(
+                "pair {}: the reference's frequency is {} FP32 steps from the correctly rounded \
+                 one",
+                m.pair, m.steps
+            )),
+        }
+    }
+    let accepted: Vec<usize> = matches
+        .iter()
+        .filter(|m| m.steps.abs() == 1)
+        .map(|m| m.pair)
+        .collect();
+
+    // 2. Every value of every table, with the reference's frequencies.
+    let all: Vec<usize> = (0..positions).collect();
+    for ((c, yarn, _), other) in loaded.iter().zip(&others) {
+        let (f, served) = (yarn.factor, c.positions());
+        let (cos, sin) = (other.cos, other.sin);
         let engine = differing(
-            &rope_values(hd, theta, Some(&yarn), &all),
+            &rope_values(hd, theta, Some(yarn), &all),
             cos,
             sin,
             positions,
             hd,
         );
-        let mut reference_freqs = Vec::with_capacity(half);
-        for m in &matches {
-            reference_freqs.push(m.reference);
-            match m.steps.abs() {
-                0 => {}
-                1 => {
-                    println!(
-                        "INFO yarn rope table factor {f} accepted frequency: pair {}: the \
-                         reference's theta^(2i/d) is {:e} ({:#010x}), {:+} FP32 step from the \
-                         correctly rounded {:e} ({:#010x}); {} of the pair's values differ with \
-                         ours, {} with the reference's",
-                        m.pair,
-                        m.reference,
-                        m.reference.to_bits(),
-                        m.steps,
-                        m.ours,
-                        m.ours.to_bits(),
-                        m.differ_with_ours,
-                        m.differ_with_reference
-                    );
-                    for v in engine.iter().filter(|v| v.pair == m.pair) {
-                        println!(
-                            "INFO yarn rope table factor {f} derived from pair {}: {}",
-                            m.pair,
-                            v.line()
-                        );
-                    }
-                }
-                _ => failures.push(format!(
-                    "factor {f}: pair {}: the reference's frequency is {} FP32 steps from the \
-                     correctly rounded one",
-                    m.pair, m.steps
-                )),
-            }
+        for v in engine.iter().filter(|v| accepted.contains(&v.pair)) {
+            println!(
+                "INFO yarn rope table factor {f} derived from the accepted frequency of pair {}: {}",
+                v.pair,
+                v.line()
+            );
         }
-
-        // 2. Every value, with the reference's frequencies.
-        let values = rope_values_from(hd, theta, Some(&yarn), &reference_freqs, &all);
+        let values = rope_values_from(hd, theta, Some(yarn), &reference_freqs, &all);
         let left = differing(&values, cos, sin, positions, hd);
         let (ties, others): (Vec<&Value>, Vec<&Value>) = left.iter().partition(|v| {
             v.steps_from_halfway() == 0 && bf16_bits(v.ours).abs_diff(v.theirs) == 1
