@@ -186,7 +186,7 @@ struct Consequence {
 
 /// Reads the tolerances in `path` for the oracle folder `oracle_dir` (read as `manifest` and
 /// `files`), refusing a file derived for another reference: its `reference` must be the folder's
-/// name and the manifest's revision, its `uncertain_gap` and `plausible_logprob` the code's
+/// name and the manifest's revision (or the revision, `-` and a set's name: `<revision>-yarn4`), its `uncertain_gap` and `plausible_logprob` the code's
 /// [`UNCERTAIN_GAP`] and [`PLAUSIBLE_LOGPROB`], and its prompts (`free_run_consequences`, in
 /// order) the folder's prompt ids. A comparison cannot then run against a subset of the prompts,
 /// or with tolerances measured on other outputs.
@@ -241,7 +241,13 @@ fn check_derived_for(
             "derived for the reference `{reference}`, not for the oracle folder `{folder}`"
         ));
     }
-    if manifest.revision != reference {
+    // The standard set's folder is the revision; another set of the same revision (YaRN, the
+    // long prompts) is the revision, a `-` and the set's name.
+    let of_revision = reference == manifest.revision
+        || reference
+            .strip_prefix(manifest.revision.as_str())
+            .is_some_and(|set| set.len() > 1 && set.starts_with('-'));
+    if !of_revision {
         return Err(format!(
             "derived for the reference `{reference}`, but the oracle manifest's revision is `{}`",
             manifest.revision
@@ -280,5 +286,41 @@ mod tests {
         let (manifest, files) = crate::read_dir(&dir).unwrap();
         let checked = read_tolerances_for(&file, &dir, &manifest, &files).unwrap();
         assert_eq!(checked, read_tolerances(&file).unwrap());
+    }
+
+    #[test]
+    fn the_other_sets_of_a_revision_are_read_too() {
+        let rev = "b968826d9c46dd6066d109eabc6255188de91218";
+        for (set, tolerances) in [
+            ("-yarn4", "-yarn4"),
+            ("-yarn4-long-flash", "-yarn4-long"),
+            ("-long30k-flash", "-long30k"),
+        ] {
+            let dir = committed(&format!("{rev}{set}"));
+            let file = committed(&format!("tolerances-b968826d{tolerances}.json"));
+            let (manifest, files) = crate::read_dir(&dir).unwrap();
+            let checked = read_tolerances_for(&file, &dir, &manifest, &files).unwrap();
+            assert_eq!(checked, read_tolerances(&file).unwrap(), "{set}");
+        }
+    }
+
+    #[test]
+    fn a_set_of_another_revision_is_refused() {
+        let manifest = crate::Manifest {
+            model: "m".into(),
+            revision: "abc".into(),
+            eos_token_ids: vec![],
+            new_tokens: 1,
+            attention: "eager".into(),
+            hf_overrides: None,
+        };
+        let dir = Path::new("x/abd-yarn4");
+        assert!(check_derived_for("abd-yarn4", &[], dir, &manifest, &[]).is_err());
+        let dir = Path::new("x/abc-");
+        assert!(check_derived_for("abc-", &[], dir, &manifest, &[]).is_err());
+        let dir = Path::new("x/abcd");
+        assert!(check_derived_for("abcd", &[], dir, &manifest, &[]).is_err());
+        let dir = Path::new("x/abc-yarn4");
+        assert!(check_derived_for("abc-yarn4", &[], dir, &manifest, &[]).is_ok());
     }
 }
