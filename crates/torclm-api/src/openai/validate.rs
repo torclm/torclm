@@ -7,7 +7,7 @@ use torclm_cache::CacheSalt;
 use super::{ApiErrorBody, ChatRequest, RequestMessage, StopField};
 use crate::template::{Message, RenderOptions};
 
-/// The four sampling values of a request, as sent and range-checked. The types are those of the
+/// The sampling values of a request, as sent and range-checked. The types are those of the
 /// engine's `SamplingRequest`, so the server converts without loss; a negative `seed` is any
 /// 64-bit signed integer (OpenAI accepts them) and the server maps it with `as u64`, its bit
 /// pattern.
@@ -19,6 +19,10 @@ pub struct SamplingFields {
     pub top_k: Option<i64>,
     /// In `(0, 1]`.
     pub top_p: Option<f32>,
+    /// In `[-2, 2]`.
+    pub presence_penalty: Option<f32>,
+    /// In `[-2, 2]`.
+    pub frequency_penalty: Option<f32>,
     /// Any integer.
     pub seed: Option<i64>,
 }
@@ -104,18 +108,6 @@ pub fn validate(req: ChatRequest) -> Result<ValidRequest, ApiErrorBody> {
         "0",
         &req.top_logprobs,
     )?;
-    neutral(
-        req.presence_penalty.map(|p| p == 0.0),
-        "presence_penalty",
-        "0",
-        &req.presence_penalty,
-    )?;
-    neutral(
-        req.frequency_penalty.map(|p| p == 0.0),
-        "frequency_penalty",
-        "0",
-        &req.frequency_penalty,
-    )?;
     if let Some(bias) = &req.logit_bias
         && !bias.is_empty()
     {
@@ -140,8 +132,23 @@ pub fn validate(req: ChatRequest) -> Result<ValidRequest, ApiErrorBody> {
         temperature: req.temperature,
         top_k: req.top_k,
         top_p: req.top_p,
+        presence_penalty: req.presence_penalty.map(|p| p as f32),
+        frequency_penalty: req.frequency_penalty.map(|p| p as f32),
         seed: req.seed,
     };
+    for (name, value) in [
+        ("presence_penalty", req.presence_penalty),
+        ("frequency_penalty", req.frequency_penalty),
+    ] {
+        if let Some(p) = value
+            && !(-2.0..=2.0).contains(&p)
+        {
+            return bad(
+                format!("`{name}` must be in [-2, 2], got {}", show(p)),
+                name,
+            );
+        }
+    }
     if let Some(t) = sampling.temperature
         && !(0.0..=2.0).contains(&t)
     {

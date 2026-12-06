@@ -40,6 +40,8 @@ impl Default for RequestOptions {
                 temperature: 0.0,
                 top_k: 0,
                 top_p: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
                 seed: 0,
             },
             top_logprobs: 0,

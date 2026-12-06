@@ -188,10 +188,21 @@ fn print_sampling(defaults: Option<&SamplingDefaults>, overridden: bool) {
         "generation_config.json"
     };
     match defaults {
-        Some(d) => println!(
-            "sampling defaults ({source}): temperature {}, top-k {}, top-p {}",
-            d.temperature, d.top_k, d.top_p
-        ),
+        Some(d) => {
+            // The penalties come only from the override: named only when one is on.
+            let penalties = if d.presence_penalty != 0.0 || d.frequency_penalty != 0.0 {
+                format!(
+                    ", presence penalty {}, frequency penalty {}",
+                    d.presence_penalty, d.frequency_penalty
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "sampling defaults ({source}): temperature {}, top-k {}, top-p {}{penalties}",
+                d.temperature, d.top_k, d.top_p
+            );
+        }
         None => println!("sampling defaults: none (greedy unless a request asks)"),
     }
 }
@@ -323,8 +334,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     if let Some(note) = &options.vllm_note {
         println!("{note}");
     }
-    let g = &options.generation_override;
-    let sampling_overridden = g.temperature.is_some() || g.top_p.is_some() || g.top_k.is_some();
+    let sampling_overridden = options.generation_override.sets_sampling();
     print_sampling(defaults.as_ref(), sampling_overridden);
     if let Some(cap) = options.generation_override.max_new_tokens {
         eprintln!("{}", output_cap_line(cap));

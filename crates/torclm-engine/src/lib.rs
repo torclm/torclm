@@ -38,7 +38,7 @@ pub use generate::{
 };
 pub use prefix::{KV_DTYPE, ROPE_AS_CONFIGURED, checkpoint_name, prefix_root, rope_settings};
 pub use request::{Queue, Seq};
-pub use sample::{Sampling, SamplingRequest, fallback_seed, sample};
+pub use sample::{Sampling, SamplingRequest, apply_penalties, fallback_seed, sample};
 pub use scheduler::{Plan, PlanEntry, build_batch, schedule};
 pub use session::{OpenEvent, PROBE_CHUNK_BYTES, Session, SessionOptions};
 pub use thread::{EngineHandle, EngineInbox, spawn};

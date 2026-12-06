@@ -223,6 +223,8 @@ fn prepare(
             temperature: fields.temperature,
             top_k: fields.top_k,
             top_p: fields.top_p,
+            presence_penalty: fields.presence_penalty,
+            frequency_penalty: fields.frequency_penalty,
             // OpenAI's seed is a signed integer: its bit pattern keys the draws.
             seed: fields.seed.map(|s| s as u64),
         },

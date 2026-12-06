@@ -258,6 +258,8 @@ fn answer(
             temperature: settings.options.temperature,
             top_k: None,
             top_p: None,
+            presence_penalty: None,
+            frequency_penalty: None,
             seed: settings.options.seed,
         },
         settings.defaults.as_ref(),

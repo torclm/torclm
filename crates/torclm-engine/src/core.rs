@@ -27,7 +27,7 @@ use crate::greedy::{check_finite, log_softmax, top_k};
 use crate::request::{Queue, Seq};
 use crate::scheduler::{Plan, build_batch, schedule};
 use crate::thread::HealthCell;
-use crate::{EngineError, Step, sample};
+use crate::{EngineError, Step, apply_penalties, sample};
 
 /// What one step did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +53,8 @@ struct Request {
     /// Ids generated so far (also kept here: the scheduler drops the `Seq` of a request that can
     /// never fit, and the engine still answers it).
     generated: usize,
+    /// How many times each id was generated in this reply (kept only while a penalty is on).
+    counts: HashMap<u32, u32>,
 }
 
 /// How a request ends.
@@ -194,6 +196,7 @@ impl<S: Step> EngineCore<S> {
                 options,
                 events,
                 generated: 0,
+                counts: HashMap::new(),
             },
         );
         Ok(())
@@ -481,11 +484,18 @@ fn next_id(seq: &mut Seq, request: &mut Request, row: Vec<f32>, bound: usize) ->
     let options = &request.options;
     let chosen = match options.forced.get(index) {
         Some(&id) => check_finite(&row).map(|()| id),
-        None => sample(
-            &row,
-            &options.sampling,
-            u32::try_from(position).unwrap_or(u32::MAX),
-        ),
+        None => {
+            let position = u32::try_from(position).unwrap_or(u32::MAX);
+            if options.sampling.penalized() && !request.counts.is_empty() {
+                // The penalties apply to a copy: the logprobs and captured logits stay raw (as
+                // vLLM's default `raw_logprobs`).
+                let mut penalized = row.clone();
+                apply_penalties(&mut penalized, &options.sampling, &request.counts);
+                sample(&penalized, &options.sampling, position)
+            } else {
+                sample(&row, &options.sampling, position)
+            }
+        }
     };
     let id = match chosen {
         Ok(id) => id,
@@ -503,6 +513,9 @@ fn next_id(seq: &mut Seq, request: &mut Request, row: Vec<f32>, bound: usize) ->
     let cached_tokens = (index == 0).then(|| seq.cached_tokens.unwrap_or(0));
     seq.tokens.push(id);
     request.generated += 1;
+    if options.sampling.penalized() {
+        *request.counts.entry(id).or_insert(0) += 1;
+    }
     let sent = request.events.send(Event::Token {
         id,
         top_logprobs,

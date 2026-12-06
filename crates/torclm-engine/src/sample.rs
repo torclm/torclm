@@ -7,6 +7,7 @@
 //! sampler computes in parallel (one Philox draw per token, one argmin).
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
@@ -28,6 +29,10 @@ pub struct SamplingRequest {
     pub top_k: Option<i64>,
     /// Nucleus mass in `(0, 1]`.
     pub top_p: Option<f32>,
+    /// OpenAI's `presence_penalty`, in `[-2, 2]`.
+    pub presence_penalty: Option<f32>,
+    /// OpenAI's `frequency_penalty`, in `[-2, 2]`.
+    pub frequency_penalty: Option<f32>,
     /// The key of the draws.
     pub seed: Option<u64>,
 }
@@ -41,6 +46,11 @@ pub struct Sampling {
     pub top_k: usize,
     /// Nucleus mass in `(0, 1]`.
     pub top_p: f32,
+    /// Subtracted once from the logit of every id already generated in this reply; 0 is off.
+    pub presence_penalty: f32,
+    /// Subtracted, per occurrence in this reply, from the logit of an id already generated; 0 is
+    /// off.
+    pub frequency_penalty: f32,
     /// The key of the draws.
     pub seed: u64,
 }
@@ -78,10 +88,30 @@ impl Sampling {
             Some(k) => usize::try_from(k).map_err(|_| refuse("top_k", "-1 or >= 0", k))?,
             None => defaults.map_or(0, |d| d.top_k),
         };
+        let penalty = |field: &'static str, asked: Option<f32>, default: Option<f32>| {
+            let value = asked.or(default).unwrap_or(0.0);
+            if (-2.0..=2.0).contains(&value) {
+                Ok(value)
+            } else {
+                Err(refuse(field, "[-2, 2]", value))
+            }
+        };
+        let presence_penalty = penalty(
+            "presence_penalty",
+            req.presence_penalty,
+            defaults.map(|d| d.presence_penalty),
+        )?;
+        let frequency_penalty = penalty(
+            "frequency_penalty",
+            req.frequency_penalty,
+            defaults.map(|d| d.frequency_penalty),
+        )?;
         Ok(Sampling {
             temperature,
             top_k,
             top_p,
+            presence_penalty,
+            frequency_penalty,
             seed: req.seed.unwrap_or(fallback_seed),
         })
     }
@@ -99,6 +129,30 @@ pub fn fallback_seed() -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+impl Sampling {
+    /// Whether either penalty is on (not 0).
+    pub fn penalized(&self) -> bool {
+        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
+    }
+}
+
+/// OpenAI's presence and frequency penalties, applied in place to `logits` before any other
+/// step (temperature 0 included): for every id generated in this reply, `counts[id]` times, the
+/// logit loses `frequency_penalty x count` and then `presence_penalty` (once). The prompt's ids
+/// are not in `counts`; an id past the row is ignored. With both penalties 0, `logits` is left
+/// untouched.
+pub fn apply_penalties(logits: &mut [f32], s: &Sampling, counts: &HashMap<u32, u32>) {
+    if !s.penalized() {
+        return;
+    }
+    for (&id, &count) in counts {
+        if let Some(logit) = logits.get_mut(id as usize) {
+            *logit -= s.frequency_penalty * count as f32;
+            *logit -= s.presence_penalty;
+        }
+    }
 }
 
 /// Highest logit first, ties to the lowest id (the greedy order).

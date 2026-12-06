@@ -65,7 +65,9 @@ fn sampling_defaults_from_the_checkpoint() {
         Some(SamplingDefaults {
             temperature: 0.6,
             top_k: 20,
-            top_p: 0.95
+            top_p: 0.95,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
         })
     );
     // do_sample absent or false: None.
@@ -92,7 +94,9 @@ fn sampling_defaults_from_the_checkpoint() {
         Some(SamplingDefaults {
             temperature: 0.7,
             top_k: 0,
-            top_p: 1.0
+            top_p: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
         })
     );
 }

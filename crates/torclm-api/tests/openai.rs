@@ -246,16 +246,6 @@ fn validate_unknown_field() {
 
 #[test]
 fn validate_other_unsupported_values() {
-    refused(
-        with(json!({"presence_penalty": 0.5})),
-        "presence_penalty",
-        "got 0.5",
-    );
-    refused(
-        with(json!({"frequency_penalty": -1})),
-        "frequency_penalty",
-        "got -1",
-    );
     refused(with(json!({"logit_bias": {"5": 1}})), "logit_bias", "empty");
     refused(
         with(json!({"response_format": {"type": "json_object"}})),
@@ -266,6 +256,43 @@ fn validate_other_unsupported_values() {
         with(json!({"stream_options": {"include_usage": true}})),
         "stream_options",
         "stream",
+    );
+}
+
+#[test]
+fn penalties_are_served_in_minus_two_to_two() {
+    for name in ["presence_penalty", "frequency_penalty"] {
+        for ok in [
+            json!(-2),
+            json!(-2.0),
+            json!(0),
+            json!(0.5),
+            json!(2),
+            json!(2.0),
+        ] {
+            assert!(request(with(json!({ name: ok }))).is_ok(), "{name} {ok}");
+        }
+        for (bad, shown) in [
+            (json!(2.0001), "got 2.0001"),
+            (json!(-2.5), "got -2.5"),
+            (json!(100), "got 100"),
+        ] {
+            refused(with(json!({ name: bad })), name, shown);
+        }
+        // Not a number: refused by the parser, naming the field.
+        assert!(request(with(json!({ name: "1" }))).is_err());
+    }
+    let valid = request(with(
+        json!({"presence_penalty": 1.5, "frequency_penalty": -0.5}),
+    ))
+    .unwrap()
+    .sampling;
+    assert_eq!(valid.presence_penalty, Some(1.5));
+    assert_eq!(valid.frequency_penalty, Some(-0.5));
+    let none = request(with(json!({}))).unwrap().sampling;
+    assert_eq!(
+        (none.presence_penalty, none.frequency_penalty),
+        (None, None)
     );
 }
 
