@@ -52,7 +52,7 @@ The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points f
 
 ### Checked
 
-Measured on a DGX Spark with Qwen3-8B and `torclm serve`'s defaults, median of 5 runs, on the release's code (commit 43bcf35; the one later commit of the release changes only figures from these checks, in this changelog, the README, the roadmap, the Qwen3 note and the serving note); receipts in the release pull request:
+Measured on a DGX Spark with Qwen3-8B and `torclm serve`'s defaults, median of 5 runs, on the release's code (commit 43bcf35 of the release pull request; since then the release was rebased on #56, which changes only docs, a help text and a unit test, and its last two commits change only figures from these checks and this memory line, in this changelog, the README, the roadmap, the Qwen3 note and the serving note); receipts in the release pull request:
 
 | What | Measured (two passes) | Target |
 | --- | --- | --- |
@@ -88,7 +88,7 @@ Honest limits of 0.1.0:
 - **Long prompts are slow to start until M4**: prefill attention is still a CUDA-core kernel, quadratic in the context, so a cold prompt takes about 45 s at 32,000 tokens and 9 minutes at 120,000; the prefix cache makes the next turns fast (8.4 s for about 1,000 tokens added at 120,000). Decode at 127,000 tokens of context runs at 6.3 tokens/s.
 - **One model family**, Qwen3: 8B and 4B checked against `transformers`, the 0.6B, 1.7B, 4B-Instruct-2507, 14B and 32B checkpoints run without a comparison against a reference (a subtle error in their numbers could still pass); only 8B is tuned and has speed targets. Qwen3-4B-Thinking-2507 has not been run.
 - **Sampling on the CPU**: no logprobs, no structured output. With top-k off and top-p below 1 a row sorts every id, about 9 ms that every request's step waits for (the GPU sampler comes in M4).
-- **Memory**: for Qwen3-8B the defaults (context 40,960 tokens per request; pool 18 GiB, 131,072 tokens; 8 running) need about 36 GB, and so does one request of 131,072 tokens with YaRN (it fills the default pool; a second one waits); `--kv-cache-memory-bytes 4.5Gi` (32,768 tokens) needs about 22 GB. Qwen3-32B needs about 85 GB with the defaults, about 70 GB with `--kv-cache-memory-bytes 4Gi`.
+- **Memory**: for Qwen3-8B the defaults (context 40,960 tokens per request; pool 18 GiB, 131,072 tokens; 8 running) need about 36 GB, and so does one request of 131,072 tokens with YaRN (it fills the default pool; a second one waits); `--kv-cache-memory-bytes 6Gi` (43,680 tokens, the pool must hold one request of `--max-model-len`) needs about 23 GB. Qwen3-32B needs about 85 GB with the defaults, about 77 GB with `--kv-cache-memory-bytes 10Gi` (40,960 tokens), about 70 GB with `--max-model-len 16384 --kv-cache-memory-bytes 4Gi`.
 - **Exposure**: it listens on `127.0.0.1` unless `--host` says otherwise; an optional bearer key (`TORCLM_API_KEY`); no CORS; prompts and completions are never logged.
 - **Server limits**: bodies of at most 2 MiB; at most 128 connections open at once, `/health` included (more wait to be accepted); parsing, rendering and tokenizing for at most one request per CPU thread at once (more wait for a turn); a waiting stream gets an SSE comment every 15 seconds.
 - **No per-connection timeouts**: beyond a trusted network, put it behind a reverse proxy with timeouts and TLS.
