@@ -267,15 +267,14 @@ pub fn check_set(
                 &manifest,
                 &references,
                 &tol,
-            )?;
-            println!(
-                "INFO {name} with the engine's own table: {}",
-                if own.is_empty() {
-                    "passes".to_string()
-                } else {
-                    format!("would fail: {}", own.join("; "))
-                }
             );
+            // Information only: it cannot change the verdict, even when it cannot run.
+            let said = match own {
+                Ok(own) if own.is_empty() => "passes".to_string(),
+                Ok(own) => format!("would fail: {}", own.join("; ")),
+                Err(e) => format!("could not run: {e}"),
+            };
+            println!("INFO {name} with the engine's own table: {said}");
             failures
         }
         _ => compare(
