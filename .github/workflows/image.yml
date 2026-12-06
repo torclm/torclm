@@ -15,13 +15,20 @@ name: image
 #
 # Moving tags never go backwards: `latest` goes to the highest final release, `<major.minor>` to the
 # highest of its line. A release published later with a lower version gets its exact tags only.
+# Runs of this workflow are serialised (one group, nothing cancelled once running), and the publish
+# job decides the moving tags itself, right before writing them: it re-reads the releases and the
+# version each moving tag currently carries (its image label), so two releases published close
+# together cannot move a tag backwards. GitHub keeps one pending run per group: if a third run is
+# queued while one runs and one waits, the waiting run is cancelled; dispatch it again afterwards.
 #
 # Four jobs, each with only what it needs:
 #   resolve  reads the release (read-only);
 #   build    checks the archive and pushes both flavours by digest, untagged (packages: write);
-#   sbom     runs Syft on each digest (read-only: third-party code fetched at run time runs here,
-#            never in a job that can push or sign);
-#   publish  attests each digest with GitHub's actions/attest, then adds the tags, last.
+#   sbom     runs Syft, pinned by digest, in a container with no token and no runner environment,
+#            on each digest (read-only: third-party code runs here, never in a job that can push
+#            or sign);
+#   publish  attests each digest with GitHub's actions/attest, then decides the moving tags and
+#            adds the tags, last.
 #
 # A failed run never leaves a tag without its attestations. To recover, use "Re-run failed jobs":
 # the jobs that passed keep their digests and SBOM artifacts (kept 7 days). Do not re-run all jobs
@@ -43,15 +50,18 @@ on:
 permissions:
   contents: read
 
+# One run at a time, so a later release always sees what an earlier run tagged.
 concurrency:
-  group: image-${{ github.event.release.tag_name || inputs.tag }}
+  group: image-publish
   cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/torclm/torclm
+  # Syft v1.57.2, the multi-arch index digest, checked by `docker run` when it pulls by digest.
+  SYFT_IMAGE: ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
 
 jobs:
-  # Which release, which version, which moving tags apply, and the commit the tag names.
+  # Which release, which version, whether it is a final release, and the commit the tag names.
   resolve:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
@@ -59,8 +69,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
       minor: ${{ steps.release.outputs.minor }}
-      latest: ${{ steps.release.outputs.latest }}
-      minor-tag: ${{ steps.release.outputs.minor-tag }}
+      final: ${{ steps.release.outputs.final }}
       revision: ${{ steps.release.outputs.revision }}
     steps:
       - id: release
@@ -82,30 +91,20 @@ jobs:
             echo "::error::release ${TAG} is a draft: an image is built from a published release only"
             exit 1
           fi
-          # Moving tags only for a final release (neither marked a prerelease nor versioned as
-          # one), and never backwards: `latest` only for the highest final release, `<major.minor>`
-          # only for the highest of its line (a 0.1.6 published after 0.2.0 gets `0.1`, not
-          # `latest`; a rebuilt 0.1.4 after 0.1.5 gets its exact tags only).
-          latest=false minor_tag=false
-          if [[ "${prerelease}" == false && "${version}" != *-* ]]; then
-            finals="$(gh release list -R "${GITHUB_REPOSITORY}" --exclude-drafts --exclude-pre-releases \
-              --limit 1000 --json tagName --jq '.[].tagName' \
-              | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V)"
-            if [[ "$(tail -n 1 <<< "${finals}")" == "${TAG}" ]]; then latest=true; fi
-            highest="$(awk -v line="v${minor}." 'index($0, line) == 1' <<< "${finals}" | tail -n 1)"
-            if [[ "${highest}" == "${TAG}" ]]; then minor_tag=true; fi
-          fi
+          # Final: neither marked a prerelease nor versioned as one. Only a final release can get
+          # moving tags; publish decides which, right before tagging.
+          final=false
+          if [[ "${prerelease}" == false && "${version}" != *-* ]]; then final=true; fi
           # The commit the tag names (an annotated tag is peeled to its commit).
           revision="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha)"
           {
             echo "tag=${TAG}"
             echo "version=${version}"
             echo "minor=${minor}"
-            echo "latest=${latest}"
-            echo "minor-tag=${minor_tag}"
+            echo "final=${final}"
             echo "revision=${revision}"
           } >> "${GITHUB_OUTPUT}"
-          echo "release ${TAG}: version ${version}, commit ${revision}, latest: ${latest}, ${minor}: ${minor_tag}"
+          echo "release ${TAG}: version ${version}, commit ${revision}, final: ${final}"
 
   # Both flavours, pushed by digest with no tag: nothing is visible under a tag yet.
   build:
@@ -211,8 +210,9 @@ jobs:
           provenance: false
           sbom: false
 
-  # Third-party code (anchore/sbom-action downloads Syft at run time) runs here, with a read-only
-  # token: it can neither push nor sign.
+  # Third-party code runs here, with a read-only token: it can neither push nor sign. Syft runs in
+  # its own container, pinned by digest, and sees only the registry login for the pull below: not
+  # the runner's environment, ACTIONS_* variables, the workflow token, or the runner's files.
   sbom:
     needs: build
     runs-on: ubuntu-24.04-arm
@@ -229,16 +229,27 @@ jobs:
           - flavour: ubuntu24.04
             digest: ${{ needs.build.outputs.digest-ubuntu }}
     steps:
+      # The only credential Syft gets is this read-only token (packages: read, contents: read), passed
+      # by name as three SYFT_REGISTRY_AUTH_* variables. Syft pulls the image itself (registry:), so
+      # the container needs neither the Docker socket nor a mount. It is read-only, has no
+      # capability, and writes the SBOM to its standard output.
       - name: SBOM of the image (SPDX)
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          image: ${{ env.IMAGE }}@${{ matrix.digest }}
-          registry-username: ${{ github.actor }}
-          registry-password: ${{ secrets.GITHUB_TOKEN }}
-          format: spdx-json
-          output-file: ${{ runner.temp }}/sbom.spdx.json
-          upload-artifact: false
-          upload-release-assets: false # the release's assets are the owner's
+        env:
+          DIGEST: ${{ matrix.digest }}
+          SYFT_REGISTRY_AUTH_AUTHORITY: ghcr.io
+          SYFT_REGISTRY_AUTH_USERNAME: ${{ github.actor }}
+          SYFT_REGISTRY_AUTH_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no digest from the build job"
+            exit 1
+          fi
+          docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+            -e HOME=/tmp -e XDG_CACHE_HOME=/tmp -e SYFT_CHECK_FOR_APP_UPDATE=false \
+            -e SYFT_REGISTRY_AUTH_AUTHORITY -e SYFT_REGISTRY_AUTH_USERNAME -e SYFT_REGISTRY_AUTH_PASSWORD \
+            "${SYFT_IMAGE}" "registry:${IMAGE}@${DIGEST}" -o spdx-json -q \
+            > "${RUNNER_TEMP}/sbom.spdx.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -270,8 +281,8 @@ jobs:
     env:
       VERSION: ${{ needs.resolve.outputs.version }}
       MINOR: ${{ needs.resolve.outputs.minor }}
-      LATEST: ${{ needs.resolve.outputs.latest }}
-      MINOR_TAG: ${{ needs.resolve.outputs.minor-tag }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      FINAL: ${{ needs.resolve.outputs.final }}
       REVISION: ${{ needs.resolve.outputs.revision }}
       FLAVOUR: ${{ matrix.flavour }}
       SUFFIX: ${{ matrix.suffix }}
@@ -317,6 +328,55 @@ jobs:
           sbom-path: ${{ env.SBOM }}
           push-to-registry: true
           create-storage-record: false
+
+      # The moving tags are decided here, immediately before they are written, and never earlier:
+      # runs are serialised, so the releases and tags read now are what the previous runs left.
+      # `latest` moves only if this is the highest final release, `<major.minor>` only if it is the
+      # highest of its line, and neither if the tag already points at a higher version (read from
+      # the image's version label). Read-only: the token only lists releases.
+      - name: Decide the moving tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # moves <tag> <highest final version in its scope>: success when the tag may be written.
+          moves() {
+            local ref="${IMAGE}:$1${SUFFIX}" out cur
+            if [[ "$2" != "${VERSION}" ]]; then
+              echo "${ref}: not moved, ${VERSION} is not the highest ($2)"
+              return 1
+            fi
+            if out="$(docker buildx imagetools inspect "${ref}" --format '{{json .Image}}' 2>&1)"; then
+              cur="$(jq -r '(.config.Labels // .["linux/arm64"].config.Labels // {})["org.opencontainers.image.version"] // empty' <<< "${out}")"
+              if [[ ! "${cur}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::warning::${ref} carries no final version label (${cur:-none}): not moved"
+                return 1
+              fi
+              if [[ "$(printf '%s\n%s\n' "${cur}" "${VERSION}" | sort -V | tail -n 1)" != "${VERSION}" ]]; then
+                echo "${ref}: not moved, it already points at ${cur}"
+                return 1
+              fi
+              echo "${ref}: moves from ${cur} to ${VERSION}"
+            elif grep -qE 'manifest unknown|name unknown|: not found$' <<< "${out}"; then
+              echo "${ref}: does not exist yet, created"
+            else
+              echo "::error::could not read ${ref}: ${out}"
+              exit 1
+            fi
+          }
+          latest=false minor_tag=false
+          if [[ "${FINAL}" == true ]]; then
+            listed="$(gh release list -R "${GITHUB_REPOSITORY}" --exclude-drafts --exclude-pre-releases \
+              --limit 1000 --json tagName --jq '.[].tagName')"
+            # The release being published counts even if the list does not show it yet.
+            finals="$(printf '%s\n%s\n' "${listed}" "${TAG}" | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { print substr($0, 2) }' | sort -Vu)"
+            highest="$(tail -n 1 <<< "${finals}")"
+            highest_minor="$(awk -v line="${MINOR}." 'index($0, line) == 1' <<< "${finals}" | tail -n 1)"
+            if moves latest "${highest}"; then latest=true; fi
+            if moves "${MINOR}" "${highest_minor}"; then minor_tag=true; fi
+          fi
+          echo "LATEST=${latest}" >> "${GITHUB_ENV}"
+          echo "MINOR_TAG=${minor_tag}" >> "${GITHUB_ENV}"
 
       # Last: the exact tag is checked again, then every tag points at the attested digest. A
       # single source with --prefer-index=false is copied as it is, so the tag's digest is the
