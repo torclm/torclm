@@ -193,7 +193,7 @@ fn main() -> ExitCode {
             }
             continue;
         }
-        match oracle_match::check_set(
+        let result = oracle_match::check_set(
             &gpu,
             set.name,
             Path::new(model),
@@ -201,13 +201,10 @@ fn main() -> ExitCode {
             &tol,
             set.long,
             rope_reference.as_deref().map(Path::new),
-        ) {
-            Ok(()) => println!("PASS {}", set.name),
-            Err(detail) => {
-                failed = true;
-                println!("FAIL {}: {detail}", set.name);
-            }
-        }
+        );
+        let (line, fails) = set.outcome(precision().is_exact(), &result);
+        failed |= fails;
+        println!("{line}");
     }
     // The engine thread on the real model: the oracle prompts at once.
     if selected(ENGINE_SMOKE) {
