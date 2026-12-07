@@ -278,4 +278,72 @@ pub mod bounds {
                     + rescales as f64 * (subtraction + expf)
                     + (context as f64 + 2.0) * UNIT_ROUNDOFF)
     }
+
+    /// The BF16 unit roundoff, `2^-8`: the most a round-to-nearest to BF16 moves a normal value,
+    /// relative to it.
+    pub const BF16_UNIT_ROUNDOFF: f64 = 1.0 / 256.0;
+
+    /// An attention output computed on the tensor cores with the weights rounded to BF16 (the
+    /// FlashAttention-2 structure of `attention_prefill_mma`): scores `q . k` accumulated by
+    /// MMAs then scaled, an online softmax in FP32, each weight `p` rounded to BF16 before the
+    /// MMAs of `p . v`, the sum of the weights kept in FP32 from the unrounded `p`.
+    ///
+    /// Derivation, to first order in each roundoff, with `u = 2^-24`, `u' = 2^-23`
+    /// ([`gamma_truncating`]), `u_b = 2^-8` ([`BF16_UNIT_ROUNDOFF`]), `t =
+    /// max_abs_score_terms`, `V = max_abs_v`:
+    ///
+    /// 1. **The FP32 weights.** A score is an MMA dot product of the head's BF16 pairs
+    ///    (truncating accumulation, [`dot_mma`]), then one multiplication by the scale (round to
+    ///    nearest, `u <= u'`): its error is `d = dot_mma(score_depth, t)`. The weight `p =
+    ///    expf(fl(s - m))` and each rescale `expf(fl(m_old - m_new))` add what they add in
+    ///    [`attention_rescaled`]. So each effective weight (the weight times every rescale
+    ///    applied to it later) carries a relative error of at most `eps = d + 2 u (t + d) + 2 u
+    ///    EXPF_MAX_ULP + rescales (2 u (t + d) + 2 u EXPF_MAX_ULP)` beyond the common factor that
+    ///    cancels in the division, and, as there, exact sums of these weights move the output by
+    ///    at most `eps / (1 - eps)` times the spread of the values, `2 V`.
+    /// 2. **P rounded to BF16.** The numerator takes `p_j (1 + b_j)`, `|b_j| <= u_b`; the
+    ///    denominator takes `p_j`. Their ratio moves by `sum w_j b_j v_j / sum w_j`, at most
+    ///    `u_b V` (the denominator is not perturbed, so no spread doubles it).
+    /// 3. **The sums.** The numerator is accumulated by MMAs (truncating) over the row's key
+    ///    tiles, the accumulator multiplied by each rescale (round to nearest) in between. By
+    ///    [`dot_mma`]'s argument each product or rescale costs at most `u'` of the magnitudes
+    ///    accumulated so far (a rescale is at most 1, so it shrinks the earlier error with the
+    ///    terms): `gamma_truncating(sum_depth)` of `sum |p_j (1 + b_j) v_j| <= (1 + u_b) V sum
+    ///    p_j`, where `sum_depth` counts the keys of every key tile the accumulator takes
+    ///    products from, plus its rescales. The denominator (FP32 additions and fused
+    ///    multiply-adds of non-negative terms, round to nearest) is within the same relative
+    ///    error when the kernel's chain of those is no longer (the kernel states it). With the
+    ///    ratio at most `(1 + u_b) V`, both move the output by at most `2 (1 + u_b) V g / (1 -
+    ///    g)`, `g = gamma_truncating(sum_depth)`.
+    /// 4. **The division** `o / l`, rounded to nearest: `u (1 + u_b) V`.
+    /// 5. **The output** rounded to BF16: one step at the largest value the result can reach,
+    ///    `ulp(|want| + e)`, plus `e`, the sum of 1 to 4 (the shape of [`dot_output`]).
+    ///
+    /// Against [`attention_rescaled`], the new term is step 2, `u_b V`: about one BF16 step of
+    /// the largest value, where the FP32 weights cost a few FP32 steps. A masked key, or one
+    /// whose weight rounds to zero, adds an exact zero to the MMA's accumulator.
+    ///
+    /// Not covered: weights below the FP32 normal range (a key more than 87 below the row's
+    /// largest score), whose whole contribution is below `2^-126` of `V` a key.
+    pub fn attention_mma(
+        want: f64,
+        max_abs_v: f64,
+        max_abs_score_terms: f64,
+        score_depth: usize,
+        sum_depth: usize,
+        rescales: usize,
+    ) -> f64 {
+        let t = max_abs_score_terms;
+        let score = dot_mma(score_depth, t);
+        let subtraction = 2.0 * UNIT_ROUNDOFF * (t + score);
+        let expf = 2.0 * UNIT_ROUNDOFF * EXPF_MAX_ULP;
+        let eps = score + subtraction + expf + rescales as f64 * (subtraction + expf);
+        let weights = 2.0 * max_abs_v * eps / (1.0 - eps);
+        let p_rounding = BF16_UNIT_ROUNDOFF * max_abs_v;
+        let g = gamma_truncating(sum_depth);
+        let sums = 2.0 * (1.0 + BF16_UNIT_ROUNDOFF) * max_abs_v * g / (1.0 - g);
+        let division = UNIT_ROUNDOFF * (1.0 + BF16_UNIT_ROUNDOFF) * max_abs_v;
+        let e = weights + p_rounding + sums + division;
+        ulp(want.abs() + e) + e
+    }
 }
