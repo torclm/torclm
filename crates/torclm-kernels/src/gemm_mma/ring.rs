@@ -101,19 +101,23 @@ pub(super) unsafe fn issue_ring<const ROWS_A: usize, const ROWS_B: usize, const 
         let a_stage = a_ring.wrapping_add(stage * ROWS_A * ROW_WORDS);
         let b_stage = b_ring.wrapping_add(stage * ROWS_B * ROW_WORDS);
         let (x, w, m, n, k) = (ops.x, ops.w, ops.m, ops.n, ops.k);
-        let mut r = row;
-        while r < ROWS_A {
+        // A fixed number of copies a thread (ROWS / 64, a constant of the instance), so the
+        // loops unroll; a bound on the row itself would depend on the thread and stay a loop.
+        let mut c = 0usize;
+        while c < ROWS_A / 64 {
+            let r = row + c * step;
             // SAFETY: r < ROWS_A, a row of the A stage, inside the ring; x holds m * k values
             // (launch contract), 16-byte aligned with k a multiple of 32 (host checks),
             // k0 + 32 <= k.
             unsafe { copy_chunk(a_stage, r, q, x, row0 + r, m, k, k0) };
-            r += step;
+            c += 1;
         }
-        let mut r = row;
-        while r < ROWS_B {
+        let mut c = 0usize;
+        while c < ROWS_B / 64 {
+            let r = row + c * step;
             // SAFETY: r < ROWS_B, a row of the B stage, inside the ring; as above for w.
             unsafe { copy_chunk(b_stage, r, q, w, col0 + r, n, k, k0) };
-            r += step;
+            c += 1;
         }
     }
     // SAFETY: commits this thread's own copies only.
