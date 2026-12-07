@@ -1,6 +1,10 @@
 //! RMSNorm over rows: `out = round(round(x * rsqrt(mean(x^2) + eps)) * weight)`.
 //!
-//! One block per row. The sum of squares is made in FP32: each thread adds the squares of its
+//! One block per row. Rows are read where they are ([`Strided`]): each token's `group` rows of
+//! `width` values (one for a norm of the residual stream, one per head for a per-head norm
+//! of the queries or keys) start at `offset + token * stride`, so the norm reads the
+//! queries or the keys straight out of the fused q/k/v projection's output; the output rows are
+//! contiguous. The sum of squares is made in FP32: each thread adds the squares of its
 //! values in a fixed order, a butterfly adds the 32 lanes of each warp, and the eight warps are
 //! added in order. The normalized value is rounded to BF16 before the weight multiply, then the
 //! product is rounded again, which is where the model rounds. The kernel is its own readable
@@ -21,8 +25,8 @@ use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread, warp};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
-use crate::Bf16;
 use crate::registry::ModuleInfo;
+use crate::{Bf16, Strided};
 
 /// Threads in a block: the kernel's `block = (256, 1, 1)`, kept equal by hand. Eight warps.
 pub const BLOCK_THREADS: u32 = 256;
@@ -53,21 +57,31 @@ pub fn sum_depth(width: usize) -> usize {
 mod kernels {
     use super::*;
 
-    /// One block per row of `width` values. Every thread of block `r` adds the squares of values
-    /// `t`, `t + 256`, ... of row `r`; the block's sum gives
-    /// `inv = 1 / sqrt(sum / width + eps)` (a correctly rounded square root and divide, once per
-    /// row); thread `t` then writes `round(round(x * inv) * weight)` for the same values.
+    /// One block per row of `width` values: block `r` is row `r % group` of token `r / group`,
+    /// read from `x` at `x_offset + (r / group) x_stride + (r % group) width` and written to
+    /// `out` at `r width`. Every thread of the block adds the squares of values `t`, `t + 256`,
+    /// ... of its row; the block's sum gives `inv = 1 / sqrt(sum / width + eps)` (a correctly
+    /// rounded square root and divide, once per row); thread `t` then writes
+    /// `round(round(x * inv) * weight)` for the same values.
     #[kernel]
+    #[allow(clippy::too_many_arguments)]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
-        requires = (x.len() >= rows * width, weight.len() >= width, out.len() >= rows * width)
+        requires = (
+            x.len() + x_stride >= x_offset + tokens * x_stride + group * width,
+            weight.len() >= width,
+            out.len() >= tokens * group * width
+        )
     )]
     pub fn rmsnorm_rows(
         x: &[Bf16],
         weight: &[Bf16],
         width: u64,
-        rows: u64,
+        tokens: u64,
+        group: u64,
+        x_stride: u64,
+        x_offset: u64,
         eps: f32,
         mut out: DisjointSlice<Bf16>,
     ) {
@@ -76,17 +90,20 @@ mod kernels {
 
         let row = thread::blockIdx_x() as u64;
         // The same for every thread of the block, so the barrier below is reached by all.
-        if row >= rows {
+        if group == 0 || row >= tokens * group {
             return;
         }
         let tid = thread::threadIdx_x() as usize;
-        let (width, base) = (width as usize, (row * width) as usize);
+        let width = width as usize;
+        let base = (x_offset + (row / group) * x_stride + (row % group) * width as u64) as usize;
+        let out_base = (row * width as u64) as usize;
 
         let mut acc = 0.0f32;
         let mut j = tid;
         while j < width {
-            // SAFETY: row < rows and j < width, so base + j < rows * width <= x.len()
-            // (launch contract).
+            // SAFETY: row = token * group + g with token < tokens and g < group, and j < width,
+            // so base + j < x_offset + (tokens - 1) x_stride + group width <= x.len() (launch
+            // contract).
             let v = unsafe { x.get_unchecked(base + j) }.to_f32();
             acc += v * v;
             j += BLOCK_THREADS as usize;
@@ -117,9 +134,9 @@ mod kernels {
                 )
             };
             let normalized = Bf16::from_f32(v * inv).to_f32();
-            // SAFETY: base + j < rows * width <= out.len() (launch contract); the block's
-            // threads write different values of the row, and no other block writes this row.
-            unsafe { *out.get_unchecked_mut(base + j) = Bf16::from_f32(normalized * wt) };
+            // SAFETY: out_base + j < tokens * group * width <= out.len() (launch contract); the
+            // block's threads write different values of the row, and no other block writes it.
+            unsafe { *out.get_unchecked_mut(out_base + j) = Bf16::from_f32(normalized * wt) };
             j += BLOCK_THREADS as usize;
         }
     }
@@ -142,9 +159,7 @@ impl RmsnormKernels {
     }
 
     /// Normalizes `rows` rows of `width` values of `x` into `out`, scaled by `weight` (`width`
-    /// values). Asynchronous: ordered on `stream`. Refused ([`GpuError::KernelLaunch`]) when
-    /// `width` is zero, `eps` is negative or not finite, or a buffer is shorter than it needs
-    /// (`x` and `out`: `rows * width`; `weight`: `width`).
+    /// values): [`rmsnorm_strided`](Self::rmsnorm_strided) with contiguous rows. Refused as it.
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm(
         &self,
@@ -156,18 +171,50 @@ impl RmsnormKernels {
         width: usize,
         eps: f32,
     ) -> Result<(), GpuError> {
+        let at = Strided::contiguous(width);
+        self.rmsnorm_strided(stream, (x, at), weight, out, (rows, 1), width, eps)
+    }
+
+    /// Normalizes `tokens * group` rows of `width` values into `out` (contiguous, in that
+    /// order), scaled by `weight` (`width` values). Token `t`'s `group` rows are read one after
+    /// the other from `x` starting at value `at.offset + t * at.stride` (a per-head norm passes
+    /// `group` = the heads; a norm of whole rows passes 1). Asynchronous: ordered on `stream`.
+    /// Refused ([`GpuError::KernelLaunch`]) when `width` or `group` is zero, a token's rows
+    /// would overlap the next token's (`at.stride < group * width`), `eps` is negative or not
+    /// finite, a size overflows, or a buffer is shorter than it needs (`x`:
+    /// `at.needed(tokens, group * width)`; `out`: `tokens * group * width`; `weight`: `width`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_strided(
+        &self,
+        stream: &CudaStream,
+        (x, at): (&DeviceBuffer<Bf16>, Strided),
+        weight: &DeviceBuffer<Bf16>,
+        out: &mut DeviceBuffer<Bf16>,
+        (tokens, group): (usize, usize),
+        width: usize,
+        eps: f32,
+    ) -> Result<(), GpuError> {
         let launch_error = |detail: String| GpuError::KernelLaunch {
             kernel: "rmsnorm_rows",
             detail,
         };
-        if width == 0 {
-            return Err(launch_error("the row width is zero".to_string()));
+        if width == 0 || group == 0 {
+            return Err(launch_error(format!(
+                "rows of {width} values in groups of {group}: both must be positive"
+            )));
         }
         if !(eps.is_finite() && eps >= 0.0) {
             return Err(launch_error(format!(
                 "eps {eps} is not a finite value >= 0"
             )));
         }
+        let token_width = group
+            .checked_mul(width)
+            .ok_or_else(|| launch_error(format!("{group} rows of {width} overflow")))?;
+        at.check(token_width).map_err(launch_error)?;
+        let rows = tokens
+            .checked_mul(group)
+            .ok_or_else(|| launch_error(format!("{tokens} tokens of {group} rows overflow")))?;
         let blocks = u32::try_from(rows)
             .map_err(|_| launch_error(format!("{rows} rows do not fit one grid")))?;
         if blocks == 0 {
@@ -185,7 +232,10 @@ impl RmsnormKernels {
                 x,
                 weight,
                 width as u64,
-                rows as u64,
+                tokens as u64,
+                group as u64,
+                at.stride as u64,
+                at.offset as u64,
                 eps,
                 out,
             )

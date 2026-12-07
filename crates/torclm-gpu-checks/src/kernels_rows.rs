@@ -13,11 +13,11 @@ use std::path::Path;
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{Gpu, GpuError};
-use torclm_kernels::Bf16;
 use torclm_kernels::add::AddKernels;
 use torclm_kernels::embed::EmbedKernels;
 use torclm_kernels::rmsnorm::RmsnormKernels;
 use torclm_kernels::swiglu::SwigluKernels;
+use torclm_kernels::{Bf16, Strided};
 
 use crate::checks::Check;
 pub(crate) use crate::kit::ceiling_gb_s;
@@ -91,14 +91,19 @@ fn rows_refuse_wrong_lengths(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         add.add(stream, &eight, &eight, &mut out4, 8),
     )?;
     let swiglu = SwigluKernels::load(gpu.context()).map_err(text)?;
+    // Two rows of two values need four of output and eight of gate/up.
     refused(
         "swiglu, input too short",
-        swiglu.swiglu(stream, &eight, &four, &mut out8, 8),
+        swiglu.swiglu(stream, &four, &mut out8, 2, 2),
     )?;
     refused(
         "swiglu, output too short",
-        swiglu.swiglu(stream, &eight, &eight, &mut out4, 8),
+        swiglu.swiglu(stream, &eight, &mut zeroed(gpu, 3)?, 2, 2),
     )?;
+    swiglu
+        .swiglu(stream, &eight, &mut out4, 2, 2)
+        .map_err(|e| format!("swiglu, exact sizes were refused: {e}"))?;
+    stream.synchronize().map_err(text)?;
 
     let embed = EmbedKernels::load(gpu.context()).map_err(text)?;
     // Two rows of four in a table of eight values; a table of three rows would need twelve.
@@ -154,6 +159,63 @@ fn rows_refuse_wrong_lengths(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         "rmsnorm, NaN eps",
         norm.rmsnorm(stream, &eight, &four, &mut out8, 2, 4, f32::NAN),
     )?;
+    // Strided rows: two tokens of one row of 4 at offset 2, stride 6, need 2 + 6 + 4 = 12
+    // values of x; a stride shorter than a token's rows (2 rows of 4 in a stride of 6), rows
+    // that run into the next token's (offset 3: 3 + 4 > 6) and a group of zero are refused
+    // before anything runs.
+    let at = |offset, stride| Strided { offset, stride };
+    let twelve = upload(gpu, &random_bf16(3, 12, 1.0))?;
+    refused(
+        "rmsnorm strided, input too short",
+        norm.rmsnorm_strided(stream, (&eight, at(2, 6)), &four, &mut out8, (2, 1), 4, EPS),
+    )?;
+    refused(
+        "rmsnorm strided, overlapping tokens",
+        norm.rmsnorm_strided(
+            stream,
+            (&twelve, at(0, 6)),
+            &four,
+            &mut out8,
+            (1, 2),
+            4,
+            EPS,
+        ),
+    )?;
+    refused(
+        "rmsnorm strided, rows running into the next token",
+        norm.rmsnorm_strided(
+            stream,
+            (&twelve, at(3, 6)),
+            &four,
+            &mut out8,
+            (1, 1),
+            4,
+            EPS,
+        ),
+    )?;
+    refused(
+        "rmsnorm strided, group zero",
+        norm.rmsnorm_strided(
+            stream,
+            (&twelve, at(0, 6)),
+            &four,
+            &mut out8,
+            (2, 0),
+            4,
+            EPS,
+        ),
+    )?;
+    norm.rmsnorm_strided(
+        stream,
+        (&twelve, at(2, 6)),
+        &four,
+        &mut out8,
+        (2, 1),
+        4,
+        EPS,
+    )
+    .map_err(|e| format!("rmsnorm strided, exact sizes were refused: {e}"))?;
+    stream.synchronize().map_err(text)?;
     Ok(())
 }
 

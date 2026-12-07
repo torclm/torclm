@@ -14,8 +14,8 @@ use torclm_gpu::{Arena, Gpu};
 use torclm_kernels::registry::Kernels;
 
 use crate::{
-    Checkpoint, HfOverrides, KvCache, LoadError, ModelError, StateSpec, StepBatch, WeightMap,
-    Workspace, Yarn,
+    Checkpoint, FusedWeight, HfOverrides, KvCache, LoadError, ModelError, StateSpec, StepBatch,
+    WeightMap, Workspace, Yarn,
 };
 
 /// The numbers a family reads from its configuration.
@@ -155,11 +155,22 @@ pub trait Family {
         Vec::new()
     }
 
+    /// Tensors this family loads back to back into one region each, so one matrix product reads
+    /// them in one pass ([`FusedWeight`]); none by default. A loader detail: the checkpoint's
+    /// names and [`Family::check_weights`] do not change, and [`Family::bind`] finds each fused
+    /// region in [`WeightMap::fused`].
+    fn fused_weights(&self) -> Vec<FusedWeight> {
+        Vec::new()
+    }
+
     /// The checkpoint as it is loaded: checked by [`Family::check_weights`], without the
-    /// [`Family::skipped_tensors`]. Every caller that sizes or loads weights goes through this.
+    /// [`Family::skipped_tensors`], with the [`Family::fused_weights`]. Every caller that sizes or
+    /// loads weights goes through this.
     fn loadable(&self, ckpt: &Checkpoint) -> Result<Checkpoint, ModelError> {
         self.check_weights(ckpt)?;
-        Ok(ckpt.without(&self.skipped_tensors()))
+        Ok(ckpt
+            .without(&self.skipped_tensors())
+            .with_fused(self.fused_weights())?)
     }
 
     /// Binds the loaded weights into a forward pass. It keeps the weights' regions, never a

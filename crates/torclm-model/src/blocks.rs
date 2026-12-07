@@ -24,9 +24,9 @@
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
-use torclm_kernels::Bf16;
 use torclm_kernels::gemv::MAX_ROWS as GEMV_MAX_ROWS;
 use torclm_kernels::registry::{Kernels, LinearRoute};
+use torclm_kernels::{Bf16, Strided};
 
 use crate::{MAX_LOGIT_ROWS, ModelError};
 
@@ -114,7 +114,7 @@ pub fn check_rms_norm(
 }
 
 /// RMSNorm of each of `rows` rows of `width` values. For a per-head norm, pass `rows * heads`
-/// rows of `head_dim`.
+/// rows of `head_dim`, or use [`rms_norm_heads`] to read the heads where they are.
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm(
     gpu: &Gpu,
@@ -130,6 +130,57 @@ pub fn rms_norm(
     Ok(kernels
         .rmsnorm
         .rmsnorm(gpu.stream(), x, weight, out, rows, width, eps)?)
+}
+
+/// `tokens` tokens of `heads` rows of `width` values read from `x` at `at` (each token's heads
+/// side by side, as in a fused projection's output), into `tokens * heads` contiguous rows.
+#[allow(clippy::too_many_arguments)]
+pub fn check_rms_norm_heads(
+    tokens: usize,
+    heads: usize,
+    width: usize,
+    at: Strided,
+    x_len: usize,
+    weight_len: usize,
+    out_len: usize,
+) -> Result<(), ModelError> {
+    const B: &str = "rms_norm_heads";
+    let token_width = product(B, heads, width)?;
+    at.check(token_width)
+        .map_err(|detail| shape_error(B, detail))?;
+    let needed = at
+        .needed(tokens, token_width)
+        .ok_or_else(|| shape_error(B, format!("{tokens} tokens at {at:?} overflow")))?;
+    holds(B, "x", x_len, needed)?;
+    holds(B, "weight", weight_len, width)?;
+    holds(B, "out", out_len, product(B, tokens, token_width)?)
+}
+
+/// The per-head RMSNorm of `tokens` tokens of `heads` heads of `width` values, read from `x` at
+/// `at` (a per-head norm of the queries or of the keys, straight out of the fused q/k/v output),
+/// into `out` as `[token][head][width]`. Each row gets the bits [`rms_norm`] gives it from a
+/// contiguous copy: the kernel and its arithmetic are the same, only the addresses differ.
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_heads(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    (x, at): (&DeviceBuffer<Bf16>, Strided),
+    weight: &DeviceBuffer<Bf16>,
+    (tokens, heads): (usize, usize),
+    width: usize,
+    eps: f32,
+    out: &mut DeviceBuffer<Bf16>,
+) -> Result<(), ModelError> {
+    check_rms_norm_heads(tokens, heads, width, at, x.len(), weight.len(), out.len())?;
+    Ok(kernels.rmsnorm.rmsnorm_strided(
+        gpu.stream(),
+        (x, at),
+        weight,
+        out,
+        (tokens, heads),
+        width,
+        eps,
+    )?)
 }
 
 // ---- linear --------------------------------------------------------------------------------
@@ -217,27 +268,33 @@ fn check_elementwise(
     holds(block, "out", out_len, n)
 }
 
-/// The sizes `swiglu` needs.
+/// The sizes `swiglu` needs: `rows` rows of `2 inter` (gate, then up) into `rows` of `inter`.
 pub fn check_swiglu(
-    n: usize,
-    gate_len: usize,
-    up_len: usize,
+    rows: usize,
+    inter: usize,
+    gate_up_len: usize,
     out_len: usize,
 ) -> Result<(), ModelError> {
-    check_elementwise("swiglu", n, ("gate", gate_len), ("up", up_len), out_len)
+    let n = product("swiglu", rows, inter)?;
+    holds("swiglu", "gate_up", gate_up_len, product("swiglu", n, 2)?)?;
+    holds("swiglu", "out", out_len, n)
 }
 
-/// `out = round(round(silu(gate)) * up)` for the first `n` values.
+/// `out[r][c] = round(round(silu(gate)) * up)` for `rows` rows of `inter` values, from the fused
+/// gate/up projection's output: row `r` of `gate_up` holds the gate's `inter` values, then the
+/// up projection's.
 pub fn swiglu(
     gpu: &Gpu,
     kernels: &Kernels,
-    gate: &DeviceBuffer<Bf16>,
-    up: &DeviceBuffer<Bf16>,
-    n: usize,
+    gate_up: &DeviceBuffer<Bf16>,
+    rows: usize,
+    inter: usize,
     out: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
-    check_swiglu(n, gate.len(), up.len(), out.len())?;
-    Ok(kernels.swiglu.swiglu(gpu.stream(), gate, up, out, n)?)
+    check_swiglu(rows, inter, gate_up.len(), out.len())?;
+    Ok(kernels
+        .swiglu
+        .swiglu(gpu.stream(), gate_up, out, rows, inter)?)
 }
 
 /// The sizes `add` needs.

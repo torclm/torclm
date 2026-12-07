@@ -34,19 +34,24 @@ fn swiglu_gates(rows: usize, seed: u64) -> Vec<f64> {
     gate
 }
 
+/// The fused gate/up projection's output for rows of `FFN` gates and `FFN` up values: each row
+/// the gates, then the up values.
+pub(crate) fn fuse_rows(gate: &[f64], up: &[f64], width: usize) -> Vec<f64> {
+    gate.chunks(width)
+        .zip(up.chunks(width))
+        .flat_map(|(g, u)| g.iter().chain(u).copied())
+        .collect()
+}
+
 pub(super) fn swiglu_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = SwigluKernels::load(gpu.context()).map_err(text)?;
     let stream = gpu.stream();
+    // The kernel reads the fused `[row][gate | up]` layout; the reference takes the two apart.
     let run = |gate: &[f64], up: &[f64]| -> Result<Vec<f64>, String> {
         let mut out = zeroed(gpu, gate.len())?;
+        let gate_up = upload(gpu, &fuse_rows(gate, up, FFN))?;
         kernels
-            .swiglu(
-                stream,
-                &upload(gpu, gate)?,
-                &upload(gpu, up)?,
-                &mut out,
-                gate.len(),
-            )
+            .swiglu(stream, &gate_up, &mut out, gate.len() / FFN, FFN)
             .map_err(text)?;
         download(gpu, &out)
     };
@@ -258,10 +263,9 @@ pub(super) fn rmsnorm_weight_from_arena_view(gpu: &Gpu, scratch: &Path) -> Resul
 /// Bytes moved: two inputs read, one output written. FLOP: 5 a value (`exp` counted as one, the
 /// addition, the divide, the two multiplies), a convention rather than a throughput claim.
 pub(super) fn swiglu_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let n = 4096 * FFN;
+    let (rows, n) = (4096, 4096 * FFN);
     let kernels = SwigluKernels::load(gpu.context()).map_err(text)?;
-    let gate = upload(gpu, &random_bf16(1, n, 6.0))?;
-    let up = upload(gpu, &random_bf16(2, n, 4.0))?;
+    let gate_up = upload(gpu, &random_bf16(1, 2 * n, 6.0))?;
     let mut out = zeroed(gpu, n)?;
     bench(
         gpu,
@@ -270,7 +274,7 @@ pub(super) fn swiglu_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         5 * n as u64,
         ceiling_gb_s(gpu)?,
         &mut || {
-            kernels.swiglu(gpu.stream(), &gate, &up, &mut out, n)?;
+            kernels.swiglu(gpu.stream(), &gate_up, &mut out, rows, FFN)?;
             Ok(())
         },
     )

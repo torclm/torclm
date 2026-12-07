@@ -28,12 +28,12 @@ use crate::kit::{random_bf16, small_integers, splitmix, upload};
 /// Values generated and converted at a time, so no float64 copy of a big matrix exists.
 const CHUNK_VALUES: usize = 1 << 22;
 
-/// The five projections of the served model, as `(n, k)`: query/output (4096 x 4096), key and
-/// value (1024 x 4096), gate and up (12288 x 4096), down (4096 x 12288), and `lm_head`.
+/// The five projections of the served model, as `(n, k)`: the fused q/k/v (6144 x 4096), the
+/// output (4096 x 4096), the fused gate/up (24576 x 4096), down (4096 x 12288), and `lm_head`.
 const SHAPES: [(usize, usize); 5] = [
+    (6144, 4096),
     (4096, 4096),
-    (1024, 4096),
-    (12_288, 4096),
+    (24_576, 4096),
     (4096, 12_288),
     (151_936, 4096),
 ];

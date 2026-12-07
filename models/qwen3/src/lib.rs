@@ -24,13 +24,16 @@ use std::path::Path;
 
 use torclm_gpu::Gpu;
 use torclm_model::{
-    Checkpoint, Dtype, Family, FamilyEntry, Forward, HfOverrides, LayerState, ModelError,
-    ModelShape, StateSpec, WeightMap, Yarn, read_config,
+    Checkpoint, Dtype, Family, FamilyEntry, Forward, FusedWeight, HfOverrides, LayerState,
+    ModelError, ModelShape, StateSpec, WeightMap, Yarn, read_config,
 };
 
 pub use config::Qwen3Config;
 pub use forward::Qwen3Forward;
-pub use weights::{EMBED, FINAL_NORM, LM_HEAD, LayerTensors, check_weights, expected_tensors};
+pub use weights::{
+    EMBED, FINAL_NORM, LM_HEAD, LayerTensors, check_weights, expected_tensors, fused_names,
+    fused_weights,
+};
 
 /// How the registry finds this family: by the `architectures` of `config.json`.
 pub const FAMILY: FamilyEntry = FamilyEntry {
@@ -119,6 +122,11 @@ impl Family for Qwen3 {
         } else {
             Vec::new()
         }
+    }
+
+    /// q, k and v as one matrix, gate and up as one, per layer ([`fused_weights`]).
+    fn fused_weights(&self) -> Vec<FusedWeight> {
+        fused_weights(&self.config)
     }
 
     fn bind(&self, gpu: &Gpu, weights: &WeightMap) -> Result<Box<dyn Forward>, ModelError> {

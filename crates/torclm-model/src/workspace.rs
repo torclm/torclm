@@ -28,22 +28,21 @@ pub struct Workspace {
     pub stream_b: DeviceBuffer<Bf16>,
     /// A normalized copy of the stream, `rows x hidden`.
     pub normed: DeviceBuffer<Bf16>,
-    /// Queries, `rows x (heads * head_dim)`.
-    pub q: DeviceBuffer<Bf16>,
-    /// Queries after the per-head norm and RoPE, `rows x (heads * head_dim)`.
+    /// The fused q/k/v projection's output, `rows x ((heads + 2 kv_heads) * head_dim)`: each row
+    /// holds the token's queries, keys and values side by side.
+    pub qkv: DeviceBuffer<Bf16>,
+    /// Queries after the per-head norm, `rows x (heads * head_dim)`.
     pub q_normed: DeviceBuffer<Bf16>,
-    /// The attention output, `rows x (heads * head_dim)`.
-    pub attn: DeviceBuffer<Bf16>,
-    /// Keys, `rows x (kv_heads * head_dim)`.
-    pub k: DeviceBuffer<Bf16>,
     /// Keys after the per-head norm, `rows x (kv_heads * head_dim)`.
     pub k_normed: DeviceBuffer<Bf16>,
-    /// Values, `rows x (kv_heads * head_dim)`.
-    pub v: DeviceBuffer<Bf16>,
-    /// The gate projection, `rows x intermediate`.
-    pub gate: DeviceBuffer<Bf16>,
-    /// The up projection, `rows x intermediate`.
-    pub up: DeviceBuffer<Bf16>,
+    /// Queries after the per-head norm and RoPE (what attention reads), `rows x (heads *
+    /// head_dim)`.
+    pub q: DeviceBuffer<Bf16>,
+    /// The attention output, `rows x (heads * head_dim)`.
+    pub attn: DeviceBuffer<Bf16>,
+    /// The fused gate/up projection's output, `rows x (2 * intermediate)`: each row holds the
+    /// gate's values, then the up projection's.
+    pub gate_up: DeviceBuffer<Bf16>,
     /// The activation `silu(gate) * up`, `rows x intermediate`.
     pub act: DeviceBuffer<Bf16>,
     /// The rows that go to `lm_head`, `MAX_LOGIT_ROWS x hidden`.
@@ -76,10 +75,13 @@ impl Workspace {
 
     fn checked_bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> Option<u64> {
         let sizes = Sizes::new(shape, rows, logit_rows)?;
+        // 3 of hidden (two streams, normed); 4 of the queries' width (q, q_normed, attn, and in
+        // qkv) and 3 of the keys' (k_normed, and the keys and values in qkv); 3 of intermediate
+        // (gate_up, act).
         let bf16_values = sizes
             .hidden
             .checked_mul(3)?
-            .checked_add(sizes.heads.checked_mul(3)?)?
+            .checked_add(sizes.heads.checked_mul(4)?)?
             .checked_add(sizes.kv.checked_mul(3)?)?
             .checked_add(sizes.inter.checked_mul(3)?)?
             .checked_add(sizes.logit_in)?
@@ -111,6 +113,10 @@ impl Workspace {
                     ),
                 }
             })?;
+        let overflow = || ModelError::Shape {
+            block: "workspace",
+            detail: format!("{rows} rows of the fused projections overflow"),
+        };
         let bf16 = |len: u64| {
             // A count that does not fit the address space cannot be allocated: refused.
             let len = usize::try_from(len).map_err(|_| ModelError::Shape {
@@ -125,14 +131,17 @@ impl Workspace {
             stream_a: bf16(sizes.hidden)?,
             stream_b: bf16(sizes.hidden)?,
             normed: bf16(sizes.hidden)?,
-            q: bf16(sizes.heads)?,
+            qkv: bf16(
+                sizes
+                    .heads
+                    .checked_add(sizes.kv.checked_mul(2).ok_or_else(overflow)?)
+                    .ok_or_else(overflow)?,
+            )?,
             q_normed: bf16(sizes.heads)?,
-            attn: bf16(sizes.heads)?,
-            k: bf16(sizes.kv)?,
             k_normed: bf16(sizes.kv)?,
-            v: bf16(sizes.kv)?,
-            gate: bf16(sizes.inter)?,
-            up: bf16(sizes.inter)?,
+            q: bf16(sizes.heads)?,
+            attn: bf16(sizes.heads)?,
+            gate_up: bf16(sizes.inter.checked_mul(2).ok_or_else(overflow)?)?,
             act: bf16(sizes.inter)?,
             logit_in: bf16(sizes.logit_in)?,
             logits: bf16(sizes.logits)?,

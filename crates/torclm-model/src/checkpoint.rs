@@ -19,6 +19,7 @@ use serde::Deserialize;
 use torclm_gpu::{MemoryRequest, padded_size};
 
 use crate::LoadError;
+use crate::fused::FusedWeight;
 
 const SINGLE_FILE: &str = "model.safetensors";
 const INDEX_FILE: &str = "model.safetensors.index.json";
@@ -104,6 +105,9 @@ pub struct Checkpoint {
     pub dir: PathBuf,
     /// Every tensor by name.
     pub tensors: BTreeMap<String, TensorInfo>,
+    /// Tensors loaded back to back into one region each (none when the checkpoint is opened;
+    /// [`Checkpoint::with_fused`] sets them, through `Family::loadable`).
+    pub fused: Vec<FusedWeight>,
 }
 
 impl Checkpoint {
@@ -127,13 +131,16 @@ impl Checkpoint {
         Ok(Checkpoint {
             dir: dir.to_path_buf(),
             tensors,
+            fused: Vec::new(),
         })
     }
 
     /// This checkpoint without the tensors in `names` (those absent are ignored): what a family
-    /// loads when the checkpoint carries tensors it does not use.
+    /// loads when the checkpoint carries tensors it does not use. Its fused weights are kept
+    /// as they are (the loader refuses one whose member was removed).
     pub fn without(&self, names: &[String]) -> Checkpoint {
         Checkpoint {
+            fused: self.fused.clone(),
             dir: self.dir.clone(),
             tensors: self
                 .tensors

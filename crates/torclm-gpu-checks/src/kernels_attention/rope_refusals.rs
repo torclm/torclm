@@ -5,8 +5,8 @@ use std::path::Path;
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{Gpu, GpuError};
-use torclm_kernels::Bf16;
 use torclm_kernels::rope::{RopeKernels, RopeRows};
+use torclm_kernels::{Bf16, Strided};
 
 use super::{CAPACITY, POOL_SLOTS};
 use crate::kernels_rows::{text, zeroed};
@@ -32,16 +32,25 @@ pub(super) fn rope_refuses_bad_launches(gpu: &Gpu, _scratch: &Path) -> Result<()
     let one_row = RopeRows::new(stream, &[0], &[0], positions, slots).map_err(text)?;
     let mut q_out = zeroed(gpu, rows * heads * hd)?;
     let mut caches = (zeroed(gpu, slots * kv * hd)?, zeroed(gpu, slots * kv * hd)?);
-    let mut launch = |what: &str,
-                      q: &DeviceBuffer<Bf16>,
-                      rope_rows: &RopeRows,
-                      (heads, kv, hd): (usize, usize, usize)|
+    // The values inside fused rows of 2 + 1 + 1 heads of 4 (offset 12, stride 16): two rows
+    // need 12 + 16 + 4 = 32 values.
+    let fused = Strided {
+        offset: 12,
+        stride: 16,
+    };
+    let (v_fused, v_short) = (buf(32)?, buf(31)?);
+    let plain = Strided::contiguous(kv * hd);
+    let mut launch_v = |what: &str,
+                        q: &DeviceBuffer<Bf16>,
+                        rope_rows: &RopeRows,
+                        (heads, kv, hd): (usize, usize, usize),
+                        v_at: (&DeviceBuffer<Bf16>, Strided)|
      -> Result<bool, String> {
         let result = kernels.apply_and_store(
             gpu.stream(),
             q,
             &k,
-            &v,
+            v_at,
             rope_rows,
             &table,
             rows,
@@ -59,6 +68,9 @@ pub(super) fn rope_refuses_bad_launches(gpu: &Gpu, _scratch: &Path) -> Result<()
         }
     };
     let shape = (heads, kv, hd);
+    let mut launch = |what: &str, q: &DeviceBuffer<Bf16>, rows: &RopeRows, shape| {
+        launch_v(what, q, rows, shape, (&v, plain))
+    };
     if !launch("a valid launch", &q, &good, shape)? {
         return Err("a valid launch was refused".into());
     }
@@ -90,6 +102,27 @@ pub(super) fn rope_refuses_bad_launches(gpu: &Gpu, _scratch: &Path) -> Result<()
     ];
     for (what, accepted) in cases {
         if accepted {
+            return Err(format!("rope, {what}: was accepted"));
+        }
+    }
+    if !launch_v("v in fused rows", &q, &good, shape, (&v_fused, fused))? {
+        return Err("a valid launch with v in fused rows was refused".into());
+    }
+    let overlapping = Strided {
+        offset: 0,
+        stride: kv * hd - 1,
+    };
+    // The values one place too far: each row's last value would be the next row's first.
+    let shifted = Strided {
+        offset: 13,
+        stride: 16,
+    };
+    for (what, v_at) in [
+        ("v too short for its stride", (&v_short, fused)),
+        ("v rows overlapping", (&v_fused, overlapping)),
+        ("v running into the next row", (&v_fused, shifted)),
+    ] {
+        if launch_v(what, &q, &good, shape, v_at)? {
             return Err(format!("rope, {what}: was accepted"));
         }
     }

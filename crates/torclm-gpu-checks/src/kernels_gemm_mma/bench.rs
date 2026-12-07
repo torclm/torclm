@@ -1,6 +1,8 @@
 //! `gemm_mma_bench`: information, not a verdict. Prompts (`m` 512, 2,048, 4,096) are held
 //! against the tensor cores' measured peak in TFLOP/s; decode batches (`m` 2 to 16) against the
-//! day's streaming ceiling in GB/s, with the weights read from memory as decode reads them.
+//! day's streaming ceiling in GB/s, with the weights read from memory as decode reads them. The
+//! shapes are the served projections and, for comparison with earlier receipts, the separate
+//! key/value (1,024 x 4,096) and gate or up (12,288 x 4,096) widths served before the fusion.
 
 use std::path::Path;
 
@@ -17,8 +19,11 @@ use crate::kit::random_bf16;
 /// what a prompt's GEMM is judged against.
 pub(crate) const MEASURED_PEAK_TFLOP_S: f64 = 116.2;
 
+/// The widths served before q/k/v and gate/up were fused, benched for comparison.
+const UNFUSED: [(usize, usize); 2] = [(1024, 4096), (12_288, 4096)];
+
 /// Prompt row counts, and decode batch row counts.
-const PROMPT_ROWS: [usize; 3] = [512, 2048, 4096];
+const PROMPT_ROWS: [usize; 4] = [512, 1024, 2048, 4096];
 const DECODE_ROWS: [usize; 4] = [2, 4, 8, 16];
 
 /// Launches queued back to back between two events, so a figure is the kernel's time on the
@@ -85,7 +90,12 @@ fn time_shape(
 pub(crate) fn gemm_mma_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = GemmMmaKernels::load(gpu.context()).map_err(text)?;
     let ceiling = ceiling_gb_s(gpu)?;
-    let shapes: Vec<(usize, usize)> = PROJECTIONS.iter().copied().chain([LM_HEAD]).collect();
+    let shapes: Vec<(usize, usize)> = PROJECTIONS
+        .iter()
+        .copied()
+        .chain(UNFUSED)
+        .chain([LM_HEAD])
+        .collect();
     for &(n, k) in &shapes {
         let rows: &[usize] = if (n, k) == LM_HEAD {
             &[64]

@@ -1,6 +1,6 @@
-//! The tiling of `gemm_mma`: the sizes of its tiles, stages and rings, the order of the large
-//! configuration's blocks, the swizzle of a stage, and the launch checks, all plain functions the
-//! CPU tests reach.
+//! The tiling of `gemm_mma`: the sizes of its tiles, stages and rings, which configuration a
+//! launch takes, the order of the prompt configurations' blocks, the swizzle of a stage, and the
+//! launch checks, all plain functions the CPU tests reach.
 
 use crate::mma_tile::{MMA_M, MMA_N};
 
@@ -44,6 +44,24 @@ pub(super) const LARGE_B_STAGE: usize = LARGE_TILE_N * ROW_WORDS;
 pub(super) const LARGE_A_RING: usize = LARGE_STAGES * LARGE_A_STAGE;
 pub(super) const LARGE_B_RING: usize = LARGE_STAGES * LARGE_B_STAGE;
 
+/// Bytes of dynamic shared memory a block of `gemm_mma_large` takes: its two rings (the
+/// kernel's `dynamic_shared`, a literal there, kept equal by a test). Within the 99 KiB the
+/// GB10 allows a block when the launch opts in (the launch contract does, when the kernel is
+/// prepared), so a deeper ring or a wider tile is a change of these constants. At 48 KiB a
+/// multiprocessor holds two blocks, which measured faster than one block of a deeper ring or a
+/// wider tile on every served shape but the down projection, which has [`Config::Deep`]
+/// (`docs/kernels.md`).
+pub const LARGE_SHARED_BYTES: usize = 4 * (LARGE_A_RING + LARGE_B_RING);
+const _: () = assert!(LARGE_SHARED_BYTES <= 101_376);
+
+// The copies: 256 threads take 64 rows of four chunks a round, so every tile's rows are a
+// multiple of 64.
+const _: () = assert!(
+    LARGE_TILE_M.is_multiple_of(64)
+        && LARGE_TILE_N.is_multiple_of(64)
+        && LARGE_THREADS as usize / ROW_CHUNKS == 64
+);
+
 /// Groups of copies `cp.async.wait_group` may leave pending when the oldest stage must have
 /// landed: the stages in flight ahead of it.
 pub(super) const SMALL_PENDING: u32 = SMALL_STAGES as u32 - 2;
@@ -53,17 +71,86 @@ pub(super) const LARGE_PENDING: u32 = LARGE_STAGES as u32 - 2;
 pub(super) const LARGE_WARPS_N: usize = 4;
 pub(super) const WARP_M: usize = 64;
 pub(super) const WARP_N: usize = 32;
+const _: () = assert!(
+    (LARGE_TILE_M / WARP_M) * (LARGE_TILE_N / WARP_N) * 32 == LARGE_THREADS as usize
+        && LARGE_TILE_N / WARP_N == LARGE_WARPS_N
+);
 /// MMA tiles of a warp's piece: 4 of 16 rows, 4 of 8 columns.
 pub(super) const WARP_TILES_M: usize = WARP_M / MMA_M;
 pub(super) const WARP_TILES_N: usize = WARP_N / MMA_N;
+
+/// `gemm_mma_deep`, the configuration of a deep product (`k` at least [`DEEP_MIN_K_OVER_N`]
+/// times `n`, a projection back from the feed-forward width) of at least [`DEEP_MIN_ROWS`]
+/// rows: a 256 x 128 tile of `y` (8 warps as 4 x 2, each a 64 x 64 piece, 4 x 8 MMA tiles),
+/// 4 stages, 96 KiB of dynamic shared memory, one block a multiprocessor. Each block reads
+/// twice as many rows of `x` against each row of `w` as `gemm_mma_large`.
+pub const DEEP_TILE_M: usize = 256;
+/// Columns of that tile.
+pub const DEEP_TILE_N: usize = 128;
+/// Stages in `gemm_mma_deep`'s ring.
+pub const DEEP_STAGES: usize = 4;
+/// The fewest rows a launch has for `gemm_mma_deep`: below, its 256-row tiles leave too few
+/// blocks for 48 multiprocessors (measured slower at 512 rows).
+pub const DEEP_MIN_ROWS: usize = 1024;
+/// How many times `n` `k` must be for `gemm_mma_deep`.
+pub const DEEP_MIN_K_OVER_N: usize = 2;
+pub(super) const DEEP_A_STAGE: usize = DEEP_TILE_M * ROW_WORDS;
+pub(super) const DEEP_B_STAGE: usize = DEEP_TILE_N * ROW_WORDS;
+pub(super) const DEEP_A_RING: usize = DEEP_STAGES * DEEP_A_STAGE;
+/// Bytes of dynamic shared memory a block of `gemm_mma_deep` takes (its `dynamic_shared`,
+/// kept equal by a test): the opt-in the launch contract makes is needed here.
+pub const DEEP_SHARED_BYTES: usize = 4 * (DEEP_A_RING + DEEP_STAGES * DEEP_B_STAGE);
+const _: () = assert!(DEEP_SHARED_BYTES <= 101_376);
+const _: () = assert!(DEEP_TILE_M.is_multiple_of(64) && DEEP_TILE_N.is_multiple_of(64));
+pub(super) const DEEP_PENDING: u32 = DEEP_STAGES as u32 - 2;
+/// Warps of `gemm_mma_deep` along columns (4 x 2), and the piece of the tile each computes.
+pub(super) const DEEP_WARPS_N: usize = 2;
+pub(super) const DEEP_WARP_N: usize = 64;
+pub(super) const DEEP_WARP_TILES_N: usize = DEEP_WARP_N / MMA_N;
+const _: () = assert!(
+    (DEEP_TILE_M / WARP_M) * (DEEP_TILE_N / DEEP_WARP_N) * 32 == LARGE_THREADS as usize
+        && DEEP_TILE_N / DEEP_WARP_N == DEEP_WARPS_N
+);
+
+/// The kernel a launch of `m` rows, `n` columns and depth `k` runs on. Every configuration
+/// gives an output the same bits (one accumulator, `k` ascending in steps of 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Config {
+    /// `gemm_mma_small`: at most 16 rows.
+    Small,
+    /// `gemm_mma_large`: a prompt.
+    Large,
+    /// `gemm_mma_deep`: a prompt of at least [`DEEP_MIN_ROWS`] rows through a deep product.
+    Deep,
+}
+
+/// Which configuration `m x n x k` runs on.
+pub const fn config(m: usize, n: usize, k: usize) -> Config {
+    if m <= SMALL_MAX_ROWS {
+        Config::Small
+    } else if m >= DEEP_MIN_ROWS && k >= DEEP_MIN_K_OVER_N * n {
+        Config::Deep
+    } else {
+        Config::Large
+    }
+}
 
 /// Which tile of `y` block `block` of `gemm_mma_large` computes, as `(row tile, column tile)`.
 /// Blocks run in groups of [`GROUP_M`] row tiles: within a group the row tile moves fastest, so
 /// the blocks running at once cover a few row tiles by a few column tiles, and the rows of `x`
 /// and of `w` they read are shared in the L2 instead of streamed again by each.
 pub const fn large_tile(block: usize, m: usize, n: usize) -> (usize, usize) {
-    let tiles_m = m.div_ceil(LARGE_TILE_M);
-    let tiles_n = n.div_ceil(LARGE_TILE_N);
+    tile_in_groups(block, m.div_ceil(LARGE_TILE_M), n.div_ceil(LARGE_TILE_N))
+}
+
+/// [`large_tile`] for `gemm_mma_deep`'s 256 x 128 tiles.
+pub const fn deep_tile(block: usize, m: usize, n: usize) -> (usize, usize) {
+    tile_in_groups(block, m.div_ceil(DEEP_TILE_M), n.div_ceil(DEEP_TILE_N))
+}
+
+/// Block `block`'s `(row tile, column tile)` of a `tiles_m x tiles_n` grid, in groups of
+/// [`GROUP_M`] row tiles, the row tile moving fastest within a group.
+const fn tile_in_groups(block: usize, tiles_m: usize, tiles_n: usize) -> (usize, usize) {
     let group_blocks = GROUP_M * tiles_n;
     let group = block / group_blocks;
     let first = group * GROUP_M;
@@ -114,11 +201,14 @@ pub(super) fn grid(
     if m == 0 || n == 0 {
         return Ok(None);
     }
-    let blocks = if m <= SMALL_MAX_ROWS {
-        n.div_ceil(SMALL_TILE_N)
-    } else {
-        m.div_ceil(LARGE_TILE_M)
-            .saturating_mul(n.div_ceil(LARGE_TILE_N))
+    let blocks = match config(m, n, k) {
+        Config::Small => n.div_ceil(SMALL_TILE_N),
+        Config::Large => m
+            .div_ceil(LARGE_TILE_M)
+            .saturating_mul(n.div_ceil(LARGE_TILE_N)),
+        Config::Deep => m
+            .div_ceil(DEEP_TILE_M)
+            .saturating_mul(n.div_ceil(DEEP_TILE_N)),
     };
     u32::try_from(blocks)
         .map(Some)
@@ -150,6 +240,15 @@ mod tests {
         assert_eq!(large_tile(0, 4096, 4096), (0, 0));
         assert_eq!(large_tile(1, 4096, 4096), (1, 0));
         assert_eq!(large_tile(8, 4096, 4096), (0, 1));
+        // The fused widths: q/k/v (6,144 columns) and gate/up (24,576).
+        for (m, n) in [(2048usize, 6144usize), (4096, 24_576), (300, 6144)] {
+            let (tiles_m, tiles_n) = (m.div_ceil(LARGE_TILE_M), n.div_ceil(LARGE_TILE_N));
+            let mut seen = vec![false; tiles_m * tiles_n];
+            for block in 0..tiles_m * tiles_n {
+                let (i, j) = large_tile(block, m, n);
+                assert!(!std::mem::replace(&mut seen[i * tiles_n + j], true));
+            }
+        }
     }
 
     #[test]
@@ -208,9 +307,44 @@ mod tests {
             grid(1143, 4096, 4096, lens(1143, 4096, 4096)),
             Ok(Some(9 * 32))
         );
-        // The shared memory of each configuration: the large ring fills the 48 KiB a block
-        // takes without opting in, exactly.
+        assert_eq!(
+            grid(2048, 6144, 4096, lens(2048, 6144, 4096)),
+            Ok(Some(16 * 48))
+        );
+        // The shared memory of each configuration: the small ring is static, 12 KiB; the large
+        // one is the dynamic 48 KiB of three stages of a 128 x 128 tile, 32 values deep.
         assert_eq!(4 * (SMALL_A_RING + SMALL_B_RING), 12 * 1024);
-        assert_eq!(4 * (LARGE_A_RING + LARGE_B_RING), 48 * 1024);
+        assert_eq!(LARGE_SHARED_BYTES, 3 * (128 + 128) * 64);
+        // The kernel's launch contract says `dynamic_shared = 49152`.
+        assert_eq!(LARGE_SHARED_BYTES, 49_152);
+        // gemm_mma_deep's says `dynamic_shared = 98304`: 4 stages of 256 + 128 rows.
+        assert_eq!(DEEP_SHARED_BYTES, 4 * (256 + 128) * 64);
+        assert_eq!(DEEP_SHARED_BYTES, 98_304);
+        assert_eq!(
+            grid(2048, 4096, 12_288, lens(2048, 4096, 12_288)),
+            Ok(Some(8 * 32))
+        );
+    }
+
+    #[test]
+    fn the_deep_configuration_takes_long_deep_products_only() {
+        // The served shapes: only `down` (4,096 x 12,288) of 1,024 rows or more.
+        for (n, k) in [(6144, 4096), (4096, 4096), (24_576, 4096), (151_936, 4096)] {
+            for m in [17, 1024, 2048, 4096] {
+                assert_eq!(config(m, n, k), Config::Large, "{m} x {n} x {k}");
+            }
+        }
+        assert_eq!(config(1023, 4096, 12_288), Config::Large);
+        assert_eq!(config(1024, 4096, 12_288), Config::Deep);
+        assert_eq!(config(4096, 4096, 12_288), Config::Deep);
+        assert_eq!(config(16, 4096, 12_288), Config::Small);
+        for (m, n) in [(1024usize, 4096usize), (2048, 4096), (1500, 300)] {
+            let (tiles_m, tiles_n) = (m.div_ceil(DEEP_TILE_M), n.div_ceil(DEEP_TILE_N));
+            let mut seen = vec![false; tiles_m * tiles_n];
+            for block in 0..tiles_m * tiles_n {
+                let (i, j) = deep_tile(block, m, n);
+                assert!(!std::mem::replace(&mut seen[i * tiles_n + j], true));
+            }
+        }
     }
 }
