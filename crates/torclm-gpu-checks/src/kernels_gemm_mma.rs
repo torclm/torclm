@@ -12,8 +12,10 @@
 //! - `gemm_mma_exact_small_integers`: integers whose every partial sum FP32 holds, bound zero,
 //!   in each configuration; a planted change of `x` in the last 16 columns must fail row 0.
 //! - `gemm_mma_rows_are_invariant`: seven fixed rows at the top of batches from 1 to 4,096
-//!   rows, and at rows 9 and 133 of a batch of 300, give bit-identical outputs: the invariance
-//!   M3's batching is built on.
+//!   rows, at rows 9 and 133 of a batch of 300 and at row 300 of a batch of 2,048, give
+//!   bit-identical outputs across the three configurations (`down`, 4,096 x 12,288, runs on
+//!   `gemm_mma_large` below 1,024 rows and on `gemm_mma_deep` from 1,024): the invariance M3's
+//!   batching is built on.
 //! - Refusals: `k` not a multiple of 32, `x` or `w` off a 16-byte boundary.
 //! - `gemm_mma_bench` (in `bench`): TFLOP/s for prompts, GB/s for decode batches.
 
@@ -156,6 +158,10 @@ fn gemm_mma_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         (16, 33, 32),
         (130, 33, 64),
         (300, 260, 96),
+        // gemm_mma_deep (k at least twice n, 1,024 rows or more): rows off the 256-row tile,
+        // columns off the 128-column tile.
+        (1030, 260, 1024),
+        (1024, 1, 64),
     ] {
         let w = weight(gpu, seeds(), n, k, &[m])?;
         check_shape(gpu, &kernels, &w, m, seeds())?;
@@ -176,7 +182,8 @@ fn gemm_mma_planted_weight(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let mut changed = w.clone();
     changed[column * k + j] = 64.0;
     let planted = upload(gpu, &changed)?;
-    for m in [7usize, 17] {
+    // 7 rows: gemm_mma_small; 17: gemm_mma_large; 1,024 (k four times n): gemm_mma_deep.
+    for m in [7usize, 17, 1024] {
         let x = random_bf16(141 + m as u64, m * k, 1.0);
         let (want, sum_abs) = matmul_t(&x, &w, m, k, n);
         let bound = |i: usize| bounds::dot_mma_output(want[i], k, sum_abs[i]);
@@ -266,7 +273,7 @@ fn gemm_mma_exact_small_integers(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
 
 /// Batch sizes the invariance is checked at: around both configurations' tiles, prompt sizes,
 /// and the step budget's 2,048 and twice it.
-const INVARIANT_ROWS: [usize; 9] = [1, 2, 7, 16, 17, 128, 1143, 2048, 4096];
+const INVARIANT_ROWS: [usize; 10] = [1, 2, 7, 16, 17, 128, 1023, 1024, 2048, 4096];
 /// The fixed rows placed in every batch.
 const FIXED_ROWS: usize = 7;
 /// Where else the fixed rows are placed, inside one batch of [`OFFSET_BATCH`] rows: at row 9
@@ -274,6 +281,9 @@ const FIXED_ROWS: usize = 7;
 /// row 133 (the second 128-row tile, another block).
 const OFFSETS: [usize; 2] = [9, 133];
 const OFFSET_BATCH: usize = 300;
+/// And at row 300 of a batch of 2,048 (the second 256-row tile of `gemm_mma_deep`, for the
+/// deep product; `gemm_mma_large`'s third 128-row tile otherwise).
+const DEEP_OFFSET: (usize, usize) = (2048, 300);
 
 /// `m x k` BF16 values on the device: random rows from `seed`, generated a chunk at a time (no
 /// float64 copy of a big batch), with the `fixed` rows written from row `at` (as many as fit).
@@ -329,7 +339,8 @@ fn gemm_mma_rows_are_invariant(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
         // The seven-row batch first: it holds every fixed row, the baseline of the others.
         let order = std::iter::once((FIXED_ROWS, 0))
             .chain(rows.iter().filter(|&&m| m != FIXED_ROWS).map(|&m| (m, 0)))
-            .chain(OFFSETS.map(|at| (OFFSET_BATCH, at)));
+            .chain(OFFSETS.map(|at| (OFFSET_BATCH, at)))
+            .chain([DEEP_OFFSET]);
         for (m, at) in order {
             let x = batch(gpu, &fixed, m, k, 180 + (m + at) as u64, at)?;
             let y = run(gpu, &kernels, &x, &w, m)?;
@@ -359,6 +370,10 @@ fn gemm_mma_rows_are_invariant(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
                 .collect::<Vec<_>>()
                 .join(", "),
             OFFSETS.map(|o| o.to_string()).join(" and ")
+        );
+        println!(
+            "INFO gemm_mma rows invariant n {n} k {k}: and at row {} of m {}",
+            DEEP_OFFSET.1, DEEP_OFFSET.0
         );
     }
     Ok(())

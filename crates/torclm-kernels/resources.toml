@@ -86,6 +86,11 @@ registers = 116
 local_bytes = 0
 shared_bytes = 0
 
+[gemm_mma_deep]
+registers = 170
+local_bytes = 0
+shared_bytes = 0
+
 [attention_prefill_tiled]
 registers = 122
 local_bytes = 0

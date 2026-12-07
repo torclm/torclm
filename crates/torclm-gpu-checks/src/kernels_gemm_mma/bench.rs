@@ -23,7 +23,7 @@ pub(crate) const MEASURED_PEAK_TFLOP_S: f64 = 116.2;
 const UNFUSED: [(usize, usize); 2] = [(1024, 4096), (12_288, 4096)];
 
 /// Prompt row counts, and decode batch row counts.
-const PROMPT_ROWS: [usize; 3] = [512, 2048, 4096];
+const PROMPT_ROWS: [usize; 4] = [512, 1024, 2048, 4096];
 const DECODE_ROWS: [usize; 4] = [2, 4, 8, 16];
 
 /// Launches queued back to back between two events, so a figure is the kernel's time on the

@@ -200,8 +200,10 @@ fn fused_linear_equals_separate(gpu: &Gpu, _scratch: &Path) -> Result<(), String
                 .zip(&w.widths)
                 .map(|(part, &width)| product(gpu, &kernels, &x, part, rows, width))
                 .collect::<Result<Vec<_>, _>>()?;
+            // The first difference may be in any row (a row whose `x` is zero at the planted
+            // place does not move), but it must be in the planted column.
             match first_difference(&got, &parts, &w.widths, rows) {
-                Some((0, col, ..)) if col == column => {}
+                Some((_, col, ..)) if col == column => {}
                 Some((row, col, ..)) => {
                     return Err(format!(
                         "{name} {rows} rows, planted at column {column}: the first difference is \

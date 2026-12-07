@@ -112,9 +112,15 @@ pub(super) fn rope_refuses_bad_launches(gpu: &Gpu, _scratch: &Path) -> Result<()
         offset: 0,
         stride: kv * hd - 1,
     };
+    // The values one place too far: each row's last value would be the next row's first.
+    let shifted = Strided {
+        offset: 13,
+        stride: 16,
+    };
     for (what, v_at) in [
         ("v too short for its stride", (&v_short, fused)),
         ("v rows overlapping", (&v_fused, overlapping)),
+        ("v running into the next row", (&v_fused, shifted)),
     ] {
         if launch_v(what, &q, &good, shape, v_at)? {
             return Err(format!("rope, {what}: was accepted"));

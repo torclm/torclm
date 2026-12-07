@@ -159,6 +159,18 @@ fn other_blocks_name_the_short_buffer() {
         )
         .contains("shorter than a row of 16")
     );
+    // Values placed one past where they end in the row run into the next token's queries.
+    let shifted = Strided {
+        offset: 49,
+        stride: 64,
+    };
+    assert!(
+        detail(
+            check_rope_and_store(&shape, 2, 16, in_fused, shifted),
+            "rope_and_store"
+        )
+        .contains("runs into the next row")
+    );
 
     // Positions uploaded for another step than the one computed are refused (attention, rope, embed).
     assert!(
