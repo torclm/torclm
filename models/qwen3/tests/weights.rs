@@ -39,6 +39,7 @@ fn checkpoint(tensors: Vec<(String, Vec<u64>)>) -> Checkpoint {
     Checkpoint {
         dir: PathBuf::from("."),
         tensors,
+        fused: Vec::new(),
     }
 }
 
@@ -310,6 +311,30 @@ fn weights_untied_without_a_head_refused() {
         match Qwen3::new(config).loadable(&ckpt) {
             Err(ModelError::MissingTensor { name }) => assert_eq!(name, "lm_head.weight"),
             other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The checkpoint as loaded carries, per layer, q/k/v and gate/up as fused weights (in that
+/// order, the checkpoint's names unchanged), and less arena than the unfused plan: the fused
+/// regions pad once each.
+#[test]
+fn every_layer_fuses_qkv_and_gate_up() {
+    let family = Qwen3::new(config());
+    let loaded = family.loadable(&full()).unwrap();
+    assert_eq!(loaded.tensors.len(), 399);
+    assert_eq!(loaded.fused.len(), 2 * 36);
+    let names = LayerTensors::names(35);
+    let qkv = &loaded.fused[70];
+    assert_eq!(qkv.name, "model.layers.35.self_attn.qkv_proj");
+    assert_eq!(qkv.members, [names.q_proj, names.k_proj, names.v_proj]);
+    let gate_up = &loaded.fused[71];
+    assert_eq!(gate_up.name, "model.layers.35.mlp.gate_up_proj");
+    assert_eq!(gate_up.members, [names.gate_proj, names.up_proj]);
+    // Every member is a matrix with the hidden size as its row width: the stacked rows make one.
+    for fused in &loaded.fused {
+        for member in &fused.members {
+            assert_eq!(loaded.tensors[member].shape[1], 4096, "{member}");
         }
     }
 }

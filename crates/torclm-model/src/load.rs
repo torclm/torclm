@@ -1,10 +1,12 @@
 //! Loading a checkpoint's weights into an arena of device memory.
 //!
 //! Every tensor gets its own region of the arena, named after the tensor and starting at a
-//! multiple of 256 bytes, whatever the tensor's offset in its file. Each file is read once, front
-//! to back, in chunks through one pinned staging buffer shared by the whole load; every chunk's
-//! bytes are copied to the regions they belong to ([`Stager::copy_segments`]). The arena space
-//! needed is [`Checkpoint::device_bytes`]: each tensor's size rounded up to 256 bytes, summed.
+//! multiple of 256 bytes, whatever the tensor's offset in its file; except the members of a
+//! fused weight ([`crate::FusedWeight`]), which share one such region, back to back in the order
+//! the fused weight names them. Each file is read once, front to back, in chunks through one
+//! pinned staging buffer shared by the whole load; every chunk's bytes are copied to the regions
+//! they belong to ([`Stager::copy_segments`]). The arena space needed is at most
+//! [`Checkpoint::device_bytes`]: each tensor's size rounded up to 256 bytes, summed.
 //!
 //! Files are validated by [`Checkpoint::open`] and opened again here. A file that changed in
 //! between is caught by the copy's short-read check, but only after the arena has been allocated
@@ -17,14 +19,19 @@ use std::time::Instant;
 use torclm_gpu::{Arena, ArenaError, Gpu, Region, Segment, Stager};
 
 use crate::checkpoint::open_regular;
+use crate::fused::check_fused;
 use crate::{Checkpoint, LoadError, TensorInfo};
 
 /// Where each tensor of a loaded checkpoint lives in the arena.
 #[derive(Debug, Clone)]
 pub struct WeightMap {
     /// Every tensor by name, with its device region and its description. Each region starts at a
-    /// multiple of 256 bytes.
+    /// multiple of 256 bytes, except a fused weight's members after its first, which start where
+    /// the previous member ends.
     pub entries: BTreeMap<String, (Region, TensorInfo)>,
+    /// Every fused weight by name: one region holding its members back to back, starting at a
+    /// multiple of 256 bytes.
+    pub fused: BTreeMap<String, Region>,
 }
 
 /// What a load moved and how long it took.
@@ -47,21 +54,59 @@ struct FileJob {
     segments: Vec<Segment>,
 }
 
-/// Where every tensor goes, and what to copy out of each file.
-type Placement = (BTreeMap<String, (Region, TensorInfo)>, Vec<FileJob>);
+/// Where every tensor goes, where every fused weight is, and what to copy out of each file.
+struct Placement {
+    entries: BTreeMap<String, (Region, TensorInfo)>,
+    fused: BTreeMap<String, Region>,
+    jobs: Vec<FileJob>,
+}
 
 /// Gives every tensor a region through `alloc` (files in path order, tensors in file order) and
-/// returns the placements and, per file, the segments to copy. Touches no GPU.
+/// returns the placements and, per file, the segments to copy. A fused weight's region is
+/// allocated when its first member in file order is reached, sized for all its members; each
+/// member is placed at the sum of the sizes of the members named before it. Touches no GPU.
 fn place(
     ckpt: &Checkpoint,
     mut alloc: impl FnMut(&str, u64) -> Result<Region, ArenaError>,
-) -> Result<Placement, ArenaError> {
+) -> Result<Placement, LoadError> {
+    check_fused(ckpt, &ckpt.fused)?;
+    // Each member's fused weight and byte offset inside it, and each fused weight's size.
+    let mut member_of: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    let mut sizes = Vec::with_capacity(ckpt.fused.len());
+    for (index, weight) in ckpt.fused.iter().enumerate() {
+        let mut at = 0u64;
+        for member in &weight.members {
+            member_of.insert(member, (index, at));
+            // check_fused found every member in the checkpoint.
+            let bytes = ckpt.tensors.get(member).map_or(0, |t| t.bytes);
+            at = at
+                .checked_add(bytes)
+                .ok_or_else(|| LoadError::FusedWeight {
+                    name: weight.name.clone(),
+                    detail: "its size overflows".to_string(),
+                })?;
+        }
+        sizes.push(at);
+    }
+    let mut regions: Vec<Option<Region>> = vec![None; ckpt.fused.len()];
     let mut all: Vec<&TensorInfo> = ckpt.tensors.values().collect();
     all.sort_by(|a, b| (&a.file, a.offset).cmp(&(&b.file, b.offset)));
     let mut entries = BTreeMap::new();
     let mut jobs: Vec<FileJob> = Vec::new();
     for tensor in all {
-        let region = alloc(&tensor.name, tensor.bytes)?;
+        let region = match member_of.get(tensor.name.as_str()) {
+            None => alloc(&tensor.name, tensor.bytes)?,
+            Some(&(index, at)) => {
+                let base = match regions[index] {
+                    Some(base) => base,
+                    None => *regions[index].insert(alloc(&ckpt.fused[index].name, sizes[index])?),
+                };
+                Region {
+                    offset: base.offset + at,
+                    bytes: tensor.bytes,
+                }
+            }
+        };
         if jobs.last().is_none_or(|job| job.file != tensor.file) {
             jobs.push(FileJob {
                 file: tensor.file.clone(),
@@ -76,7 +121,17 @@ fn place(
         }
         entries.insert(tensor.name.clone(), (region, tensor.clone()));
     }
-    Ok((entries, jobs))
+    let fused = ckpt
+        .fused
+        .iter()
+        .zip(regions)
+        .filter_map(|(weight, region)| Some((weight.name.clone(), region?)))
+        .collect();
+    Ok(Placement {
+        entries,
+        fused,
+        jobs,
+    })
 }
 
 /// Copies every tensor of `ckpt` into `arena`, one 256-aligned region each, reading each file
@@ -99,7 +154,11 @@ pub fn load_with_progress(
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(WeightMap, LoadStats), LoadError> {
     let started = Instant::now();
-    let (entries, jobs) = place(ckpt, |name, bytes| arena.alloc(name, bytes))?;
+    let Placement {
+        entries,
+        fused,
+        jobs,
+    } = place(ckpt, |name, bytes| arena.alloc(name, bytes))?;
     let mut stats = LoadStats {
         bytes: 0,
         seconds: 0.0,
@@ -128,7 +187,7 @@ pub fn load_with_progress(
         }
     }
     stats.seconds = started.elapsed().as_secs_f64();
-    Ok((WeightMap { entries }, stats))
+    Ok((WeightMap { entries, fused }, stats))
 }
 
 #[cfg(test)]
@@ -152,6 +211,7 @@ mod tests {
         Checkpoint {
             dir: PathBuf::from("."),
             tensors: tensors.into_iter().map(|t| (t.name.clone(), t)).collect(),
+            fused: Vec::new(),
         }
     }
 
@@ -169,7 +229,7 @@ mod tests {
     fn every_region_is_256_aligned_and_sized_by_its_tensor() {
         let ckpt = odd_checkpoint();
         let mut layout = ArenaLayout::new(ckpt.device_bytes());
-        let (entries, _) = place(&ckpt, |n, b| layout.alloc(n, b)).unwrap();
+        let entries = place(&ckpt, |n, b| layout.alloc(n, b)).unwrap().entries;
         assert_eq!(entries.len(), 4);
         for (name, (region, info)) in &entries {
             assert_eq!(region.offset % 256, 0, "{name}");
@@ -197,7 +257,7 @@ mod tests {
     fn segments_are_per_file_in_file_order() {
         let ckpt = odd_checkpoint();
         let mut layout = ArenaLayout::new(ckpt.device_bytes());
-        let (_, jobs) = place(&ckpt, |n, b| layout.alloc(n, b)).unwrap();
+        let jobs = place(&ckpt, |n, b| layout.alloc(n, b)).unwrap().jobs;
         assert_eq!(jobs.len(), 2);
         let offsets: Vec<u64> = jobs[0].segments.iter().map(|s| s.file_offset).collect();
         assert_eq!(offsets, [100, 103, 104]);
@@ -212,8 +272,93 @@ mod tests {
             tensor("b", "a.st", 64 + big, 8),
         ]);
         let mut layout = ArenaLayout::new(ckpt.device_bytes());
-        let (entries, jobs) = place(&ckpt, |n, b| layout.alloc(n, b)).unwrap();
+        let Placement { entries, jobs, .. } = place(&ckpt, |n, b| layout.alloc(n, b)).unwrap();
         assert_eq!(jobs[0].segments[1].file_offset, 64 + big);
         assert_eq!(entries["b"].0.offset, big);
+    }
+
+    #[test]
+    fn fused_members_are_back_to_back_in_the_order_named() {
+        // Members out of file order, one in another file, sizes not multiples of 256.
+        let mut ckpt = checkpoint(vec![
+            tensor("k", "a.st", 0, 300),
+            tensor("norm", "a.st", 300, 10),
+            tensor("q", "a.st", 310, 600),
+            tensor("v", "b.st", 0, 300),
+        ]);
+        ckpt = ckpt
+            .with_fused(vec![crate::FusedWeight {
+                name: "qkv".to_string(),
+                members: vec!["q".to_string(), "k".to_string(), "v".to_string()],
+            }])
+            .unwrap();
+        let mut layout = ArenaLayout::new(ckpt.device_bytes());
+        let Placement {
+            entries,
+            fused,
+            jobs,
+        } = place(&ckpt, |n, b| layout.alloc(n, b)).unwrap();
+        let qkv = fused["qkv"];
+        assert_eq!(qkv.offset % 256, 0);
+        assert_eq!(qkv.bytes, 1200);
+        assert_eq!(
+            entries["q"].0,
+            Region {
+                offset: qkv.offset,
+                bytes: 600
+            }
+        );
+        assert_eq!(
+            entries["k"].0,
+            Region {
+                offset: qkv.offset + 600,
+                bytes: 300
+            }
+        );
+        assert_eq!(
+            entries["v"].0,
+            Region {
+                offset: qkv.offset + 900,
+                bytes: 300
+            }
+        );
+        // The norm has a region of its own, outside the fused one.
+        let norm = entries["norm"].0;
+        assert!(norm.offset >= qkv.offset + qkv.bytes || norm.offset + norm.bytes <= qkv.offset);
+        // One region for the three (named after the fused weight), one for the norm.
+        let names: Vec<&str> = layout.regions().iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["qkv", "norm"]);
+        // Segments stay in file order, each file once.
+        let offsets: Vec<u64> = jobs[0].segments.iter().map(|s| s.file_offset).collect();
+        assert_eq!(offsets, [0, 300, 310]);
+        assert_eq!(jobs[1].segments[0].region, entries["v"].0);
+        // Less arena than the unfused plan (one padding instead of three).
+        assert!(
+            layout
+                .regions()
+                .last()
+                .map(|(_, r)| r.offset + r.bytes)
+                .unwrap()
+                < 1792
+        );
+    }
+
+    #[test]
+    fn a_fused_weight_missing_a_member_is_refused_before_any_allocation() {
+        let ckpt = checkpoint(vec![tensor("q", "a.st", 0, 4), tensor("k", "a.st", 4, 4)]);
+        let fused = ckpt
+            .with_fused(vec![crate::FusedWeight {
+                name: "qk".to_string(),
+                members: vec!["q".to_string(), "k".to_string()],
+            }])
+            .unwrap();
+        let without = fused.without(&["k".to_string()]);
+        let mut allocated = 0;
+        let result = place(&without, |n, b| {
+            allocated += 1;
+            ArenaLayout::new(1 << 20).alloc(n, b)
+        });
+        assert!(matches!(result, Err(LoadError::UnknownTensor { tensor }) if tensor == "k"));
+        assert_eq!(allocated, 0);
     }
 }

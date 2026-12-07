@@ -245,6 +245,7 @@ mod tests {
                 ("b".to_string(), tensor("b", Dtype::F32)),
             ]
             .into(),
+            fused: Vec::new(),
         }
     }
 

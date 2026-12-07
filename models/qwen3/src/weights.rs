@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use torclm_model::{Checkpoint, Dtype, ModelError};
+use torclm_model::{Checkpoint, Dtype, FusedWeight, ModelError};
 
 use crate::Qwen3Config;
 
@@ -145,6 +145,38 @@ impl<T> LayerTensors<T> {
             down_proj: f(&self.down_proj)?,
         })
     }
+}
+
+/// The names of layer `layer`'s two fused weights (not tensor names: regions of the arena).
+pub fn fused_names(layer: usize) -> (String, String) {
+    (
+        format!("model.layers.{layer}.self_attn.qkv_proj"),
+        format!("model.layers.{layer}.mlp.gate_up_proj"),
+    )
+}
+
+/// Each layer's fused weights: `q_proj`, `k_proj` and `v_proj` loaded as one
+/// `[(heads + 2 kv_heads) head_dim][hidden]` matrix, and `gate_proj` and `up_proj` as one
+/// `[2 intermediate][hidden]` matrix, rows in that order. The forward pass runs one matrix
+/// product for each, whose output row holds the queries, keys and values (the gate, then the up
+/// projection) side by side.
+pub fn fused_weights(c: &Qwen3Config) -> Vec<FusedWeight> {
+    (0..c.num_hidden_layers)
+        .flat_map(|layer| {
+            let names = LayerTensors::names(layer);
+            let (qkv, gate_up) = fused_names(layer);
+            [
+                FusedWeight {
+                    name: qkv,
+                    members: vec![names.q_proj, names.k_proj, names.v_proj],
+                },
+                FusedWeight {
+                    name: gate_up,
+                    members: vec![names.gate_proj, names.up_proj],
+                },
+            ]
+        })
+        .collect()
 }
 
 /// Every tensor the configuration expects, with its shape: the embedding, 11 per layer, the

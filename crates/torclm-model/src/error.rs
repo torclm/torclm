@@ -141,6 +141,16 @@ pub enum LoadError {
         tensor: String,
     },
 
+    /// A fused weight a family asked for cannot be placed (no member, a name already taken, a
+    /// tensor named twice).
+    #[error("fused weight `{name}`: {detail}")]
+    FusedWeight {
+        /// The fused weight.
+        name: String,
+        /// What is wrong.
+        detail: String,
+    },
+
     /// The arena has no room for the weights (the memory plan should have refused first).
     #[error(transparent)]
     Arena(#[from] ArenaError),

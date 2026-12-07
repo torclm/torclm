@@ -98,7 +98,10 @@ mod tests {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        WeightMap { entries }
+        WeightMap {
+            entries,
+            fused: BTreeMap::new(),
+        }
     }
 
     #[test]
