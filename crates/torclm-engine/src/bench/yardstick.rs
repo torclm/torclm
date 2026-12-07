@@ -6,7 +6,8 @@
 //!   attends to. `bytes read = weight bytes + KV bytes`, with `weight bytes = 2 · (layer
 //!   projection parameters + head parameters)` (BF16; the norms' few thousand values and the
 //!   `batch` embedding rows are left out, under 0.01 %) and `KV bytes = batch · KV bytes per
-//!   token · mean positions attended` over the window. The share is `bytes read / step time`
+//!   token · mean positions attended` over the window, from the tokens each request held when
+//!   the window started. The share is `bytes read / step time`
 //!   against the day's ceiling (`bandwidth::ceiling` by `CEILING_METHOD`, 256 MiB a run).
 //! - **Prompt processing: the share of the tensor cores' peak.** `FLOP = 2 · layer projection
 //!   parameters · rows computed + 2 · head parameters` (one logit row) `+ causal attention FLOP`,
@@ -71,11 +72,11 @@ impl Costs {
     }
 
     /// Bytes one step of a decode window reads, on average: the weights, and the keys and
-    /// values of `batch` rows that each started the window after a prompt of `prompt` tokens
-    /// and its first generated token. Window step `j` (1 to `steps`) attends `prompt + j`
-    /// positions, so the mean is `prompt + (steps + 1) / 2`.
-    pub fn decode_bytes_per_step(&self, batch: usize, prompt: usize, steps: usize) -> f64 {
-        let mean_positions = prompt as f64 + (steps as f64 + 1.0) / 2.0;
+    /// values of `batch` rows that each held `held` tokens (prompt and ids, the mean over the
+    /// rows) when the window started. Window step `j` (1 to `steps`) feeds the last id and
+    /// attends `held - 1 + j` positions, so the mean is `held - 1 + (steps + 1) / 2`.
+    pub fn decode_bytes_per_step(&self, batch: usize, held: f64, steps: usize) -> f64 {
+        let mean_positions = held - 1.0 + (steps as f64 + 1.0) / 2.0;
         self.weight_bytes() + batch as f64 * self.kv_bytes_per_token as f64 * mean_positions
     }
 
@@ -162,12 +163,18 @@ mod tests {
         assert_eq!(c.layer_projection_params, 6_945_767_424);
         assert_eq!(c.head_params, 622_329_856);
         assert_eq!(c.weight_bytes(), 15_136_194_560.0);
-        // 19 prompt tokens, 128 steps: a mean of 83.5 positions of 147,456 bytes.
-        let bytes = c.decode_bytes_per_step(1, 19, 128);
+        // 19 prompt tokens and the first id, 128 steps: a mean of 83.5 positions of 147,456
+        // bytes.
+        let bytes = c.decode_bytes_per_step(1, 20.0, 128);
         assert_eq!(bytes, 15_136_194_560.0 + 147_456.0 * 83.5);
         assert_eq!(
-            c.decode_bytes_per_step(4, 4000, 128) - c.weight_bytes(),
+            c.decode_bytes_per_step(4, 4001.0, 128) - c.weight_bytes(),
             4.0 * 147_456.0 * 4064.5
+        );
+        // Rows that start the window with more ids attend more positions: a mean of 3 ids.
+        assert_eq!(
+            c.decode_bytes_per_step(4, 4003.0, 128) - c.weight_bytes(),
+            4.0 * 147_456.0 * 4066.5
         );
     }
 

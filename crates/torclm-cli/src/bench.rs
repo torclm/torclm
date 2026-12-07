@@ -14,8 +14,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use torclm_api::{ChatTemplate, Message, RenderOptions, Tokenizer, sized_prompt};
 use torclm_engine::bench::{
-    Bench, CSV_HEADER, Costs, DECODE_STEPS, Outcome, PromptSize, Prompts, Workload, Yardstick,
-    parse_workloads,
+    Bench, CSV_HEADER, Costs, DECODE_STEPS, Outcome, PromptSize, Prompts, RunInfo, Workload,
+    Yardstick, needs, parse_workloads,
 };
 use torclm_engine::{EngineConfig, Session, SessionOptions};
 use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
@@ -131,8 +131,9 @@ fn command_line() -> String {
         .join(" ")
 }
 
-/// The checkpoint's name, revision and `config.json` digest, for the header.
-fn checkpoint_line(model: &hub::Model) -> Result<String, CliError> {
+/// The checkpoint's name, revision and `config.json` digest, for the header; and what names it
+/// in a CSV row: the revision, or `config.json sha256 <digest>` for a folder outside the cache.
+fn checkpoint_line(model: &hub::Model) -> Result<(String, String), CliError> {
     let dir = &model.dir;
     let config = dir.join("config.json");
     let bytes = std::fs::read(&config)
@@ -150,12 +151,16 @@ fn checkpoint_line(model: &hub::Model) -> Result<String, CliError> {
         .unwrap_or_else(|| "a folder outside the Hugging Face cache".to_string());
     let revision = cache_snapshot_id(dir)
         .and_then(|_| dir.file_name())
-        .map_or_else(
-            || "unknown (not a cache snapshot)".to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-    Ok(format!(
-        "checkpoint: {name}, revision {revision}, config.json sha256 {digest}"
+        .map(|n| n.to_string_lossy().into_owned());
+    let line = format!(
+        "checkpoint: {name}, revision {}, config.json sha256 {digest}",
+        revision
+            .as_deref()
+            .unwrap_or("unknown (not a cache snapshot)")
+    );
+    Ok((
+        line,
+        revision.unwrap_or_else(|| format!("config.json sha256 {digest}")),
     ))
 }
 
@@ -201,12 +206,20 @@ fn method_lines() -> [String; 3] {
     ]
 }
 
-/// The longest 120K prompt and its first id: the context the 120K workload needs.
+/// The context the 120K workload needs for its longest prompt ([`needs`]: the prompt and its
+/// first id).
 fn long_context_needed() -> usize {
-    PromptSize::K120
+    let longest = PromptSize::K120
         .tokens()
-        .map_or(0, |r: RangeInclusive<usize>| *r.end())
-        + 1
+        .map_or(0, |r: RangeInclusive<usize>| *r.end());
+    needs(
+        Workload::Ttft {
+            prompt: PromptSize::K120,
+            warm: false,
+        },
+        longest,
+    )
+    .0
 }
 
 /// Runs the command.
@@ -242,7 +255,22 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     let prefix_root = prefix_cache(dir, yarn.as_ref(), true, options.reproducible)?
         .ok_or_else(|| CliError::failed("no prefix cache root"))?;
     let sampling = sampling_defaults(dir)?;
-    let checkpoint = checkpoint_line(model)?;
+    let (checkpoint, revision) = checkpoint_line(model)?;
+    let run = RunInfo {
+        date: utc_now()?,
+        commit: version().to_string(),
+        revision,
+        mode: if options.reproducible {
+            "reproducible"
+        } else {
+            "default"
+        }
+        .to_string(),
+        yarn: yarn
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |y| format!("factor {}", y.factor)),
+        max_model_len: context,
+    };
     let prompts = prompts(dir, &workloads)?;
 
     let gpu = Gpu::open(0)?;
@@ -253,6 +281,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     let mut session = Session::open_with(&gpu, dir, family, &session_options, &mut log_open())?;
 
     println!("torclm bench {}", version());
+    println!("date: {}", run.date);
     println!("{checkpoint}");
     println!("command: {}", command_line());
     println!(
@@ -301,7 +330,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         match bench.run(workload, &prompts) {
             Ok(Outcome::Measured(line)) => {
                 println!("{}", line.text(&yardstick));
-                rows.push(line.csv_row(version(), &yardstick));
+                rows.push(line.csv_row(&run, &yardstick));
             }
             Ok(Outcome::Skipped(why)) => println!("{}: skipped: {why}", workload.name()),
             Err(e) => {
@@ -318,6 +347,15 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         Some(e) => Err(CliError::failed(e)),
         None => Ok(()),
     }
+}
+
+/// Now, UTC, RFC 3339 to the second (`2026-12-07T09:36:01Z`).
+fn utc_now() -> Result<String, CliError> {
+    let now = time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .map_err(CliError::failed)?;
+    now.format(&time::format_description::well_known::Rfc3339)
+        .map_err(CliError::failed)
 }
 
 fn write_csv(path: &Path, rows: &[String]) -> Result<(), CliError> {
@@ -342,6 +380,13 @@ mod tests {
         assert_eq!(long.messages.len(), 1);
         assert!(long.messages[0].content.len() > 4000);
         assert!(conversation("no-such-prompt").is_err());
+    }
+
+    #[test]
+    fn the_date_is_utc_to_the_second() {
+        let date = utc_now().unwrap();
+        assert_eq!(date.len(), 20, "{date}");
+        assert!(date.ends_with('Z') && date.as_bytes()[10] == b'T', "{date}");
     }
 
     #[test]

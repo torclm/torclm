@@ -38,9 +38,29 @@ pub struct Line {
     pub measured: Measured,
 }
 
+/// What names a run in each of its CSV rows, so rows of several runs appended to one file stay
+/// apart: when, which build, which checkpoint, and how the model was served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunInfo {
+    /// When the run started, UTC, RFC 3339 (`2026-12-07T09:36:01Z`).
+    pub date: String,
+    /// The build: `torclm --version`'s release and commit.
+    pub commit: String,
+    /// The checkpoint's revision (the hub commit), or its `config.json` SHA-256 when the folder
+    /// is not a cache snapshot.
+    pub revision: String,
+    /// `default` or `reproducible`.
+    pub mode: String,
+    /// The YaRN factor, or `none`.
+    pub yarn: String,
+    /// The context one request may use (`--max-model-len`).
+    pub max_model_len: usize,
+}
+
 /// The CSV file's first line; [`Line::csv_row`] gives the others.
-pub const CSV_HEADER: &str = "commit,workload,batch,prompt_tokens,cached_tokens,runs,unit,median,\
-min,max,ms_per_step,work,work_unit,yardstick,yardstick_unit,share_pct";
+pub const CSV_HEADER: &str = "date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,\
+batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,\
+yardstick_unit,share_pct";
 
 /// `text` as one CSV field: quoted, with its quotes doubled, when it holds a comma, a quote or a
 /// line break.
@@ -118,8 +138,8 @@ impl Line {
         }
     }
 
-    /// Its CSV row under [`CSV_HEADER`]; `commit` names the build.
-    pub fn csv_row(&self, commit: &str, yardstick: &Yardstick) -> String {
+    /// Its CSV row under [`CSV_HEADER`], named by `run`.
+    pub fn csv_row(&self, run: &RunInfo, yardstick: &Yardstick) -> String {
         let (cached, unit, s, step, work, work_unit, stick, stick_unit) = match self.measured {
             Measured::Decode {
                 tokens_per_s,
@@ -151,9 +171,14 @@ impl Line {
             ),
         };
         format!(
-            "{},{},{},{},{cached},{},{unit},{:.4},{:.4},{:.4},{step},{work:.0},{work_unit},\
-             {stick:.1},{stick_unit},{:.1}",
-            csv_field(commit),
+            "{},{},{},{},{},{},{},{},{},{cached},{},{unit},{:.4},{:.4},{:.4},{step},{work:.0},\
+             {work_unit},{stick:.1},{stick_unit},{:.1}",
+            csv_field(&run.date),
+            csv_field(&run.commit),
+            csv_field(&run.revision),
+            csv_field(&run.mode),
+            csv_field(&run.yarn),
+            run.max_model_len,
             self.workload.name(),
             self.workload.batch(),
             self.prompt_tokens,
@@ -177,6 +202,17 @@ mod tests {
         large_gb_s: 238.4,
         peak_tflop_s: 116.2,
     };
+
+    fn run(mode: &str) -> RunInfo {
+        RunInfo {
+            date: "2026-12-07T09:36:01Z".to_string(),
+            commit: "0.1.0 (commit abc1234)".to_string(),
+            revision: "b968826d".to_string(),
+            mode: mode.to_string(),
+            yarn: "none".to_string(),
+            max_model_len: 40_960,
+        }
+    }
 
     fn summary(median: f64, min: f64, max: f64) -> Summary {
         Summary {
@@ -233,22 +269,51 @@ mod tests {
              to 1.600), 58.10 TFLOP, 38.7 TFLOP/s, 33.3% of the tensor-core peak"
         );
         assert_eq!(
-            line.csv_row("abc1234", &DAY),
-            "abc1234,ttft-4k-warm,1,4012,4000,5,s,1.5000,1.4900,1.6000,,58100000000000,FLOP,\
-             116.2,TFLOP/s,33.3"
+            line.csv_row(&run("default"), &DAY),
+            "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
+             ttft-4k-warm,1,4012,4000,5,s,1.5000,1.4900,1.6000,,58100000000000,FLOP,116.2,\
+             TFLOP/s,33.3"
         );
     }
 
     #[test]
     fn the_csv_header_and_a_decode_row() {
-        assert_eq!(CSV_HEADER.split(',').count(), 16);
-        let row = decode().csv_row("0.1.0 (commit abc1234)", &DAY);
+        let columns: Vec<&str> = CSV_HEADER.split(',').collect();
+        assert_eq!(columns.len(), 21);
+        assert_eq!(
+            columns[..6],
+            [
+                "date",
+                "commit",
+                "checkpoint_revision",
+                "mode",
+                "yarn",
+                "max_model_len"
+            ]
+        );
+        let row = decode().csv_row(&run("default"), &DAY);
         assert_eq!(
             row,
-            "0.1.0 (commit abc1234),decode-b1-short,1,19,0,5,tokens/s,14.1400,14.1000,14.2000,\
-             70.70,15140000000,bytes,251.8,GB/s,85.0"
+            "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
+             decode-b1-short,1,19,0,5,tokens/s,14.1400,14.1000,14.2000,70.70,15140000000,bytes,\
+             251.8,GB/s,85.0"
         );
-        assert_eq!(row.split(',').count(), 16);
+        assert_eq!(row.split(',').count(), 21);
         assert_eq!(csv_field("a,\"b\""), "\"a,\"\"b\"\"\"");
+    }
+
+    #[test]
+    fn a_default_and_a_reproducible_row_differ_in_the_mode_column() {
+        let default = decode().csv_row(&run("default"), &DAY);
+        let reproducible = decode().csv_row(&run("reproducible"), &DAY);
+        let differ: Vec<usize> = default
+            .split(',')
+            .zip(reproducible.split(','))
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(differ, [3], "only the mode column differs");
+        assert_eq!(reproducible.split(',').nth(3), Some("reproducible"));
     }
 }

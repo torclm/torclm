@@ -163,6 +163,10 @@ pub struct Window {
     pub tokens_per_s: f64,
     /// Wall time per step of the window, in milliseconds.
     pub ms_per_step: f64,
+    /// Tokens a request held when the window started (its prompt and the ids it had), the mean
+    /// over the requests: the first requests of a batch keep decoding while the others prefill,
+    /// so they start the window with more than one id.
+    pub held_at_start: f64,
 }
 
 /// The options of request `seed` (the requests of a run differ by their seed).
@@ -189,9 +193,11 @@ pub fn decode_window<S: Step>(
     let seconds = started.elapsed().as_secs_f64();
     let tokens: usize = live.iter().zip(&start).map(|(l, s)| l.tokens - s).sum();
     end(core, &live)?;
+    let ids_at_start = start.iter().sum::<usize>() as f64 / start.len().max(1) as f64;
     Ok(Window {
         tokens_per_s: tokens as f64 / seconds,
         ms_per_step: seconds * 1000.0 / ran as f64,
+        held_at_start: prompt.len() as f64 + ids_at_start,
     })
 }
 

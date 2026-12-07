@@ -20,8 +20,8 @@ pub mod workloads;
 pub mod yardstick;
 
 pub use lab::Borrowed;
-pub use report::{CSV_HEADER, Line, Measured};
-pub use run::{Bench, Outcome, Prompts};
+pub use report::{CSV_HEADER, Line, Measured, RunInfo};
+pub use run::{Bench, Outcome, Prompts, needs};
 pub use stats::{Repeats, Summary, median, repeat};
 pub use workloads::{ALL, DECODE_STEPS, PromptSize, Workload, parse_workloads};
 pub use yardstick::{Costs, Yardstick, memory_share, peak_share};

@@ -41,11 +41,11 @@ Each decode line gives its **share of the memory ceiling**:
 ```
 bytes read a step = weight bytes + KV bytes
 weight bytes      = 2 x (projection parameters of every layer + head parameters)
-KV bytes          = batch x KV bytes per token x (prompt + (128 + 1) / 2)
+KV bytes          = batch x KV bytes per token x (held - 1 + (128 + 1) / 2)
 share             = bytes read a step / median step time / memory ceiling
 ```
 
-The weights are BF16. The head is read whole each step (with tied embeddings, it is the embedding table). The norms' weights and the batch's embedding rows are left out (under 0.01 %). Window step `j` attends `prompt + j` positions, so the mean over 128 steps is `prompt + 64.5`. For Qwen3-8B the weights are 15.14 GB a step and a token's keys and values 147,456 bytes.
+The weights are BF16. The head is read whole each step (with tied embeddings, it is the embedding table). The norms' weights and the batch's embedding rows are left out (under 0.01 %). `held` is the tokens a request holds when the window starts (its prompt and the ids it has, the mean over the batch: the first requests of a batch keep decoding while the others prefill, so they start with more than one id). Window step `j` attends `held - 1 + j` positions, so the mean over 128 steps is `held + 63.5`; for a request with only its first id, `prompt + 64.5`. For Qwen3-8B the weights are 15.14 GB a step and a token's keys and values 147,456 bytes.
 
 Each prompt line gives its **share of the tensor-core peak**:
 
@@ -60,13 +60,13 @@ A query row at position `p` (counting from 1) multiplies against `p` keys and `p
 
 ## The header and the CSV
 
-The header names the build (`torclm --version`'s release and commit), the checkpoint (hub id, revision, the SHA-256 of its `config.json`), the command line, the operator's note, the device and driver, `MemAvailable` before and after the load, the ceiling, the 1 GiB figure and the peak, and the engine's limits and mode. The CSV has one row a workload under the header line:
+The header names the start time (UTC), the build (`torclm --version`'s release and commit), the checkpoint (hub id, revision, the SHA-256 of its `config.json`), the command line, the operator's note, the device and driver, `MemAvailable` before and after the load, the ceiling, the 1 GiB figure and the peak, and the engine's limits and mode. The CSV has one row a workload under the header line:
 
 ```
-commit,workload,batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,yardstick_unit,share_pct
+date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,yardstick_unit,share_pct
 ```
 
-`unit` is `tokens/s` for decode and `s` for a prompt; `work` is the bytes a step reads (decode) or the FLOP computed (a prompt); `yardstick` is the ceiling in GB/s or the peak in TFLOP/s. Rows of several runs append to a dated file per machine.
+The first six columns name the run, so rows of several runs appended to one file stay apart: the start time (UTC, RFC 3339), the build, the checkpoint's revision (or its `config.json` SHA-256 for a folder outside the cache), the mode (`default` or `reproducible`), the YaRN factor (or `none`) and `--max-model-len`. `unit` is `tokens/s` for decode and `s` for a prompt; `work` is the bytes a step reads (decode) or the FLOP computed (a prompt); `yardstick` is the ceiling in GB/s or the peak in TFLOP/s. Rows of several runs append to a dated file per machine.
 
 ## Reading a result
 

@@ -15,6 +15,21 @@ use crate::{EngineConfig, EngineCore, RequestOptions, Sampling, SamplingRequest,
 /// The prompts' token ids, by size; the caller renders them (the engine has no text side).
 pub type Prompts = BTreeMap<PromptSize, Vec<u32>>;
 
+/// The context and the pool slots `workload` needs over a prompt of `prompt` tokens: the prompt
+/// and the ids a request generates (a first-token run, its one id; a decode window, the first id
+/// and the window's steps), and in the pool a block of slack a request.
+pub fn needs(workload: Workload, prompt: usize) -> (usize, usize) {
+    let ids = match workload {
+        Workload::Decode { .. } => DECODE_STEPS + 1,
+        Workload::Ttft { .. } => 1,
+    };
+    (prompt + ids, workload.batch() * (prompt + ids + BLOCK_SIZE))
+}
+
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len().max(1) as f64
+}
+
 /// What a workload gave.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -68,16 +83,12 @@ impl Bench<'_, '_> {
             .ok_or_else(|| format!("no {} prompt was made", workload.prompt().label()))?;
         let (pool, _) = self.session.geometry();
         let context = self.session.capacity();
-        let decode = match workload {
-            Workload::Decode { .. } => DECODE_STEPS,
-            Workload::Ttft { .. } => 1,
-        };
         let n = workload.batch();
-        let need_context = prompt.len() + decode + 1;
-        let need_pool = n * (prompt.len() + decode + BLOCK_SIZE);
+        let (need_context, need_pool) = needs(workload, prompt.len());
+        let ids = need_context - prompt.len();
         if need_context > context {
             return Ok(Outcome::Skipped(format!(
-                "a prompt of {} tokens and {decode} more need a context of {need_context}; it is \
+                "a prompt of {} tokens and {ids} id(s) need a context of {need_context}; it is \
                  {context} (--max-model-len)",
                 prompt.len()
             )));
@@ -108,7 +119,7 @@ impl Bench<'_, '_> {
                     ms_per_step: Summary::of(&pick(|w| w.ms_per_step))?,
                     bytes_per_step: self.costs.decode_bytes_per_step(
                         batch,
-                        prompt.len(),
+                        mean(&pick(|w| w.held_at_start)),
                         DECODE_STEPS,
                     ),
                 }
@@ -145,5 +156,25 @@ impl Bench<'_, '_> {
             prompt_tokens: prompt.len(),
             measured,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_first_token_needs_the_prompt_and_one_position() {
+        let long = Workload::Ttft {
+            prompt: PromptSize::K120,
+            warm: false,
+        };
+        let longest = PromptSize::K120.tokens().map_or(0, |r| *r.end());
+        assert_eq!(needs(long, longest), (120_051, 120_067));
+        let decode = Workload::Decode {
+            batch: 4,
+            prompt: PromptSize::K1,
+        };
+        assert_eq!(needs(decode, 1000), (1129, 4 * 1145));
     }
 }
