@@ -22,10 +22,12 @@ It needs the `kernels` build (see [CONTRIBUTING](../CONTRIBUTING.md#the-torclm-c
 
 | Name | What is timed | Runs |
 | --- | --- | --- |
-| `decode-b{1,4,8}-{short,1k,4k}` | 1, 4 or 8 copies of a prompt (one seed each) decode together; once every request has its first id, 128 decode steps are timed. Tokens per second (all requests together) and milliseconds a step. | median of 5 after 1 warm-up |
 | `ttft-4k-cold`, `ttft-32k-cold` | One request alone, from submission to its first id, the prefix cache off. | 4K: median of 5 after 1 warm-up; 32K: median of 3 after 1 |
 | `ttft-4k-warm`, `ttft-32k-warm` | The same prompt again with the prefix cache on: the warm-up computes it and leaves it in the cache, so each timed run computes only the rows past the last whole cached block (the line says how many tokens came from the cache). | as cold |
-| `ttft-120k-cold` | A prompt of about 120,000 tokens, cold. Only with YaRN (`--hf-overrides`, see [long contexts](serving.md#long-contexts-yarn)) at a context that holds it; `all` includes it then. | one run (about 9 minutes) |
+| `ttft-120k-cold` | A prompt of about 120,000 tokens, cold. Only with YaRN (`--hf-overrides`, see [long contexts](serving.md#long-contexts-yarn)) at a context that holds it; `all` includes it then. | one run (about 2 minutes; 9 under `--exact`) |
+| `decode-b{1,4,8}-{short,1k,4k}` | 1, 4 or 8 copies of a prompt (one seed each) decode together; once every request has its first id, 128 decode steps are timed. Tokens per second (all requests together) and milliseconds a step. | median of 5 after 1 warm-up |
+
+They run in this order, the prompts first: a long decode heats the GPU, and a compute-bound prompt measured right after it runs about 3 % slower (M4a S1 measured 1.551 s after `decode-b8-4k` against 1.50 s alone).
 
 The prompts are the repository's oracle prompts (`oracle/prompts.json`), compiled into the binary: `short` is the one-line question as the chat template renders it (19 tokens for Qwen3-8B), and the others repeat the long text and cut it at a word into 1,000-1,050, 4,000-4,050, 32,000-32,050 and 120,000-120,050 tokens. Requests use the checkpoint's sampling defaults with their own seed and no stop id, so no reply ends inside a run. A workload that the pool or the context cannot hold is printed as skipped, with the numbers.
 

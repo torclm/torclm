@@ -80,7 +80,8 @@ pub enum Workload {
 }
 
 /// Every workload, in the order they run (the 120K one only when the model is served with
-/// YaRN).
+/// YaRN): the prompts first, so a long decode never warms the GPU before a compute-bound prompt
+/// (M4a S1 measured a 4K prompt 3 % slower right after `decode-b8-4k`).
 pub const ALL: [Workload; 14] = {
     use PromptSize::{K1, K4, K32, K120, Short};
     const fn d(batch: usize, prompt: PromptSize) -> Workload {
@@ -90,6 +91,11 @@ pub const ALL: [Workload; 14] = {
         Workload::Ttft { prompt, warm }
     }
     [
+        t(K4, false),
+        t(K4, true),
+        t(K32, false),
+        t(K32, true),
+        t(K120, false),
         d(1, Short),
         d(1, K1),
         d(1, K4),
@@ -99,11 +105,6 @@ pub const ALL: [Workload; 14] = {
         d(8, Short),
         d(8, K1),
         d(8, K4),
-        t(K4, false),
-        t(K4, true),
-        t(K32, false),
-        t(K32, true),
-        t(K120, false),
     ]
 };
 
@@ -212,17 +213,21 @@ mod tests {
     fn all_is_the_default_and_holds_the_long_prompt_only_with_yarn() {
         let all = parse_workloads(None, false).unwrap();
         assert_eq!(all.len(), 13);
-        assert_eq!(all[0].name(), "decode-b1-short");
-        assert_eq!(all[12].name(), "ttft-32k-warm");
+        // Prompts first, then decode.
+        assert_eq!(all[0].name(), "ttft-4k-cold");
+        assert_eq!(all[3].name(), "ttft-32k-warm");
+        assert_eq!(all[4].name(), "decode-b1-short");
+        assert_eq!(all[12].name(), "decode-b8-4k");
         let with_yarn = parse_workloads(Some("all"), true).unwrap();
         assert_eq!(with_yarn.len(), 14);
-        assert_eq!(with_yarn[13].name(), "ttft-120k-cold");
+        assert_eq!(with_yarn[4].name(), "ttft-120k-cold");
+        assert_eq!(with_yarn[5].name(), "decode-b1-short");
     }
 
     #[test]
     fn names_and_groups_in_a_fixed_order_without_duplicates() {
         let picked = parse_workloads(Some(" ttft-4k-warm, decode-b8-4k,ttft-4k-warm "), false);
-        assert_eq!(names(&picked.unwrap()), ["decode-b8-4k", "ttft-4k-warm"]);
+        assert_eq!(names(&picked.unwrap()), ["ttft-4k-warm", "decode-b8-4k"]);
         let ttft = parse_workloads(Some("ttft"), false).unwrap();
         assert_eq!(
             names(&ttft),
@@ -259,7 +264,8 @@ mod tests {
     fn runs_per_workload() {
         let r = |w: Workload| (w.repeats().warmups, w.repeats().runs);
         assert_eq!(r(ALL[0]), (1, 5));
-        assert_eq!(r(ALL[11]), (1, 3));
-        assert_eq!(r(ALL[13]), (0, 1));
+        assert_eq!(r(ALL[2]), (1, 3));
+        assert_eq!(r(ALL[4]), (0, 1));
+        assert_eq!(r(ALL[5]), (1, 5));
     }
 }
