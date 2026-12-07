@@ -82,12 +82,12 @@ local_bytes = 0
 shared_bytes = 12288
 
 [gemm_mma_large]
-registers = 116
+registers = 110
 local_bytes = 0
 shared_bytes = 0
 
 [gemm_mma_deep]
-registers = 170
+registers = 168
 local_bytes = 0
 shared_bytes = 0
 
