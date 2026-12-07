@@ -17,7 +17,7 @@ use std::path::Path;
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::mma_probe::{
-    self, MmaProbeKernels, PEAK_BLOCKS_PER_SM, PEAK_CHAINS, PEAK_THREADS, Plant, TILE_OUTPUTS,
+    self, MmaProbeKernels, PEAK_CHAINS, PEAK_RUNS, Plant, TILE_OUTPUTS,
 };
 use torclm_kernels::mma_tile::{MMA_K, MMA_M, MMA_N};
 use torclm_reference::compare::bounds;
@@ -25,9 +25,7 @@ use torclm_reference::ops::matmul_t;
 
 use crate::checks::Check;
 use crate::kernels_rows::text;
-use crate::kit::{
-    exact_in_fp32, expect_pass, expect_planted, random_bf16, small_integers, time_median, upload,
-};
+use crate::kit::{exact_in_fp32, expect_pass, expect_planted, random_bf16, small_integers, upload};
 
 /// Every check of the probe, in the order they run.
 pub fn all() -> Vec<Check> {
@@ -403,30 +401,13 @@ fn mma_rounding_mode(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 }
 
 fn mma_peak(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    /// Rounds of 8 MMAs per warp in one run.
-    const ITERATIONS: u32 = 1024;
-    let kernels = load(gpu)?;
-    let threads = gpu.info().sm_count * PEAK_BLOCKS_PER_SM * PEAK_THREADS;
-    let stream = gpu.stream();
-    let mut out = DeviceBuffer::<f32>::zeroed(stream, threads as usize).map_err(text)?;
-    let micros = time_median("mma_peak", &mut || {
-        kernels.peak(stream, ITERATIONS, &mut out)?;
-        stream
-            .synchronize()
-            .map_err(torclm_gpu::GpuError::driver("waiting for a benchmark run"))
-    })?;
-    let sums = out.to_host_vec(stream).map_err(text)?;
-    stream.synchronize().map_err(text)?;
-    if !sums.iter().all(|s| s.is_finite() && *s > 0.0) {
-        return Err("a checksum is not a positive finite value".into());
-    }
-    let flop = mma_probe::peak_flop(threads, ITERATIONS);
-    let tflop_s = flop as f64 / (micros * 1e-6) / 1e12;
+    let peak = mma_probe::measure_peak(gpu).map_err(text)?;
+    let (warmups, runs) = PEAK_RUNS;
     println!(
-        "INFO bench mma_peak: {tflop_s:.1} TFLOP/s (dense BF16, FP32 accumulate, mma.sync \
-         m16n8k16, 4,096 FLOP an MMA; {} warps with {PEAK_CHAINS} MMAs in flight each, \
-         {micros:.0} µs a run, median of 20 after 2 warm-ups)",
-        threads / 32
+        "INFO bench mma_peak: {:.1} TFLOP/s (dense BF16, FP32 accumulate, mma.sync m16n8k16, \
+         4,096 FLOP an MMA; {} warps with {PEAK_CHAINS} MMAs in flight each, {:.0} µs a run, \
+         CUDA events, median of {runs} after {warmups} warm-ups)",
+        peak.tflop_s, peak.warps, peak.micros
     );
     Ok(())
 }

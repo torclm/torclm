@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Gpu, GpuError};
+use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 use torclm_kernels::add::AddKernels;
 use torclm_kernels::embed::EmbedKernels;
@@ -250,15 +250,14 @@ pub(super) fn embed_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let mut out = zeroed(gpu, rows * HIDDEN)?;
     let bytes = 2 * (rows * HIDDEN * 2) as u64;
     bench(
+        gpu,
         "embed_gather_rows 4096 x 4096",
         bytes,
         0,
         ceiling_gb_s(gpu)?,
         &mut || {
             kernels.gather_rows(gpu.stream(), &table, HIDDEN, VOCAB, &ids, &mut out)?;
-            gpu.stream()
-                .synchronize()
-                .map_err(GpuError::driver("waiting for a benchmark run"))
+            Ok(())
         },
     )
 }
@@ -271,15 +270,14 @@ pub(super) fn add_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let b = upload(gpu, &random_bf16(2, n, 8.0))?;
     let mut out = zeroed(gpu, n)?;
     bench(
+        gpu,
         "add_apply 4096 x 4096",
         3 * 2 * n as u64,
         n as u64,
         ceiling_gb_s(gpu)?,
         &mut || {
             kernels.add(gpu.stream(), &a, &b, &mut out, n)?;
-            gpu.stream()
-                .synchronize()
-                .map_err(GpuError::driver("waiting for a benchmark run"))
+            Ok(())
         },
     )
 }

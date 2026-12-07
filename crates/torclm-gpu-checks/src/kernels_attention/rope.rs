@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Gpu, GpuError};
+use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 use torclm_kernels::rope::{RopeKernels, RopeRows};
 use torclm_reference::compare::bounds;
@@ -310,6 +310,7 @@ pub(super) fn rope_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         // Q, K and V are read and Q, K and V are written (the table's few values aside).
         let bytes = 2 * 2 * (rows * (HEADS + 2 * KV_HEADS) * HEAD_DIM) as u64;
         bench(
+            gpu,
             &format!("rope_apply_and_store {rows} rows"),
             bytes,
             0,
@@ -330,9 +331,7 @@ pub(super) fn rope_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
                     &mut k_cache,
                     &mut v_cache,
                 )?;
-                gpu.stream()
-                    .synchronize()
-                    .map_err(GpuError::driver("waiting for a benchmark run"))
+                Ok(())
             },
         )?;
     }
