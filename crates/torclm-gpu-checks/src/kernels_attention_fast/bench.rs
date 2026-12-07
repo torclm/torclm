@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use torclm_gpu::{Gpu, GpuError};
+use torclm_gpu::Gpu;
 use torclm_kernels::attention::AttentionKernels;
 use torclm_kernels::attention_decode::AttentionDecodeKernels;
 use torclm_kernels::attention_prefill::{AttentionPrefillKernels, PrefillRows};
@@ -117,6 +117,7 @@ pub(super) fn attention_fast_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
         let flops = 2 * 2 * (HEADS * HEAD_DIM) as u64 * keys_seen;
         let bytes = 2 * 2 * (rows * SLOT) as u64;
         bench(
+            gpu,
             &format!("attention_prefill_tiled {rows} rows from 0"),
             bytes,
             flops,
@@ -135,8 +136,7 @@ pub(super) fn attention_fast_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
                     scale(),
                     &mut out,
                 )?;
-                s.synchronize()
-                    .map_err(GpuError::driver("waiting for a benchmark run"))
+                Ok(())
             },
         )?;
     }
@@ -155,6 +155,7 @@ pub(super) fn attention_fast_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
         let bytes = 2 * 2 * (rows * context * SLOT) as u64;
         let flops = 2 * 2 * (rows * context * HEADS * HEAD_DIM) as u64;
         bench(
+            gpu,
             &format!("attention_decode {rows} rows at context {context}"),
             bytes,
             flops,
@@ -174,8 +175,7 @@ pub(super) fn attention_fast_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
                     &mut scratch,
                     &mut out,
                 )?;
-                s.synchronize()
-                    .map_err(GpuError::driver("waiting for a benchmark run"))
+                Ok(())
             },
         )?;
     }

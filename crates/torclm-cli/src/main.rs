@@ -6,6 +6,7 @@
 //! - `torclm tokenize <model> --messages <file>`: the prompt and token ids of a conversation.
 //! - `torclm chat --model <model>`: a conversation with the model, one turn a line.
 //! - `torclm serve --model <model>`: an OpenAI-compatible Chat Completions endpoint.
+//! - `torclm bench --model <model>`: the engine's speed on fixed workloads, with receipts.
 //!
 //! A model is a folder or a Hugging Face hub id ([`hub`]), made a folder before anything else
 //! runs.
@@ -14,6 +15,7 @@
 //! 1 failed, 2 the model does not fit in memory, 3 unsupported hardware or driver, 64 wrong
 //! command line.
 
+mod bench;
 mod chat;
 mod check;
 mod config;
@@ -243,6 +245,38 @@ enum Command {
         #[command(flatten)]
         vllm: Box<VllmOnly>,
     },
+    /// Measure the engine's speed on fixed workloads through the engine core (no HTTP): decode
+    /// against the day's memory ceiling, prompts against the tensor cores' peak.
+    Bench {
+        #[command(flatten)]
+        model: ModelArg,
+        #[command(flatten)]
+        hub: HubArgs,
+        /// Tokens one request holds at most (as for `serve`; `auto` or -1, or leaving it out:
+        /// the positions the model is served at).
+        #[arg(long, value_parser = max_model_len_arg, allow_negative_numbers = true)]
+        max_model_len: Option<usize>,
+        /// Bytes of the KV pool (as for `serve`; default 18 GiB).
+        #[arg(long, value_parser = kv_bytes_arg)]
+        kv_cache_memory_bytes: Option<u64>,
+        #[command(flatten)]
+        hf_overrides: HfOverridesArg,
+        /// Every projection on the tensor-core GEMM.
+        #[arg(long)]
+        reproducible: bool,
+        /// The workloads, comma separated: names such as `decode-b1-short` or `ttft-32k-warm`,
+        /// or the groups `all` (the default), `decode`, `ttft`. `ttft-120k-cold` needs YaRN
+        /// (`--hf-overrides`); `all` holds it when YaRN is on.
+        #[arg(long, value_name = "LIST")]
+        workloads: Option<String>,
+        /// Also write the results as CSV to this file (replaced if it exists).
+        #[arg(long, value_name = "FILE")]
+        csv: Option<PathBuf>,
+        /// A free-text note printed in the header: the machine's state (CI idle or not, what
+        /// else runs).
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -346,6 +380,33 @@ fn run(command: Command) -> Result<(), CliError> {
                     seed,
                     prefix_caching: prefix_caching.on(),
                     hf_overrides: hf_overrides.get(),
+                },
+                &config,
+            )
+        }
+        Command::Bench {
+            model: value,
+            hub,
+            max_model_len,
+            kv_cache_memory_bytes,
+            hf_overrides,
+            reproducible,
+            workloads,
+            csv,
+            note,
+        } => {
+            let config = Config::from_env()?;
+            let model = model(value.value(), &hub, &config.hub)?;
+            bench::run(
+                &model,
+                bench::Options {
+                    max_model_len: max_model_len.filter(|n| *n != AUTO_LEN),
+                    kv_cache_memory_bytes,
+                    hf_overrides: hf_overrides.get(),
+                    reproducible,
+                    workloads,
+                    csv,
+                    note,
                 },
                 &config,
             )

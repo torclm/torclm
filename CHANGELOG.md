@@ -4,6 +4,14 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- `torclm bench`: the engine's speed on fixed workloads (decode at batch 1, 4 and 8 after prompts of a line, 1K and 4K tokens; time to first token at 4K and 32K, cold and warm, and at 120K with YaRN), each line with its median, its range and its share of the day's memory ceiling (decode) or tensor-core peak (prompts), a receipt header and `--csv` ([measuring speed](docs/bench.md)).
+
+### Changed
+
+- The GPU checks' per-kernel `INFO bench` lines time the device with CUDA events instead of the host's wall time around a launch and a synchronization; short kernels read faster than before.
+
 ## [0.1.0] - 2026-12-06
 
 The first release (the earlier tags `v0.0.1` and `v0.0.2` are reference points for the book, not releases): `torclm serve` answers OpenAI's Chat Completions with Qwen3-8B, and other Qwen3 sizes, on a DGX Spark, for one person and a few agents at once, with every kernel written in Rust: a prefix cache answers a coding agent's next turn in seconds, and YaRN takes Qwen3-8B to 131,072 positions. Pre-alpha: it works, it is checked, and it is young.

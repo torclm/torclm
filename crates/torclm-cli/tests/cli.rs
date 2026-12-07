@@ -456,6 +456,48 @@ fn serve_without_kernels_exits_3() {
     assert!(!stderr(&output).contains("cli-test-key-text"));
 }
 
+#[cfg(not(feature = "kernels"))]
+#[test]
+fn bench_takes_the_model_options_and_without_kernels_exits_3() {
+    let dir = fixture("");
+    let dir = dir.to_str().unwrap();
+    for args in [
+        vec!["bench", "--model", dir],
+        vec![
+            "bench",
+            dir,
+            "--offline",
+            "--max-model-len",
+            "32k",
+            "--kv-cache-memory-bytes",
+            "6Gi",
+            "--reproducible",
+            "--workloads",
+            "decode-b1-short,ttft",
+            "--csv",
+            "out.csv",
+            "--note",
+            "CI idle; $(not run) `nor this`",
+        ],
+    ] {
+        let output = torclm(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("this build has no GPU kernels"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty());
+    }
+    let output = torclm(&["bench", dir, "--max-num-seqs", "4"]);
+    assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
+}
+
 #[test]
 fn serve_listens_on_localhost_by_default() {
     let help = torclm(&["serve", "--help"]);

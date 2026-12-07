@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use torclm_gpu::{Arena, Gpu, GpuError, copy_file_to_device};
+use torclm_gpu::{Arena, Gpu, copy_file_to_device};
 use torclm_kernels::Bf16;
 use torclm_kernels::rmsnorm::RmsnormKernels;
 use torclm_kernels::swiglu::SwigluKernels;
@@ -264,15 +264,14 @@ pub(super) fn swiglu_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let up = upload(gpu, &random_bf16(2, n, 4.0))?;
     let mut out = zeroed(gpu, n)?;
     bench(
+        gpu,
         "swiglu_apply 4096 x 12288",
         3 * 2 * n as u64,
         5 * n as u64,
         ceiling_gb_s(gpu)?,
         &mut || {
             kernels.swiglu(gpu.stream(), &gate, &up, &mut out, n)?;
-            gpu.stream()
-                .synchronize()
-                .map_err(GpuError::driver("waiting for a benchmark run"))
+            Ok(())
         },
     )
 }
@@ -289,15 +288,14 @@ pub(super) fn rmsnorm_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let mut out = zeroed(gpu, rows * width)?;
     let bytes = 2 * (rows * width * 2) as u64;
     bench(
+        gpu,
         "rmsnorm_rows 4096 x 4096",
         bytes,
         4 * (rows * width) as u64,
         ceiling_gb_s(gpu)?,
         &mut || {
             kernels.rmsnorm(gpu.stream(), &x, &weight, &mut out, rows, width, EPS)?;
-            gpu.stream()
-                .synchronize()
-                .map_err(GpuError::driver("waiting for a benchmark run"))
+            Ok(())
         },
     )
 }

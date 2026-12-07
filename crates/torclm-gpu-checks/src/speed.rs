@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use torclm_api::{ChatTemplate, Message, RenderOptions, Tokenizer, sized_prompt};
+use torclm_engine::bench::{self, Repeats, median, stats::list};
 use torclm_engine::{
     EngineConfig, EngineError, RequestOptions, Sampling, SamplingRequest, Session, SessionOptions,
 };
@@ -100,9 +101,6 @@ const UPLOAD_STEPS: usize = 32;
 
 /// The share of a decode step above which the upload changes (the brief).
 const UPLOAD_LIMIT: f64 = 0.01;
-
-/// A run still busy after this many steps is a livelock.
-const MAX_STEPS: usize = 20_000;
 
 /// How long a load waits for memory the previous session freed to come back.
 const MEMORY_WAIT: Duration = Duration::from_secs(120);
@@ -335,31 +333,15 @@ fn open_session<'g>(
     }
 }
 
-/// The median (the upper middle for an even count); an error, not a panic, when there is no
-/// value (no timed step of the kind asked for), so the check fails and the others still run.
-fn median(values: &[f64]) -> Result<f64, String> {
-    let mut values = values.to_vec();
-    values.sort_by(f64::total_cmp);
-    values
-        .get(values.len() / 2)
-        .copied()
-        .ok_or_else(|| "no measurement to take the median of".to_string())
-}
-
-fn list(values: &[f64], digits: usize) -> String {
-    values
-        .iter()
-        .map(|v| format!("{v:.digits$}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// [`WARMUPS`] warm-ups, then [`RUNS`] timed runs of `one`.
-fn repeat<T>(mut one: impl FnMut() -> Result<T, String>) -> Result<Vec<T>, String> {
-    for _ in 0..WARMUPS {
-        one()?;
-    }
-    (0..RUNS).map(|_| one()).collect()
+fn repeat<T>(one: impl FnMut() -> Result<T, String>) -> Result<Vec<T>, String> {
+    bench::repeat(
+        Repeats {
+            warmups: WARMUPS,
+            runs: RUNS,
+        },
+        one,
+    )
 }
 
 /// `Ok` when met, else the numbers.
@@ -370,17 +352,5 @@ fn verdict(met: bool, what: String) -> Result<(), String> {
     } else {
         println!("INFO speed verdict: {what}: missed");
         Err(format!("{what}: missed"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::median;
-
-    #[test]
-    fn the_median_of_nothing_is_an_error_not_a_panic() {
-        assert_eq!(median(&[5.0, 1.0, 3.0]), Ok(3.0));
-        assert_eq!(median(&[4.0, 1.0]), Ok(4.0));
-        assert!(median(&[]).is_err());
     }
 }

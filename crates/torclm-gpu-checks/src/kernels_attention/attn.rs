@@ -350,6 +350,7 @@ pub(super) fn attention_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
         let keys_seen: u64 = (0..rows).map(|t| (first + t + 1) as u64).sum();
         let flops = 2 * 2 * HEADS as u64 * HEAD_DIM as u64 * keys_seen;
         bench(
+            gpu,
             &format!("attention_reference {rows} rows, context {visible}"),
             bytes,
             flops,
@@ -368,9 +369,7 @@ pub(super) fn attention_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
                     scale(),
                     &mut out,
                 )?;
-                gpu.stream()
-                    .synchronize()
-                    .map_err(GpuError::driver("waiting for a benchmark run"))
+                Ok(())
             },
         )?;
     }

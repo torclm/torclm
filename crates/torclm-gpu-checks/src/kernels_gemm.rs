@@ -317,15 +317,14 @@ fn gemm_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         let mut y = zeroed(gpu, m * n)?;
         let bytes = 2 * (m * k + n * k + m * n) as u64;
         bench(
+            gpu,
             &format!("gemm_reference m {m} n {n} k {k}"),
             bytes,
             2 * (m * n * k) as u64,
             ceiling,
             &mut || {
                 kernels.matmul_t(gpu.stream(), &x.device, &w.device, m, n, k, &mut y)?;
-                gpu.stream()
-                    .synchronize()
-                    .map_err(GpuError::driver("waiting for a benchmark run"))
+                Ok(())
             },
         )?;
     }

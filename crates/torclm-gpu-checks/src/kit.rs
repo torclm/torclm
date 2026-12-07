@@ -10,7 +10,6 @@
 
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::Instant;
 
 use cuda_core::DeviceBuffer;
 use cuda_device::vector::U32x4;
@@ -118,15 +117,14 @@ fn bench_reports_a_kernel(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         .prepare_read_unrolled(threads)
         .map_err(|e| e.to_string())?;
     bench(
+        gpu,
         "probe_read_unrolled",
         BYTES as u64,
         0,
         ceiling_gb_s,
         &mut || {
             launch.launch(stream, &src, &mut out)?;
-            stream
-                .synchronize()
-                .map_err(GpuError::driver("waiting for a benchmark run"))
+            Ok(())
         },
     )
 }
@@ -274,36 +272,51 @@ pub fn bench_line(what: &str, micros: f64, bytes: u64, flops: u64, ceiling_gb_s:
     )
 }
 
-/// Times `launch` (2 warm-ups, then the median of 20) and prints the `INFO bench` line. `launch`
-/// must queue the kernel and wait for it (synchronize the stream), so each call is one run.
-/// `bytes` and `flops` are what one run moves and computes.
+/// Times `launch` ([`time_median`]) and prints the `INFO bench` line. `bytes` and `flops` are
+/// what one run moves and computes.
 pub fn bench(
+    gpu: &Gpu,
     what: &str,
     bytes: u64,
     flops: u64,
     ceiling_gb_s: f64,
     launch: &mut dyn FnMut() -> Result<(), GpuError>,
 ) -> Result<(), String> {
-    let micros = time_median(what, launch)?;
+    let micros = time_median(gpu, what, launch)?;
     println!("{}", bench_line(what, micros, bytes, flops, ceiling_gb_s));
     Ok(())
 }
 
-/// The median time of `launch` in microseconds, after 2 warm-ups, over 20 timed runs: what
-/// [`bench`] measures, for a check that prints its own line. `launch` must wait for its work.
+/// The median device time of `launch` in microseconds, over 20 timed runs after 2 warm-ups: what
+/// [`bench`] measures, for a check that prints its own line. `launch` queues its kernel on the
+/// device's stream (`gpu.stream()`) and returns without waiting; each run is timed by two CUDA
+/// events recorded on that stream around it, so the time is the device's, not the host's wait
+/// for the launch and the synchronization. The host's few microseconds to queue the one launch
+/// still separate the two events on an idle stream, so the shortest kernels read a little long.
 pub fn time_median(
+    gpu: &Gpu,
     what: &str,
     launch: &mut dyn FnMut() -> Result<(), GpuError>,
 ) -> Result<f64, String> {
+    let fail = |e: &dyn std::fmt::Display| format!("{what}: {e}");
+    let event = || gpu.context().new_event().map_err(|e| fail(&e));
+    let (start, stop) = (event()?, event()?);
+    let stream = gpu.stream();
+    median_of_runs(&mut || {
+        start.record(stream).map_err(|e| fail(&e))?;
+        launch().map_err(|e| fail(&e))?;
+        stop.record(stream).map_err(|e| fail(&e))?;
+        let ms = start.elapsed_ms(&stop).map_err(|e| fail(&e))?;
+        Ok(f64::from(ms) * 1e3)
+    })
+}
+
+/// The median of 20 timed runs of `run` (each returns its own time) after 2 warm-ups.
+fn median_of_runs(run: &mut dyn FnMut() -> Result<f64, String>) -> Result<f64, String> {
     for _ in 0..2 {
-        launch().map_err(|e| format!("{what}: {e}"))?;
+        run()?;
     }
-    let mut times = Vec::with_capacity(20);
-    for _ in 0..20 {
-        let started = Instant::now();
-        launch().map_err(|e| format!("{what}: {e}"))?;
-        times.push(started.elapsed().as_secs_f64() * 1e6);
-    }
+    let times = (0..20).map(|_| run()).collect::<Result<Vec<_>, _>>()?;
     Ok(median(times))
 }
 
@@ -418,11 +431,12 @@ mod tests {
     #[test]
     fn bench_runs_two_warm_ups_and_twenty_timed_runs() {
         let mut calls = 0;
-        bench("k", 1, 1, 1.0, &mut || {
+        // Each run returns its call number: the median of calls 3 to 22 is the 11th, call 13.
+        let median = median_of_runs(&mut || {
             calls += 1;
-            Ok(())
+            Ok(f64::from(calls))
         })
         .unwrap();
-        assert_eq!(calls, 22);
+        assert_eq!((calls, median), (22, 13.0));
     }
 }

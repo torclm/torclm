@@ -17,7 +17,7 @@ use std::sync::Arc;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::async_copy::{cp_async_commit_group, cp_async_wait_group};
 use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread};
-use torclm_gpu::{GpuError, KernelResources, kernel_resources};
+use torclm_gpu::{Gpu, GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
 use crate::mma_tile::{self, MMA_K, MMA_M, MMA_N, STEP_ROW_WORDS};
@@ -346,6 +346,77 @@ impl MmaProbeKernels {
 pub fn peak_flop(threads: u32, iterations: u32) -> u64 {
     let warps = u64::from(threads / 32);
     warps * u64::from(iterations) * PEAK_CHAINS * FLOP_PER_MMA
+}
+
+/// Rounds of [`PEAK_CHAINS`] MMAs per warp in one run of [`measure_peak`].
+pub const PEAK_ITERATIONS: u32 = 1024;
+
+/// Warm-up runs, then timed runs, of [`measure_peak`].
+pub const PEAK_RUNS: (usize, usize) = (2, 20);
+
+/// The measured BF16 tensor-core peak ([`measure_peak`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Peak {
+    /// TFLOP/s of the median run.
+    pub tflop_s: f64,
+    /// The median run's device time, in microseconds.
+    pub micros: f64,
+    /// Warps of the grid (each with [`PEAK_CHAINS`] MMAs in flight).
+    pub warps: u32,
+}
+
+/// The day's BF16 tensor-core peak, the figure a prompt step is held against: `mma_probe_peak`
+/// at [`PEAK_BLOCKS_PER_SM`] blocks a multiprocessor, [`PEAK_ITERATIONS`] rounds a warp, timed
+/// with CUDA events around each launch, the median of the timed runs after the warm-ups
+/// ([`PEAK_RUNS`]). Every thread's checksum must come back positive and finite, so a run that
+/// did not compute cannot report a speed.
+pub fn measure_peak(gpu: &Gpu) -> Result<Peak, GpuError> {
+    let kernels = MmaProbeKernels::load(gpu.context())?;
+    let threads = gpu.info().sm_count * PEAK_BLOCKS_PER_SM * PEAK_THREADS;
+    let stream = gpu.stream();
+    let mut out = DeviceBuffer::<f32>::zeroed(stream, threads as usize)
+        .map_err(GpuError::driver("allocating the peak probe's output"))?;
+    let event = || {
+        gpu.context()
+            .new_event()
+            .map_err(GpuError::driver("creating an event"))
+    };
+    let (start, stop) = (event()?, event()?);
+    let (warmup, runs) = PEAK_RUNS;
+    let mut times = Vec::with_capacity(runs);
+    for run in 0..warmup + runs {
+        start
+            .record(stream)
+            .map_err(GpuError::driver("timing a run"))?;
+        kernels.peak(stream, PEAK_ITERATIONS, &mut out)?;
+        stop.record(stream)
+            .map_err(GpuError::driver("timing a run"))?;
+        let ms = start
+            .elapsed_ms(&stop)
+            .map_err(GpuError::driver("timing a run"))?;
+        if run >= warmup {
+            times.push(f64::from(ms));
+        }
+    }
+    let sums = out
+        .to_host_vec(stream)
+        .map_err(GpuError::driver("reading the peak probe's output"))?;
+    stream
+        .synchronize()
+        .map_err(GpuError::driver("waiting for the peak probe"))?;
+    if !sums.iter().all(|s| s.is_finite() && *s > 0.0) {
+        return Err(GpuError::ResultMismatch {
+            kernel: "mma_probe_peak",
+            detail: "a checksum is not a positive finite value".to_string(),
+        });
+    }
+    times.sort_by(f64::total_cmp);
+    let ms = times[times.len() / 2];
+    Ok(Peak {
+        tflop_s: peak_flop(threads, PEAK_ITERATIONS) as f64 / (ms * 1e-3) / 1e12,
+        micros: ms * 1e3,
+        warps: threads / 32,
+    })
 }
 
 fn launch_error(kernel: &'static str, detail: &dyn std::fmt::Display) -> GpuError {

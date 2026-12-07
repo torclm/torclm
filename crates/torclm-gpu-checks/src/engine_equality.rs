@@ -35,12 +35,13 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use torclm_engine::bench::Borrowed;
 use torclm_engine::{
     EngineConfig, EngineCore, EngineError, Event, FinishReason, ROPE_AS_CONFIGURED, RequestOptions,
     Session, SessionOptions, Step, StepReport, checkpoint_name, prefix_root,
 };
 use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu, mem_available_bytes};
-use torclm_model::{RequestId, StepBatch};
+use torclm_model::RequestId;
 use torclm_oracle::{Manifest, OracleFile, Tolerances, read_dir, read_tolerances_for};
 
 use judge::{against_solo, bitwise};
@@ -207,54 +208,6 @@ fn open_session<'g>(gpu: &'g Gpu, model_dir: &Path) -> Result<Session<'g>, Strin
                 ));
             }
         }
-    }
-}
-
-/// A borrowed session behind [`Step`], so each run's core can be dropped and the session kept.
-/// It keeps the mode the session had when the core was made, and refuses a step in another: the
-/// mode is part of the prefix cache's chain root, so it never changes under a live core.
-pub(crate) struct Borrowed<'s, 'g> {
-    session: &'s mut Session<'g>,
-    reproducible: bool,
-}
-
-impl<'s, 'g> Borrowed<'s, 'g> {
-    /// `session`, in the mode it has now.
-    pub(crate) fn new(session: &'s mut Session<'g>) -> Borrowed<'s, 'g> {
-        let reproducible = session.reproducible();
-        Borrowed {
-            session,
-            reproducible,
-        }
-    }
-}
-
-impl Step for Borrowed<'_, '_> {
-    fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
-        if self.session.reproducible() != self.reproducible {
-            return Err(EngineError::Options(
-                "the session's mode changed under a live core (the prefix cache's root names \
-                 the mode): make a new core instead"
-                    .to_string(),
-            ));
-        }
-        self.session.step(batch)
-    }
-
-    fn capacity(&self) -> usize {
-        self.session.capacity()
-    }
-
-    fn max_rows(&self) -> usize {
-        self.session.max_rows()
-    }
-
-    fn pool_blocks(&self) -> usize {
-        self.session.pool_blocks()
-    }
-
-    fn vocab(&self) -> usize {
-        self.session.vocab()
     }
 }
 

@@ -1,0 +1,211 @@
+//! The two yardsticks every speed figure is printed against (design §2), and the work a step
+//! does that they divide.
+//!
+//! - **Decode: the share of the memory ceiling.** A decode step must read every weight of the
+//!   projections and of the head once, and the keys and values of every position each row
+//!   attends to. `bytes read = weight bytes + KV bytes`, with `weight bytes = 2 · (layer
+//!   projection parameters + head parameters)` (BF16; the norms' few thousand values and the
+//!   `batch` embedding rows are left out, under 0.01 %) and `KV bytes = batch · KV bytes per
+//!   token · mean positions attended` over the window, from the tokens each request held when
+//!   the window started. The share is `bytes read / step time`
+//!   against the day's ceiling (`bandwidth::ceiling` by `CEILING_METHOD`, 256 MiB a run).
+//! - **Prompt processing: the share of the tensor cores' peak.** `FLOP = 2 · layer projection
+//!   parameters · rows computed + 2 · head parameters` (one logit row) `+ causal attention FLOP`,
+//!   with `causal attention FLOP = layers · heads · 4 · head_dim · Σ positions seen`: each query
+//!   row at position `p` (counting from 1) multiplies against `p` keys (`q·k`) and `p` values
+//!   (`p·v`), 2 FLOP a multiply-add each. Rows already in the prefix cache are not computed and
+//!   not counted. The share is `FLOP / time to first token` against `mma_probe_peak`.
+
+use torclm_gpu::{Gpu, GpuError};
+use torclm_kernels::bandwidth::{CEILING_METHOD, LARGE_BUFFER_METHOD, ceiling, measure_streaming};
+use torclm_kernels::mma_probe::measure_peak;
+use torclm_model::ModelShape;
+
+/// Bytes of one weight value: BF16.
+pub const WEIGHT_BYTES: u64 = 2;
+
+/// What a model's steps cost, from its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Costs {
+    /// Parameters of every decoder layer's projections together (Q, K, V, O, gate, up, down).
+    pub layer_projection_params: u64,
+    /// Parameters of the head (`vocab · hidden`; with tied embeddings, the embedding table it
+    /// reads).
+    pub head_params: u64,
+    /// Bytes of keys and values one token holds in the pool, every layer together.
+    pub kv_bytes_per_token: u64,
+    /// Decoder layers.
+    pub layers: u64,
+    /// Query heads.
+    pub heads: u64,
+    /// Values per head.
+    pub head_dim: u64,
+}
+
+impl Costs {
+    /// The costs of a model of `shape` whose KV pool holds `kv_bytes_per_token` bytes a token
+    /// (the family's state spec).
+    pub fn of(shape: &ModelShape, kv_bytes_per_token: u64) -> Costs {
+        let [hidden, heads, kv_heads, head_dim, inter] = [
+            shape.hidden,
+            shape.heads,
+            shape.kv_heads,
+            shape.head_dim,
+            shape.intermediate,
+        ]
+        .map(|v| v as u64);
+        let attention = 2 * hidden * heads * head_dim + 2 * hidden * kv_heads * head_dim;
+        let mlp = 3 * hidden * inter;
+        Costs {
+            layer_projection_params: shape.layers as u64 * (attention + mlp),
+            head_params: shape.vocab as u64 * hidden,
+            kv_bytes_per_token,
+            layers: shape.layers as u64,
+            heads,
+            head_dim,
+        }
+    }
+
+    /// Weight bytes a step reads, whatever its rows: every projection and the head, once.
+    pub fn weight_bytes(&self) -> f64 {
+        (WEIGHT_BYTES * (self.layer_projection_params + self.head_params)) as f64
+    }
+
+    /// Bytes one step of a decode window reads, on average: the weights, and the keys and
+    /// values of `batch` rows that each held `held` tokens (prompt and ids, the mean over the
+    /// rows) when the window started. Window step `j` (1 to `steps`) feeds the last id and
+    /// attends `held - 1 + j` positions, so the mean is `held - 1 + (steps + 1) / 2`.
+    pub fn decode_bytes_per_step(&self, batch: usize, held: f64, steps: usize) -> f64 {
+        let mean_positions = held - 1.0 + (steps as f64 + 1.0) / 2.0;
+        self.weight_bytes() + batch as f64 * self.kv_bytes_per_token as f64 * mean_positions
+    }
+
+    /// Useful FLOP of computing a prompt's rows `cached + 1` to `tokens` (the first `cached`
+    /// rows came from the prefix cache) and the one logit row.
+    pub fn prompt_flop(&self, cached: usize, tokens: usize) -> f64 {
+        let rows = tokens.saturating_sub(cached) as f64;
+        // Σ p for p in cached+1..=tokens.
+        let triangle = |n: usize| n as f64 * (n as f64 + 1.0) / 2.0;
+        let seen = triangle(tokens) - triangle(cached.min(tokens));
+        let attention = (self.layers * self.heads * 4 * self.head_dim) as f64 * seen;
+        2.0 * self.layer_projection_params as f64 * rows + 2.0 * self.head_params as f64 + attention
+    }
+}
+
+/// The share (0 to 1 and more) of a ceiling of `ceiling_gb_s` GB/s that reading `bytes` in
+/// `seconds` reaches.
+pub fn memory_share(bytes: f64, seconds: f64, ceiling_gb_s: f64) -> f64 {
+    bytes / seconds / 1e9 / ceiling_gb_s
+}
+
+/// The share of a peak of `peak_tflop_s` TFLOP/s that `flop` in `seconds` reaches.
+pub fn peak_share(flop: f64, seconds: f64, peak_tflop_s: f64) -> f64 {
+    flop / seconds / 1e12 / peak_tflop_s
+}
+
+/// The day's yardsticks, measured on the device before the model loads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Yardstick {
+    /// The streaming ceiling in GB/s: the best run of the probes and the decode GEMV by
+    /// `CEILING_METHOD` (256 MiB a run), the figure `torclm check` prints.
+    pub ceiling_gb_s: f64,
+    /// The kernel the ceiling came from.
+    pub ceiling_kernel: &'static str,
+    /// The same over 1 GiB a run (`LARGE_BUFFER_METHOD`): information, never the yardstick.
+    pub large_gb_s: f64,
+    /// The BF16 tensor-core peak in TFLOP/s (`mma_probe_peak`, median run).
+    pub peak_tflop_s: f64,
+}
+
+impl Yardstick {
+    /// Measures the three figures on `gpu` (a few seconds; needs about 1 GiB of device memory).
+    pub fn measure(gpu: &Gpu) -> Result<Yardstick, GpuError> {
+        let none = || GpuError::KernelLaunch {
+            kernel: "probe",
+            detail: "no streaming run was timed".to_string(),
+        };
+        let runs = measure_streaming(gpu, CEILING_METHOD)?;
+        let top = ceiling(&runs).ok_or_else(none)?;
+        let large = measure_streaming(gpu, LARGE_BUFFER_METHOD)?;
+        let large_top = ceiling(&large).ok_or_else(none)?;
+        Ok(Yardstick {
+            ceiling_gb_s: top.best_gb_per_s().ok_or_else(none)?,
+            ceiling_kernel: top.kernel,
+            large_gb_s: large_top.best_gb_per_s().ok_or_else(none)?,
+            peak_tflop_s: measure_peak(gpu)?.tflop_s,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 8B checkpoint the engine is measured on: 36 layers, 32 query and 8 key/value heads of
+    /// 128, a feed-forward of 12,288, a vocabulary of 151,936.
+    fn eight_b() -> Costs {
+        let shape = ModelShape {
+            hidden: 4096,
+            layers: 36,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 12_288,
+            vocab: 151_936,
+            max_positions: 40_960,
+        };
+        Costs::of(&shape, 36 * 2 * 8 * 128 * 2)
+    }
+
+    #[test]
+    fn the_weights_of_a_step_are_the_projections_and_the_head() {
+        let c = eight_b();
+        assert_eq!(c.layer_projection_params, 6_945_767_424);
+        assert_eq!(c.head_params, 622_329_856);
+        assert_eq!(c.weight_bytes(), 15_136_194_560.0);
+        // 19 prompt tokens and the first id, 128 steps: a mean of 83.5 positions of 147,456
+        // bytes.
+        let bytes = c.decode_bytes_per_step(1, 20.0, 128);
+        assert_eq!(bytes, 15_136_194_560.0 + 147_456.0 * 83.5);
+        assert_eq!(
+            c.decode_bytes_per_step(4, 4001.0, 128) - c.weight_bytes(),
+            4.0 * 147_456.0 * 4064.5
+        );
+        // Rows that start the window with more ids attend more positions: a mean of 3 ids.
+        assert_eq!(
+            c.decode_bytes_per_step(4, 4003.0, 128) - c.weight_bytes(),
+            4.0 * 147_456.0 * 4066.5
+        );
+    }
+
+    #[test]
+    fn the_memory_share_on_fixed_numbers() {
+        // 15.14 GB in 70.7 ms against 251.8 GB/s: 85.0 %.
+        let share = memory_share(15.14e9, 0.0707, 251.8);
+        assert_eq!(format!("{:.1}", share * 100.0), "85.0");
+        assert!((share - 0.850_46).abs() < 1e-5, "{share}");
+    }
+
+    #[test]
+    fn prompt_flop_count_projections_and_causal_attention() {
+        let c = eight_b();
+        // 4,000 rows: 2 · 6.946 G · 4,000 + the head's one row + 36 · 32 · 4 · 128 · 8,002,000.
+        let flop = c.prompt_flop(0, 4000);
+        let want = 2.0 * 6_945_767_424.0 * 4000.0 + 2.0 * 622_329_856.0 + 589_824.0 * 8_002_000.0;
+        assert_eq!(flop, want);
+        assert!((flop / 1e12 - 60.29).abs() < 0.01, "{flop}");
+        // Cached rows are not computed: 3,984 cached of 4,000 leaves 16 rows at positions
+        // 3,985 to 4,000.
+        let warm = c.prompt_flop(3984, 4000);
+        let seen: f64 = (3985..=4000).map(f64::from).sum();
+        assert_eq!(
+            warm,
+            2.0 * 6_945_767_424.0 * 16.0 + 2.0 * 622_329_856.0 + 589_824.0 * seen
+        );
+        // 60.29 TFLOP in 1.543 s against 116.2 TFLOP/s: 33.6 %.
+        assert_eq!(
+            format!("{:.1}", peak_share(flop, 1.543, 116.2) * 100.0),
+            "33.6"
+        );
+    }
+}
