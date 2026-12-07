@@ -9,10 +9,14 @@
 //!   computes 32 columns of `y` (8 a warp, one MMA tile), so the weight, read once, is the cost:
 //!   the kernel streams it with [`SMALL_STAGES`] stages of `cp.async` in flight.
 //! - `gemm_mma_large` (`m > 16`, a prompt): a block of 8 warps computes a 128 x 128 tile of `y`,
-//!   the warps as 2 x 4, each a 64 x 32 piece (4 x 4 MMA tiles, 64 FP32 accumulators a thread);
-//!   `k` advances 32 at a time through a ring of [`LARGE_STAGES`] stages in shared memory, filled
-//!   by `cp.async` two stages ahead of the MMAs. Blocks are ordered in groups of [`GROUP_M`]
-//!   row tiles, so the tiles running at once share their rows of `x` and of `w` in the L2.
+//!   the warps as 2 x 4, each a 64 x 32 piece (4 x 4 MMA tiles, 64 FP32 accumulators a thread,
+//!   the loops over them unrolled so they stay in registers); `k` advances 32 at a time through
+//!   a ring of [`LARGE_STAGES`] (3) stages in dynamic shared memory ([`LARGE_SHARED_BYTES`],
+//!   48 KiB, two blocks a multiprocessor; up to 99 KiB with the opt-in the launch makes),
+//!   filled by `cp.async` two stages ahead of the MMAs. Blocks are ordered in groups of
+//!   [`GROUP_M`] row tiles, so the tiles running at once share their rows of `x` and of `w` in
+//!   the L2. Deeper rings and wider tiles (4 stages; 128 x 256 and 256 x 128 tiles, 96 KiB)
+//!   measured no faster on the GB10 (`docs/kernels.md`).
 //!
 //! In both, a stage holds rows of 32 values (64 bytes, four 16-byte chunks); chunk `q` of row
 //! `r` is stored at chunk `q ^ ((r / 2) % 4)` of its row (an XOR swizzle), so the eight rows an
@@ -35,7 +39,9 @@ use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::async_copy::{cp_async_cg_zfill_16, cp_async_commit_group, cp_async_wait_group};
 use cuda_device::shared::cvta_generic_to_shared_u32;
 use cuda_device::wmma::{ldmatrix_x2_shared_u32, ldmatrix_x4_shared_u32};
-use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread};
+use cuda_device::{
+    DisjointSlice, DynamicSharedArray, SharedArray, cuda_module, kernel, launch_contract, thread,
+};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
@@ -53,8 +59,8 @@ mod tiling;
 
 use tiling::*;
 pub use tiling::{
-    GROUP_M, K_TILE, LARGE_STAGES, LARGE_THREADS, LARGE_TILE_M, LARGE_TILE_N, MAX_ROWS,
-    SMALL_MAX_ROWS, SMALL_STAGES, SMALL_THREADS, SMALL_TILE_N, large_tile,
+    GROUP_M, K_TILE, LARGE_SHARED_BYTES, LARGE_STAGES, LARGE_THREADS, LARGE_TILE_M, LARGE_TILE_N,
+    MAX_ROWS, SMALL_MAX_ROWS, SMALL_STAGES, SMALL_THREADS, SMALL_TILE_N, large_tile,
 };
 
 #[cuda_module]
@@ -166,12 +172,13 @@ mod kernels {
     }
 
     /// `gemm_mma_large`'s copies of tile `t` into its stage, then a commit (as
-    /// [`issue_small`]). Thread `tid` copies chunks `tid` and `tid + 256` of `A` and of `B`
-    /// (128 rows x 4 chunks each): rows `tid / 4` and `tid / 4 + 64`, chunk `tid % 4`.
+    /// [`issue_small`]). Thread `tid` copies chunks `tid + 256 c` of `A` and of `B` (128 rows x
+    /// 4 chunks each, `c < 2`): rows `tid / 4 + 64 c`, chunk `tid % 4`.
     ///
     /// # Safety
-    /// As [`issue_small`], for `tid < 256`, issued in the iteration of tile `t - 2`, after its
-    /// barrier, which follows every read of the stage (tile `t - 3`'s).
+    /// As [`issue_small`], for `tid < 256`, issued in the iteration of tile
+    /// `t - (LARGE_STAGES - 1)`, after its barrier, which follows every read of the stage (tile
+    /// `t - LARGE_STAGES`'s).
     #[inline(always)]
     unsafe fn issue_large(
         t: usize,
@@ -184,18 +191,25 @@ mod kernels {
         if t < tiles {
             let stage = t % LARGE_STAGES;
             let (row, q, k0) = (tid / ROW_CHUNKS, tid % ROW_CHUNKS, t * K_TILE);
-            let half = LARGE_THREADS as usize / ROW_CHUNKS;
-            // SAFETY: rows row and row + 64 are below the stages' 128; x holds m * k and w n * k
-            // values (launch contract), both 16-byte aligned with k a multiple of 32 (host
-            // checks), k0 + 32 <= k; the stages are inside the rings.
-            unsafe {
-                let a_stage = a_ring.add(stage * LARGE_A_STAGE);
-                let b_stage = b_ring.add(stage * LARGE_B_STAGE);
-                let (x, w, m, n, k) = (ops.x, ops.w, ops.m, ops.n, ops.k);
-                copy_chunk(a_stage, row, q, x, row0 + row, m, k, k0);
-                copy_chunk(a_stage, row + half, q, x, row0 + row + half, m, k, k0);
-                copy_chunk(b_stage, row, q, w, col0 + row, n, k, k0);
-                copy_chunk(b_stage, row + half, q, w, col0 + row + half, n, k, k0);
+            let step = LARGE_THREADS as usize / ROW_CHUNKS;
+            let a_stage = a_ring.wrapping_add(stage * LARGE_A_STAGE);
+            let b_stage = b_ring.wrapping_add(stage * LARGE_B_STAGE);
+            let (x, w, m, n, k) = (ops.x, ops.w, ops.m, ops.n, ops.k);
+            let mut c = 0usize;
+            while c < LARGE_A_COPIES {
+                let r = row + c * step;
+                // SAFETY: r < 128, a row of the A stage, inside the ring; x holds m * k values
+                // (launch contract), 16-byte aligned with k a multiple of 32 (host checks),
+                // k0 + 32 <= k.
+                unsafe { copy_chunk(a_stage, r, q, x, row0 + r, m, k, k0) };
+                c += 1;
+            }
+            let mut c = 0usize;
+            while c < LARGE_B_COPIES {
+                let r = row + c * step;
+                // SAFETY: r < 128, a row of the B stage, inside the ring; as above for w (n * k).
+                unsafe { copy_chunk(b_stage, r, q, w, col0 + r, n, k, k0) };
+                c += 1;
             }
         }
         // SAFETY: commits this thread's own copies only.
@@ -300,11 +314,13 @@ mod kernels {
     /// `gemm_mma_large`: block `b` computes the 128 x 128 tile of `y` given by
     /// [`large_tile`]; warp `v` the 64 x 32 piece at rows `64 (v / 4)`, columns `32 (v % 4)` of
     /// it. The host checks that `k` is a non-zero multiple of 32, that `x` and `w` start 16-byte
-    /// aligned, and launches one block per tile.
+    /// aligned, and launches one block per tile with [`LARGE_SHARED_BYTES`] of dynamic shared
+    /// memory: the `A` ring (3 stages of 128 rows), then the `B` ring (3 stages of 128 rows).
     #[kernel]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
+        dynamic_shared = 49152,
         requires = (x.len() >= m * k, w.len() >= n * k, y.len() >= m * n)
     )]
     pub fn gemm_mma_large(
@@ -315,9 +331,6 @@ mod kernels {
         k: u64,
         mut y: DisjointSlice<Bf16>,
     ) {
-        static mut A_RING: SharedArray<u32, LARGE_A_RING, 16> = SharedArray::UNINIT;
-        static mut B_RING: SharedArray<u32, LARGE_B_RING, 16> = SharedArray::UNINIT;
-
         let tid = thread::threadIdx_x() as usize;
         let (lane, warp) = (tid % 32, tid / 32);
         let (m, n, k) = (m as usize, n as usize, k as usize);
@@ -327,8 +340,10 @@ mod kernels {
             (warp / LARGE_WARPS_N) * WARP_M,
             (warp % LARGE_WARPS_N) * WARP_N,
         );
-        let a_ring = core::ptr::addr_of_mut!(A_RING) as *mut u32;
-        let b_ring = core::ptr::addr_of_mut!(B_RING) as *mut u32;
+        // The rings, in the dynamic shared memory of the launch (LARGE_SHARED_BYTES, 16-byte
+        // aligned): A's LARGE_A_RING words, then B's.
+        let a_ring = DynamicSharedArray::<u32, 16>::get();
+        let b_ring = a_ring.wrapping_add(LARGE_A_RING);
         let tiles = k / K_TILE;
         let ops = Operands { x, w, m, n, k };
 
@@ -336,7 +351,7 @@ mod kernels {
         let mut t = 0usize;
         while t < LARGE_STAGES - 1 {
             // SAFETY: tid < 256 (the block), the kernel's rings, the launch contract and host
-            // checks on ops; tiles 0..2, before any read.
+            // checks on ops; tiles 0..LARGE_STAGES - 1, before any read.
             unsafe { issue_large(t, tiles, tid, (row0, col0), (a_ring, b_ring), &ops) };
             t += 1;
         }
@@ -356,6 +371,7 @@ mod kernels {
             let a_stage = a_ring.wrapping_add(stage * LARGE_A_STAGE) as *const u32;
             let b_stage = b_ring.wrapping_add(stage * LARGE_B_STAGE) as *const u32;
             let mut sub = 0usize;
+            #[unroll]
             while sub < K_TILE / MMA_K {
                 // SAFETY: the whole warp, converged (tiles is one value for all
                 // threads); rows warp_row + 16 i + 15 < 128 and warp_col + 16 p + 15 < 128 are
@@ -363,6 +379,7 @@ mod kernels {
                 let (a, b) = unsafe {
                     let mut a = [[0u32; 4]; WARP_TILES_M];
                     let mut i = 0usize;
+                    #[unroll]
                     while i < WARP_TILES_M {
                         a[i] = ldmatrix_x4_shared_u32(x4_address(
                             a_stage,
@@ -374,6 +391,7 @@ mod kernels {
                     }
                     let mut b = [[0u32; 4]; WARP_TILES_N / 2];
                     let mut p = 0usize;
+                    #[unroll]
                     while p < WARP_TILES_N / 2 {
                         b[p] = ldmatrix_x4_shared_u32(x4_address(
                             b_stage,
@@ -386,8 +404,10 @@ mod kernels {
                     (a, b)
                 };
                 let mut i = 0usize;
+                #[unroll]
                 while i < WARP_TILES_M {
                     let mut j = 0usize;
+                    #[unroll]
                     while j < WARP_TILES_N {
                         let pair = b[j / 2];
                         let frag = if j.is_multiple_of(2) {
@@ -408,10 +428,13 @@ mod kernels {
         }
 
         let mut i = 0usize;
+        #[unroll]
         while i < WARP_TILES_M {
             let mut j = 0usize;
+            #[unroll]
             while j < WARP_TILES_N {
                 let mut e = 0usize;
+                #[unroll]
                 while e < 4 {
                     let (r, c) = mma_tile::acc_coords(lane, e);
                     let row = row0 + warp_row + i * MMA_M + r;
@@ -500,7 +523,7 @@ impl GemmMmaKernels {
                 .gemm_mma_small(stream, &prepared, x, w, m, n, k, y)
                 .map_err(|e| fail(e.to_string()))
         } else {
-            let config = LaunchConfig1D::new(blocks, LARGE_THREADS, 0);
+            let config = LaunchConfig1D::new(blocks, LARGE_THREADS, LARGE_SHARED_BYTES as u32);
             let prepared = self
                 .module
                 .prepare_gemm_mma_large(config)

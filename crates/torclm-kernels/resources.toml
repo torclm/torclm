@@ -82,9 +82,9 @@ local_bytes = 0
 shared_bytes = 12288
 
 [gemm_mma_large]
-registers = 124
+registers = 116
 local_bytes = 0
-shared_bytes = 49152
+shared_bytes = 0
 
 [attention_prefill_tiled]
 registers = 122

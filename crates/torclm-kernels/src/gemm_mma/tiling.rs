@@ -44,6 +44,21 @@ pub(super) const LARGE_B_STAGE: usize = LARGE_TILE_N * ROW_WORDS;
 pub(super) const LARGE_A_RING: usize = LARGE_STAGES * LARGE_A_STAGE;
 pub(super) const LARGE_B_RING: usize = LARGE_STAGES * LARGE_B_STAGE;
 
+/// Bytes of dynamic shared memory a block of `gemm_mma_large` takes: its two rings (the
+/// kernel's `dynamic_shared`, a literal there, kept equal by a test). Within the 99 KiB the
+/// GB10 allows a block when the launch opts in (the launch contract does, when the kernel is
+/// prepared), so a deeper ring or a wider tile is a change of these constants. At 48 KiB a
+/// multiprocessor holds two blocks, which measured faster than one block of a deeper ring or a
+/// wider tile (`docs/kernels.md`).
+pub const LARGE_SHARED_BYTES: usize = 4 * (LARGE_A_RING + LARGE_B_RING);
+const _: () = assert!(LARGE_SHARED_BYTES <= 101_376);
+
+/// 16-byte chunks of `A` and of `B` each thread of `gemm_mma_large` copies per stage.
+pub(super) const LARGE_A_COPIES: usize = LARGE_TILE_M * ROW_CHUNKS / LARGE_THREADS as usize;
+pub(super) const LARGE_B_COPIES: usize = LARGE_TILE_N * ROW_CHUNKS / LARGE_THREADS as usize;
+const _: () = assert!(LARGE_A_COPIES * LARGE_THREADS as usize == LARGE_TILE_M * ROW_CHUNKS);
+const _: () = assert!(LARGE_B_COPIES * LARGE_THREADS as usize == LARGE_TILE_N * ROW_CHUNKS);
+
 /// Groups of copies `cp.async.wait_group` may leave pending when the oldest stage must have
 /// landed: the stages in flight ahead of it.
 pub(super) const SMALL_PENDING: u32 = SMALL_STAGES as u32 - 2;
@@ -53,6 +68,10 @@ pub(super) const LARGE_PENDING: u32 = LARGE_STAGES as u32 - 2;
 pub(super) const LARGE_WARPS_N: usize = 4;
 pub(super) const WARP_M: usize = 64;
 pub(super) const WARP_N: usize = 32;
+const _: () = assert!(
+    (LARGE_TILE_M / WARP_M) * (LARGE_TILE_N / WARP_N) * 32 == LARGE_THREADS as usize
+        && LARGE_TILE_N / WARP_N == LARGE_WARPS_N
+);
 /// MMA tiles of a warp's piece: 4 of 16 rows, 4 of 8 columns.
 pub(super) const WARP_TILES_M: usize = WARP_M / MMA_M;
 pub(super) const WARP_TILES_N: usize = WARP_N / MMA_N;
@@ -150,6 +169,15 @@ mod tests {
         assert_eq!(large_tile(0, 4096, 4096), (0, 0));
         assert_eq!(large_tile(1, 4096, 4096), (1, 0));
         assert_eq!(large_tile(8, 4096, 4096), (0, 1));
+        // The fused widths: q/k/v (6,144 columns) and gate/up (24,576).
+        for (m, n) in [(2048usize, 6144usize), (4096, 24_576), (300, 6144)] {
+            let (tiles_m, tiles_n) = (m.div_ceil(LARGE_TILE_M), n.div_ceil(LARGE_TILE_N));
+            let mut seen = vec![false; tiles_m * tiles_n];
+            for block in 0..tiles_m * tiles_n {
+                let (i, j) = large_tile(block, m, n);
+                assert!(!std::mem::replace(&mut seen[i * tiles_n + j], true));
+            }
+        }
     }
 
     #[test]
@@ -208,9 +236,15 @@ mod tests {
             grid(1143, 4096, 4096, lens(1143, 4096, 4096)),
             Ok(Some(9 * 32))
         );
-        // The shared memory of each configuration: the large ring fills the 48 KiB a block
-        // takes without opting in, exactly.
+        assert_eq!(
+            grid(2048, 6144, 4096, lens(2048, 6144, 4096)),
+            Ok(Some(16 * 48))
+        );
+        // The shared memory of each configuration: the small ring is static, 12 KiB; the large
+        // one is the dynamic 48 KiB of three stages of a 128 x 128 tile, 32 values deep.
         assert_eq!(4 * (SMALL_A_RING + SMALL_B_RING), 12 * 1024);
-        assert_eq!(4 * (LARGE_A_RING + LARGE_B_RING), 48 * 1024);
+        assert_eq!(LARGE_SHARED_BYTES, 3 * (128 + 128) * 64);
+        // The kernel's launch contract says `dynamic_shared = 49152`.
+        assert_eq!(LARGE_SHARED_BYTES, 49_152);
     }
 }
