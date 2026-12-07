@@ -41,7 +41,12 @@ pub fn config(step_rows: usize) -> EngineConfig {
         prefill_cap: step_rows.min(32),
         control_capacity: 64,
         block_limit: None,
-        prefix_cache: Some(prefix_root("test fixtures", ROPE_AS_CONFIGURED, false)),
+        prefix_cache: Some(prefix_root(
+            "test fixtures",
+            ROPE_AS_CONFIGURED,
+            torclm_model::PrecisionConfig::default(),
+            false,
+        )),
     }
 }
 

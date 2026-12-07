@@ -212,6 +212,7 @@ fn cached_core(block_limit: Option<u32>) -> EngineCore<PagedFake> {
         prefix_cache: Some(torclm_engine::prefix_root(
             "the checks' fake",
             torclm_engine::ROPE_AS_CONFIGURED,
+            torclm_model::PrecisionConfig::default(),
             true,
         )),
         ..EngineConfig::default()

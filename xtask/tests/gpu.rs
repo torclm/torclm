@@ -52,6 +52,7 @@ fn options_are_read() {
             tolerances: None,
             hidden_reference: None,
             rope_reference: None,
+            exact: false,
         }
     );
 }
@@ -392,6 +393,7 @@ fn quoting_survives_a_single_quote() {
         tolerances: None,
         hidden_reference: None,
         rope_reference: None,
+        exact: false,
     };
     assert!(lock_script(&o).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
@@ -521,6 +523,7 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         tolerances: None,
         hidden_reference: None,
         rope_reference: None,
+        exact: false,
     };
     let script = remote_script(&o, &manifest());
     assert_eq!(
@@ -674,6 +677,7 @@ fn options() -> Options {
         tolerances: None,
         hidden_reference: None,
         rope_reference: None,
+        exact: false,
     }
 }
 
@@ -1254,4 +1258,19 @@ fn rope_reference_must_be_inside_a_mount_and_is_passed_to_both_passes() {
             "`{bad}` was accepted"
         );
     }
+}
+
+#[test]
+fn exact_is_passed_to_both_passes() {
+    let o = parse_args(&args(&["--host", "h", "--exact", "--only", "e1_"])).unwrap();
+    assert!(o.exact);
+    let script = remote_script(&o, &manifest());
+    assert_eq!(
+        script.matches("--only 'e1_' --exact").count(),
+        2,
+        "{script}"
+    );
+    let plain = parse_args(&args(&["--host", "h"])).unwrap();
+    assert!(!plain.exact);
+    assert!(!remote_script(&plain, &manifest()).contains("--exact"));
 }

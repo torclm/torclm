@@ -5,7 +5,7 @@
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
-use torclm_kernels::registry::Kernels;
+use torclm_kernels::registry::{AttentionP, Kernels};
 
 use super::{holds, product, shape_error};
 use crate::{DeviceBatch, LayerKv, LayerKvMut, ModelError, ModelShape};
@@ -161,10 +161,12 @@ pub fn check_attention(
 /// read through its block table, with the softmax scale `1 / sqrt(head_dim)`. The rows' keys
 /// and values must be stored already (`rope_and_store`).
 ///
-/// **The kernel is chosen by row kind, never by row count.** Decode rows go to the split-K decode
-/// attention (`attention_decode`), prompt rows to the tiled prefill attention
-/// (`attention_prefill`): two launches over disjoint rows of `out`. Each kernel's arithmetic for a
-/// row depends only on the row's position and keys (tiles and splits are aligned to absolute
+/// **The kernel is chosen by row kind and precision, never by row count.** Decode rows go to the
+/// split-K decode attention (`attention_decode`); prompt rows to the tensor-core prefill attention
+/// (`attention_prefill_mma`, weights rounded to BF16) under [`AttentionP::Bf16`], the default, or
+/// to the tiled FP32 prefill attention (`attention_prefill`) under [`AttentionP::F32`]
+/// (`--exact`): two launches over disjoint rows of `out`. Each kernel's arithmetic for a row
+/// depends only on the row's position and keys (tiles and splits are aligned to absolute
 /// positions), so a row gets the same bits whatever chunk or batch it came in. The reference
 /// kernel (`attention_reference`) is off the serving path.
 #[allow(clippy::too_many_arguments)]
@@ -228,19 +230,16 @@ pub fn attention(
         )?;
     }
     if !prompt.is_empty() {
-        kernels.attention_prefill.attention(
-            gpu.stream(),
-            q,
-            k_cache,
-            v_cache,
-            paged,
-            prompt,
-            shape.heads,
-            shape.kv_heads,
-            shape.head_dim,
-            scale,
-            out,
-        )?;
+        let s = gpu.stream();
+        let (heads, kv_heads, hd) = (shape.heads, shape.kv_heads, shape.head_dim);
+        match kernels.attention_p {
+            AttentionP::Bf16 => kernels.attention_prefill_mma.attention(
+                s, q, k_cache, v_cache, paged, prompt, heads, kv_heads, hd, scale, out,
+            )?,
+            AttentionP::F32 => kernels.attention_prefill.attention(
+                s, q, k_cache, v_cache, paged, prompt, heads, kv_heads, hd, scale, out,
+            )?,
+        }
     }
     Ok(())
 }

@@ -19,7 +19,7 @@ use torclm_engine::{
 use torclm_gpu::{Gpu, MemoryPlan, mem_total_bytes};
 use torclm_model::generation::{GenerationOverride, SamplingDefaults, eos_ids, sampling_defaults};
 use torclm_model::plan::serve_request;
-use torclm_model::{Checkpoint, HfOverrides, LoadStats, ModelShape, Yarn};
+use torclm_model::{Checkpoint, HfOverrides, LoadStats, ModelShape, PrecisionConfig, Yarn};
 use torclm_server::{AppState, ServerConfig, TextSide, served_name};
 use tracing::{info, warn};
 
@@ -63,6 +63,8 @@ pub struct Options {
     pub long_prefill_token_threshold: usize,
     /// Every projection on the tensor-core GEMM: a reply never depends on its companions.
     pub reproducible: bool,
+    /// The precision configuration: the default, or every field exact (`--exact`).
+    pub precision: PrecisionConfig,
     /// The prefix cache (`--enable-prefix-caching`, the default).
     pub prefix_caching: bool,
     /// The start-up line naming the vLLM-only options given, if any.
@@ -88,6 +90,8 @@ pub struct Started {
     pub position_note: Option<String>,
     /// `(kv_tokens, step_rows)`.
     pub geometry: (usize, usize),
+    /// The precision configuration the model is served with.
+    pub precision: PrecisionConfig,
     /// Seconds from the call to ready.
     pub seconds: f64,
 }
@@ -112,6 +116,7 @@ pub fn start_engine(
         .check()
         .map_err(|e| CliError::Usage(format!("engine limits: {e}")))?;
     let started = Instant::now();
+    let precision = session.precision;
     info!(folder = %dir.display(), "opening model");
     let dir: PathBuf = dir.to_path_buf();
     let overrides = *overrides;
@@ -142,6 +147,7 @@ pub fn start_engine(
         shape,
         position_note,
         geometry,
+        precision,
         seconds,
     })
 }
@@ -177,6 +183,7 @@ pub fn print_started(started: &Started, context: usize) {
         None => println!("device probe: none"),
     }
     println!("usable: {}", size(started.plan.usable));
+    println!("{}", started.precision.line());
     println!("ready in {:.1} s", started.seconds);
 }
 
@@ -208,12 +215,13 @@ fn print_sampling(defaults: Option<&SamplingDefaults>, overridden: bool) {
 }
 
 /// The prefix cache's chain root for the checkpoint in `dir` served with `yarn` (or the RoPE as
-/// configured), in the given mode (`None` when the cache is off). A hash of local facts (the
-/// folder, its `config.json`): never printed.
+/// configured), under `precision`, in the given mode (`None` when the cache is off). A hash of
+/// local facts (the folder, its `config.json`): never printed.
 pub fn prefix_cache(
     dir: &Path,
     yarn: Option<&Yarn>,
     on: bool,
+    precision: PrecisionConfig,
     reproducible: bool,
 ) -> Result<Option<BlockHash>, CliError> {
     if !on {
@@ -223,6 +231,7 @@ pub fn prefix_cache(
     Ok(Some(prefix_root(
         &checkpoint,
         &rope_settings(yarn),
+        precision,
         reproducible,
     )))
 }
@@ -291,6 +300,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
             dir,
             yarn.as_ref(),
             options.prefix_caching,
+            options.precision,
             options.reproducible,
         )?,
         ..EngineConfig::default()
@@ -301,6 +311,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         step_rows: options.max_num_batched_tokens,
         reserve: config.host_reserve_bytes,
         reproducible: options.reproducible,
+        precision: options.precision,
     };
     // The text side first: a folder without a tokenizer or template fails before the load.
     let text = Arc::new(TextSide::open(dir)?);

@@ -146,11 +146,14 @@ pub struct Options {
     /// A folder of RoPE tables dumped from the reference implementation (`--rope-reference`), on
     /// the machine inside a mounted folder, for the YaRN table check.
     pub rope_reference: Option<String>,
+    /// Open the model with every precision field at its exact value (`--exact`): the checks that
+    /// load it (the oracle verdict, the equality checks) run the exact path.
+    pub exact: bool,
 }
 
 const USAGE: &str = "usage: cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--remote-dir <dir>] \
      [--mount-ro <dir>]... [--model-dir <dir>] [--oracle-dir <repository folder>] [--tolerances <repository file>] \
-     [--hidden-reference <file inside a mount>] [--rope-reference <folder inside a mount>] [--only <prefix>]";
+     [--hidden-reference <file inside a mount>] [--rope-reference <folder inside a mount>] [--only <prefix>] [--exact]";
 
 /// Parses the arguments after `gpu-checks`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -164,6 +167,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut tolerances = None;
     let mut hidden_reference = None;
     let mut rope_reference = None;
+    let mut exact = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || {
@@ -182,6 +186,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--tolerances" => tolerances = Some(value()?),
             "--hidden-reference" => hidden_reference = Some(value()?),
             "--rope-reference" => rope_reference = Some(value()?),
+            "--exact" => exact = true,
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -231,6 +236,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         tolerances,
         hidden_reference,
         rope_reference,
+        exact,
     })
 }
 
@@ -408,10 +414,13 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
             model += &format!(" {flag} {}", quote(value));
         }
     }
-    let model = match &options.only {
+    let mut model = match &options.only {
         Some(prefix) => format!("{model} --only {}", quote(prefix)),
         None => model,
     };
+    if options.exact {
+        model += " --exact";
+    }
     script += "echo '== in the toolchain image, no network =='\n";
     script += &format!(
         "step run {RUN_LIMIT} run toolchain/run.sh --gpu --name \"$run_id-run\" --no-network {mounts}\

@@ -222,6 +222,7 @@ fn session_options(kv_tokens: usize) -> SessionOptions {
         step_rows: STEP_ROWS,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
+        precision: crate::precision(),
     }
 }
 

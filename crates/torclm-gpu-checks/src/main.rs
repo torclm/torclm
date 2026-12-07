@@ -51,6 +51,15 @@ fn main() -> ExitCode {
     );
 
     println!("INFO libcuda in use: {}", loaded_libcuda());
+    println!(
+        "INFO {} for the checks that open the model{}",
+        precision().line(),
+        if precision().is_exact() {
+            " (--exact)"
+        } else {
+            ""
+        }
+    );
 
     let only = arg_value("--only");
     if let Some(prefix) = &only
@@ -335,6 +344,13 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
 /// Where checks put temporary files: `--scratch-dir <dir>`, else the system temporary directory.
 fn scratch_dir() -> std::path::PathBuf {
     arg_value("--scratch-dir").map_or_else(std::env::temp_dir, Into::into)
+}
+
+/// The precision configuration of the checks that open the model (the oracle verdict, the
+/// engine's equality checks, the smoke and speed checks): the default, or every field exact
+/// with `--exact`. The kernel checks name their kernel themselves.
+pub(crate) fn precision() -> torclm_model::PrecisionConfig {
+    torclm_model::PrecisionConfig::from_exact(std::env::args().skip(1).any(|a| a == "--exact"))
 }
 
 /// The value after `flag` on the command line, if the flag is there.

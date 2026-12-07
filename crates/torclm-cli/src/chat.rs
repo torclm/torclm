@@ -23,7 +23,7 @@ use torclm_engine::{
 };
 use torclm_gpu::mem_available_bytes;
 use torclm_model::generation::{SamplingDefaults, eos_ids, sampling_defaults};
-use torclm_model::{Checkpoint, HfOverrides, ModelShape};
+use torclm_model::{Checkpoint, HfOverrides, ModelShape, PrecisionConfig};
 use torclm_server::{Ending, Outcome, PromptError, Reply, TextSide};
 
 use crate::config::Config;
@@ -49,6 +49,8 @@ pub struct Options {
     pub prefix_caching: bool,
     /// `--hf-overrides` (YaRN), none by default.
     pub hf_overrides: HfOverrides,
+    /// The precision configuration: the default, or every field exact (`--exact`).
+    pub precision: PrecisionConfig,
 }
 
 /// The text side of a model folder: how a conversation becomes ids and ids become text.
@@ -112,7 +114,10 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     let defaults = sampling_defaults(dir)?;
     // M2's geometry, on the engine thread: one request, a pool of its own context (whole
     // blocks), the whole prompt in one step.
-    let session = SessionOptions::single_request(options.context, config.host_reserve_bytes);
+    let session = SessionOptions {
+        precision: options.precision,
+        ..SessionOptions::single_request(options.context, config.host_reserve_bytes)
+    };
     let engine = EngineConfig {
         max_running: 1,
         step_rows: options.context,
@@ -121,6 +126,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
             dir,
             family.yarn().as_ref(),
             options.prefix_caching,
+            session.precision,
             session.reproducible,
         )?,
         ..EngineConfig::default()

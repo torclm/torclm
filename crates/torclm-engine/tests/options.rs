@@ -9,6 +9,7 @@ fn options(context: usize, kv_tokens: usize, step_rows: usize) -> SessionOptions
         step_rows,
         reserve: 0,
         reproducible: false,
+        precision: torclm_model::PrecisionConfig::default(),
     }
 }
 

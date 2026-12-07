@@ -2,8 +2,8 @@
 //!
 //! Block `i` of a prompt is named `h(i) = SHA-256(h(i - 1) ‖ its 16 token ids)`, so two blocks
 //! share a name only if every token before them is the same too. The chain's root, `h(-1)`, names
-//! everything else that changes a token's K and V: the checkpoint, the RoPE settings, the dtype
-//! and the reproducible mode ([`RootParts`]). Only full blocks are named; a prompt's last, partial
+//! everything else that changes a token's K and V: the checkpoint, the RoPE settings, the dtype,
+//! the precision configuration and the reproducible mode ([`RootParts`]). Only full blocks are named; a prompt's last, partial
 //! block has no name and is never shared.
 //!
 //! A name never leaves the engine: [`BlockHash`]'s `Debug` prints no bytes, and nothing here
@@ -17,7 +17,7 @@ use crate::BLOCK_SIZE;
 
 /// Tells a chain root from any other SHA-256 input of this crate (a block's input is 96 bytes
 /// with no such prefix), and versions the encoding: a change of encoding changes every name.
-const ROOT_TAG: &[u8] = b"torclm prefix cache root v1\0";
+const ROOT_TAG: &[u8] = b"torclm prefix cache root v2\0";
 
 /// Tells a salted root from any other SHA-256 input of this crate.
 const SALT_TAG: &[u8] = b"torclm prefix cache salt v1\0";
@@ -76,6 +76,9 @@ pub struct RootParts<'a> {
     pub rope: &'a str,
     /// The KV cache's element type.
     pub dtype: &'a str,
+    /// The precision configuration, as the engine spells it (`attention_p=bf16`): a prompt row's
+    /// K and V bits depend on how the rows before it were computed.
+    pub precision: &'a str,
     /// Whether the session runs in the reproducible mode (its prompt rows' K and V are not the
     /// default mode's bits).
     pub reproducible: bool,
@@ -88,7 +91,7 @@ impl BlockHash {
     pub fn root(parts: &RootParts<'_>) -> BlockHash {
         let mut h = Sha256::new();
         h.update(ROOT_TAG);
-        for part in [parts.checkpoint, parts.rope, parts.dtype] {
+        for part in [parts.checkpoint, parts.rope, parts.dtype, parts.precision] {
             h.update((part.len() as u64).to_le_bytes());
             h.update(part.as_bytes());
         }

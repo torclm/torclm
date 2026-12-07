@@ -1,4 +1,5 @@
-//! The prefill kernel against the float64 reference, and its chunk-start invariance.
+//! The prefill kernels against the float64 reference, and their chunk-start invariance: the
+//! tiled kernel's checks, which the tensor-core kernel's (`mma.rs`) run too.
 
 use std::path::Path;
 
@@ -10,15 +11,15 @@ use crate::kernels_rows::text;
 use crate::kit::{expect_pass, expect_planted};
 
 /// The pool of the prefill checks: 1,024 blocks (16,384 slots).
-const BLOCKS: usize = 1024;
+pub(super) const BLOCKS: usize = 1024;
 /// The prompt the chunks are cut from.
-const PROMPT: usize = 1207;
+pub(super) const PROMPT: usize = 1207;
 /// Values of one row of the output.
 const ROW: usize = HEADS * HEAD_DIM;
 
 /// The rows `first..first + rows` of `prompt` as a request of their own (same table, same
 /// queries): a chunk of the prompt.
-fn chunk(prompt: &Request, first: usize, rows: usize) -> Request {
+pub(super) fn chunk(prompt: &Request, first: usize, rows: usize) -> Request {
     Request {
         positions: prompt.positions[first..first + rows].to_vec(),
         table: prompt.table.clone(),
@@ -26,10 +27,10 @@ fn chunk(prompt: &Request, first: usize, rows: usize) -> Request {
     }
 }
 
-/// The 1,207-row prompt over `pool`, with its reference and bounds.
-fn prompt_and_want(pool: &Pool) -> (Request, Vec<f64>, Vec<f64>) {
+/// The 1,207-row prompt over `pool`, with its reference and `kind`'s bounds.
+pub(super) fn prompt_and_want(pool: &Pool, kind: Kind) -> (Request, Vec<f64>, Vec<f64>) {
     let prompt = Request::new(100, 0, PROMPT, BLOCKS);
-    let (want, bound) = want_of(pool, std::slice::from_ref(&prompt), Kind::Prefill);
+    let (want, bound) = want_of(pool, std::slice::from_ref(&prompt), kind);
     (prompt, want, bound)
 }
 
@@ -39,23 +40,26 @@ fn prompt_and_want(pool: &Pool) -> (Request, Vec<f64>, Vec<f64>) {
 /// Planted, through the same comparator: one row given its position + 1 on the device sees a key
 /// of its future, and fails there.
 pub(super) fn attention_prefill_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    matches_cpu(gpu, Kind::Prefill)
+}
+
+/// [`attention_prefill_matches_cpu`] for either prefill kernel.
+pub(super) fn matches_cpu(gpu: &Gpu, kind: Kind) -> Result<(), String> {
+    let name = kind.name();
     let pool = Pool::random(gpu, 10, BLOCKS)?;
-    let (prompt, prompt_want, prompt_bound) = prompt_and_want(&pool);
+    let (prompt, prompt_want, prompt_bound) = prompt_and_want(&pool, kind);
     let (want, bound) = (&prompt_want, &prompt_bound);
     let whole = Launch::of(std::slice::from_ref(&prompt));
-    let got = run(gpu, Kind::Prefill, &pool, &whole, None, None)?;
-    let what = "attention_prefill, a prompt of 1,207 rows";
-    expect_pass(what, &got, want, &|i| bound[i])?;
-    report_fp32_part(what, &got, want, &|i| bound[i]);
+    let got = run(gpu, kind, &pool, &whole, None, None)?;
+    let what = format!("{name}, a prompt of 1,207 rows");
+    expect_pass(&what, &got, want, &|i| bound[i])?;
+    report_fp32_part(&what, &got, want, &|i| bound[i]);
     for first in [0usize, 100, 512] {
         let part = Launch::of(&[chunk(&prompt, first, 512)]);
-        let got = run(gpu, Kind::Prefill, &pool, &part, None, None)?;
+        let got = run(gpu, kind, &pool, &part, None, None)?;
         let at = first * ROW;
         expect_pass(
-            &format!(
-                "attention_prefill, rows {first}..{} of the prompt",
-                first + 512
-            ),
+            &format!("{name}, rows {first}..{} of the prompt", first + 512),
             &got,
             &want[at..][..got.len()],
             &|i| bound[at + i],
@@ -72,7 +76,7 @@ pub(super) fn attention_prefill_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Resul
         Request::new(230, 1000, 40, BLOCKS),
     ];
     let launch = Launch::of(&requests);
-    let (mut want, mut bound) = want_of(&pool, &requests, Kind::Prefill);
+    let (mut want, mut bound) = want_of(&pool, &requests, kind);
     let decode_row = 70 + 130;
     let marker = crate::kit::random_bf16(240, launch.q.len(), 1.0);
     want[decode_row * ROW..][..ROW].copy_from_slice(&marker[decode_row * ROW..][..ROW]);
@@ -80,21 +84,17 @@ pub(super) fn attention_prefill_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Resul
     let rows: Vec<u32> = (0..launch.rows() as u32)
         .filter(|&r| r as usize != decode_row)
         .collect();
-    let got = run(
-        gpu,
-        Kind::Prefill,
-        &pool,
-        &launch,
-        Some(&rows),
-        Some(&marker),
-    )?;
-    let what = "attention_prefill, three requests in one row set (a decode row left alone)";
-    expect_pass(what, &got, &want, &|i| bound[i])?;
-    report_fp32_part(what, &got, &want, &|i| bound[i]);
+    let got = run(gpu, kind, &pool, &launch, Some(&rows), Some(&marker))?;
+    let what = format!("{name}, three requests in one row set (a decode row left alone)");
+    expect_pass(&what, &got, &want, &|i| bound[i])?;
+    report_fp32_part(&what, &got, &want, &|i| bound[i]);
 
-    // The planted position: prompt row 700 is given position 701 on the device.
+    // The planted position: a prompt row is given its position + 1 on the device. Row 700 for the
+    // FP32 kernel; row 40 for the tensor-core one, whose bound (a BF16 step of the largest |v|)
+    // hides one extra key among 701 (a weight near 1/700) but not among 41.
+    let at = if kind == Kind::PrefillMma { 40 } else { 700 };
     let mut planted = whole;
-    planted.positions[700] = 701;
+    planted.positions[at] = at as u32 + 1;
     let (matrix, width) = crate::kernels_attention::table_matrix(&planted.tables);
     let paged = torclm_kernels::paged::PagedRows::new(
         gpu.stream(),
@@ -105,13 +105,13 @@ pub(super) fn attention_prefill_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Resul
         BLOCKS,
     )
     .map_err(text)?;
-    let got = run_paged(gpu, Kind::Prefill, &pool, &planted, &paged, None, None)?;
+    let got = run_paged(gpu, kind, &pool, &planted, &paged, None, None)?;
     expect_planted(
-        "attention_prefill planted key from the future (row 700)",
+        &format!("{name} planted key from the future (row {at})"),
         &got,
         &prompt_want,
         &|i| prompt_bound[i],
-        &|i| i / ROW == 700,
+        &|i| i / ROW == at,
     )
 }
 
@@ -122,31 +122,37 @@ pub(super) fn attention_prefill_chunk_start_invariance(
     gpu: &Gpu,
     _scratch: &Path,
 ) -> Result<(), String> {
+    chunk_start_invariance(gpu, Kind::Prefill)
+}
+
+/// [`attention_prefill_chunk_start_invariance`] for either prefill kernel.
+pub(super) fn chunk_start_invariance(gpu: &Gpu, kind: Kind) -> Result<(), String> {
+    let name = kind.name();
     let pool = Pool::random(gpu, 20, BLOCKS)?;
     let prompt = Request::new(300, 0, PROMPT, BLOCKS);
     let (lo, hi) = (512usize, 1024usize);
     let mut outputs = Vec::new();
     for (first, rows) in [(0usize, PROMPT), (100, PROMPT - 100), (512, 512)] {
         let part = Launch::of(&[chunk(&prompt, first, rows)]);
-        let got = run(gpu, Kind::Prefill, &pool, &part, None, None)?;
+        let got = run(gpu, kind, &pool, &part, None, None)?;
         outputs.push((first, got[(lo - first) * ROW..(hi - first) * ROW].to_vec()));
     }
     let row_700 = (700 - lo) * ROW;
     for (first, got) in &outputs[1..] {
         if got[row_700..][..ROW] != outputs[0].1[row_700..][..ROW] {
             return Err(format!(
-                "attention_prefill: row 700 differs between chunks starting at 0 and {first}"
+                "{name}: row 700 differs between chunks starting at 0 and {first}"
             ));
         }
         if let Some(at) = first_difference(&outputs[0].1, got) {
             return Err(format!(
-                "attention_prefill: chunks starting at 0 and {first}, rows from {lo}: {at}"
+                "{name}: chunks starting at 0 and {first}, rows from {lo}: {at}"
             ));
         }
     }
     println!(
-        "INFO attention_prefill: rows {lo}..{hi} (row 700 among them) bit-identical in chunks \
-         starting at 0, 100 and 512 ({} values)",
+        "INFO {name}: rows {lo}..{hi} (row 700 among them) bit-identical in chunks starting at \
+         0, 100 and 512 ({} values)",
         outputs[0].1.len()
     );
     Ok(())

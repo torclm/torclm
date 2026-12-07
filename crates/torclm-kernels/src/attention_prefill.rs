@@ -54,7 +54,7 @@ use crate::paged::BLOCK_SIZE;
 use crate::registry::ModuleInfo;
 
 mod launch;
-mod rows;
+pub(crate) mod rows;
 mod tiles;
 
 use rows::{store_row, tile_row};

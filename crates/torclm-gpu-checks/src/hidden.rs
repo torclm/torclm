@@ -84,7 +84,10 @@ pub fn report(
     let dump = SafeTensors::deserialize(&bytes).map_err(text)?;
 
     let family = torclm_families::open(model_dir).map_err(text)?;
-    let options = SessionOptions::single_request(tokens.len(), DEFAULT_HOST_RESERVE_BYTES);
+    let options = SessionOptions {
+        precision: crate::precision(),
+        ..SessionOptions::single_request(tokens.len(), DEFAULT_HOST_RESERVE_BYTES)
+    };
     let mut session = Session::open(gpu, model_dir, family, &options).map_err(text)?;
     let (hidden, layers) = (session.shape().hidden, session.shape().layers);
     let rows: Vec<Row> = tokens

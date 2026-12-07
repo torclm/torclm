@@ -8,9 +8,14 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 - `torclm bench`: the engine's speed on fixed workloads (decode at batch 1, 4 and 8 after prompts of a line, 1K and 4K tokens; time to first token at 4K and 32K, cold and warm, and at 120K with YaRN), each line with its median, its range and its share of the day's memory ceiling (decode) or tensor-core peak (prompts), a receipt header and `--csv` ([measuring speed](docs/bench.md)).
 
+- The precision configuration (design §5.8): the lossy choices a model is served with, printed at start-up (`precision attention_p=bf16`), on every `torclm bench` line and in its CSV (a last column, `precision`), and named in the prefix cache's root. `--exact` on `serve`, `chat` and `bench` turns them all off ([precision](docs/serving.md#precision)).
+- Tensor-core attention for prompt rows (`attention_prefill_mma_flash`): FlashAttention-2's structure on the tensor cores, the four query heads of a key/value head in one block, the softmax weights rounded to BF16 (`attention_p=bf16`, the default). The FP32 kernel stays, under `--exact` ([kernels](docs/kernels.md#tensor-core-prompt-attention-attention_prefill_mma_flash)).
+
 ### Changed
 
 - The GPU checks' per-kernel `INFO bench` lines time the device with CUDA events instead of the host's wall time around a launch and a synchronization; short kernels read faster than before.
+- The prefix cache's root names the precision configuration (encoding `v2`): blocks computed under `--exact` are never served to the default configuration, nor the other way round.
+- `attention_decode_split`'s pinned shared memory is 16,432 bytes (was 16,420): the kernel module now declares dynamic shared memory, so `ptxas` rounds each kernel's static arrays up to its 16-byte alignment.
 
 ## [0.1.0] - 2026-12-06
 

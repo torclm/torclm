@@ -11,8 +11,8 @@ use torclm_gpu::{
 use torclm_kernels::registry::{Kernels, LinearRoute};
 use torclm_model::plan::{check_context, serve_request};
 use torclm_model::{
-    Checkpoint, Family, Forward, KvCache, LoadStats, ModelShape, Run, StepBatch, Workspace,
-    load_with_progress,
+    Checkpoint, Family, Forward, KvCache, LoadStats, ModelShape, PrecisionConfig, Run, StepBatch,
+    Workspace, load_with_progress,
 };
 
 use crate::{EngineError, Step};
@@ -60,6 +60,9 @@ pub struct SessionOptions {
     /// Every projection on the tensor-core GEMM (`LinearRoute::MmaAlways`), so a row's result
     /// never depends on the rows beside it.
     pub reproducible: bool,
+    /// The lossy choices the model is served with (design §5.8): the default, or
+    /// [`PrecisionConfig::EXACT`] for `--exact`.
+    pub precision: PrecisionConfig,
 }
 
 impl SessionOptions {
@@ -72,6 +75,7 @@ impl SessionOptions {
             step_rows: context,
             reserve,
             reproducible: false,
+            precision: PrecisionConfig::default(),
         }
     }
 
@@ -178,6 +182,7 @@ impl<'g> Session<'g> {
         if options.reproducible {
             kernels.linear_route = LinearRoute::MmaAlways;
         }
+        options.precision.apply(&mut kernels);
         observe(OpenEvent::Stage {
             name: "kernel modules loaded",
             seconds: loading.elapsed().as_secs_f64(),
@@ -223,6 +228,22 @@ impl<'g> Session<'g> {
     /// Whether the reproducible mode is on ([`set_reproducible`](Session::set_reproducible)).
     pub fn reproducible(&self) -> bool {
         self.kernels.linear_route == LinearRoute::MmaAlways
+    }
+
+    /// Serves the next steps under `precision` ([`SessionOptions::precision`]). Only the kernel
+    /// choice changes, so one load serves both the default and `--exact` (the checks run both on
+    /// one session).
+    ///
+    /// The configuration changes a prompt row's K and V bits, so it is part of the prefix cache's
+    /// chain root ([`prefix_root`](crate::prefix_root)): never switch it under a live
+    /// [`EngineCore`](crate::EngineCore) with the cache on.
+    pub fn set_precision(&mut self, precision: PrecisionConfig) {
+        precision.apply(&mut self.kernels);
+    }
+
+    /// The precision configuration the session runs ([`set_precision`](Session::set_precision)).
+    pub fn precision(&self) -> PrecisionConfig {
+        PrecisionConfig::of(&self.kernels)
     }
 
     /// The memory plan the session was admitted with.

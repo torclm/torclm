@@ -1,6 +1,13 @@
 //! The prefix cache's chain root: every part that changes a token's K and V changes it.
 
+use torclm_cache::{BLOCK_SIZE, chain_hashes};
 use torclm_engine::{ROPE_AS_CONFIGURED, checkpoint_name, prefix_root};
+use torclm_model::PrecisionConfig;
+
+/// The default precision configuration.
+const D: PrecisionConfig = PrecisionConfig {
+    attention_p: torclm_model::AttentionP::Bf16,
+};
 
 #[test]
 fn the_root_names_the_checkpoint_its_config_and_the_mode() {
@@ -8,15 +15,15 @@ fn the_root_names_the_checkpoint_its_config_and_the_mode() {
     std::fs::write(dir.path().join("config.json"), br#"{"a": 1}"#).unwrap();
     let first = checkpoint_name(dir.path()).unwrap();
     assert!(first.contains("config.json sha256 "));
-    let root = prefix_root(&first, ROPE_AS_CONFIGURED, false);
-    assert_eq!(root, prefix_root(&first, ROPE_AS_CONFIGURED, false));
-    assert_ne!(root, prefix_root(&first, ROPE_AS_CONFIGURED, true));
-    assert_ne!(root, prefix_root(&first, "yarn factor 4", false));
+    let root = prefix_root(&first, ROPE_AS_CONFIGURED, D, false);
+    assert_eq!(root, prefix_root(&first, ROPE_AS_CONFIGURED, D, false));
+    assert_ne!(root, prefix_root(&first, ROPE_AS_CONFIGURED, D, true));
+    assert_ne!(root, prefix_root(&first, "yarn factor 4", D, false));
     // Another configuration in the same folder is another checkpoint.
     std::fs::write(dir.path().join("config.json"), br#"{"a": 2}"#).unwrap();
     let second = checkpoint_name(dir.path()).unwrap();
     assert_ne!(first, second);
-    assert_ne!(root, prefix_root(&second, ROPE_AS_CONFIGURED, false));
+    assert_ne!(root, prefix_root(&second, ROPE_AS_CONFIGURED, D, false));
     // Another folder with the same configuration too.
     let other = tempfile::tempdir().unwrap();
     std::fs::write(other.path().join("config.json"), br#"{"a": 2}"#).unwrap();
@@ -31,27 +38,27 @@ fn yarn_settings_change_the_root() {
     use torclm_engine::rope_settings;
     use torclm_model::{HfOverrides, Yarn};
     let checkpoint = "folder m; config.json sha256 0";
-    let plain = prefix_root(checkpoint, &rope_settings(None), false);
+    let plain = prefix_root(checkpoint, &rope_settings(None), D, false);
     assert_eq!(rope_settings(None), ROPE_AS_CONFIGURED);
-    assert_eq!(plain, prefix_root(checkpoint, ROPE_AS_CONFIGURED, false));
+    assert_eq!(plain, prefix_root(checkpoint, ROPE_AS_CONFIGURED, D, false));
     // vLLM's recipe, as `--hf-overrides` parses it.
     let recipe = HfOverrides::parse(
         r#"{"rope_parameters":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768},"max_position_embeddings":131072}"#,
     )
     .unwrap();
     let four = recipe.yarn.unwrap();
-    let yarn4 = prefix_root(checkpoint, &rope_settings(Some(&four)), false);
+    let yarn4 = prefix_root(checkpoint, &rope_settings(Some(&four)), D, false);
     assert_ne!(yarn4, plain, "YaRN and the plain RoPE share no block");
     assert_eq!(
         yarn4,
-        prefix_root(checkpoint, &rope_settings(Some(&four)), false),
+        prefix_root(checkpoint, &rope_settings(Some(&four)), D, false),
         "the same settings name the same root"
     );
     let two = Yarn {
         factor: 2.0,
         ..four
     };
-    let yarn2 = prefix_root(checkpoint, &rope_settings(Some(&two)), false);
+    let yarn2 = prefix_root(checkpoint, &rope_settings(Some(&two)), D, false);
     assert_ne!(yarn2, yarn4, "two factors share no block");
     assert_ne!(yarn2, plain);
     let other_original = Yarn {
@@ -59,7 +66,34 @@ fn yarn_settings_change_the_root() {
         ..four
     };
     assert_ne!(
-        prefix_root(checkpoint, &rope_settings(Some(&other_original)), false),
+        prefix_root(checkpoint, &rope_settings(Some(&other_original)), D, false),
         yarn4
     );
+}
+
+#[test]
+fn the_precision_configuration_changes_the_root_and_every_block_name() {
+    // Review focus 3 of the M4a plan: blocks computed under `--exact` are never served to the
+    // default configuration, nor the other way round, in either mode.
+    let checkpoint = "folder m; config.json sha256 0";
+    assert_eq!(D, PrecisionConfig::default());
+    let tokens: Vec<u32> = (0..(4 * BLOCK_SIZE) as u32).collect();
+    for reproducible in [false, true] {
+        let default = prefix_root(checkpoint, ROPE_AS_CONFIGURED, D, reproducible);
+        let exact = prefix_root(
+            checkpoint,
+            ROPE_AS_CONFIGURED,
+            PrecisionConfig::EXACT,
+            reproducible,
+        );
+        assert_ne!(default, exact, "reproducible {reproducible}");
+        let (a, b) = (chain_hashes(default, &tokens), chain_hashes(exact, &tokens));
+        assert_eq!(a.len(), 4);
+        assert!(a.iter().zip(&b).all(|(x, y)| x != y));
+        // And the configuration is not confused with the mode.
+        assert_ne!(
+            exact,
+            prefix_root(checkpoint, ROPE_AS_CONFIGURED, D, !reproducible)
+        );
+    }
 }

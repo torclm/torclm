@@ -175,6 +175,7 @@ fn open_session<'g>(gpu: &'g Gpu, model_dir: &Path) -> Result<Session<'g>, Strin
         step_rows: STEP_ROWS,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
+        precision: crate::precision(),
     };
     let started = Instant::now();
     let mut waits = 0;
@@ -255,7 +256,12 @@ impl Bench<'_, '_> {
         on_step: &mut OnStep<'_>,
     ) -> Result<Outcome, String> {
         self.session.set_reproducible(reproducible);
-        let root = prefix_root(&self.checkpoint, ROPE_AS_CONFIGURED, reproducible);
+        let root = prefix_root(
+            &self.checkpoint,
+            ROPE_AS_CONFIGURED,
+            self.session.precision(),
+            reproducible,
+        );
         let config = EngineConfig {
             prefix_cache: Some(root),
             ..config
@@ -278,7 +284,12 @@ impl Bench<'_, '_> {
         runs: &[Run],
     ) -> Result<Vec<Outcome>, String> {
         self.session.set_reproducible(reproducible);
-        let root = prefix_root(&self.checkpoint, ROPE_AS_CONFIGURED, reproducible);
+        let root = prefix_root(
+            &self.checkpoint,
+            ROPE_AS_CONFIGURED,
+            self.session.precision(),
+            reproducible,
+        );
         let config = EngineConfig {
             prefix_cache: Some(root),
             ..config

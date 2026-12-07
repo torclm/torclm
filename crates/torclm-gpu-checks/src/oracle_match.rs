@@ -372,6 +372,7 @@ fn compare(
         step_rows,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
+        precision: crate::precision(),
     };
     let mut session = open_session(gpu, model_dir, make_family, &options)?;
     let weight_bytes = session.load_stats().bytes;
