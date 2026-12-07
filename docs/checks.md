@@ -4,7 +4,7 @@ Two kinds: the rules a script can enforce on the source (`xtask rules`), and the
 
 ## The rules (`cargo xtask rules`)
 
-Crate: `xtask`, file `src/rules.rs`. It scans the `.rs` files of the repository (not `target/`, `oracles/` or hidden folders) line by line and prints `path:line: rule: detail` for each break.
+Crate: `xtask`, file `src/rules.rs`. It scans the `.rs` files of the repository (not `target/`, `oracles/` or hidden folders) line by line and prints `path:line: rule: detail` for each break. The two privacy rules (`Bytecode`, `HomePath`) read every file git tracks (`git ls-files`), or, where git cannot list them (no repository, or a worktree whose repository is not mounted in the toolchain container), every file of the tree outside `target/` and hidden folders.
 
 | Rule | What it forbids |
 | --- | --- |
@@ -14,6 +14,8 @@ Crate: `xtask`, file `src/rules.rs`. It scans the `.rs` files of the repository 
 | `FileTooLong` | A `.rs` file over 600 lines (tests and generated files exempt). A person must be able to read a file. |
 | `KernelPrefix` | A `#[kernel]` function in `crates/torclm-kernels/src/<module>.rs` not named `<module>_...`. Every spelling is seen: `#[kernel]`, `#[kernel(...)]`, `#[cuda_device::kernel]`, followed by `fn`, `pub fn` or `pub(crate) fn`, with doc lines and other attributes between. |
 | `Unreadable` | A `.rs` file or folder that cannot be read. The rules fail closed: what cannot be read cannot be vouched for. |
+| `Bytecode` | A Python bytecode file (`*.pyc`, anything under `__pycache__/`): it embeds the absolute paths of the machine that compiled it. `.gitignore` keeps them out; the rule catches one added anyway. |
+| `HomePath` | An absolute home folder, `/Users/<name>/` or `/home/<name>/` (a name starting with a letter or digit), in any file, text or not, other than the image's `/home/nonroot/`: a private path in a public repository. |
 
 The tests for each rule, including the edge cases, are in `xtask/tests/rules.rs`. Fix the code rather than the rule.
 
