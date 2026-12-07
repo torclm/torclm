@@ -45,8 +45,11 @@ const LONG_STEP_ROWS: usize = 2048;
 pub struct OracleSet {
     /// The check's name.
     pub name: &'static str,
-    /// `--oracle-dir <dir>` gives the set's folder `<dir><folder>`.
+    /// `--oracle-dir <dir>` gives the set's folder `<dir><folder>` (exact mode).
     pub folder: &'static str,
+    /// The same in the default mode, whose first references (`torclm_bf16p`) are made without an
+    /// SDPA backend: `<dir><folder_bf16p>`.
+    pub folder_bf16p: &'static str,
     /// `--tolerances <stem>.json` gives the set's tolerances `<stem><tolerances>.json`.
     pub tolerances: &'static str,
     /// Long prompts: the geometry is sized from them, and the check runs only when `--only`
@@ -59,29 +62,38 @@ pub const SETS: [OracleSet; 3] = [
     OracleSet {
         name: "yarn_oracle_match",
         folder: "-yarn4",
+        folder_bf16p: "-yarn4",
         tolerances: "-yarn4",
         long: false,
     },
     OracleSet {
         name: "long_oracle_yarn4",
         folder: "-yarn4-long-flash",
+        folder_bf16p: "-yarn4-long",
         tolerances: "-yarn4-long",
         long: true,
     },
     OracleSet {
         name: "long_oracle_30k",
         folder: "-long30k-flash",
+        folder_bf16p: "-long30k",
         tolerances: "-long30k",
         long: true,
     },
 ];
 
 impl OracleSet {
-    /// The set's folder and tolerances, from the standard ones' paths.
-    pub fn paths(&self, oracle_dir: &str, tolerances: &str) -> (PathBuf, PathBuf) {
+    /// The set's folder and tolerances, from the standard ones' paths, for the run's precision
+    /// (`exact`: the `--exact` references).
+    pub fn paths(&self, oracle_dir: &str, tolerances: &str, exact: bool) -> (PathBuf, PathBuf) {
         let stem = tolerances.strip_suffix(".json").unwrap_or(tolerances);
+        let folder = if exact {
+            self.folder
+        } else {
+            self.folder_bf16p
+        };
         (
-            PathBuf::from(format!("{oracle_dir}{}", self.folder)),
+            PathBuf::from(format!("{oracle_dir}{folder}")),
             PathBuf::from(format!("{stem}{}.json", self.tolerances)),
         )
     }
@@ -121,6 +133,27 @@ impl Geometry {
             step_rows: LONG_STEP_ROWS.min(context),
         }
     }
+}
+
+/// Refuses references made for the other precision: the default mode (`attention_p=bf16`) is held
+/// to references made with `torclm_bf16p` (its rounding), `--exact` to the others.
+pub fn references_match_precision(manifest: &Manifest, folder: &Path) -> Result<(), String> {
+    let precision = crate::precision();
+    let bf16p = manifest.attention == "torclm_bf16p";
+    if bf16p == precision.is_exact() {
+        return Err(format!(
+            "{} holds references made with `{}` attention, which are not the references of              `{}`: give the {} references",
+            folder.display(),
+            manifest.attention,
+            precision.line(),
+            if precision.is_exact() {
+                "--exact (eager, sdpa)"
+            } else {
+                "default mode's (torclm_bf16p)"
+            }
+        ));
+    }
+    Ok(())
 }
 
 /// The overrides the references were made with (none for the model as configured).
@@ -168,6 +201,7 @@ pub fn check_set(
     rope_reference: Option<&Path>,
 ) -> Result<(), String> {
     let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
+    references_match_precision(&manifest, oracle_dir)?;
     let tol = read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
     let overrides = overrides_of(&manifest)?;
     let geometry = if long {
@@ -575,6 +609,27 @@ mod tests {
         assert_eq!(
             missing_inputs(Some("m"), None, None).as_deref(),
             Some("needs --oracle-dir, --tolerances")
+        );
+    }
+
+    #[test]
+    fn each_mode_finds_its_own_sets() {
+        let (dir, tol) = ("oracles/q/r-bf16p", "oracles/q/tolerances-r-bf16p.json");
+        let long = SETS[1].paths(dir, tol, false);
+        assert_eq!(long.0, PathBuf::from("oracles/q/r-bf16p-yarn4-long"));
+        assert_eq!(
+            long.1,
+            PathBuf::from("oracles/q/tolerances-r-bf16p-yarn4-long.json")
+        );
+        let exact = SETS[1].paths("oracles/q/r", "oracles/q/tolerances-r-v2.json", true);
+        assert_eq!(exact.0, PathBuf::from("oracles/q/r-yarn4-long-flash"));
+        assert_eq!(
+            exact.1,
+            PathBuf::from("oracles/q/tolerances-r-v2-yarn4-long.json")
+        );
+        assert_eq!(
+            SETS[0].paths(dir, tol, false).0,
+            PathBuf::from("oracles/q/r-bf16p-yarn4")
         );
     }
 }

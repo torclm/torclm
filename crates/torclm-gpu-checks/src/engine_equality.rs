@@ -125,6 +125,7 @@ pub fn run(
     }
     let loaded = (|| {
         let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
+        crate::oracle_match::references_match_precision(&manifest, oracle_dir)?;
         let tol =
             read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
         let checkpoint = checkpoint_name(model_dir).map_err(text)?;

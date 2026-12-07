@@ -170,7 +170,7 @@ fn main() -> ExitCode {
             println!("INFO {} skipped: {}", set.name, missing.unwrap_or_default());
             continue;
         };
-        let (folder, tol) = set.paths(oracles, tol);
+        let (folder, tol) = set.paths(oracles, tol, precision().is_exact());
         if !folder.is_dir() {
             println!(
                 "INFO {} skipped: no reference folder {}",
