@@ -51,6 +51,8 @@ Refused unless they have the one value implemented (absent means the Qwen3 defau
 
 `weights.rs` lists the tensors the configuration implies: the embedding `[vocab][hidden]`, then 11 per layer (`input_layernorm`, `q_proj`, `k_proj`, `v_proj`, `o_proj`, `q_norm`, `k_norm`, `post_attention_layernorm`, `gate_proj`, `up_proj`, `down_proj`), then the final norm and `lm_head`: 399 tensors for Qwen3-8B, 16.38 GB. With tied embeddings there is no `lm_head` tensor: the head reads `model.embed_tokens.weight` (the same `[vocab][hidden]` layout), which is loaded once, bound to the head by sharing its device region (no copy), and counted once in the memory plan. As `transformers` does, a tied checkpoint that also ships `lm_head.weight` has it ignored: it is neither loaded nor counted (it must still be `[vocab][hidden]` BF16, or it is refused, naming it). An untied checkpoint without `lm_head.weight` is refused, naming the tensor. `torclm inspect` prints `head: tied to the embedding table, loaded once` for a tied model. `check_weights` reads the checkpoint's headers only and refuses a missing tensor, an extra one, a shape that disagrees with the configuration and a dtype other than BF16, naming the tensor, before any GPU allocation. Matrices are `[out][in]`, row-major, as stored; the kernels read them in place from the arena.
 
+**Fused weights (M4a).** The family also names, per layer, two fused weights (`fused_weights`): `q_proj`, `k_proj` and `v_proj` loaded back to back into one region, a `[(32 + 2 x 8) x 128][4096]` matrix (`model.layers.N.self_attn.qkv_proj`), and `gate_proj` then `up_proj` into one `[2 x 12288][4096]` matrix (`model.layers.N.mlp.gate_up_proj`). It is a loader detail: the checkpoint's tensors, their names and the checks above do not change, each tensor keeps its own entry in the weight map (now a slice of its fused region), and the arena needs no more than before (one 256-byte padding per fused region instead of one per tensor). `bind` refuses a fused region that does not hold exactly its tensors, back to back in that order.
+
 ## The forward pass
 
 `forward.rs`, one line of code for each line of this listing:
@@ -59,16 +61,17 @@ Refused unless they have the one value implemented (absent means the Qwen3 defau
 x = embed(ids)
 for each of the 36 layers:
     n = rms_norm(x, input_layernorm)
-    q, k, v = n . q_projᵀ, n . k_projᵀ, n . v_projᵀ
+    [q | k | v] = n . [q_proj; k_proj; v_proj]ᵀ        (one product over the fused weight)
     q, k = rms_norm per head(q, q_norm), rms_norm per head(k, k_norm)   <- Qwen3's addition
     q, k = rope(q, k, position); store k, v in the cache at that position
     x = x + attention(q, cache) . o_projᵀ            (causal, grouped-query, scale 1/sqrt(128))
     n = rms_norm(x, post_attention_layernorm)
-    x = x + down_proj(silu(n . gate_projᵀ) * (n . up_projᵀ))
+    [g | u] = n . [gate_proj; up_proj]ᵀ              (one product over the fused weight)
+    x = x + down_proj(silu(g) * u)
 logits = lm_head(rms_norm(x, norm)), on the rows whose logits are wanted
 ```
 
-The pass is split in three (`embed`, a range of layers, `head`), which is what lets the layer check stop after layer 0 or start at layer 35. `linear` sends one row to `gemv_reference`, 2 to 16 rows to `gemv_rows`, more to the tensor-core GEMM (all of them to the GEMM under `--reproducible`); nothing else in the family knows whether it is a prefill or a decode. The per-head norm is a plain RMSNorm over rows of 128 values (`rows x heads` of them). The precision is the model's, mirrored at every rounding listed in [kernels](kernels.md#precision): BF16 between kernels, FP32 inside, attention scores and probabilities in FP32.
+The pass is split in three (`embed`, a range of layers, `head`), which is what lets the layer check stop after layer 0 or start at layer 35. `linear` sends one row to `gemv_reference`, 2 to 16 rows to `gemv_rows`, more to the tensor-core GEMM (all of them to the GEMM under `--reproducible`); nothing else in the family knows whether it is a prefill or a decode. The fused products write each token's queries, keys and values (its gate and up values) side by side in one row; the per-head norms, the cache write and SwiGLU read them there (`Strided` views: an offset and a row stride, no copy). Each value is the one the separate product gave: one row of the input against one row of the weight, with the same kernel arithmetic (`fused_linear_equals_separate` checks it bit for bit). The per-head norm is a plain RMSNorm over rows of 128 values (`rows x heads` of them), read at their place in the fused rows. The precision is the model's, mirrored at every rounding listed in [kernels](kernels.md#precision): BF16 between kernels, FP32 inside, attention scores and probabilities in FP32.
 
 ## The checks
 
