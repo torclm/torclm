@@ -28,7 +28,9 @@ pub mod probe;
 pub mod registry;
 pub mod rmsnorm;
 pub mod rope;
+pub mod strided;
 pub mod swiglu;
 pub mod view;
 
 pub use bf16::Bf16;
+pub use strided::Strided;

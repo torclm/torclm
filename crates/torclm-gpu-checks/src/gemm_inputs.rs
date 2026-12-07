@@ -26,9 +26,10 @@ pub(crate) const SAMPLED_COLUMNS_BETWEEN: usize = 126;
 /// Values generated and converted at a time, so no float64 copy of a big matrix exists.
 pub(crate) const CHUNK_VALUES: usize = 1 << 22;
 
-/// A layer's projections as `(n, k)`: query/output, key and value, gate and up, down.
+/// A layer's projections as served, `(n, k)`: the fused q/k/v (4,096 + 2 x 1,024 rows), the
+/// output, the fused gate/up (2 x 12,288), down.
 pub(crate) const PROJECTIONS: [(usize, usize); 4] =
-    [(4096, 4096), (1024, 4096), (12288, 4096), (4096, 12288)];
+    [(6144, 4096), (4096, 4096), (24_576, 4096), (4096, 12_288)];
 /// `lm_head`: the vocabulary by the hidden size.
 pub(crate) const LM_HEAD: (usize, usize) = (151_936, 4096);
 

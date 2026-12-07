@@ -4,8 +4,8 @@ use std::path::Path;
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
-use torclm_kernels::Bf16;
 use torclm_kernels::rope::{RopeKernels, RopeRows};
+use torclm_kernels::{Bf16, Strided};
 use torclm_reference::compare::bounds;
 use torclm_reference::ops;
 
@@ -41,8 +41,30 @@ fn rows_for(
     .map_err(text)
 }
 
+/// Values of a fused q/k/v row, and where its values start: the layout `run` gives the kernel.
+const FUSED_ROW: usize = (HEADS + 2 * KV_HEADS) * HEAD_DIM;
+const FUSED_V: usize = (HEADS + KV_HEADS) * HEAD_DIM;
+/// What fills the queries' and keys' places of the fused rows: a value no check's `v` holds, so
+/// a value read from the wrong place shows in the V cache.
+const NOT_V: f64 = 12_345.0;
+
+/// `v`'s rows (of [`SLOT`] values) placed where a fused q/k/v output holds them, the rest
+/// [`NOT_V`]: the layout the engine passes.
+pub(super) fn fused_v(v: &[f64]) -> Vec<f64> {
+    v.chunks(SLOT)
+        .flat_map(|row| std::iter::repeat_n(NOT_V, FUSED_V).chain(row.iter().copied()))
+        .collect()
+}
+
+/// Where [`fused_v`] put the values.
+pub(super) const FUSED_V_AT: Strided = Strided {
+    offset: FUSED_V,
+    stride: FUSED_ROW,
+};
+
 /// Runs the kernel on rows at `positions` stored at `slots`, over caches and `q_out` that start
-/// as given (the caches' length sets the slot capacity).
+/// as given (the caches' length sets the slot capacity). `v` is read where the engine reads it,
+/// inside fused q/k/v rows ([`fused_v`]).
 pub(super) fn run(
     gpu: &Gpu,
     kernels: &RopeKernels,
@@ -62,7 +84,7 @@ pub(super) fn run(
             gpu.stream(),
             &upload(gpu, q)?,
             &upload(gpu, k)?,
-            &upload(gpu, v)?,
+            (&upload(gpu, &fused_v(v))?, FUSED_V_AT),
             &rows,
             table,
             positions.len(),
@@ -303,7 +325,7 @@ pub(super) fn rope_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         let positions: Vec<u32> = (0..rows as u32).collect();
         let q = upload(gpu, &random_bf16(1, rows * HEADS * HEAD_DIM, 4.0))?;
         let k = upload(gpu, &random_bf16(2, rows * SLOT, 4.0))?;
-        let v = upload(gpu, &random_bf16(3, rows * SLOT, 4.0))?;
+        let v = upload(gpu, &fused_v(&random_bf16(3, rows * SLOT, 4.0)))?;
         let ids = RopeRows::new(gpu.stream(), &positions, &positions, CAPACITY, CAPACITY)
             .map_err(text)?;
         let mut q_out = zeroed(gpu, rows * HEADS * HEAD_DIM)?;
@@ -320,7 +342,7 @@ pub(super) fn rope_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
                     gpu.stream(),
                     &q,
                     &k,
-                    &v,
+                    (&v, FUSED_V_AT),
                     &ids,
                     &table,
                     rows,

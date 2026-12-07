@@ -44,9 +44,9 @@ use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread};
 use torclm_gpu::{GpuError, KernelResources, UploadBuffer, kernel_resources};
 
-use crate::Bf16;
 use crate::paged::Uploader;
 use crate::registry::ModuleInfo;
+use crate::{Bf16, Strided};
 
 /// Threads in a block: the kernel's `block = (256, 1, 1)`, kept equal by hand.
 pub const BLOCK_THREADS: u32 = 256;
@@ -68,10 +68,11 @@ mod kernels {
     ///
     /// The thread of a query pair writes the rotated pair to `q_out[r][head]`. The thread of a
     /// key pair writes the rotated pair to `k_cache[slot][kv_head]` and copies the two values of
-    /// the same pair of `v` to `v_cache[slot][kv_head]`. A position at or past `table_positions`
-    /// or a slot at or past `slot_capacity` writes nothing, not even the row's query: the CPU
-    /// refuses them first, and a launch contract cannot see device memory, so the kernel checks
-    /// them too.
+    /// the same pair of `v` to `v_cache[slot][kv_head]`; row `r` of `v` starts at value
+    /// `v_offset + r * v_stride` (the values inside the fused q/k/v projection's output). A
+    /// position at or past `table_positions` or a slot at or past `slot_capacity` writes
+    /// nothing, not even the row's query: the CPU refuses them first, and a launch contract
+    /// cannot see device memory, so the kernel checks them too.
     #[kernel]
     #[allow(clippy::too_many_arguments)]
     #[launch_contract(
@@ -80,7 +81,7 @@ mod kernels {
         requires = (
             q.len() >= rows * heads * head_dim,
             k.len() >= rows * kv_heads * head_dim,
-            v.len() >= rows * kv_heads * head_dim,
+            v.len() + v_stride >= v_offset + rows * v_stride + kv_heads * head_dim,
             table.len() >= table_positions * head_dim,
             q_out.len() >= rows * heads * head_dim,
             k_cache.len() >= slot_capacity * kv_heads * head_dim,
@@ -100,6 +101,8 @@ mod kernels {
         head_dim: u64,
         table_positions: u64,
         slot_capacity: u64,
+        v_stride: u64,
+        v_offset: u64,
         mut q_out: DisjointSlice<Bf16>,
         mut k_cache: DisjointSlice<Bf16>,
         mut v_cache: DisjointSlice<Bf16>,
@@ -166,9 +169,11 @@ mod kernels {
             }
         } else {
             let from = (row * kv_heads + head) * head_dim + i;
+            let v_from = v_offset as usize + row * v_stride as usize + head * head_dim + i;
             let to = (slot * kv_heads + head) * head_dim + i;
             // SAFETY: row < rows and head < kv_heads, so from + half < rows * kv_heads *
-            // head_dim <= k.len() and v.len(); slot < slot_capacity, so to + half <
+            // head_dim <= k.len(), and v_from + half < v_offset + (rows - 1) v_stride + kv_heads
+            // * head_dim <= v.len(); slot < slot_capacity, so to + half <
             // slot_capacity * kv_heads * head_dim <= k_cache.len() and v_cache.len() (launch
             // contract). The rows of one launch have distinct slots (the invariant of
             // `RopeRows`, the only way the host launcher gets slots), so only this thread
@@ -180,8 +185,8 @@ mod kernels {
                 );
                 *k_cache.get_unchecked_mut(to) = rotate_first(a, b, cos, sin);
                 *k_cache.get_unchecked_mut(to + half) = rotate_second(a, b, cos, sin);
-                *v_cache.get_unchecked_mut(to) = *v.get_unchecked(from);
-                *v_cache.get_unchecked_mut(to + half) = *v.get_unchecked(from + half);
+                *v_cache.get_unchecked_mut(to) = *v.get_unchecked(v_from);
+                *v_cache.get_unchecked_mut(to + half) = *v.get_unchecked(v_from + half);
             }
         }
     }
@@ -414,9 +419,10 @@ impl RopeKernels {
         Ok(Self { module })
     }
 
-    /// Rotates `rows` tokens and stores them. `q` is `[row][heads][head_dim]`, `k` and `v` are
-    /// `[row][kv_heads][head_dim]`; row `r` is at position `positions[r]` and goes to slot
-    /// `slots[r]` of `rope_rows`. The rotated queries go to `q_out` (the shape of `q`), the
+    /// Rotates `rows` tokens and stores them. `q` is `[row][heads][head_dim]`, `k` is
+    /// `[row][kv_heads][head_dim]`, and `v`'s rows of `kv_heads * head_dim` values are where
+    /// `v_at` says (the values of a fused q/k/v output, or [`Strided::contiguous`]); row `r` is
+    /// at position `positions[r]` and goes to slot `slots[r]` of `rope_rows`. The rotated queries go to `q_out` (the shape of `q`), the
     /// rotated keys and the unchanged values to the caches, `[slot][kv_head][head_dim]` for the
     /// rows' `slot_capacity` slots. `table` holds, for each of the rows' `table_positions`
     /// positions, `head_dim / 2` values of `cos` and then as many of `sin`, BF16
@@ -428,15 +434,15 @@ impl RopeKernels {
     /// the constructor that exists to test this, is ignored by the kernel and writes nothing).
     ///
     /// Refused ([`GpuError::KernelLaunch`]) when `head_dim` is zero or odd, `heads` or
-    /// `kv_heads` is zero, `rope_rows` does not hold `rows` rows, or a buffer is shorter than the
-    /// sizes above need.
+    /// `kv_heads` is zero, `rope_rows` does not hold `rows` rows, `v_at`'s rows would overlap, or
+    /// a buffer is shorter than the sizes above need.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_and_store(
         &self,
         stream: &CudaStream,
         q: &DeviceBuffer<Bf16>,
         k: &DeviceBuffer<Bf16>,
-        v: &DeviceBuffer<Bf16>,
+        (v, v_at): (&DeviceBuffer<Bf16>, Strided),
         rope_rows: &RopeRows,
         table: &DeviceBuffer<Bf16>,
         rows: usize,
@@ -472,13 +478,18 @@ impl RopeKernels {
         };
         let need_q = size(rows, heads, head_dim)?;
         let need_kv = size(rows, kv_heads, head_dim)?;
+        let v_width = size(kv_heads, head_dim, 1)?;
+        v_at.check(v_width).map_err(launch_error)?;
+        let need_v = v_at
+            .needed(rows, v_width)
+            .ok_or_else(|| launch_error(format!("{rows} rows of v at {v_at:?} overflow")))?;
         let need_cache = size(slot_capacity, kv_heads, head_dim)?;
         let need_table = size(table_positions, head_dim, 1)?;
         for (what, have, need) in [
             ("q", q.len(), need_q),
             ("q_out", q_out.len(), need_q),
             ("k", k.len(), need_kv),
-            ("v", v.len(), need_kv),
+            ("v", v.len(), need_v),
             ("k_cache", k_cache.len(), need_cache),
             ("v_cache", v_cache.len(), need_cache),
             ("table", table.len(), need_table),
@@ -516,6 +527,8 @@ impl RopeKernels {
                 head_dim as u64,
                 table_positions as u64,
                 slot_capacity as u64,
+                v_at.stride as u64,
+                v_at.offset as u64,
                 q_out,
                 k_cache,
                 v_cache,

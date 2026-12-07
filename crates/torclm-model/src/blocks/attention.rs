@@ -4,8 +4,8 @@
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
-use torclm_kernels::Bf16;
 use torclm_kernels::registry::{AttentionP, Kernels};
+use torclm_kernels::{Bf16, Strided};
 
 use super::{holds, product, shape_error};
 use crate::{DeviceBatch, LayerKv, LayerKvMut, ModelError, ModelShape};
@@ -17,8 +17,10 @@ use crate::{DeviceBatch, LayerKv, LayerKvMut, ModelError, ModelShape};
 pub struct RopeLens {
     /// `q` and `q_out`.
     pub q: usize,
-    /// `k` and `v`.
-    pub kv: usize,
+    /// `k`.
+    pub k: usize,
+    /// `v`, whose rows are where [`check_rope_and_store`]'s `v_at` says.
+    pub v: usize,
     /// Each cache buffer.
     pub cache: usize,
     /// The angle table: `shape.max_positions` rows of `head_dim` values.
@@ -28,12 +30,14 @@ pub struct RopeLens {
 }
 
 /// `rows` tokens of `shape.heads` query heads and `shape.kv_heads` key/value heads, stored in a
-/// pool of `capacity` slots, rotated by a table of the model's `shape.max_positions` positions.
+/// pool of `capacity` slots, rotated by a table of the model's `shape.max_positions` positions;
+/// the values' rows of `kv_heads * head_dim` are read from `v` at `v_at`.
 pub fn check_rope_and_store(
     shape: &ModelShape,
     rows: usize,
     capacity: usize,
     lens: RopeLens,
+    v_at: Strided,
 ) -> Result<(), ModelError> {
     const B: &str = "rope_and_store";
     if lens.positions != rows {
@@ -52,7 +56,13 @@ pub fn check_rope_and_store(
         lens.q,
         product(B, rows, shape.heads * shape.head_dim)?,
     )?;
-    holds(B, "k and v", lens.kv, product(B, rows, kv_width)?)?;
+    holds(B, "k", lens.k, product(B, rows, kv_width)?)?;
+    v_at.check(kv_width)
+        .map_err(|detail| shape_error(B, detail))?;
+    let v_needed = v_at
+        .needed(rows, kv_width)
+        .ok_or_else(|| shape_error(B, format!("{rows} rows of v at {v_at:?} overflow")))?;
+    holds(B, "v", lens.v, v_needed)?;
     holds(B, "cache", lens.cache, product(B, capacity, kv_width)?)?;
     holds(
         B,
@@ -77,6 +87,7 @@ fn same_pool(block: &'static str, uploaded: usize, capacity: usize) -> Result<()
 
 /// Rotates the queries and keys by their positions and writes the keys (rotated) and values
 /// into the layer's cache, each row at its slot of the pool (its request's block table). The
+/// values are read where they are (`v_at`: inside the fused q/k/v output). The
 /// batch is the step's [`DeviceBatch`]: its checked `RopeRows` are the only way positions and
 /// slots reach the kernel, and what is inside the batch is no concern of the model family.
 #[allow(clippy::too_many_arguments)]
@@ -87,7 +98,7 @@ pub fn rope_and_store(
     rows: usize,
     q: &DeviceBuffer<Bf16>,
     k: &DeviceBuffer<Bf16>,
-    v: &DeviceBuffer<Bf16>,
+    (v, v_at): (&DeviceBuffer<Bf16>, Strided),
     batch: &DeviceBatch,
     table: &DeviceBuffer<Bf16>,
     q_out: &mut DeviceBuffer<Bf16>,
@@ -102,17 +113,18 @@ pub fn rope_and_store(
     let lens = RopeLens {
         positions: rope_rows.len(),
         q: q.len().min(q_out.len()),
-        kv: k.len().min(v.len()),
+        k: k.len(),
+        v: v.len(),
         cache: k_cache.len().min(v_cache.len()),
         table: table.len(),
     };
-    check_rope_and_store(shape, rows, capacity, lens)?;
+    check_rope_and_store(shape, rows, capacity, lens, v_at)?;
     same_pool("rope_and_store", rope_rows.slot_capacity(), capacity)?;
     Ok(kernels.rope.apply_and_store(
         gpu.stream(),
         q,
         k,
-        v,
+        (v, v_at),
         rope_rows,
         table,
         rows,
