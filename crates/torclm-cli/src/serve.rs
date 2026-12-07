@@ -292,6 +292,15 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     };
     let kv_tokens = kv_pool_tokens(pool.bytes, bytes_per_token, max_model_len, pool.source)?;
     drop(family);
+    let session = SessionOptions {
+        context: max_model_len,
+        kv_tokens,
+        step_rows: options.max_num_batched_tokens,
+        reserve: config.host_reserve_bytes,
+        reproducible: options.reproducible,
+        precision: options.precision,
+    };
+    // The cache root names the session's own precision and mode: one source for both.
     let engine_config = EngineConfig {
         max_running: options.max_num_seqs,
         step_rows: options.max_num_batched_tokens,
@@ -300,18 +309,10 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
             dir,
             yarn.as_ref(),
             options.prefix_caching,
-            options.precision,
-            options.reproducible,
+            session.precision,
+            session.reproducible,
         )?,
         ..EngineConfig::default()
-    };
-    let session = SessionOptions {
-        context: max_model_len,
-        kv_tokens,
-        step_rows: options.max_num_batched_tokens,
-        reserve: config.host_reserve_bytes,
-        reproducible: options.reproducible,
-        precision: options.precision,
     };
     // The text side first: a folder without a tokenizer or template fails before the load.
     let text = Arc::new(TextSide::open(dir)?);

@@ -19,8 +19,11 @@ pub use torclm_kernels::registry::AttentionP;
 pub struct PrecisionConfig {
     /// The precision of prompt attention's weights `p`. Default [`AttentionP::Bf16`]: the
     /// tensor-core FlashAttention-2 kernel, the owner's call of 7 December 2026 (M4 design §9,
-    /// question 1), held to the unchanged oracle verdict; its gain and quality change are
-    /// recorded in `docs/kernels.md` ("Tensor-core prompt attention"). Exact: [`AttentionP::F32`].
+    /// question 1). A mode that loses some precision: by the owner's decision of 7 December it is
+    /// held to its own references (made by `transformers` with the kernel's rounding,
+    /// `oracle/bf16p_attention.py`) and tolerances derived from them by the usual method, where
+    /// `--exact` keeps the references it always had; its gain and quality change are recorded in
+    /// `docs/kernels.md` ("Tensor-core prompt attention"). Exact: [`AttentionP::F32`].
     pub attention_p: AttentionP,
 }
 

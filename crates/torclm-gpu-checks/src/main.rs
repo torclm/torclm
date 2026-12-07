@@ -172,11 +172,25 @@ fn main() -> ExitCode {
         };
         let (folder, tol) = set.paths(oracles, tol, precision().is_exact());
         if !folder.is_dir() {
-            println!(
-                "INFO {} skipped: no reference folder {}",
-                set.name,
-                folder.display()
-            );
+            // A set `--only` names must run: missing references are a failure, not a pass.
+            let named = only
+                .as_deref()
+                .is_some_and(|prefix| set.name.starts_with(prefix));
+            if named {
+                failed = true;
+                println!(
+                    "FAIL {}: no reference folder {} for {}",
+                    set.name,
+                    folder.display(),
+                    precision().line()
+                );
+            } else {
+                println!(
+                    "INFO {} skipped: no reference folder {}",
+                    set.name,
+                    folder.display()
+                );
+            }
             continue;
         }
         match oracle_match::check_set(

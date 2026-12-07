@@ -56,7 +56,8 @@ pub(super) fn attention_fast_small(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
 /// Every score equal makes softmax exact (`exp(0)` is 1, the running maximum never grows, every
 /// split weight is 1): each key/value head holds the same key at every position, queries and
 /// values are small integers, the scale is one half, and the contexts are powers of two (1, 2, 64,
-/// 1,024, 4,096). The output is the exact mean of the visible values: bound zero, for the
+/// 1,024, 4,096). Planted: a key from the future at position 2,047, which bound zero must catch
+/// (M4a S2 review, M3). The output is the exact mean of the visible values: bound zero, for the
 /// tensor-core kernel too (a weight of 1 is exact in BF16, the products are exact and the sums
 /// of small integers are exact whether the tensor cores truncate or not). Prefill: the five rows
 /// in one tile of one request (positions 0, 1, 63, 1,023, 4,095); decode: five rows.
@@ -91,6 +92,27 @@ pub(super) fn attention_fast_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<
             &got,
             &want,
             &|_| bounds::exact(),
+        )?;
+    }
+    // Planted at a long position, where the bound of random inputs would hide one key among
+    // thousands: the row at 2,047 (context 2,048, an exact mean) given position 2,048 on the
+    // device sees one key of its future, and bound zero must catch it, on both prefill kernels.
+    for kind in [Kind::Prefill, Kind::PrefillMma] {
+        let mut leaked = Request::at(710, vec![2048], blocks);
+        leaked.q = q[..ROW].to_vec();
+        let truth = Request {
+            positions: vec![2047],
+            table: leaked.table.clone(),
+            q: leaked.q.clone(),
+        };
+        let want = exact_reference(&pool, std::slice::from_ref(&truth));
+        let got = run_with_scale(gpu, kind, &pool, &Launch::of(&[leaked]), 0.5)?;
+        crate::kit::expect_planted(
+            &format!("attention_fast exact inputs, {kind:?}, planted key from the future at 2,047"),
+            &got,
+            &want,
+            &|_| bounds::exact(),
+            &|_| true,
         )?;
     }
     Ok(())

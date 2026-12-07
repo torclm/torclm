@@ -88,7 +88,10 @@ FP32 scores of the BF16 queries and keys, key tiles of 64 at absolute positions,
 sums, the output rounded to BF16 once; one-row (decode) steps keep FP32 weights, as the engine's
 decode kernel does. FP32 products run with TF32 off (run the image with
 `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0`; the script refuses otherwise). `test_bf16p_attention.py`
-checks the function against a key-tile-by-key-tile emulation of the kernel's online softmax.
+checks the function against a key-tile-by-key-tile emulation of the kernel's online softmax. A one-row call takes the FP32 path (a decode step); the engine runs a one-row *prompt* chunk
+(a one-token prompt, or a prefix-cache hit that leaves one prompt row) with BF16 weights, which no
+reference prompt has (each is prefilled whole). This note lives here so the function's file,
+whose SHA-256 the references record, stays as it was when they were made.
 
 Each default-mode pair is the exact-mode pair with its first reference replaced and nothing else:
 the second is made as before (sdpa, or the memory-efficient backend for the long prompts),

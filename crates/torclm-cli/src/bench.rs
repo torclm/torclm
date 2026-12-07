@@ -259,8 +259,8 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         dir,
         yarn.as_ref(),
         true,
-        options.precision,
-        options.reproducible,
+        session_options.precision,
+        session_options.reproducible,
     )?
     .ok_or_else(|| CliError::failed("no prefix cache root"))?;
     let sampling = sampling_defaults(dir)?;
