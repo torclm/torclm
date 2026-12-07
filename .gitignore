@@ -25,3 +25,7 @@ id_*
 /*.options
 /*.target
 /*.ll
+
+# Python bytecode (it embeds the absolute paths of the machine that ran it)
+__pycache__/
+*.pyc

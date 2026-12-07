@@ -102,10 +102,18 @@ class LongPromptMode(unittest.TestCase):
         a = generate.parse_args(self.base + ["--hf-overrides", YARN])
         self.assertEqual((a.attention, a.long_prompts, a.sdpa_backend), ("eager", None, None))
 
+    def test_bf16p_reference(self):
+        # The default mode's reference: standard prompts, and long prompts without a backend.
+        a = generate.parse_args(self.base + ["--attention", "torclm_bf16p"])
+        self.assertEqual((a.attention, a.sdpa_backend), ("torclm_bf16p", None))
+        b = generate.parse_args(self.base + ["--attention", "torclm_bf16p", "--hf-overrides", YARN,
+                                             "--long-prompts", "p.json"])
+        self.assertEqual((b.long_prompts, b.sdpa_backend), ("p.json", None))
+
     def test_refusals(self):
         self.rejected(["--hf-overrides", "{}"], "--hf-overrides: needs rope_parameters")
-        self.rejected(self.long, "go together")                       # no backend
-        self.rejected(["--attention", "sdpa", "--sdpa-backend", "flash"], "go together")
+        self.rejected(self.long, "needs --sdpa-backend")              # no backend
+        self.rejected(["--attention", "sdpa", "--sdpa-backend", "flash"], "needs --long-prompts")
         self.rejected(["--sdpa-backend", "math"], "invalid choice")
         self.rejected(["--hf-overrides", YARN, "--long-prompts", "p.json", "--sdpa-backend", "flash"],
                       "needs --attention sdpa")
