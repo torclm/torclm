@@ -5,13 +5,15 @@
 //! blocks between requests ([`schedule`], over a [`Queue`] of [`Seq`]s, turned into a step batch
 //! by [`build_batch`]). [`EngineCore`] runs requests through them step by step (stops, cancels,
 //! preemption, failure), and [`spawn`] runs it on the engine thread, the GPU's sole owner, behind
-//! an [`EngineHandle`] the async side holds.
+//! an [`EngineHandle`] the async side holds. [`bench`] measures its speed (`torclm bench` and the
+//! GPU checks' speed receipts).
 //!
 //! The core names no model: a [`Session`] takes the [`Family`](torclm_model::Family) the
 //! registry chose, and the loop only sees [`Step`], so the CPU tests drive it with a fake.
 //! Text (chat template, tokenizer, streaming whole characters) is the caller's: the loop takes
 //! and returns token ids.
 
+pub mod bench;
 mod config;
 mod core;
 mod error;

@@ -1,6 +1,6 @@
 [package]
 name = "torclm-cli"
-description = "TorcLM command line: check, inspect, load, tokenize, chat and serve."
+description = "TorcLM command line: check, inspect, load, tokenize, chat, serve and bench."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,0 +1,73 @@
+# Measuring speed: `torclm bench`
+
+`torclm bench` loads a model as `torclm serve` does, runs a fixed set of workloads through the engine core on its own thread (no HTTP, no engine thread), and prints one line a workload: the median, the range of the runs, and the share of a yardstick measured on the same machine a few seconds before. Every speed figure TorcLM quotes from M4 on comes from this command, with its header as the receipt.
+
+```
+torclm bench --model Qwen/Qwen3-8B --offline --csv bench.csv --note "CI idle, nothing else on the GPU"
+```
+
+It needs the `kernels` build (see [CONTRIBUTING](../CONTRIBUTING.md#the-torclm-command)); without it, it exits 3. Plan memory as for `serve`: the weights, the KV pool (18 GiB by default) and the workspace for steps of 2,048 rows.
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `--model`, `--revision`, `--offline` | The model, as for `serve` ([the model](serving.md#the-model-a-folder-or-a-hub-id)). |
+| `--max-model-len`, `--kv-cache-memory-bytes`, `--hf-overrides`, `--reproducible` | As for `serve` ([options](serving.md#options)). The other limits are `serve`'s defaults: 8 running, steps of 2,048 rows, prompt chunks of 512 rows while others run. |
+| `--workloads <list>` | Comma-separated names (below) or the groups `all` (the default), `decode`, `ttft`. |
+| `--csv <file>` | Also write the results as CSV (the file is replaced). |
+| `--note <text>` | A free-text note printed in the header: the machine's state (CI idle or not, what else runs on the GPU). Printed as given, never run. |
+
+## The workloads
+
+| Name | What is timed | Runs |
+| --- | --- | --- |
+| `decode-b{1,4,8}-{short,1k,4k}` | 1, 4 or 8 copies of a prompt (one seed each) decode together; once every request has its first id, 128 decode steps are timed. Tokens per second (all requests together) and milliseconds a step. | median of 5 after 1 warm-up |
+| `ttft-4k-cold`, `ttft-32k-cold` | One request alone, from submission to its first id, the prefix cache off. | 4K: median of 5 after 1 warm-up; 32K: median of 3 after 1 |
+| `ttft-4k-warm`, `ttft-32k-warm` | The same prompt again with the prefix cache on: the warm-up computes it and leaves it in the cache, so each timed run computes only the rows past the last whole cached block (the line says how many tokens came from the cache). | as cold |
+| `ttft-120k-cold` | A prompt of about 120,000 tokens, cold. Only with YaRN (`--hf-overrides`, see [long contexts](serving.md#long-contexts-yarn)) at a context that holds it; `all` includes it then. | one run (about 9 minutes) |
+
+The prompts are the repository's oracle prompts (`oracle/prompts.json`), compiled into the binary: `short` is the one-line question as the chat template renders it (19 tokens for Qwen3-8B), and the others repeat the long text and cut it at a word into 1,000-1,050, 4,000-4,050, 32,000-32,050 and 120,000-120,050 tokens. Requests use the checkpoint's sampling defaults with their own seed and no stop id, so no reply ends inside a run. A workload that the pool or the context cannot hold is printed as skipped, with the numbers.
+
+## The two yardsticks
+
+Before loading the model, `torclm bench` measures:
+
+- **The memory ceiling**: the best read bandwidth of the streaming probes and the decode GEMV over 256 MiB a run, the figure `torclm check` prints ([the kit](kernels.md#the-kit-for-every-kernel)). The same over 1 GiB a run is printed beside it as information: it is a few percent lower, and a decode step that streams 15 GB is closer to that regime, so a share against the 1 GiB figure would read about 5 points higher.
+- **The tensor-core peak**: `mma_probe_peak`, dense BF16 MMAs from registers on every multiprocessor, the median of 20 runs timed with CUDA events.
+
+Each decode line gives its **share of the memory ceiling**:
+
+```
+bytes read a step = weight bytes + KV bytes
+weight bytes      = 2 x (projection parameters of every layer + head parameters)
+KV bytes          = batch x KV bytes per token x (prompt + (128 + 1) / 2)
+share             = bytes read a step / median step time / memory ceiling
+```
+
+The weights are BF16. The head is read whole each step (with tied embeddings, it is the embedding table). The norms' weights and the batch's embedding rows are left out (under 0.01 %). Window step `j` attends `prompt + j` positions, so the mean over 128 steps is `prompt + 64.5`. For Qwen3-8B the weights are 15.14 GB a step and a token's keys and values 147,456 bytes.
+
+Each prompt line gives its **share of the tensor-core peak**:
+
+```
+FLOP  = 2 x projection parameters of every layer x rows computed
+      + 2 x head parameters                          (the one logit row)
+      + layers x heads x 4 x head_dim x (sum of the positions each computed row attends)
+share = FLOP / median time to first token / tensor-core peak
+```
+
+A query row at position `p` (counting from 1) multiplies against `p` keys and `p` values, 2 FLOP a multiply-add each. Rows that came from the prefix cache are not computed and not counted. The time to first token includes everything the step does besides the kernels (the upload, the sampling, the host), so the share is a floor on the kernels' own.
+
+## The header and the CSV
+
+The header names the build (`torclm --version`'s release and commit), the checkpoint (hub id, revision, the SHA-256 of its `config.json`), the command line, the operator's note, the device and driver, `MemAvailable` before and after the load, the ceiling, the 1 GiB figure and the peak, and the engine's limits and mode. The CSV has one row a workload under the header line:
+
+```
+commit,workload,batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,yardstick_unit,share_pct
+```
+
+`unit` is `tokens/s` for decode and `s` for a prompt; `work` is the bytes a step reads (decode) or the FLOP computed (a prompt); `yardstick` is the ceiling in GB/s or the peak in TFLOP/s. Rows of several runs append to a dated file per machine.
+
+## Reading a result
+
+Speed is a target, never a gate on its own: what blocks a change is being slower than the release before it on these workloads. A claim of a few percent is measured A-B-B-A (the old build, the new, the new, the old) with nothing else running on the GPU, and a run that overlapped other GPU work is redone. The GPU checks' speed receipts (`--only speed`, [checks](checks.md)) are built on the same code (`torclm_engine::bench`).

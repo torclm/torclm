@@ -1,0 +1,351 @@
+//! `torclm bench --model <folder or hub id>`: the engine's speed on fixed workloads, through the
+//! engine core on this thread (no HTTP), each figure beside its yardstick (design §2): decode
+//! against the day's memory ceiling, prompts against the tensor cores' peak. The workloads,
+//! their runs and the formulas are `torclm_engine::bench`'s; this command loads the model as
+//! `serve` does, renders the prompts, prints the receipt header and one line a workload, and
+//! writes the CSV.
+
+use std::fmt::Write as _;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use torclm_api::{ChatTemplate, Message, RenderOptions, Tokenizer, sized_prompt};
+use torclm_engine::bench::{
+    Bench, CSV_HEADER, Costs, DECODE_STEPS, Outcome, PromptSize, Prompts, Workload, Yardstick,
+    parse_workloads,
+};
+use torclm_engine::{EngineConfig, Session, SessionOptions};
+use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
+use torclm_model::HfOverrides;
+use torclm_model::generation::sampling_defaults;
+use tracing::info;
+
+use crate::config::{Config, version};
+use crate::error::CliError;
+use crate::fmt::{gib, size};
+use crate::hub::{self, cache_snapshot_id};
+use crate::inspect::check_model_len;
+use crate::logging::log_open;
+use crate::pool::{kv_pool_tokens, pool_bytes};
+use crate::serve::{NO_KERNELS, prefix_cache};
+
+/// The prompts the workloads are made of: the repository's oracle prompts, whose first two are
+/// the one-line question and the long text the speed receipts have always used.
+const PROMPTS: &str = include_str!("../../../oracle/prompts.json");
+
+/// The one-line question's id in [`PROMPTS`].
+const SHORT_ID: &str = "01-one-line";
+
+/// The text repeated to make the sized prompts.
+const LONG_ID: &str = "02-long-text";
+
+/// What the command line asked for.
+pub struct Options {
+    /// Tokens one request holds at most (`None`: the positions the model is served at).
+    pub max_model_len: Option<usize>,
+    /// Bytes of the KV pool (`None`: 18 GiB, as `serve`).
+    pub kv_cache_memory_bytes: Option<u64>,
+    /// `--hf-overrides` (YaRN).
+    pub hf_overrides: HfOverrides,
+    /// Every projection on the tensor-core GEMM.
+    pub reproducible: bool,
+    /// `--workloads` (`None`: all).
+    pub workloads: Option<String>,
+    /// Where to write the CSV, if anywhere.
+    pub csv: Option<PathBuf>,
+    /// The operator's note for the header (the machine's state: CI idle or not, what else runs).
+    pub note: Option<String>,
+}
+
+/// One oracle prompt as `prompts.json` holds it.
+#[derive(Deserialize)]
+struct Conversation {
+    id: String,
+    messages: Vec<Message>,
+    options: RenderOptions,
+}
+
+fn conversation(id: &str) -> Result<Conversation, CliError> {
+    let all: Vec<Conversation> = serde_json::from_str(PROMPTS)
+        .map_err(|e| CliError::failed(format!("the built-in prompts: {e}")))?;
+    all.into_iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| CliError::failed(format!("no prompt {id} among the built-in prompts")))
+}
+
+/// The prompts `workloads` use: the one-line question as the template renders it, and the long
+/// text repeated and cut at a word into each size's range.
+fn prompts(dir: &Path, workloads: &[Workload]) -> Result<Prompts, CliError> {
+    let template = ChatTemplate::from_dir(dir)?;
+    let tokenizer = Tokenizer::from_dir(dir)?;
+    let short = conversation(SHORT_ID)?;
+    let long = conversation(LONG_ID)?;
+    let [message] = long.messages.as_slice() else {
+        return Err(CliError::failed(format!("{LONG_ID} is not one message")));
+    };
+    let mut prompts = Prompts::new();
+    for size in PromptSize::ALL {
+        if !workloads.iter().any(|w| w.prompt() == size) {
+            continue;
+        }
+        let ids = match size.tokens() {
+            None => {
+                let text = template.render(&short.messages, &short.options)?;
+                tokenizer.encode(&text, false)?
+            }
+            Some(range) => {
+                let started = Instant::now();
+                let ids = sized_prompt(&template, &tokenizer, message, &long.options, range)?.ids;
+                info!(
+                    "{} prompt: {} tokens, made in {:.1} s",
+                    size.label(),
+                    ids.len(),
+                    started.elapsed().as_secs_f64()
+                );
+                ids
+            }
+        };
+        prompts.insert(size, ids);
+    }
+    Ok(prompts)
+}
+
+/// The command line as given, each argument quoted when it holds anything but plain characters
+/// (for reading, never for a shell).
+fn command_line() -> String {
+    std::env::args()
+        .map(|a| {
+            let plain = !a.is_empty()
+                && a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./:=,@+".contains(c));
+            if plain {
+                a
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The checkpoint's name, revision and `config.json` digest, for the header.
+fn checkpoint_line(model: &hub::Model) -> Result<String, CliError> {
+    let dir = &model.dir;
+    let config = dir.join("config.json");
+    let bytes = std::fs::read(&config)
+        .map_err(|e| CliError::failed(format!("{}: {e}", config.display())))?;
+    let digest = Sha256::digest(&bytes)
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+    let name = model
+        .hub_id
+        .clone()
+        .or_else(|| cache_snapshot_id(dir))
+        .unwrap_or_else(|| "a folder outside the Hugging Face cache".to_string());
+    let revision = cache_snapshot_id(dir)
+        .and_then(|_| dir.file_name())
+        .map_or_else(
+            || "unknown (not a cache snapshot)".to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+    Ok(format!(
+        "checkpoint: {name}, revision {revision}, config.json sha256 {digest}"
+    ))
+}
+
+/// The header lines the yardstick and the machine give.
+fn machine_lines(gpu: &Gpu, yardstick: &Yardstick, before_load: u64) -> Vec<String> {
+    let info = gpu.info();
+    vec![
+        format!(
+            "device: {}, compute capability {}.{}, {} multiprocessors, driver CUDA {}",
+            info.name,
+            info.compute_capability.0,
+            info.compute_capability.1,
+            info.sm_count,
+            cuda_version(info.driver_cuda_version)
+        ),
+        format!("MemAvailable before the load: {}", gib(before_load)),
+        format!(
+            "memory ceiling: {:.1} GB/s (best run over 256 MiB, from {}); over 1 GiB a run: \
+             {:.1} GB/s (information, not the yardstick)",
+            yardstick.ceiling_gb_s, yardstick.ceiling_kernel, yardstick.large_gb_s
+        ),
+        format!(
+            "tensor-core peak: {:.1} TFLOP/s (mma_probe_peak, dense BF16, median run)",
+            yardstick.peak_tflop_s
+        ),
+    ]
+}
+
+/// The lines saying how each figure is made.
+fn method_lines() -> [String; 3] {
+    [
+        format!(
+            "decode: {DECODE_STEPS} decode steps timed once every request has its first id, \
+             median of 5 runs after 1 warm-up; share = (weight bytes + KV bytes read) / step \
+             time / memory ceiling"
+        ),
+        "prompts: submit to the first id, alone; 4K median of 5 after 1 warm-up, 32K of 3 \
+         after 1, 120K one run; cold = prefix cache off, warm = the same prompt computed just \
+         before with the cache on; share = (2 x projection parameters x rows computed + causal \
+         attention FLOP) / time / tensor-core peak"
+            .to_string(),
+        "sampling: the checkpoint's defaults, one seed a request, no stop id".to_string(),
+    ]
+}
+
+/// The longest 120K prompt and its first id: the context the 120K workload needs.
+fn long_context_needed() -> usize {
+    PromptSize::K120
+        .tokens()
+        .map_or(0, |r: RangeInclusive<usize>| *r.end())
+        + 1
+}
+
+/// Runs the command.
+pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), CliError> {
+    if !cfg!(feature = "kernels") {
+        return Err(CliError::Unsupported(NO_KERNELS.to_string()));
+    }
+    let dir = &model.dir;
+    let family = torclm_families::open_with(dir, &options.hf_overrides)?;
+    let context = options
+        .max_model_len
+        .unwrap_or(family.shape().max_positions);
+    check_model_len(&*family, context)?;
+    let yarn = family.yarn();
+    let long_context = yarn.is_some() && context >= long_context_needed();
+    let workloads =
+        parse_workloads(options.workloads.as_deref(), long_context).map_err(CliError::Usage)?;
+    let spec = family.state_spec();
+    let pool = pool_bytes(options.kv_cache_memory_bytes, None, 0, 0)?;
+    let kv_tokens = kv_pool_tokens(pool.bytes, spec.bytes_per_token(), context, pool.source)?;
+    let costs = Costs::of(family.shape(), spec.bytes_per_token());
+    let engine = EngineConfig::default();
+    let session_options = SessionOptions {
+        context,
+        kv_tokens,
+        step_rows: engine.step_rows,
+        reserve: config.host_reserve_bytes,
+        reproducible: options.reproducible,
+    };
+    session_options
+        .check()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    let prefix_root = prefix_cache(dir, yarn.as_ref(), true, options.reproducible)?
+        .ok_or_else(|| CliError::failed("no prefix cache root"))?;
+    let sampling = sampling_defaults(dir)?;
+    let checkpoint = checkpoint_line(model)?;
+    let prompts = prompts(dir, &workloads)?;
+
+    let gpu = Gpu::open(0)?;
+    info!("measuring the memory ceiling and the tensor-core peak");
+    let yardstick = Yardstick::measure(&gpu)?;
+    let before_load = mem_available_bytes()?;
+    let family = torclm_families::open_with(dir, &options.hf_overrides)?;
+    let mut session = Session::open_with(&gpu, dir, family, &session_options, &mut log_open())?;
+
+    println!("torclm bench {}", version());
+    println!("{checkpoint}");
+    println!("command: {}", command_line());
+    println!(
+        "note: {}",
+        options
+            .note
+            .as_deref()
+            .map_or_else(|| "none".to_string(), |n| n.escape_debug().to_string())
+    );
+    for line in machine_lines(&gpu, &yardstick, before_load) {
+        println!("{line}");
+    }
+    println!(
+        "MemAvailable with the model loaded: {}; weights {}, KV pool {} ({kv_tokens} tokens)",
+        gib(mem_available_bytes()?),
+        size(session.plan().request.weights),
+        size(session.plan().request.state)
+    );
+    println!(
+        "engine: context {context}, {} running, steps of {} rows, prompt chunks of {} rows \
+         while others run, {}, YaRN {}",
+        engine.max_running,
+        engine.step_rows,
+        engine.prefill_cap,
+        if options.reproducible {
+            "reproducible (every projection on the tensor-core GEMM)"
+        } else {
+            "default mode"
+        },
+        if yarn.is_some() { "on" } else { "off" }
+    );
+    for line in method_lines() {
+        println!("{line}");
+    }
+
+    let mut bench = Bench {
+        session: &mut session,
+        costs,
+        sampling,
+        prefix_root,
+    };
+    let mut rows = vec![CSV_HEADER.to_string()];
+    let mut failed = None;
+    for workload in workloads {
+        info!("running {}", workload.name());
+        match bench.run(workload, &prompts) {
+            Ok(Outcome::Measured(line)) => {
+                println!("{}", line.text(&yardstick));
+                rows.push(line.csv_row(version(), &yardstick));
+            }
+            Ok(Outcome::Skipped(why)) => println!("{}: skipped: {why}", workload.name()),
+            Err(e) => {
+                println!("{}: failed: {e}", workload.name());
+                failed = Some(format!("{}: {e}", workload.name()));
+                break;
+            }
+        }
+    }
+    if let Some(path) = &options.csv {
+        write_csv(path, &rows)?;
+    }
+    match failed {
+        Some(e) => Err(CliError::failed(e)),
+        None => Ok(()),
+    }
+}
+
+fn write_csv(path: &Path, rows: &[String]) -> Result<(), CliError> {
+    let mut text = rows.join("\n");
+    text.push('\n');
+    std::fs::write(path, text)
+        .map_err(|e| CliError::failed(format!("writing {}: {e}", path.display())))?;
+    println!("CSV: {} ({} rows)", path.display(), rows.len() - 1);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_built_in_prompts_hold_the_two_the_workloads_use() {
+        let short = conversation(SHORT_ID).unwrap();
+        assert_eq!(short.messages.len(), 1);
+        assert_eq!(short.options.enable_thinking, Some(false));
+        let long = conversation(LONG_ID).unwrap();
+        assert_eq!(long.messages.len(), 1);
+        assert!(long.messages[0].content.len() > 4000);
+        assert!(conversation("no-such-prompt").is_err());
+    }
+
+    #[test]
+    fn the_long_workload_needs_a_context_past_its_prompt() {
+        assert_eq!(long_context_needed(), 120_051);
+    }
+}

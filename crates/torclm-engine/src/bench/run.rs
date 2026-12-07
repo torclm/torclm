@@ -1,0 +1,149 @@
+//! Running one workload on a loaded session.
+
+use std::collections::BTreeMap;
+
+use torclm_cache::{BLOCK_SIZE, BlockHash};
+use torclm_model::generation::SamplingDefaults;
+
+use super::lab::{Borrowed, Window, decode_window, first_token};
+use super::report::{Line, Measured};
+use super::stats::{Summary, repeat};
+use super::workloads::{DECODE_STEPS, PromptSize, Workload};
+use super::yardstick::Costs;
+use crate::{EngineConfig, EngineCore, RequestOptions, Sampling, SamplingRequest, Session, Step};
+
+/// The prompts' token ids, by size; the caller renders them (the engine has no text side).
+pub type Prompts = BTreeMap<PromptSize, Vec<u32>>;
+
+/// What a workload gave.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Its result.
+    Measured(Line),
+    /// Not run, and why (a pool or a context too small for it).
+    Skipped(String),
+}
+
+/// A loaded session and what the workloads share. The engine's limits are
+/// [`EngineConfig::default`]'s (`torclm serve`'s defaults) with the session's step rows.
+pub struct Bench<'s, 'g> {
+    /// The model.
+    pub session: &'s mut Session<'g>,
+    /// Its costs, for the shares.
+    pub costs: Costs,
+    /// The checkpoint's sampling defaults (`None`: greedy). Each request adds its seed; no stop
+    /// id, so a reply never ends inside a run.
+    pub sampling: Option<SamplingDefaults>,
+    /// The prefix cache's root for the warm runs (it names the checkpoint, the RoPE settings
+    /// and the session's mode).
+    pub prefix_root: BlockHash,
+}
+
+/// A request with the checkpoint's sampling (`defaults`) and `seed`, no stop id, no limit but
+/// the context.
+fn options(defaults: Option<&SamplingDefaults>, seed: u64) -> Result<RequestOptions, String> {
+    let request = SamplingRequest {
+        seed: Some(seed),
+        ..SamplingRequest::default()
+    };
+    Ok(RequestOptions {
+        sampling: Sampling::resolve(&request, defaults, 0).map_err(|e| e.to_string())?,
+        ..RequestOptions::default()
+    })
+}
+
+impl Bench<'_, '_> {
+    fn config(&self, prefix_cache: Option<BlockHash>) -> EngineConfig {
+        EngineConfig {
+            step_rows: self.session.max_rows(),
+            prefix_cache,
+            ..EngineConfig::default()
+        }
+    }
+
+    /// Runs `workload` on `prompts`' prompt of its size.
+    pub fn run(&mut self, workload: Workload, prompts: &Prompts) -> Result<Outcome, String> {
+        let prompt = prompts
+            .get(&workload.prompt())
+            .ok_or_else(|| format!("no {} prompt was made", workload.prompt().label()))?;
+        let (pool, _) = self.session.geometry();
+        let context = self.session.capacity();
+        let decode = match workload {
+            Workload::Decode { .. } => DECODE_STEPS,
+            Workload::Ttft { .. } => 1,
+        };
+        let n = workload.batch();
+        let need_context = prompt.len() + decode + 1;
+        let need_pool = n * (prompt.len() + decode + BLOCK_SIZE);
+        if need_context > context {
+            return Ok(Outcome::Skipped(format!(
+                "a prompt of {} tokens and {decode} more need a context of {need_context}; it is \
+                 {context} (--max-model-len)",
+                prompt.len()
+            )));
+        }
+        if need_pool > pool {
+            return Ok(Outcome::Skipped(format!(
+                "{n} request(s) of {} tokens need {need_pool} slots; the pool has {pool} \
+                 (--kv-cache-memory-bytes)",
+                prompt.len()
+            )));
+        }
+        let repeats = workload.repeats();
+        let measured = match workload {
+            Workload::Decode { batch, .. } => {
+                let config = self.config(None);
+                let sampling = self.sampling;
+                let request = move |seed| options(sampling.as_ref(), seed);
+                let runs = {
+                    let mut core = EngineCore::new(Borrowed::new(&mut *self.session), config)
+                        .map_err(|e| e.to_string())?;
+                    repeat(repeats, || {
+                        decode_window(&mut core, &request, batch, prompt, DECODE_STEPS)
+                    })?
+                };
+                let pick = |f: fn(&Window) -> f64| runs.iter().map(f).collect::<Vec<_>>();
+                Measured::Decode {
+                    tokens_per_s: Summary::of(&pick(|w| w.tokens_per_s))?,
+                    ms_per_step: Summary::of(&pick(|w| w.ms_per_step))?,
+                    bytes_per_step: self.costs.decode_bytes_per_step(
+                        batch,
+                        prompt.len(),
+                        DECODE_STEPS,
+                    ),
+                }
+            }
+            Workload::Ttft { warm, .. } => {
+                let config = self.config(warm.then_some(self.prefix_root));
+                let request = options(self.sampling.as_ref(), 0)?;
+                let runs = {
+                    let mut core = EngineCore::new(Borrowed::new(&mut *self.session), config)
+                        .map_err(|e| e.to_string())?;
+                    repeat(repeats, || first_token(&mut core, request.clone(), prompt))?
+                };
+                let cached = runs.first().map_or(0, |r| r.cached);
+                if runs.iter().any(|r| r.cached != cached) || warm != (cached > 0) {
+                    return Err(format!(
+                        "the prefix cache gave {} tokens over the runs; a warm run needs the same \
+                         hit every time, a cold one none",
+                        runs.iter()
+                            .map(|r| r.cached.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                let seconds: Vec<f64> = runs.iter().map(|r| r.seconds).collect();
+                Measured::Ttft {
+                    seconds: Summary::of(&seconds)?,
+                    cached,
+                    flop: self.costs.prompt_flop(cached, prompt.len()),
+                }
+            }
+        };
+        Ok(Outcome::Measured(Line {
+            workload,
+            prompt_tokens: prompt.len(),
+            measured,
+        }))
+    }
+}
