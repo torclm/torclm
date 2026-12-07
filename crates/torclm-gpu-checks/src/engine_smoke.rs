@@ -41,7 +41,12 @@ pub fn check(model_dir: &Path, oracle_dir: &Path) -> Result<(), String> {
     let checkpoint = checkpoint_name(model_dir).map_err(text)?;
     let config = EngineConfig {
         step_rows: STEP_ROWS,
-        prefix_cache: Some(prefix_root(&checkpoint, ROPE_AS_CONFIGURED, false)),
+        prefix_cache: Some(prefix_root(
+            &checkpoint,
+            ROPE_AS_CONFIGURED,
+            crate::precision(),
+            false,
+        )),
         ..EngineConfig::default()
     };
     let options = SessionOptions {
@@ -50,6 +55,7 @@ pub fn check(model_dir: &Path, oracle_dir: &Path) -> Result<(), String> {
         step_rows: STEP_ROWS,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
+        precision: crate::precision(),
     };
     let dir = model_dir.to_path_buf();
     let started = Instant::now();

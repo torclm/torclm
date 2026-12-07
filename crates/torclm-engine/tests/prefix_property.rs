@@ -93,6 +93,7 @@ impl Sim {
             checkpoint: "test/property@0",
             rope: "plain",
             dtype: "bf16",
+            precision: "attention_p=bf16",
             reproducible: seed.is_multiple_of(2),
         });
         // A small vocabulary, so different requests also meet the same blocks by chance.

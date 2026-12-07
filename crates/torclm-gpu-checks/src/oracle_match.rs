@@ -14,7 +14,7 @@
 //! and the long prompts (with YaRN to 118,473 tokens, and one of 29,888 without), whose
 //! geometry is sized from their prompts ([`Geometry::long`]).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use torclm_engine::{
@@ -28,6 +28,10 @@ use torclm_oracle::{
 };
 use torclm_reference::rope_match::{OtherTable, reference_pos_freqs};
 
+mod sets;
+
+pub use sets::SETS;
+
 /// The context cap of a request (the engine's M2 default).
 const CONTEXT: usize = 4096;
 
@@ -38,54 +42,6 @@ const KV_TOKENS: usize = 32_768;
 /// (`--max-num-batched-tokens`). A whole 118,473-token prompt in one step would need a workspace
 /// of tens of GB; the prompt is prefilled in chunks of this many rows instead.
 const LONG_STEP_ROWS: usize = 2048;
-
-/// A set of references beside the standard one: its check, and the suffixes that name its
-/// folder (after `--oracle-dir`) and its tolerances (before the `.json` of `--tolerances`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OracleSet {
-    /// The check's name.
-    pub name: &'static str,
-    /// `--oracle-dir <dir>` gives the set's folder `<dir><folder>`.
-    pub folder: &'static str,
-    /// `--tolerances <stem>.json` gives the set's tolerances `<stem><tolerances>.json`.
-    pub tolerances: &'static str,
-    /// Long prompts: the geometry is sized from them, and the check runs only when `--only`
-    /// names it (tens of minutes; the quadratic prefill attention).
-    pub long: bool,
-}
-
-/// The sets of references besides the standard one, in the order they run.
-pub const SETS: [OracleSet; 3] = [
-    OracleSet {
-        name: "yarn_oracle_match",
-        folder: "-yarn4",
-        tolerances: "-yarn4",
-        long: false,
-    },
-    OracleSet {
-        name: "long_oracle_yarn4",
-        folder: "-yarn4-long-flash",
-        tolerances: "-yarn4-long",
-        long: true,
-    },
-    OracleSet {
-        name: "long_oracle_30k",
-        folder: "-long30k-flash",
-        tolerances: "-long30k",
-        long: true,
-    },
-];
-
-impl OracleSet {
-    /// The set's folder and tolerances, from the standard ones' paths.
-    pub fn paths(&self, oracle_dir: &str, tolerances: &str) -> (PathBuf, PathBuf) {
-        let stem = tolerances.strip_suffix(".json").unwrap_or(tolerances);
-        (
-            PathBuf::from(format!("{oracle_dir}{}", self.folder)),
-            PathBuf::from(format!("{stem}{}.json", self.tolerances)),
-        )
-    }
-}
 
 /// The engine's geometry for a set of references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +77,28 @@ impl Geometry {
             step_rows: LONG_STEP_ROWS.min(context),
         }
     }
+}
+
+/// Refuses references made for the other precision: the default mode (`attention_p=bf16`) is held
+/// to references made with `torclm_bf16p` (its rounding), `--exact` to the others.
+pub fn references_match_precision(manifest: &Manifest, folder: &Path) -> Result<(), String> {
+    let precision = crate::precision();
+    let bf16p = manifest.attention == "torclm_bf16p";
+    if bf16p == precision.is_exact() {
+        return Err(format!(
+            "{} holds references made with `{}` attention, which are not the references of \
+             `{}`: give the {} references",
+            folder.display(),
+            manifest.attention,
+            precision.line(),
+            if precision.is_exact() {
+                "--exact (eager, sdpa)"
+            } else {
+                "default mode's (torclm_bf16p)"
+            }
+        ));
+    }
+    Ok(())
 }
 
 /// The overrides the references were made with (none for the model as configured).
@@ -168,6 +146,7 @@ pub fn check_set(
     rope_reference: Option<&Path>,
 ) -> Result<(), String> {
     let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
+    references_match_precision(&manifest, oracle_dir)?;
     let tol = read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
     let overrides = overrides_of(&manifest)?;
     let geometry = if long {
@@ -372,6 +351,7 @@ fn compare(
         step_rows,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
+        precision: crate::precision(),
     };
     let mut session = open_session(gpu, model_dir, make_family, &options)?;
     let weight_bytes = session.load_stats().bytes;

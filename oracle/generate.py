@@ -1,6 +1,6 @@
 """Writes the reference outputs ("oracles") for one model, with Hugging Face transformers.
 
-    python generate.py --model <snapshot folder> --out <new folder> [--attention eager|sdpa]
+    python generate.py --model <snapshot folder> --out <new folder> [--attention eager|sdpa|torclm_bf16p]
                        [--teacher-forced-from <oracle folder>] [--reruns 2]
                        [--dump-hidden <prompt id> --dump-dir <folder>]
                        [--hf-overrides <json>]
@@ -31,6 +31,12 @@ to another kernel. Eager attention cannot run there (its score matrix grows with
 the prompt), so the two references are the two backends, the second teacher-forced from the
 first. It needs `--attention sdpa`. A prompt that does not leave room for the generated tokens
 within the model's positions (40,960 for Qwen3 without `--hf-overrides`) is refused.
+
+`--attention torclm_bf16p` is the reference of TorcLM's default mode (`attention_p=bf16`): the
+prompt rows' attention with the engine's rounding points, the softmax weights rounded to BF16
+against a running maximum over key tiles of 64 (`bf16p_attention.py`, which says each rounding
+point). It runs in FP32 matrix products with TF32 off. It also runs the long prompts, without
+`--sdpa-backend` (its score block is bounded by computing 64 query rows at a time).
 
 `--dump-hidden <prompt id> --dump-dir <folder>` writes `hidden-<id>.safetensors` with the
 embeddings and the output of each decoder layer over the prompt's tokens (BF16,
@@ -162,8 +168,9 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True, help="snapshot folder: .../snapshots/<revision>")
     ap.add_argument("--out", required=True, help="new folder for the results")
-    ap.add_argument("--attention", choices=["eager", "sdpa"], default="eager",
-                    help="attention implementation (eager: the plain maths, no fused kernel)")
+    ap.add_argument("--attention", choices=["eager", "sdpa", "torclm_bf16p"], default="eager",
+                    help="attention implementation (eager: the plain maths, no fused kernel; "
+                         "torclm_bf16p: the engine's default-mode rounding, bf16p_attention.py)")
     ap.add_argument("--teacher-forced-from", metavar="DIR",
                     help="oracle folder whose greedy ids are fed back after the prefilled prompt, one at a time with the KV cache")
     ap.add_argument("--reruns", type=int, default=2,
@@ -186,8 +193,10 @@ def parse_args(argv=None):
             args.hf_overrides = parse_overrides(args.hf_overrides)
         except ValueError as e:
             ap.error(f"--hf-overrides: {e}")
-    if bool(args.long_prompts) != bool(args.sdpa_backend):
-        ap.error("--long-prompts and --sdpa-backend go together")
+    if args.sdpa_backend and not args.long_prompts:
+        ap.error("--sdpa-backend needs --long-prompts")
+    if args.long_prompts and not args.sdpa_backend and args.attention != "torclm_bf16p":
+        ap.error("--long-prompts needs --sdpa-backend (or --attention torclm_bf16p)")
     if args.sdpa_backend and args.attention != "sdpa":
         ap.error("--sdpa-backend needs --attention sdpa")
     if args.long_prompts and args.dump_hidden:
@@ -333,7 +342,9 @@ def main():
             sys.exit("--teacher-forced-from was made with other --hf-overrides")
         if ref_manifest["prompts_json_sha256"] != sha256(prompts_path):
             sys.exit("--teacher-forced-from was made from another prompts file")
-        if args.sdpa_backend and ref_manifest.get("sdpa_backend") in (None, args.sdpa_backend):
+        ref_bf16p = ref_manifest["attention_implementation"] == "torclm_bf16p"
+        if args.sdpa_backend and not ref_bf16p and ref_manifest.get("sdpa_backend") in (
+                None, args.sdpa_backend):
             sys.exit("--teacher-forced-from: the long-prompt pair needs two different SDPA backends")
         refs = {p["id"]: json.loads((ref_dir / f"{p['id']}.json").read_text(encoding="utf-8"))
                 for p in prompts}
@@ -342,6 +353,16 @@ def main():
     from transformers import AutoModelForCausalLM, AutoTokenizer
     torch.use_deterministic_algorithms(True)
     torch.backends.cudnn.benchmark = False
+    if args.attention == "torclm_bf16p":
+        # FP32 products must be FP32, not TF32 (NVIDIA's images can force TF32 by variable).
+        if os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "0") != "0":
+            sys.exit("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE forces TF32: unset it for torclm_bf16p")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+        sys.path.insert(0, str(here))
+        import bf16p_attention
+        bf16p_attention.register()
     tok = AutoTokenizer.from_pretrained(Path(args.model))
     config = load_config(Path(args.model), args.hf_overrides)
     model = AutoModelForCausalLM.from_pretrained(
@@ -403,8 +424,12 @@ def main():
             manifest["hf_overrides"] = args.hf_overrides
         if args.hf_overrides is not None or args.long_prompts:
             manifest["rope"] = rope
+        if args.attention == "torclm_bf16p":
+            manifest["bf16p_attention_py_sha256"] = sha256(here / "bf16p_attention.py")
+            manifest["fp32_matmul"] = "TF32 off"
         if args.long_prompts:
             manifest["prompts_file"] = prompts_path.name
+        if args.sdpa_backend:
             manifest["sdpa_backend"] = args.sdpa_backend
             manifest["sdpa_gqa"] = "repeat_kv for prompt rows, pack_gqa for one-row steps"
         if ref_manifest is not None:

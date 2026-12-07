@@ -198,6 +198,7 @@ fn options() -> Options {
         seed: None,
         prefix_caching: true,
         hf_overrides: torclm_model::HfOverrides::default(),
+        precision: torclm_model::PrecisionConfig::default(),
     }
 }
 

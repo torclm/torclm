@@ -19,8 +19,8 @@ use torclm_engine::bench::{
 };
 use torclm_engine::{EngineConfig, Session, SessionOptions};
 use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
-use torclm_model::HfOverrides;
 use torclm_model::generation::sampling_defaults;
+use torclm_model::{HfOverrides, PrecisionConfig};
 use tracing::info;
 
 use crate::config::{Config, version};
@@ -52,6 +52,8 @@ pub struct Options {
     pub hf_overrides: HfOverrides,
     /// Every projection on the tensor-core GEMM.
     pub reproducible: bool,
+    /// The precision configuration: the default, or every field exact (`--exact`).
+    pub precision: PrecisionConfig,
     /// `--workloads` (`None`: all).
     pub workloads: Option<String>,
     /// Where to write the CSV, if anywhere.
@@ -248,12 +250,19 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         step_rows: engine.step_rows,
         reserve: config.host_reserve_bytes,
         reproducible: options.reproducible,
+        precision: options.precision,
     };
     session_options
         .check()
         .map_err(|e| CliError::Usage(e.to_string()))?;
-    let prefix_root = prefix_cache(dir, yarn.as_ref(), true, options.reproducible)?
-        .ok_or_else(|| CliError::failed("no prefix cache root"))?;
+    let prefix_root = prefix_cache(
+        dir,
+        yarn.as_ref(),
+        true,
+        session_options.precision,
+        session_options.reproducible,
+    )?
+    .ok_or_else(|| CliError::failed("no prefix cache root"))?;
     let sampling = sampling_defaults(dir)?;
     let (checkpoint, revision) = checkpoint_line(model)?;
     let run = RunInfo {
@@ -270,6 +279,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
             .as_ref()
             .map_or_else(|| "none".to_string(), |y| format!("factor {}", y.factor)),
         max_model_len: context,
+        precision: options.precision.to_string(),
     };
     let prompts = prompts(dir, &workloads)?;
 
@@ -282,6 +292,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
 
     println!("torclm bench {}", version());
     println!("date: {}", run.date);
+    println!("{}", options.precision.line());
     println!("{checkpoint}");
     println!("command: {}", command_line());
     println!(
@@ -329,7 +340,8 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         info!("running {}", workload.name());
         match bench.run(workload, &prompts) {
             Ok(Outcome::Measured(line)) => {
-                println!("{}", line.text(&yardstick));
+                // Every line names the precision it ran under (design §5.8).
+                println!("{} [precision {}]", line.text(&yardstick), run.precision);
                 rows.push(line.csv_row(&run, &yardstick));
             }
             Ok(Outcome::Skipped(why)) => println!("{}: skipped: {why}", workload.name()),

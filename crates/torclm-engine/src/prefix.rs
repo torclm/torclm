@@ -1,15 +1,15 @@
 //! The prefix cache's chain root for a loaded checkpoint (design note of 5 December, §2.1).
 //!
 //! The root names everything besides the tokens that changes a token's K and V, so two settings
-//! never share a block: the checkpoint, the RoPE settings, the KV cache's element type, and the
-//! reproducible mode. A server's root is one constant for its life; a check makes one per mode.
+//! never share a block: the checkpoint, the RoPE settings, the KV cache's element type, the
+//! precision configuration and the reproducible mode. A server's root is one constant for its life; a check makes one per mode.
 //! The root is a hash and never leaves the engine (no log, no API field).
 
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 use torclm_cache::{BlockHash, RootParts};
-use torclm_model::Yarn;
+use torclm_model::{PrecisionConfig, Yarn};
 
 use crate::EngineError;
 
@@ -55,12 +55,19 @@ pub fn checkpoint_name(dir: &Path) -> Result<String, EngineError> {
 }
 
 /// The chain root for `checkpoint` ([`checkpoint_name`]) served with the RoPE settings `rope`
-/// ([`rope_settings`]), BF16 KV, in the reproducible mode or not.
-pub fn prefix_root(checkpoint: &str, rope: &str, reproducible: bool) -> BlockHash {
+/// ([`rope_settings`]), BF16 KV, under `precision` (spelled as its start-up line spells it), in
+/// the reproducible mode or not.
+pub fn prefix_root(
+    checkpoint: &str,
+    rope: &str,
+    precision: PrecisionConfig,
+    reproducible: bool,
+) -> BlockHash {
     BlockHash::root(&RootParts {
         checkpoint,
         rope,
         dtype: KV_DTYPE,
+        precision: &precision.to_string(),
         reproducible,
     })
 }

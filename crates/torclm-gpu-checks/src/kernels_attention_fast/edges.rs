@@ -8,6 +8,7 @@ use torclm_gpu::{Arena, Gpu, GpuError, Region};
 use torclm_kernels::Bf16;
 use torclm_kernels::attention_decode::AttentionDecodeKernels;
 use torclm_kernels::attention_prefill::{AttentionPrefillKernels, PrefillRows};
+use torclm_kernels::attention_prefill_mma::AttentionPrefillMmaKernels;
 use torclm_kernels::paged::{BLOCK_SIZE, PagedRows, RowSet};
 use torclm_reference::compare::bounds;
 
@@ -20,8 +21,8 @@ use crate::kit::{expect_pass, random_bf16, small_integers, upload};
 const ROW: usize = HEADS * HEAD_DIM;
 
 /// The reduced case the sanitizer runs (`--only attention_fast_small`): a prefill of three
-/// requests (70 rows from 0, 30 from 100 and 9 from 1,000) and decode rows at contexts 1, 17, 600
-/// and 1,100 (two and three splits), each within its bound.
+/// requests (70 rows from 0, 30 from 100 and 9 from 1,000) on both prefill kernels, and decode
+/// rows at contexts 1, 17, 600 and 1,100 (two and three splits), each within its bound.
 pub(super) fn attention_fast_small(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let pool = Pool::random(gpu, 50, 128)?;
     let prompts = [
@@ -34,7 +35,11 @@ pub(super) fn attention_fast_small(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
         .enumerate()
         .map(|(i, &c)| Request::new(430 + 10 * i as u64, c - 1, 1, 128))
         .collect();
-    for (kind, requests) in [(Kind::Prefill, &prompts[..]), (Kind::Decode, &decodes[..])] {
+    for (kind, requests) in [
+        (Kind::Prefill, &prompts[..]),
+        (Kind::PrefillMma, &prompts[..]),
+        (Kind::Decode, &decodes[..]),
+    ] {
         let launch = Launch::of(requests);
         let (want, bound) = want_of(&pool, requests, kind);
         let got = run(gpu, kind, &pool, &launch, None, None)?;
@@ -51,8 +56,11 @@ pub(super) fn attention_fast_small(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
 /// Every score equal makes softmax exact (`exp(0)` is 1, the running maximum never grows, every
 /// split weight is 1): each key/value head holds the same key at every position, queries and
 /// values are small integers, the scale is one half, and the contexts are powers of two (1, 2, 64,
-/// 1,024, 4,096). The output is the exact mean of the visible values: bound zero. Prefill: the
-/// five rows in one tile of one request (positions 0, 1, 63, 1,023, 4,095); decode: five rows.
+/// 1,024, 4,096). Planted: a key from the future at position 2,047, which bound zero must catch
+/// (M4a S2 review, M3). The output is the exact mean of the visible values: bound zero, for the
+/// tensor-core kernel too (a weight of 1 is exact in BF16, the products are exact and the sums
+/// of small integers are exact whether the tensor cores truncate or not). Prefill: the five rows
+/// in one tile of one request (positions 0, 1, 63, 1,023, 4,095); decode: five rows.
 pub(super) fn attention_fast_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let blocks = 257;
     let key = small_integers(500, SLOT, 8);
@@ -63,9 +71,9 @@ pub(super) fn attention_fast_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<
     let pool = Pool::new(gpu, blocks, k, v)?;
     let positions: Vec<u32> = vec![0, 1, 63, 1023, 4095];
     let q = small_integers(600, positions.len() * ROW, 8);
-    for kind in [Kind::Prefill, Kind::Decode] {
+    for kind in [Kind::Prefill, Kind::PrefillMma, Kind::Decode] {
         let mut requests = Vec::new();
-        if kind == Kind::Prefill {
+        if kind != Kind::Decode {
             let mut r = Request::at(700, positions.clone(), blocks);
             r.q = q.clone();
             requests.push(r);
@@ -84,6 +92,27 @@ pub(super) fn attention_fast_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<
             &got,
             &want,
             &|_| bounds::exact(),
+        )?;
+    }
+    // Planted at a long position, where the bound of random inputs would hide one key among
+    // thousands: the row at 2,047 (context 2,048, an exact mean) given position 2,048 on the
+    // device sees one key of its future, and bound zero must catch it, on both prefill kernels.
+    for kind in [Kind::Prefill, Kind::PrefillMma] {
+        let mut leaked = Request::at(710, vec![2048], blocks);
+        leaked.q = q[..ROW].to_vec();
+        let truth = Request {
+            positions: vec![2047],
+            table: leaked.table.clone(),
+            q: leaked.q.clone(),
+        };
+        let want = exact_reference(&pool, std::slice::from_ref(&truth));
+        let got = run_with_scale(gpu, kind, &pool, &Launch::of(&[leaked]), 0.5)?;
+        crate::kit::expect_planted(
+            &format!("attention_fast exact inputs, {kind:?}, planted key from the future at 2,047"),
+            &got,
+            &want,
+            &|_| bounds::exact(),
+            &|_| true,
         )?;
     }
     Ok(())
@@ -150,6 +179,21 @@ fn run_with_scale(
                 scale,
                 &mut out,
             ),
+        Kind::PrefillMma => AttentionPrefillMmaKernels::load(gpu.context())
+            .map_err(text)?
+            .attention(
+                s,
+                &q,
+                k,
+                v,
+                &paged,
+                &PrefillRows::new(s, &all, &launch.seq).map_err(text)?,
+                HEADS,
+                KV_HEADS,
+                HEAD_DIM,
+                scale,
+                &mut out,
+            ),
         Kind::Decode => AttentionDecodeKernels::load(gpu.context())
             .map_err(text)?
             .attention(
@@ -181,8 +225,8 @@ pub(super) fn attention_fast_survives_a_huge_score(
     _scratch: &Path,
 ) -> Result<(), String> {
     let cases = [(31usize, 7usize), (100, 70), (1100, 600)];
-    for kind in [Kind::Prefill, Kind::Decode] {
-        for &(context, huge) in &cases[..if kind == Kind::Prefill { 2 } else { 3 }] {
+    for kind in [Kind::Prefill, Kind::PrefillMma, Kind::Decode] {
+        for &(context, huge) in &cases[..if kind == Kind::Decode { 3 } else { 2 }] {
             let blocks = context.div_ceil(BLOCK_SIZE) + 1;
             // The identity table: position p is slot p.
             let mut k = random_bf16(700, blocks * BLOCK_SIZE * SLOT, 1.0);
@@ -246,6 +290,7 @@ pub(super) fn attention_fast_refuses_bad_launches(
         view(65_536 + 2, 16 * HEAD_DIM)?,
     );
     let prefill = AttentionPrefillKernels::load(gpu.context()).map_err(text)?;
+    let prefill_mma = AttentionPrefillMmaKernels::load(gpu.context()).map_err(text)?;
     let decode = AttentionDecodeKernels::load(gpu.context()).map_err(text)?;
     let p_rows = PrefillRows::new(s, &[0, 1], &[0, 0]).map_err(text)?;
     let d_rows = RowSet::new(s, &[0, 1], 2).map_err(text)?;
@@ -348,10 +393,13 @@ pub(super) fn attention_fast_refuses_bad_launches(
         cases.into_iter().enumerate()
     {
         let out = if short_o { &mut short_out } else { &mut out };
-        let p = if short_s {
-            Ok(())
+        let (p, pm) = if short_s {
+            (Ok(()), Ok(()))
         } else {
-            prefill.attention(s, q, cache, cache, paged, &p_rows, heads, kv, hd, sc, out)
+            (
+                prefill.attention(s, q, cache, cache, paged, &p_rows, heads, kv, hd, sc, out),
+                prefill_mma.attention(s, q, cache, cache, paged, &p_rows, heads, kv, hd, sc, out),
+            )
         };
         let scratch = if short_s {
             &mut short_scratch
@@ -361,8 +409,8 @@ pub(super) fn attention_fast_refuses_bad_launches(
         let d = decode.attention(
             s, q, cache, cache, paged, &d_rows, heads, kv, hd, sc, scratch, out,
         );
-        for (kernel, result) in [("prefill", p), ("decode", d)] {
-            match (i == 0 || (short_s && kernel == "prefill"), result) {
+        for (kernel, result) in [("prefill", p), ("prefill_mma", pm), ("decode", d)] {
+            match (i == 0 || (short_s && kernel != "decode"), result) {
                 (true, Ok(())) | (false, Err(GpuError::KernelLaunch { .. })) => {}
                 (true, Err(e)) => return Err(format!("{kernel}, {what}: refused: {e}")),
                 (false, Ok(())) => return Err(format!("{kernel}, {what}: was accepted")),
@@ -383,8 +431,8 @@ pub(super) fn attention_fast_ignores_bad_tables(gpu: &Gpu, _scratch: &Path) -> R
     let blocks = 64;
     let pool = Pool::random(gpu, 60, blocks)?;
     // Sequence 0: good, rows at 20 and 21 (prefill: 0..22); sequence 1: an entry outside the pool.
-    for kind in [Kind::Prefill, Kind::Decode] {
-        let good = if kind == Kind::Prefill {
+    for kind in [Kind::Prefill, Kind::PrefillMma, Kind::Decode] {
+        let good = if kind != Kind::Decode {
             Request::new(800, 0, 22, blocks)
         } else {
             Request::new(800, 20, 2, blocks)

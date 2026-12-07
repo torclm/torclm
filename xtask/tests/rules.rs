@@ -313,3 +313,55 @@ fn unreadable_file_is_a_violation() {
     assert_eq!(found[0].rule, Rule::Unreadable);
     assert_eq!(found[0].path, Path::new("crates/x/src/lib.rs"));
 }
+
+#[test]
+fn python_bytecode_is_flagged_wherever_it_is() {
+    let t = Tree::new();
+    t.file("oracle/__pycache__/generate.cpython-315.pyc", "\u{0}binary")
+        .file("tools/stale.pyc", "x")
+        .file("oracle/generate.py", "print(1)\n");
+    assert_eq!(t.rules(), [Rule::Bytecode, Rule::Bytecode]);
+}
+
+#[test]
+fn absolute_home_folders_are_flagged_in_any_file() {
+    // Spelled in pieces, so this file passes the rule itself.
+    let (users, home) = (format!("/{}/", "Users"), format!("/{}/", "home"));
+    let t = Tree::new();
+    t.file("docs/a.md", &format!("see {users}someone/Workspace/x\n"))
+        .file("scripts/b.sh", &format!("ok\ncd {home}someone/work\n"))
+        .file(
+            "oracles/m/manifest.json",
+            &format!("{{\"p\": \"{users}x.y/z\"}}\n"),
+        );
+    let found = check(t.root());
+    assert_eq!(
+        found.iter().map(|v| (v.rule, v.line)).collect::<Vec<_>>(),
+        // Sorted by path: docs/, oracles/ (the privacy rules read every file), scripts/.
+        [
+            (Rule::HomePath, 1),
+            (Rule::HomePath, 1),
+            (Rule::HomePath, 2)
+        ]
+    );
+    assert!(found[0].detail.contains("someone"), "{}", found[0].detail);
+}
+
+#[test]
+fn public_and_placeholder_homes_are_not_flagged() {
+    let home = format!("/{}/", "home");
+    let t = Tree::new();
+    t.file(
+        "docker/Dockerfile",
+        &format!("RUN useradd --home-dir {home}nonroot\nWORKDIR {home}nonroot/app\n"),
+    )
+    .file(
+        "crates/c/src/config.rs",
+        &format!("const D: &str = \"/d{home}.cache/hub\";\n"),
+    )
+    .file(
+        "docs/a.md",
+        &format!("`{home}<name>/` and `/{}/<name>/`\n", "Users"),
+    );
+    assert_eq!(t.rules(), []);
+}

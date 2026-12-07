@@ -18,8 +18,8 @@ const BLOCKS: usize = 8193;
 const PROMPT_ROWS: usize = 8;
 
 /// Decode: one row at the last position of each context (alone, then both in one launch);
-/// prefill: the last 8 rows of a prompt at each context (both requests in one launch). Every
-/// output within `bounds::attention_rescaled`.
+/// prefill, on both kernels: the last 8 rows of a prompt at each context (both requests in one
+/// launch). Every output within its kernel's bound.
 pub(super) fn attention_long_contexts_match_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let pool = Pool::random(gpu, 50, BLOCKS)?;
     let decode: Vec<Request> = CONTEXTS
@@ -56,10 +56,15 @@ pub(super) fn attention_long_contexts_match_cpu(gpu: &Gpu, _scratch: &Path) -> R
         .enumerate()
         .map(|(i, &c)| Request::new(8000 + i as u64, c - PROMPT_ROWS, PROMPT_ROWS, BLOCKS))
         .collect();
-    let (want, bound) = want_of(&pool, &prefill, Kind::Prefill);
-    let got = run(gpu, Kind::Prefill, &pool, &Launch::of(&prefill), None, None)?;
-    let what = "attention_prefill, the last 8 rows at contexts 65,536 and 131,072";
-    expect_pass(what, &got, &want, &|j| bound[j])?;
-    report_fp32_part(what, &got, &want, &|j| bound[j]);
+    for kind in [Kind::Prefill, Kind::PrefillMma] {
+        let (want, bound) = want_of(&pool, &prefill, kind);
+        let got = run(gpu, kind, &pool, &Launch::of(&prefill), None, None)?;
+        let what = format!(
+            "{}, the last 8 rows at contexts 65,536 and 131,072",
+            kind.name()
+        );
+        expect_pass(&what, &got, &want, &|j| bound[j])?;
+        report_fp32_part(&what, &got, &want, &|j| bound[j]);
+    }
     Ok(())
 }

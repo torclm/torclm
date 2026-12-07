@@ -13,7 +13,7 @@ It needs the `kernels` build (see [CONTRIBUTING](../CONTRIBUTING.md#the-torclm-c
 | Option | Meaning |
 | --- | --- |
 | `--model`, `--revision`, `--offline` | The model, as for `serve` ([the model](serving.md#the-model-a-folder-or-a-hub-id)). |
-| `--max-model-len`, `--kv-cache-memory-bytes`, `--hf-overrides`, `--reproducible` | As for `serve` ([options](serving.md#options)). The other limits are `serve`'s defaults: 8 running, steps of 2,048 rows, prompt chunks of 512 rows while others run. |
+| `--max-model-len`, `--kv-cache-memory-bytes`, `--hf-overrides`, `--reproducible`, `--exact` | As for `serve` ([options](serving.md#options)). The other limits are `serve`'s defaults: 8 running, steps of 2,048 rows, prompt chunks of 512 rows while others run. |
 | `--workloads <list>` | Comma-separated names (below) or the groups `all` (the default), `decode`, `ttft`. |
 | `--csv <file>` | Also write the results as CSV (the file is replaced). |
 | `--note <text>` | A free-text note printed in the header: the machine's state (CI idle or not, what else runs on the GPU). Printed as given, never run. |
@@ -22,10 +22,12 @@ It needs the `kernels` build (see [CONTRIBUTING](../CONTRIBUTING.md#the-torclm-c
 
 | Name | What is timed | Runs |
 | --- | --- | --- |
-| `decode-b{1,4,8}-{short,1k,4k}` | 1, 4 or 8 copies of a prompt (one seed each) decode together; once every request has its first id, 128 decode steps are timed. Tokens per second (all requests together) and milliseconds a step. | median of 5 after 1 warm-up |
 | `ttft-4k-cold`, `ttft-32k-cold` | One request alone, from submission to its first id, the prefix cache off. | 4K: median of 5 after 1 warm-up; 32K: median of 3 after 1 |
 | `ttft-4k-warm`, `ttft-32k-warm` | The same prompt again with the prefix cache on: the warm-up computes it and leaves it in the cache, so each timed run computes only the rows past the last whole cached block (the line says how many tokens came from the cache). | as cold |
-| `ttft-120k-cold` | A prompt of about 120,000 tokens, cold. Only with YaRN (`--hf-overrides`, see [long contexts](serving.md#long-contexts-yarn)) at a context that holds it; `all` includes it then. | one run (about 9 minutes) |
+| `ttft-120k-cold` | A prompt of about 120,000 tokens, cold. Only with YaRN (`--hf-overrides`, see [long contexts](serving.md#long-contexts-yarn)) at a context that holds it; `all` includes it then. | one run (about 2 minutes; 9 under `--exact`) |
+| `decode-b{1,4,8}-{short,1k,4k}` | 1, 4 or 8 copies of a prompt (one seed each) decode together; once every request has its first id, 128 decode steps are timed. Tokens per second (all requests together) and milliseconds a step. | median of 5 after 1 warm-up |
+
+They run in this order, the prompts first: a long decode heats the GPU, and a compute-bound prompt measured right after it runs about 3 % slower (M4a S1 measured 1.551 s after `decode-b8-4k` against 1.50 s alone).
 
 The prompts are the repository's oracle prompts (`oracle/prompts.json`), compiled into the binary: `short` is the one-line question as the chat template renders it (19 tokens for Qwen3-8B), and the others repeat the long text and cut it at a word into 1,000-1,050, 4,000-4,050, 32,000-32,050 and 120,000-120,050 tokens. Requests use the checkpoint's sampling defaults with their own seed and no stop id, so no reply ends inside a run. A workload that the pool or the context cannot hold is printed as skipped, with the numbers.
 
@@ -60,13 +62,13 @@ A query row at position `p` (counting from 1) multiplies against `p` keys and `p
 
 ## The header and the CSV
 
-The header names the start time (UTC), the build (`torclm --version`'s release and commit), the checkpoint (hub id, revision, the SHA-256 of its `config.json`), the command line, the operator's note, the device and driver, `MemAvailable` before and after the load, the ceiling, the 1 GiB figure and the peak, and the engine's limits and mode. The CSV has one row a workload under the header line:
+The header names the start time (UTC), the build (`torclm --version`'s release and commit), the checkpoint (hub id, revision, the SHA-256 of its `config.json`), the command line, the operator's note, the device and driver, `MemAvailable` before and after the load, the ceiling, the 1 GiB figure and the peak, the [precision configuration](serving.md#precision) (`precision attention_p=bf16`, or `attention_p=f32` under `--exact`), and the engine's limits and mode. Every workload's line ends with the precision it ran under (`[precision attention_p=bf16]`). The CSV has one row a workload under the header line:
 
 ```
-date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,yardstick_unit,share_pct
+date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,yardstick_unit,share_pct,precision
 ```
 
-The first six columns name the run, so rows of several runs appended to one file stay apart: the start time (UTC, RFC 3339), the build, the checkpoint's revision (or its `config.json` SHA-256 for a folder outside the cache), the mode (`default` or `reproducible`), the YaRN factor (or `none`) and `--max-model-len`. `unit` is `tokens/s` for decode and `s` for a prompt; `work` is the bytes a step reads (decode) or the FLOP computed (a prompt); `yardstick` is the ceiling in GB/s or the peak in TFLOP/s. Rows of several runs append to a dated file per machine.
+The first six columns name the run, so rows of several runs appended to one file stay apart: the start time (UTC, RFC 3339), the build, the checkpoint's revision (or its `config.json` SHA-256 for a folder outside the cache), the mode (`default` or `reproducible`), the YaRN factor (or `none`) and `--max-model-len`. `unit` is `tokens/s` for decode and `s` for a prompt; `work` is the bytes a step reads (decode) or the FLOP computed (a prompt); `yardstick` is the ceiling in GB/s or the peak in TFLOP/s. The last column is the precision configuration (`attention_p=bf16`); it came last in M4a so the columns before it keep their places in the files written before it. Rows of several runs append to a dated file per machine.
 
 ## Reading a result
 

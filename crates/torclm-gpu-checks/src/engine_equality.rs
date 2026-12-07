@@ -125,6 +125,7 @@ pub fn run(
     }
     let loaded = (|| {
         let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
+        crate::oracle_match::references_match_precision(&manifest, oracle_dir)?;
         let tol =
             read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
         let checkpoint = checkpoint_name(model_dir).map_err(text)?;
@@ -175,6 +176,7 @@ fn open_session<'g>(gpu: &'g Gpu, model_dir: &Path) -> Result<Session<'g>, Strin
         step_rows: STEP_ROWS,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
+        precision: crate::precision(),
     };
     let started = Instant::now();
     let mut waits = 0;
@@ -255,7 +257,12 @@ impl Bench<'_, '_> {
         on_step: &mut OnStep<'_>,
     ) -> Result<Outcome, String> {
         self.session.set_reproducible(reproducible);
-        let root = prefix_root(&self.checkpoint, ROPE_AS_CONFIGURED, reproducible);
+        let root = prefix_root(
+            &self.checkpoint,
+            ROPE_AS_CONFIGURED,
+            self.session.precision(),
+            reproducible,
+        );
         let config = EngineConfig {
             prefix_cache: Some(root),
             ..config
@@ -278,7 +285,12 @@ impl Bench<'_, '_> {
         runs: &[Run],
     ) -> Result<Vec<Outcome>, String> {
         self.session.set_reproducible(reproducible);
-        let root = prefix_root(&self.checkpoint, ROPE_AS_CONFIGURED, reproducible);
+        let root = prefix_root(
+            &self.checkpoint,
+            ROPE_AS_CONFIGURED,
+            self.session.precision(),
+            reproducible,
+        );
         let config = EngineConfig {
             prefix_cache: Some(root),
             ..config

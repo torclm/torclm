@@ -55,12 +55,15 @@ pub struct RunInfo {
     pub yarn: String,
     /// The context one request may use (`--max-model-len`).
     pub max_model_len: usize,
+    /// The precision configuration (`attention_p=bf16`, or `attention_p=f32` with `--exact`):
+    /// the last column, so the columns before it keep their places in older files.
+    pub precision: String,
 }
 
 /// The CSV file's first line; [`Line::csv_row`] gives the others.
 pub const CSV_HEADER: &str = "date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,\
 batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,\
-yardstick_unit,share_pct";
+yardstick_unit,share_pct,precision";
 
 /// `text` as one CSV field: quoted, with its quotes doubled, when it holds a comma, a quote or a
 /// line break.
@@ -172,7 +175,7 @@ impl Line {
         };
         format!(
             "{},{},{},{},{},{},{},{},{},{cached},{},{unit},{:.4},{:.4},{:.4},{step},{work:.0},\
-             {work_unit},{stick:.1},{stick_unit},{:.1}",
+             {work_unit},{stick:.1},{stick_unit},{:.1},{}",
             csv_field(&run.date),
             csv_field(&run.commit),
             csv_field(&run.revision),
@@ -186,7 +189,8 @@ impl Line {
             s.median,
             s.min,
             s.max,
-            self.share(yardstick) * 100.0
+            self.share(yardstick) * 100.0,
+            csv_field(&run.precision)
         )
     }
 }
@@ -211,6 +215,7 @@ mod tests {
             mode: mode.to_string(),
             yarn: "none".to_string(),
             max_model_len: 40_960,
+            precision: "attention_p=bf16".to_string(),
         }
     }
 
@@ -272,14 +277,15 @@ mod tests {
             line.csv_row(&run("default"), &DAY),
             "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
              ttft-4k-warm,1,4012,4000,5,s,1.5000,1.4900,1.6000,,58100000000000,FLOP,116.2,\
-             TFLOP/s,33.3"
+             TFLOP/s,33.3,attention_p=bf16"
         );
     }
 
     #[test]
     fn the_csv_header_and_a_decode_row() {
         let columns: Vec<&str> = CSV_HEADER.split(',').collect();
-        assert_eq!(columns.len(), 21);
+        assert_eq!(columns.len(), 22);
+        assert_eq!(columns[21], "precision");
         assert_eq!(
             columns[..6],
             [
@@ -296,9 +302,9 @@ mod tests {
             row,
             "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
              decode-b1-short,1,19,0,5,tokens/s,14.1400,14.1000,14.2000,70.70,15140000000,bytes,\
-             251.8,GB/s,85.0"
+             251.8,GB/s,85.0,attention_p=bf16"
         );
-        assert_eq!(row.split(',').count(), 21);
+        assert_eq!(row.split(',').count(), 22);
         assert_eq!(csv_field("a,\"b\""), "\"a,\"\"b\"\"\"");
     }
 
@@ -315,5 +321,24 @@ mod tests {
             .collect();
         assert_eq!(differ, [3], "only the mode column differs");
         assert_eq!(reproducible.split(',').nth(3), Some("reproducible"));
+    }
+
+    #[test]
+    fn an_exact_row_differs_in_the_precision_column_only() {
+        let default = decode().csv_row(&run("default"), &DAY);
+        let exact_run = RunInfo {
+            precision: "attention_p=f32".to_string(),
+            ..run("default")
+        };
+        let exact = decode().csv_row(&exact_run, &DAY);
+        let differ: Vec<usize> = default
+            .split(',')
+            .zip(exact.split(','))
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(differ, [21], "only the precision column differs");
+        assert_eq!(exact.split(',').nth(21), Some("attention_p=f32"));
     }
 }

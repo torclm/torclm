@@ -19,6 +19,7 @@ fn root() -> BlockHash {
         checkpoint: "test/fake@0",
         rope: "plain",
         dtype: "bf16",
+        precision: "attention_p=bf16",
         reproducible: false,
     })
 }

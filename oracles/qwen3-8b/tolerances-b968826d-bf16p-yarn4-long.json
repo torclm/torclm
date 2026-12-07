@@ -1,0 +1,50 @@
+{
+  "reference": "b968826d9c46dd6066d109eabc6255188de91218-bf16p-yarn4-long",
+  "second_reference": "b968826d9c46dd6066d109eabc6255188de91218-bf16p-yarn4-long-efficient",
+  "multiplier": 2,
+  "spread": {
+    "gap_shift": 0.0,
+    "top1": 0.0614418089389801,
+    "mean_abs": 0.09103533440304787,
+    "nll": 0.001666424589101927,
+    "nll_corpus": 0.0008938175007292942,
+    "nll_corpus_standard_error": 0.0009140625936464134
+  },
+  "corpus_limit": "epsilon_nll_corpus is twice the standard error of the corpus NLL difference between the two references: sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference, N the positions of all prompts (the token-weighted mean clause (f) compares); the engine's numbers play no part",
+  "delta": 1.0,
+  "epsilon": 0.1228836178779602,
+  "epsilon_mean": 0.18207066880609574,
+  "epsilon_nll": 0.003332849178203854,
+  "epsilon_nll_corpus": 0.0018281251872928268,
+  "uncertain_gap": 1.0,
+  "plausible_logprob": -10.0,
+  "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
+  "free_run_consequences": [
+    {
+      "prompt": "long-1-40k",
+      "positions": 17,
+      "compared_exactly": 17,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "long-2-64k",
+      "positions": 7,
+      "compared_exactly": 7,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "long-3-120k",
+      "positions": 7,
+      "compared_exactly": 7,
+      "stopped_at_near_tie": null
+    }
+  ],
+  "date": "2026-12-07",
+  "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
+  "delta_from": {
+    "file": "tolerances-b968826d-bf16p-yarn4.json",
+    "sha256": "c32c01104a1a80ff74bbd0a7713a91bf9c53f905dfa6e8f29371872c5a8af833",
+    "reference": "b968826d9c46dd6066d109eabc6255188de91218-bf16p-yarn4",
+    "reason": "the first reference has no uncertain position (every gap is at least uncertain_gap), so delta cannot be measured from this pair; it comes from that file, derived for the same model and revision with the same thresholds and a measured delta; every other tolerance is twice this pair's spread"
+  }
+}

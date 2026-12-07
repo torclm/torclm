@@ -51,6 +51,15 @@ fn main() -> ExitCode {
     );
 
     println!("INFO libcuda in use: {}", loaded_libcuda());
+    println!(
+        "INFO {} for the checks that open the model{}",
+        precision().line(),
+        if precision().is_exact() {
+            " (--exact)"
+        } else {
+            ""
+        }
+    );
 
     let only = arg_value("--only");
     if let Some(prefix) = &only
@@ -161,16 +170,30 @@ fn main() -> ExitCode {
             println!("INFO {} skipped: {}", set.name, missing.unwrap_or_default());
             continue;
         };
-        let (folder, tol) = set.paths(oracles, tol);
+        let (folder, tol) = set.paths(oracles, tol, precision().is_exact());
         if !folder.is_dir() {
-            println!(
-                "INFO {} skipped: no reference folder {}",
-                set.name,
-                folder.display()
-            );
+            // A set `--only` names must run: missing references are a failure, not a pass.
+            let named = only
+                .as_deref()
+                .is_some_and(|prefix| set.name.starts_with(prefix));
+            if named {
+                failed = true;
+                println!(
+                    "FAIL {}: no reference folder {} for {}",
+                    set.name,
+                    folder.display(),
+                    precision().line()
+                );
+            } else {
+                println!(
+                    "INFO {} skipped: no reference folder {}",
+                    set.name,
+                    folder.display()
+                );
+            }
             continue;
         }
-        match oracle_match::check_set(
+        let result = oracle_match::check_set(
             &gpu,
             set.name,
             Path::new(model),
@@ -178,13 +201,10 @@ fn main() -> ExitCode {
             &tol,
             set.long,
             rope_reference.as_deref().map(Path::new),
-        ) {
-            Ok(()) => println!("PASS {}", set.name),
-            Err(detail) => {
-                failed = true;
-                println!("FAIL {}: {detail}", set.name);
-            }
-        }
+        );
+        let (line, fails) = set.outcome(precision().is_exact(), &result);
+        failed |= fails;
+        println!("{line}");
     }
     // The engine thread on the real model: the oracle prompts at once.
     if selected(ENGINE_SMOKE) {
@@ -335,6 +355,13 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
 /// Where checks put temporary files: `--scratch-dir <dir>`, else the system temporary directory.
 fn scratch_dir() -> std::path::PathBuf {
     arg_value("--scratch-dir").map_or_else(std::env::temp_dir, Into::into)
+}
+
+/// The precision configuration of the checks that open the model (the oracle verdict, the
+/// engine's equality checks, the smoke and speed checks): the default, or every field exact
+/// with `--exact`. The kernel checks name their kernel themselves.
+pub(crate) fn precision() -> torclm_model::PrecisionConfig {
+    torclm_model::PrecisionConfig::from_exact(std::env::args().skip(1).any(|a| a == "--exact"))
 }
 
 /// The value after `flag` on the command line, if the flag is there.

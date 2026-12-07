@@ -14,6 +14,7 @@ use crate::add::{self, AddKernels};
 use crate::attention::{self, AttentionKernels};
 use crate::attention_decode::{self, AttentionDecodeKernels};
 use crate::attention_prefill::{self, AttentionPrefillKernels};
+use crate::attention_prefill_mma::{self, AttentionPrefillMmaKernels};
 use crate::embed::{self, EmbedKernels};
 use crate::gemm::{self, GemmKernels};
 use crate::gemm_mma::{self, GemmMmaKernels};
@@ -45,6 +46,7 @@ pub const MODULES: &[ModuleInfo] = &[
     rope::INFO,
     attention::INFO,
     attention_prefill::INFO,
+    attention_prefill_mma::INFO,
     attention_decode::INFO,
     gemm::INFO,
     gemv::INFO,
@@ -70,8 +72,12 @@ pub struct Kernels {
     pub rope: RopeKernels,
     /// The reference attention (readable, checked; not on the serving path).
     pub attention: AttentionKernels,
-    /// The tiled prefill attention: every prompt row.
+    /// The tiled prefill attention, FP32 weights: every prompt row under [`AttentionP::F32`]
+    /// (`--exact`).
     pub attention_prefill: AttentionPrefillKernels,
+    /// The tensor-core prefill attention, BF16 weights: every prompt row under
+    /// [`AttentionP::Bf16`] (the default).
+    pub attention_prefill_mma: AttentionPrefillMmaKernels,
     /// The split-K decode attention: every decode row.
     pub attention_decode: AttentionDecodeKernels,
     /// The reference GEMM (readable, checked; not on the serving path).
@@ -84,6 +90,9 @@ pub struct Kernels {
     pub gemm_mma: GemmMmaKernels,
     /// Which kernel a projection of up to 16 rows runs on (`blocks::linear`).
     pub linear_route: LinearRoute,
+    /// The precision of prompt attention's weights, which picks its kernel
+    /// (`blocks::attention`).
+    pub attention_p: AttentionP,
 }
 
 /// How `blocks::linear` chooses a projection's kernel.
@@ -104,9 +113,34 @@ pub enum LinearRoute {
     MmaAlways,
 }
 
+/// The precision of the attention weights `p` of prompt rows, which picks the prompt attention
+/// kernel (`blocks::attention`). Decode rows always run the FP32 split-K decode kernel.
+///
+/// A field of the model's precision configuration (`torclm_model::PrecisionConfig`): lossy by
+/// default, exact under `--exact`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AttentionP {
+    /// `p` rounded to BF16 before `p . v`, both products on the tensor cores
+    /// (`attention_prefill_mma`, FlashAttention-2): the default.
+    #[default]
+    Bf16,
+    /// `p` kept in FP32, both products on CUDA cores (`attention_prefill_tiled`): exact.
+    F32,
+}
+
+impl AttentionP {
+    /// How the start-up line and the receipts spell it: `bf16` or `f32`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AttentionP::Bf16 => "bf16",
+            AttentionP::F32 => "f32",
+        }
+    }
+}
+
 impl Kernels {
     /// Loads every module from the artifact compiled into this program, with
-    /// [`LinearRoute::GemvForSmallBatches`].
+    /// [`LinearRoute::GemvForSmallBatches`] and [`AttentionP::Bf16`].
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
         Ok(Self {
             probe: ProbeKernels::load(ctx)?,
@@ -118,12 +152,14 @@ impl Kernels {
             rope: RopeKernels::load(ctx)?,
             attention: AttentionKernels::load(ctx)?,
             attention_prefill: AttentionPrefillKernels::load(ctx)?,
+            attention_prefill_mma: AttentionPrefillMmaKernels::load(ctx)?,
             attention_decode: AttentionDecodeKernels::load(ctx)?,
             gemm: GemmKernels::load(ctx)?,
             gemv: GemvKernels::load(ctx)?,
             mma_probe: MmaProbeKernels::load(ctx)?,
             gemm_mma: GemmMmaKernels::load(ctx)?,
             linear_route: LinearRoute::GemvForSmallBatches,
+            attention_p: AttentionP::Bf16,
         })
     }
 
@@ -138,6 +174,7 @@ impl Kernels {
         all.extend(self.rope.resources()?);
         all.extend(self.attention.resources()?);
         all.extend(self.attention_prefill.resources()?);
+        all.extend(self.attention_prefill_mma.resources()?);
         all.extend(self.attention_decode.resources()?);
         all.extend(self.gemm.resources()?);
         all.extend(self.gemv.resources()?);

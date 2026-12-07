@@ -76,6 +76,31 @@ oracle-tolerances`, see `docs/checks.md`).
 - `python3 -m unittest discover -s oracle` checks the argument rules (and `long_prompts.py`'s
   selection) without a GPU.
 
+## The default mode's references: `torclm_bf16p`
+
+TorcLM's default precision (`precision attention_p=bf16`) rounds the softmax weights of prompt
+rows to BF16 before they multiply the values (`attention_prefill_mma_flash`); `--exact` keeps them
+in FP32. Each mode is held to references made with its own rounding: `--exact` to the sets above,
+unchanged; the default mode to sets whose first reference is made with `--attention
+torclm_bf16p`, an attention function (`bf16p_attention.py`) with the kernel's rounding points:
+FP32 scores of the BF16 queries and keys, key tiles of 64 at absolute positions, each weight
+`exp(s - m)` against the running maximum of its tile rounded to BF16 for the weighted sum, FP32
+sums, the output rounded to BF16 once; one-row (decode) steps keep FP32 weights, as the engine's
+decode kernel does. FP32 products run with TF32 off (run the image with
+`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0`; the script refuses otherwise). `test_bf16p_attention.py`
+checks the function against a key-tile-by-key-tile emulation of the kernel's online softmax. A one-row call takes the FP32 path (a decode step); the engine runs a one-row *prompt* chunk
+(a one-token prompt, or a prefix-cache hit that leaves one prompt row) with BF16 weights, which no
+reference prompt has (each is prefilled whole). This note lives here so the function's file,
+whose SHA-256 the references record, stays as it was when they were made.
+
+Each default-mode pair is the exact-mode pair with its first reference replaced and nothing else:
+the second is made as before (sdpa, or the memory-efficient backend for the long prompts),
+teacher-forced from the new first, and the tolerances come from `cargo xtask oracle-tolerances`
+with the same arguments (`--delta-from` for the long pair). Folders: `<revision>-bf16p`,
+`-bf16p-sdpa`, `-bf16p-yarn4`, `-bf16p-yarn4-sdpa`, `-bf16p-yarn4-long`,
+`-bf16p-yarn4-long-efficient`; tolerances `tolerances-<rev8>-bf16p.json` and its `-yarn4`,
+`-yarn4-long` siblings.
+
 ## Long contexts: YaRN
 
 Qwen3 reaches 131,072 positions only with YaRN, a change of the RoPE frequencies (Qwen's model

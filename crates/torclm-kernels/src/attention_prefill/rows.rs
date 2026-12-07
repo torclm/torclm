@@ -44,7 +44,7 @@ pub(super) unsafe fn store_row(
 /// in the launch and its position.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tile_row(
+pub(crate) fn tile_row(
     rows: &[u32],
     positions: &[u32],
     seq: &[u32],

@@ -11,6 +11,7 @@ const PARTS: RootParts<'static> = RootParts {
     checkpoint: "org/model@0123abcd",
     rope: "plain",
     dtype: "bf16",
+    precision: "attention_p=bf16",
     reproducible: false,
 };
 
@@ -44,12 +45,12 @@ fn names_are_a_chain_from_the_root() {
     // of encoding (which a later on-disk cache would depend on) fails here.
     assert_eq!(
         hex(root().to_bytes()),
-        "c9fc9192a979b017847926bd3635b81af5051cfca6268e842dc882e1c0319972"
+        "a9c884f50580c913196fb0cb083ca65a5d2ad97d62ee573fdf09a4aea24872dc"
     );
     let first: Vec<u32> = (0..16).collect();
     assert_eq!(
         hex(chain_hashes(root(), &first)[0].to_bytes()),
-        "d5759c7fff0f4c4b070b90342b01da0820fbdf1a78a36ef3ff235cb3bd51aced"
+        "0970db6300834df7999bdca29bf9ce3f6b5787efe3927648df59d78cd428812c"
     );
 
     // Every part of the root counts, and the encoding is unambiguous.
@@ -64,6 +65,15 @@ fn names_are_a_chain_from_the_root() {
         },
         RootParts {
             dtype: "fp16",
+            ..PARTS
+        },
+        RootParts {
+            precision: "attention_p=f32",
+            ..PARTS
+        },
+        RootParts {
+            dtype: "bf16attention_p=bf16",
+            precision: "",
             ..PARTS
         },
         RootParts {

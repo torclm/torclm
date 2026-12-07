@@ -1,4 +1,5 @@
-//! Structural rules, checked by line-based text scans over the repository's `.rs` files.
+//! Structural rules, checked by line-based text scans over the repository's `.rs` files, and two
+//! privacy rules over every tracked file: no Python bytecode, no absolute home folder.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,11 @@ pub enum Rule {
     KernelPrefix,
     /// A file or folder that could not be read: the rules fail closed, never skip.
     Unreadable,
+    /// Python bytecode (`*.pyc`, `__pycache__/`): it embeds the absolute paths of the machine
+    /// that compiled it.
+    Bytecode,
+    /// An absolute home folder (`/Users/<name>/`, `/home/<name>/`) in a file: a private path.
+    HomePath,
 }
 
 impl fmt::Display for Rule {
@@ -29,6 +35,8 @@ impl fmt::Display for Rule {
             Rule::FileTooLong => "FileTooLong",
             Rule::KernelPrefix => "KernelPrefix",
             Rule::Unreadable => "Unreadable",
+            Rule::Bytecode => "Bytecode",
+            Rule::HomePath => "HomePath",
         })
     }
 }
@@ -81,8 +89,125 @@ pub fn check(root: &Path) -> Vec<Violation> {
             Err(e) => out.push(unreadable(rel, &e)),
         }
     }
+    let all = tracked_files(root).unwrap_or_else(|| {
+        let mut all = Vec::new();
+        collect_all(root, root, &mut all, &mut out);
+        all
+    });
+    check_private(root, &all, &mut out);
     out.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
     out
+}
+
+/// The home folder the release image's user has: a fixed, public name.
+const PUBLIC_HOME: &str = "/home/nonroot/";
+
+/// The privacy rules over `files` (relative to `root`): no Python bytecode, and no absolute home
+/// folder (`/Users/<name>/` or `/home/<name>/`, a name starting with a letter or digit, other than
+/// the image's `/home/nonroot/`) in any file, read as text whatever it holds.
+pub fn check_private(root: &Path, files: &[PathBuf], out: &mut Vec<Violation>) {
+    for rel in files {
+        let bytecode =
+            rel.extension().is_some_and(|e| e == "pyc") || has_component(rel, "__pycache__");
+        if bytecode {
+            out.push(Violation {
+                path: rel.clone(),
+                line: 0,
+                rule: Rule::Bytecode,
+                detail: "Python bytecode embeds the absolute paths of the machine that made it; \
+                         remove it (git rm --cached) and keep it ignored"
+                    .into(),
+            });
+            continue;
+        }
+        let bytes = match std::fs::read(root.join(rel)) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                out.push(unreadable(rel.clone(), &e));
+                continue;
+            }
+        };
+        for (i, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+            if let Some(path) = home_path(line) {
+                out.push(Violation {
+                    path: rel.clone(),
+                    line: i + 1,
+                    rule: Rule::HomePath,
+                    detail: format!("absolute home folder `{path}`: a private path"),
+                });
+            }
+        }
+    }
+}
+
+/// The first absolute home folder in `line`, if any.
+fn home_path(line: &str) -> Option<&str> {
+    for prefix in ["/Users/", "/home/"] {
+        let mut from = 0;
+        while let Some(at) = line[from..].find(prefix) {
+            let start = from + at;
+            let rest = &line[start + prefix.len()..];
+            let name_len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+                .unwrap_or(rest.len());
+            let name = &rest[..name_len];
+            let closed = rest[name_len..].starts_with('/');
+            let candidate = &line[start..start + prefix.len() + name_len + usize::from(closed)];
+            if closed
+                && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && candidate != PUBLIC_HOME
+            {
+                return Some(candidate);
+            }
+            from = start + prefix.len();
+        }
+    }
+    None
+}
+
+/// The files git tracks under `root`, or `None` when git cannot say (not a repository, no git,
+/// a worktree whose repository is not visible): then every file is checked.
+fn tracked_files(root: &Path) -> Option<Vec<PathBuf>> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        out.stdout
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| PathBuf::from(String::from_utf8_lossy(p).into_owned()))
+            .collect(),
+    )
+}
+
+/// Every file under `dir`, skipping `target/` and hidden folders.
+fn collect_all(root: &Path, dir: &Path, files: &mut Vec<PathBuf>, out: &mut Vec<Violation>) {
+    let relative = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_path_buf();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            out.push(unreadable(relative(dir), &e));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if name != "target" && !name.starts_with('.') {
+                collect_all(root, &path, files, out);
+            }
+        } else if !name.starts_with('.') {
+            files.push(relative(&path));
+        }
+    }
 }
 
 fn unreadable(path: PathBuf, error: &std::io::Error) -> Violation {

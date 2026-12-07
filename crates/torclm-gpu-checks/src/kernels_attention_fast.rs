@@ -1,10 +1,12 @@
-//! Checks of the fast attention kernels: the tiled prefill (`attention_prefill_tiled`) and the
-//! split-K decode (`attention_decode_split`, `attention_decode_merge`).
+//! Checks of the fast attention kernels: the tiled prefill (`attention_prefill_tiled`), the
+//! tensor-core prefill (`attention_prefill_mma_flash`) and the split-K decode
+//! (`attention_decode_split`, `attention_decode_merge`).
 //!
 //! Every request's keys and values are scattered over a pool of random keys through its own
 //! block table, and every output is held, through the kit's comparator, to
-//! `bounds::attention_rescaled` with the kernel's stated score depth and rescales, against the
-//! float64 reference over the request's keys in order. Planted faults must fail the same
+//! `bounds::attention_rescaled` (FP32 weights) or `bounds::attention_mma` (BF16 weights) with the
+//! kernel's stated depths and rescales, against the float64 reference over the request's keys in
+//! order. Planted faults must fail the same
 //! comparator at the planted place. Two checks hold the kernels' reason to exist bit for bit: a
 //! prompt row gets the same output whatever chunk of the prompt it came in, and a decode row the
 //! same alone or in a batch.
@@ -13,11 +15,13 @@ mod bench;
 mod decode;
 mod edges;
 mod long;
+mod mma;
 mod prefill;
 
 use torclm_gpu::Gpu;
 use torclm_kernels::attention_decode::{self, AttentionDecodeKernels};
 use torclm_kernels::attention_prefill::{self, AttentionPrefillKernels, PrefillRows};
+use torclm_kernels::attention_prefill_mma::{self, AttentionPrefillMmaKernels};
 use torclm_kernels::paged::{BLOCK_SIZE, PagedRows, RowSet};
 use torclm_reference::compare::bounds;
 use torclm_reference::ops::{self, Attention};
@@ -37,6 +41,14 @@ pub fn all() -> Vec<Check> {
         (
             "attention_prefill_chunk_start_invariance",
             prefill::attention_prefill_chunk_start_invariance,
+        ),
+        (
+            "attention_prefill_mma_matches_cpu",
+            mma::attention_prefill_mma_matches_cpu,
+        ),
+        (
+            "attention_prefill_mma_chunk_start_invariance",
+            mma::attention_prefill_mma_chunk_start_invariance,
         ),
         (
             "attention_decode_matches_cpu",
@@ -78,15 +90,38 @@ pub fn all() -> Vec<Check> {
 /// Which fast kernel a launch runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
+    /// `attention_prefill_tiled`, FP32 weights.
     Prefill,
+    /// `attention_prefill_mma_flash`, weights rounded to BF16 on the tensor cores.
+    PrefillMma,
     Decode,
 }
 
 impl Kind {
+    /// The kernel's name in the checks' messages.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Kind::Prefill => "attention_prefill",
+            Kind::PrefillMma => "attention_prefill_mma",
+            Kind::Decode => "attention_decode",
+        }
+    }
+
     /// The bound of an output of a row at a context of `context` keys: `bounds::attention_rescaled`
-    /// with the reference's two numbers for its (row, head) and the kernel's depth and rescales.
+    /// (`bounds::attention_mma` for the tensor-core kernel) with the reference's two numbers for
+    /// its (row, head) and the kernel's depths and rescales.
     fn bound(self, want: f64, max_abs_v: f64, terms: f64, context: usize) -> f64 {
         let (depth, rescales) = match self {
+            Kind::PrefillMma => {
+                return bounds::attention_mma(
+                    want,
+                    max_abs_v,
+                    terms,
+                    attention_prefill_mma::SCORE_DEPTH,
+                    attention_prefill_mma::sum_depth(context),
+                    attention_prefill_mma::rescales(context),
+                );
+            }
             Kind::Prefill => (
                 attention_prefill::SCORE_DEPTH,
                 attention_prefill::rescales(context),
@@ -306,6 +341,25 @@ pub(crate) fn run_paged(
     match kind {
         Kind::Prefill => {
             let kernels = AttentionPrefillKernels::load(gpu.context()).map_err(text)?;
+            let set = PrefillRows::new(s, rows, &launch.seq).map_err(text)?;
+            kernels
+                .attention(
+                    s,
+                    &q,
+                    k,
+                    v,
+                    paged,
+                    &set,
+                    HEADS,
+                    KV_HEADS,
+                    HEAD_DIM,
+                    scale(),
+                    &mut out,
+                )
+                .map_err(text)?;
+        }
+        Kind::PrefillMma => {
+            let kernels = AttentionPrefillMmaKernels::load(gpu.context()).map_err(text)?;
             let set = PrefillRows::new(s, rows, &launch.seq).map_err(text)?;
             kernels
                 .attention(

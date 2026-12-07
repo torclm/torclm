@@ -6,13 +6,15 @@ use torclm_gpu::Gpu;
 use torclm_kernels::attention::AttentionKernels;
 use torclm_kernels::attention_decode::AttentionDecodeKernels;
 use torclm_kernels::attention_prefill::{AttentionPrefillKernels, PrefillRows};
+use torclm_kernels::attention_prefill_mma::AttentionPrefillMmaKernels;
+use torclm_kernels::mma_probe;
 use torclm_kernels::paged::{PagedRows, RowSet};
 use torclm_reference::bf16;
 
 use super::{Kind, Launch, Pool, Request, decode_scratch, run};
 use crate::kernels_attention::{HEAD_DIM, HEADS, KV_HEADS, SLOT, scale, table_matrix};
 use crate::kernels_rows::{ceiling_gb_s, text, zeroed};
-use crate::kit::{bench, download, upload};
+use crate::kit::{bench, bench_line, download, time_median, upload};
 
 /// The paged rows of a launch over a pool of `blocks`.
 fn paged_of(gpu: &Gpu, launch: &Launch, blocks: usize) -> Result<PagedRows, String> {
@@ -72,6 +74,12 @@ pub(super) fn attention_fast_vs_reference(gpu: &Gpu, _scratch: &Path) -> Result<
             "a prompt of 1,207 rows",
         ),
         (
+            Kind::PrefillMma,
+            &prompt_pool,
+            &prompt[..],
+            "a prompt of 1,207 rows",
+        ),
+        (
             Kind::Decode,
             &decode_pool,
             &decodes[..],
@@ -97,16 +105,20 @@ pub(super) fn attention_fast_vs_reference(gpu: &Gpu, _scratch: &Path) -> Result<
     Ok(())
 }
 
-/// The bench lines: prefill of 1,207 and 4,000 causal rows (TFLOP/s, the work being `q . k` and
-/// `p . v` for every visible key), decode of one row at contexts 4,096 and 32,768 and of 16 rows
-/// at 4,096 (GB/s of the keys and values read once, against the day's ceiling).
+/// The bench lines: prefill of 1,207 and 4,000 causal rows on both prefill kernels, and of
+/// 16,384 on the tensor-core one (TFLOP/s, the work being `q . k` and `p . v` for every visible
+/// key; the tensor-core kernel's lines also against the day's tensor-core peak), decode of one row
+/// at contexts 4,096 and 32,768 and of 16 rows at 4,096 (GB/s of the keys and values read once,
+/// against the day's ceiling).
 pub(super) fn attention_fast_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let blocks = 2049;
     let pool = Pool::random(gpu, 80, blocks)?;
     let s = gpu.stream();
     let ceiling = ceiling_gb_s(gpu)?;
+    let peak = mma_probe::measure_peak(gpu).map_err(text)?.tflop_s;
     let prefill = AttentionPrefillKernels::load(gpu.context()).map_err(text)?;
-    for rows in [1207usize, 4000] {
+    let prefill_mma = AttentionPrefillMmaKernels::load(gpu.context()).map_err(text)?;
+    for rows in [1207usize, 4000, 16_384] {
         let launch = Launch::of(&[Request::new(1000, 0, rows, blocks)]);
         let paged = paged_of(gpu, &launch, blocks)?;
         let all: Vec<u32> = (0..rows as u32).collect();
@@ -116,6 +128,32 @@ pub(super) fn attention_fast_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
         let keys_seen: u64 = (1..=rows as u64).sum();
         let flops = 2 * 2 * (HEADS * HEAD_DIM) as u64 * keys_seen;
         let bytes = 2 * 2 * (rows * SLOT) as u64;
+        let what = format!("attention_prefill_mma_flash {rows} rows from 0");
+        let micros = time_median(gpu, &what, &mut || {
+            prefill_mma.attention(
+                s,
+                &q,
+                &pool.k_device,
+                &pool.v_device,
+                &paged,
+                &set,
+                HEADS,
+                KV_HEADS,
+                HEAD_DIM,
+                scale(),
+                &mut out,
+            )
+        })?;
+        let tflop_s = flops as f64 / (micros * 1e-6) / 1e12;
+        println!(
+            "{}, {:.1}% of the tensor-core peak ({peak:.1} TFLOP/s)",
+            bench_line(&what, micros, bytes, flops, ceiling),
+            tflop_s / peak * 100.0
+        );
+        if rows > 4000 {
+            // The tiled kernel takes about half a second here: its lines stop at 4,000 rows.
+            continue;
+        }
         bench(
             gpu,
             &format!("attention_prefill_tiled {rows} rows from 0"),

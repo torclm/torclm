@@ -48,7 +48,8 @@ pub struct Manifest {
     pub eos_token_ids: Vec<u32>,
     /// The most ids a free run generated (it stops earlier at an EOS id).
     pub new_tokens: usize,
-    /// Attention implementation of the run (`eager` or `sdpa`).
+    /// Attention implementation of the run (`eager`, `sdpa`, or `torclm_bf16p`: the reference of
+    /// the engine's default precision, the prompt rows' weights rounded to BF16).
     #[serde(rename = "attention_implementation")]
     pub attention: String,
     /// The `--hf-overrides` the references were made with (YaRN), absent for the model as
