@@ -331,7 +331,7 @@ The lossy choices a model is served with are one typed configuration (`torclm_mo
 
 | Field | Default | Exact | What the default changes |
 | --- | --- | --- | --- |
-| `attention_p` | `bf16` | `f32` | Prompt rows' attention runs on the tensor cores (`attention_prefill_mma_flash`, FlashAttention-2's structure) with the softmax weights rounded to BF16 before they multiply the values, as FlashAttention and `transformers`' eager attention in BF16 do; `f32` keeps the CUDA-core kernel, weights in FP32 (`attention_prefill_tiled`). Decode rows are unchanged (FP32). Gain and quality: [kernels](kernels.md#tensor-core-prompt-attention-attention_prefill_mma_flash). |
+| `attention_p` | `bf16` | `f32` | Prompt rows' attention runs on the tensor cores (`attention_prefill_mma_flash`, FlashAttention-2's structure) with the softmax weights rounded to BF16 before they multiply the values, as FlashAttention and `transformers`' eager attention in BF16 do; `f32` keeps the CUDA-core kernel, weights in FP32 (`attention_prefill_tiled`). Decode rows are unchanged (FP32). A mode that loses some precision: it is held to references made with the same rounding and to tolerances derived from them beforehand by the usual method, `--exact` to the references it always had ([checks](checks.md)). Gain and quality: [kernels](kernels.md#tensor-core-prompt-attention-attention_prefill_mma_flash). |
 
 ## The reproducible mode
 
