@@ -44,9 +44,9 @@ fn rows_for(
 /// Values of a fused q/k/v row, and where its values start: the layout `run` gives the kernel.
 const FUSED_ROW: usize = (HEADS + 2 * KV_HEADS) * HEAD_DIM;
 const FUSED_V: usize = (HEADS + KV_HEADS) * HEAD_DIM;
-/// What fills the queries' and keys' places of the fused rows: a value no check's `v` holds, so
-/// a value read from the wrong place shows in the V cache.
-const NOT_V: f64 = 12_345.0;
+/// What fills the queries' and keys' places of the fused rows: a BF16 value no check's `v` holds
+/// (they stay within 200), so a value read from the wrong place shows in the V cache.
+const NOT_V: f64 = 12_288.0;
 
 /// `v`'s rows (of [`SLOT`] values) placed where a fused q/k/v output holds them, the rest
 /// [`NOT_V`]: the layout the engine passes.

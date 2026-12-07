@@ -32,17 +32,17 @@ local_bytes = 0
 shared_bytes = 0
 
 [swiglu_apply]
-registers = 20
+registers = 18
 local_bytes = 0
 shared_bytes = 0
 
 [rmsnorm_rows]
-registers = 26
+registers = 22
 local_bytes = 0
 shared_bytes = 32
 
 [rope_apply_and_store]
-registers = 30
+registers = 28
 local_bytes = 0
 shared_bytes = 0
 
