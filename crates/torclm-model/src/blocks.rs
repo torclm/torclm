@@ -157,7 +157,7 @@ pub fn check_rms_norm_heads(
 }
 
 /// The per-head RMSNorm of `tokens` tokens of `heads` heads of `width` values, read from `x` at
-/// `at` (Qwen3's norm of the queries or of the keys, straight out of the fused q/k/v output),
+/// `at` (a per-head norm of the queries or of the keys, straight out of the fused q/k/v output),
 /// into `out` as `[token][head][width]`. Each row gets the bits [`rms_norm`] gives it from a
 /// contiguous copy: the kernel and its arithmetic are the same, only the addresses differ.
 #[allow(clippy::too_many_arguments)]

@@ -1,6 +1,6 @@
 //! Rows read out of a wider buffer.
 //!
-//! A fused projection writes, for each token, several outputs side by side in one row: Qwen3's
+//! A fused projection writes, for each token, several outputs side by side in one row:
 //! `[queries | keys | values]` of `(heads + 2 kv_heads) head_dim` values, or `[gate | up]` of
 //! `2 intermediate`. The kernels that read one of those outputs take it where it is, as a
 //! [`Strided`] view of the row-major buffer: no copy, no other layout. A buffer of plain rows is

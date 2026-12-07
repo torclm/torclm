@@ -3,7 +3,7 @@
 //!
 //! - `fused_linear_equals_separate`: for every kernel `blocks::linear` picks (one row on
 //!   `gemv_reference`, 2 to 16 on `gemv_rows`, more on `gemm_mma`, and `gemm_mma` for every row
-//!   count in the reproducible mode), at Qwen3-8B's widths, the fused product's columns have
+//!   count in the reproducible mode), at the served model's widths, the fused product's columns have
 //!   the bits of the separate products, every value compared. Each output is one row of `x`
 //!   against one row of `w` with the kernel's own arithmetic, which a wider `n` does not touch;
 //!   this check is what shows it. A planted change of one value of the fused weight's key rows
@@ -37,7 +37,7 @@ pub fn all() -> Vec<Check> {
     ]
 }
 
-/// Qwen3-8B: the hidden size, the queries' and the keys' widths, and the intermediate size.
+/// The served model's hidden size, queries' and keys' widths, and intermediate size.
 const HIDDEN: usize = 4096;
 const Q: usize = 4096;
 const KV: usize = 1024;

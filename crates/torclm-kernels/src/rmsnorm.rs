@@ -1,8 +1,8 @@
 //! RMSNorm over rows: `out = round(round(x * rsqrt(mean(x^2) + eps)) * weight)`.
 //!
 //! One block per row. Rows are read where they are ([`Strided`]): each token's `group` rows of
-//! `width` values (one for a norm of the residual stream, one per head for Qwen3's per-head
-//! norm of the queries or keys) start at `offset + token * stride`, so the norm reads the
+//! `width` values (one for a norm of the residual stream, one per head for a per-head norm
+//! of the queries or keys) start at `offset + token * stride`, so the norm reads the
 //! queries or the keys straight out of the fused q/k/v projection's output; the output rows are
 //! contiguous. The sum of squares is made in FP32: each thread adds the squares of its
 //! values in a fixed order, a butterfly adds the 32 lanes of each warp, and the eight warps are

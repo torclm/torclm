@@ -1,6 +1,7 @@
 //! Fused weights: tensors of a checkpoint loaded back to back into one region of the arena, so
-//! one matrix product reads them in one pass (Qwen3's `q_proj`, `k_proj` and `v_proj` as one
-//! `[q + k + v][hidden]` matrix; `gate_proj` and `up_proj` as one `[2 x intermediate][hidden]`).
+//! one matrix product reads them in one pass (a layer's query, key and value projections as one
+//! `[q + k + v][hidden]` matrix; its gate and up projections as one
+//! `[2 x intermediate][hidden]`).
 //!
 //! The checkpoint does not change: every tensor keeps its name, its file, its shape check and its
 //! own entry in the [`WeightMap`](crate::WeightMap). Only where it lands in the arena moves. A
