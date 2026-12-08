@@ -6,7 +6,8 @@
 //!   value of every output (the whole caches too, so a stray write shows), at every decode batch
 //!   of 1 to 32 rows and at prompt chunks at the tile edges and beyond (63, 64, 65, 1,207 and
 //!   2,048 rows). The fused kernels keep the chain's arithmetic and order, so any difference
-//!   fails.
+//!   fails. `qk_norm_rope_store` also runs at 2 + 1 and 5 + 1 heads a row, so that the last
+//!   block has idle warps (no served shape gives any).
 //! - `*_matches_cpu`: the kit (`docs/kernels.md`): the float64 reference with the chain's bounds
 //!   (`bounds::add` and `bounds::rms_norm`; `bounds::rope_of_norm` for a rotation of norm
 //!   outputs), an exact-input case at bound zero, planted faults caught where they were planted.
