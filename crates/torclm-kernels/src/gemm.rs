@@ -221,6 +221,7 @@ impl GemmKernels {
             .module
             .prepare_gemm_reference(config)
             .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
         self.module
             .gemm_reference(
                 stream,

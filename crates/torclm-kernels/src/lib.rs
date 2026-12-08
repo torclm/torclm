@@ -21,6 +21,7 @@ pub mod embed;
 pub mod gemm;
 pub mod gemm_mma;
 pub mod gemv;
+pub mod launches;
 pub mod mma_probe;
 pub mod mma_tile;
 pub mod paged;

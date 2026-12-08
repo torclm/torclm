@@ -167,6 +167,8 @@ pub struct Window {
     /// over the requests: the first requests of a batch keep decoding while the others prefill,
     /// so they start the window with more than one id.
     pub held_at_start: f64,
+    /// Kernel launches a step of the window (`torclm_kernels::launches`), the mean over its steps.
+    pub launches_per_step: f64,
 }
 
 /// The options of request `seed` (the requests of a run differ by their seed).
@@ -186,11 +188,13 @@ pub fn decode_window<S: Step>(
         .collect::<Result<Vec<_>, _>>()?;
     step_until(core, &mut live, |live| live.iter().all(|l| l.tokens > 0))?;
     let start: Vec<usize> = live.iter().map(|l| l.tokens).collect();
+    let launched = torclm_kernels::launches::count();
     let started = Instant::now();
     let ran = step_until(core, &mut live, |live| {
         live.iter().zip(&start).all(|(l, s)| l.tokens - s >= steps)
     })?;
     let seconds = started.elapsed().as_secs_f64();
+    let launches = torclm_kernels::launches::count() - launched;
     let tokens: usize = live.iter().zip(&start).map(|(l, s)| l.tokens - s).sum();
     end(core, &live)?;
     let ids_at_start = start.iter().sum::<usize>() as f64 / start.len().max(1) as f64;
@@ -198,6 +202,7 @@ pub fn decode_window<S: Step>(
         tokens_per_s: tokens as f64 / seconds,
         ms_per_step: seconds * 1000.0 / ran as f64,
         held_at_start: prompt.len() as f64 + ids_at_start,
+        launches_per_step: launches as f64 / ran.max(1) as f64,
     })
 }
 

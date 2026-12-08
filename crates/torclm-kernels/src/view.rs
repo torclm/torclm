@@ -86,6 +86,7 @@ impl ViewKernels {
             .module
             .prepare_view_copy_words(config)
             .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
         self.module
             .view_copy_words(stream, &prepared, src, src.len() as u64, out)
             .map_err(|e| launch_error(e.to_string()))

@@ -88,6 +88,7 @@ impl AddKernels {
             .module
             .prepare_add_apply(config)
             .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
         self.module
             .add_apply(stream, &prepared, a, b, n as u64, out)
             .map_err(|e| launch_error(e.to_string()))

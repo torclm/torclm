@@ -76,6 +76,7 @@ impl AttentionPrefillKernels {
             .module
             .prepare_attention_prefill_tiled(config)
             .map_err(|e| fail(e.to_string()))?;
+        crate::launches::record();
         self.module
             .attention_prefill_tiled(
                 stream,

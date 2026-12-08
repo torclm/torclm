@@ -225,6 +225,7 @@ impl RmsnormKernels {
             .module
             .prepare_rmsnorm_rows(config)
             .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
         self.module
             .rmsnorm_rows(
                 stream,

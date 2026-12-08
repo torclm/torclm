@@ -78,6 +78,7 @@ impl AttentionPrefillMmaKernels {
             .module
             .prepare_attention_prefill_mma_flash(config)
             .map_err(|e| fail(e.to_string()))?;
+        crate::launches::record();
         self.module
             .attention_prefill_mma_flash(
                 stream,

@@ -95,6 +95,7 @@ impl AttentionDecodeKernels {
                 .module
                 .prepare_attention_decode_split(config)
                 .map_err(|e| fail(e.to_string()))?;
+            crate::launches::record();
             self.module
                 .attention_decode_split(
                     stream,
@@ -129,6 +130,7 @@ impl AttentionDecodeKernels {
                 .module
                 .prepare_attention_decode_merge(config)
                 .map_err(|e| merge_fail(e.to_string()))?;
+            crate::launches::record();
             self.module
                 .attention_decode_merge(
                     stream,

@@ -15,6 +15,8 @@ pub enum Measured {
         ms_per_step: Summary,
         /// Bytes a step reads on average (`Costs::decode_bytes_per_step`).
         bytes_per_step: f64,
+        /// Kernel launches a step, the mean over the runs' steps.
+        launches_per_step: f64,
     },
     /// A time to first token.
     Ttft {
@@ -56,14 +58,24 @@ pub struct RunInfo {
     /// The context one request may use (`--max-model-len`).
     pub max_model_len: usize,
     /// The precision configuration (`attention_p=bf16`, or `attention_p=f32` with `--exact`):
-    /// the last column, so the columns before it keep their places in older files.
+    /// a late column, so the columns before it keep their places in older files.
     pub precision: String,
 }
 
 /// The CSV file's first line; [`Line::csv_row`] gives the others.
 pub const CSV_HEADER: &str = "date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,\
 batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,\
-yardstick_unit,share_pct,precision";
+yardstick_unit,share_pct,precision,launches_per_step";
+
+/// A count of launches a step: a whole number as one (`365`), a mean that is not one with a
+/// decimal (`365.5`).
+fn launches(per_step: f64) -> String {
+    if per_step.fract() == 0.0 {
+        format!("{per_step:.0}")
+    } else {
+        format!("{per_step:.1}")
+    }
+}
 
 /// `text` as one CSV field: quoted, with its quotes doubled, when it holds a comma, a quote or a
 /// line break.
@@ -104,9 +116,10 @@ impl Line {
                 tokens_per_s: t,
                 ms_per_step,
                 bytes_per_step,
+                launches_per_step,
             } => format!(
                 "{name}: {} x {} tokens: {:.2} tokens/s (median of {}, {:.2} to {:.2}), {:.1} ms a \
-                 step, {:.2} GB read a step, {share:.1}% of the memory ceiling",
+                 step, {:.2} GB read a step, {share:.1}% of the memory ceiling, {} launches a step",
                 self.workload.batch(),
                 self.prompt_tokens,
                 t.median,
@@ -114,7 +127,8 @@ impl Line {
                 t.min,
                 t.max,
                 ms_per_step.median,
-                bytes_per_step / 1e9
+                bytes_per_step / 1e9,
+                launches(launches_per_step)
             ),
             Measured::Ttft {
                 seconds: s,
@@ -143,39 +157,43 @@ impl Line {
 
     /// Its CSV row under [`CSV_HEADER`], named by `run`.
     pub fn csv_row(&self, run: &RunInfo, yardstick: &Yardstick) -> String {
-        let (cached, unit, s, step, work, work_unit, stick, stick_unit) = match self.measured {
-            Measured::Decode {
-                tokens_per_s,
-                ms_per_step,
-                bytes_per_step,
-            } => (
-                0,
-                "tokens/s",
-                tokens_per_s,
-                format!("{:.2}", ms_per_step.median),
-                bytes_per_step,
-                "bytes",
-                yardstick.ceiling_gb_s,
-                "GB/s",
-            ),
-            Measured::Ttft {
-                seconds,
-                cached,
-                flop,
-            } => (
-                cached,
-                "s",
-                seconds,
-                String::new(),
-                flop,
-                "FLOP",
-                yardstick.peak_tflop_s,
-                "TFLOP/s",
-            ),
-        };
+        let (cached, unit, s, step, work, work_unit, stick, stick_unit, launched) =
+            match self.measured {
+                Measured::Decode {
+                    tokens_per_s,
+                    ms_per_step,
+                    bytes_per_step,
+                    launches_per_step,
+                } => (
+                    0,
+                    "tokens/s",
+                    tokens_per_s,
+                    format!("{:.2}", ms_per_step.median),
+                    bytes_per_step,
+                    "bytes",
+                    yardstick.ceiling_gb_s,
+                    "GB/s",
+                    launches(launches_per_step),
+                ),
+                Measured::Ttft {
+                    seconds,
+                    cached,
+                    flop,
+                } => (
+                    cached,
+                    "s",
+                    seconds,
+                    String::new(),
+                    flop,
+                    "FLOP",
+                    yardstick.peak_tflop_s,
+                    "TFLOP/s",
+                    String::new(),
+                ),
+            };
         format!(
             "{},{},{},{},{},{},{},{},{},{cached},{},{unit},{:.4},{:.4},{:.4},{step},{work:.0},\
-             {work_unit},{stick:.1},{stick_unit},{:.1},{}",
+             {work_unit},{stick:.1},{stick_unit},{:.1},{},{launched}",
             csv_field(&run.date),
             csv_field(&run.commit),
             csv_field(&run.revision),
@@ -239,6 +257,7 @@ mod tests {
                 tokens_per_s: summary(14.14, 14.1, 14.2),
                 ms_per_step: summary(70.7, 70.4, 70.9),
                 bytes_per_step: 15.14e9,
+                launches_per_step: 365.0,
             },
         }
     }
@@ -250,8 +269,9 @@ mod tests {
         assert_eq!(
             line.text(&DAY),
             "decode-b1-short: 1 x 19 tokens: 14.14 tokens/s (median of 5, 14.10 to 14.20), 70.7 \
-             ms a step, 15.14 GB read a step, 85.0% of the memory ceiling"
+             ms a step, 15.14 GB read a step, 85.0% of the memory ceiling, 365 launches a step"
         );
+        assert_eq!(launches(365.5), "365.5");
     }
 
     #[test]
@@ -277,15 +297,16 @@ mod tests {
             line.csv_row(&run("default"), &DAY),
             "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
              ttft-4k-warm,1,4012,4000,5,s,1.5000,1.4900,1.6000,,58100000000000,FLOP,116.2,\
-             TFLOP/s,33.3,attention_p=bf16"
+             TFLOP/s,33.3,attention_p=bf16,"
         );
     }
 
     #[test]
     fn the_csv_header_and_a_decode_row() {
         let columns: Vec<&str> = CSV_HEADER.split(',').collect();
-        assert_eq!(columns.len(), 22);
+        assert_eq!(columns.len(), 23);
         assert_eq!(columns[21], "precision");
+        assert_eq!(columns[22], "launches_per_step");
         assert_eq!(
             columns[..6],
             [
@@ -302,9 +323,9 @@ mod tests {
             row,
             "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
              decode-b1-short,1,19,0,5,tokens/s,14.1400,14.1000,14.2000,70.70,15140000000,bytes,\
-             251.8,GB/s,85.0,attention_p=bf16"
+             251.8,GB/s,85.0,attention_p=bf16,365"
         );
-        assert_eq!(row.split(',').count(), 22);
+        assert_eq!(row.split(',').count(), 23);
         assert_eq!(csv_field("a,\"b\""), "\"a,\"\"b\"\"\"");
     }
 

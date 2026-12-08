@@ -134,6 +134,7 @@ impl EmbedKernels {
             .module
             .prepare_embed_gather_rows(config)
             .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
         self.module
             .embed_gather_rows(
                 stream,

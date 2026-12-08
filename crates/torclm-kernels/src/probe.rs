@@ -166,6 +166,7 @@ impl ProbeKernels {
             .map_err(|e| launch_error("probe_read_all", &e))?;
         let module = self.module.clone();
         Ok(ProbeLaunch(Box::new(move |stream, src, out| {
+            crate::launches::record();
             module
                 .probe_read_all(
                     stream,
@@ -188,6 +189,7 @@ impl ProbeKernels {
             .map_err(|e| launch_error("probe_read_unrolled", &e))?;
         let module = self.module.clone();
         Ok(ProbeLaunch(Box::new(move |stream, src, out| {
+            crate::launches::record();
             module
                 .probe_read_unrolled(
                     stream,
