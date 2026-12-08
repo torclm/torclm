@@ -8,26 +8,11 @@
 
 ## Status
 
-Pre-alpha. Milestone M3, serving, is done; its release is 0.1.0 ([changelog](CHANGELOG.md)). `torclm serve` loads Qwen3-8B once and answers OpenAI's Chat Completions API, streamed or not, for one person and a few agents at once: requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, a client that goes away stops costing anything within one step, and requests beyond capacity wait instead of being refused. Answers are held to the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, alone and batched, and a `--reproducible` mode makes a reply bit-identical whatever runs beside it ([checks](docs/checks.md), [serving](docs/serving.md)). Release 0.1.0 is one archive for the DGX Spark (aarch64 Linux, `sm_121a`): the `torclm` binary with its kernels compiled in, `LICENSE`, `NOTICE`, the changelog and the third-party licences, with its `SHA256SUMS`, on the [releases page](https://github.com/torclm/torclm/releases), and a container image (see [Install](#install)).
+Pre-alpha. Release 0.2.0 is M4's first step, Qwen3-8B in BF16, faster (M4a); release 0.1.0 was M3, serving ([changelog](CHANGELOG.md)). `torclm serve` loads Qwen3-8B once and answers OpenAI's Chat Completions API, streamed or not, for one person and a few agents at once: requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, a client that goes away stops costing anything within one step, and requests beyond capacity wait instead of being refused. Answers are held to the comparison with Hugging Face `transformers` that M2 committed before TorcLM's first forward pass, alone and batched, and a `--reproducible` mode makes a reply bit-identical whatever runs beside it ([checks](docs/checks.md), [serving](docs/serving.md)). Each release is one archive for the DGX Spark (aarch64 Linux, `sm_121a`): the `torclm` binary with its kernels compiled in, `LICENSE`, `NOTICE`, the changelog and the third-party licences, with its `SHA256SUMS`, on the [releases page](https://github.com/torclm/torclm/releases), and a container image (see [Install](#install)).
 
-Speed, measured on a DGX Spark with receipts (0.1.0's release checks, `torclm serve`'s defaults, median of 5 runs, two passes; decode is measured on the engine core, an upper bound for `torclm serve`, and the first token also over HTTP):
+Speed of 0.2.0 (M4a: tensor-core attention for prompts, fused kernels, a faster decode attention at short contexts), measured with `torclm bench` on a DGX Spark on 8 December 2026: `main` at `2b7bd42`, where Qwen3-8B runs the same kernels as in 0.2.0, against the build before M4a's kernel work (`29ccce1`, 0.1.0's kernels), in A-B-B-A order, each in a fresh process, median of 5 runs (32K: 3; 120K: one run each); decode on the engine core ([measuring speed](docs/bench.md)):
 
-| What | Measured | Target |
-| --- | --- | --- |
-| First token of a 4,000-token prompt (engine / over HTTP) | 1.55 / 1.55 s, 1.56 / 1.56 s | ≤ 3 s |
-| Prefix cache: first token of a 27,538-token prompt with tool definitions, cold | 34.1 s | |
-| Prefix cache: the next turn, 495 / 998 tokens added (27,520 tokens found) | 1.30 / 2.35 s | ≤ 3 s |
-| Decode, one request, short prompt | 14.2, 14.1 tokens/s | ≥ 14 |
-| Decode, one request, at 4K context | 13.8, 13.8 tokens/s | ≥ 12 |
-| Decode, 4 requests at 1K context, in total | 54.4, 54.4 tokens/s | ≥ 45 |
-| Decode, 8 requests at 1K context, in total (information) | 102, 102 tokens/s | |
-| Long contexts (YaRN on): first token of a 32,166 / 63,252 / 119,880-token prompt, cold | 45 s / 2.7 min / 9.1 min | |
-| Long contexts (YaRN on): the next turn, about 1,000 tokens added, at those depths | 2.5 / 4.6 / 8.4 s | |
-| Long contexts (YaRN on): decode at a 127,000-token context | 6.3 tokens/s | |
-
-On `main`, unreleased, planned for 0.2.0 on the maintainer's go (M4a: tensor-core attention for prompts, fused kernels, a faster decode attention at short contexts), `torclm bench` on the same machine on 8 December 2026, `main` at `2b7bd42` against the build before M4a's kernel work (`29ccce1`, 0.1.0's kernels), in A-B-B-A order, each in a fresh process, median of 5 runs (32K: 3; 120K: one run each); decode on the engine core ([measuring speed](docs/bench.md)):
-
-| What | Before M4a | `main` | Target for M4a |
+| What | Before M4a | 0.2.0 | Target for M4a |
 | --- | --- | --- | --- |
 | First token of a 4,000-token prompt | 1.49 s | 0.96 s | ≤ 1.1 s |
 | First token of a 32,000-token prompt, cold | 44.3 s | 13.3 s | ≤ 20 s |
@@ -38,9 +23,20 @@ On `main`, unreleased, planned for 0.2.0 on the maintainer's go (M4a: tensor-cor
 | Decode, 8 requests at 1K context, in total | 101.1 tokens/s | 103.0 tokens/s | |
 | Prompt projections, share of the tensor cores' peak (4K prompt) | | about 64 % | ≥ 70 % |
 
+On the release's own code (commit `e0a714a` of the release pull request), on the same machine on 8 December 2026, two more runs of each workload, each in a fresh process, stayed within 1.1 % of these figures: 0.96 s to the first token of a 4,000-token prompt, 13.2 s at 32,000 tokens and 1.9 min at 120,000; 14.40 tokens/s for one request after a short prompt; 55.0 tokens/s for four at 1K and 103.2 for eight.
+
 Met: the three time-to-first-token targets. Missed: the prompt projections' share of the peak (about 64 % against 70 %) and the decode targets. A batch-1 decode step reads 15.1 GB of weights, which takes about 62 ms at the day's ceiling; 93 % of the ceiling would be a step of about 66 ms, and the step takes 69.4 ms. Reading the weights is 65.9 ms of it (a profile of the step); the rest is the small kernels and the GPU idling between launches (1.3 ms a step median, 2.5 ms mean), which CUDA graphs and programmatic dependent launch, planned for 0.5.0, address. Fewer bytes a token (FP8 weights, planned for 0.3.0) is what moves the floor itself. The memory ceiling measured 237 to 246 GB/s from process to process that day. `--exact` keeps 0.1.0's FP32 prompt attention ([precision](docs/serving.md#precision)).
 
-The long-context rows of the 0.1.0 table are the median of 5 runs at 32,166 tokens, of 3 at 63,252 and a single run at 119,880 (each takes minutes; the warm turns are the median of 5). The prefix-cache and long-context rows are measured over HTTP on `torclm serve`'s request line, on a conversation built from public text ([serving](docs/serving.md#the-prefix-cache); the long-context rows [there too](docs/serving.md#long-contexts-yarn): YaRN is off unless asked for, costs nothing measurable on short prompts, and a cold long prompt was slow in 0.1.0, which is why the prefix cache matters; see the `main` table above for M4a's tensor-core attention). One request decodes at about 70 ms a token, against a floor of about 62 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling (about 245 GB/s). `--reproducible` costs 18 to 21 % of that speed (18 % in this run). Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
+Measured on 0.1.0 and not measured again for 0.2.0, over HTTP on `torclm serve`'s request line, on conversations built from public text (the prefix cache's next turn with 23 tool definitions, thinking off; [serving](docs/serving.md#the-prefix-cache) and [long contexts](docs/serving.md#long-contexts-yarn) have the method and the receipts):
+
+| What | Measured on 0.1.0 |
+| --- | --- |
+| Prefix cache: first token of a 27,538-token prompt with tool definitions, cold | 34.1 s |
+| Prefix cache: the next turn, 495 / 998 tokens added (27,520 tokens found) | 1.30 / 2.35 s |
+| Long contexts (YaRN on): the next turn, about 1,000 tokens added, at 32,166 / 63,252 / 119,880 tokens | 2.5 / 4.6 / 8.4 s |
+| Long contexts (YaRN on): decode at a 127,000-token context | 6.3 tokens/s |
+
+YaRN is off unless asked for and costs nothing measurable on short prompts. One request decodes at about 69 ms a token, against a floor of about 62 ms set by the 15.1 GB of weights each token reads at the measured streaming ceiling. `--reproducible` cost 18 to 21 % of decode speed in 0.1.0's checks. Timings printed by the commands are information; a number only counts as a claim when it comes with its receipt (see below). The [roadmap](docs/roadmap.md) says what comes next and when each step counts as done.
 
 Honest limits of what is built (the models and how far each is checked are in [Supported models](#supported-models)): reasoning (`reasoning_content`) and tool calls (`tool_calls`) are parsed from the model's text, but nothing constrains what the model writes, so a malformed call stays text, and `tool_choice: "required"` or a named function (calls valid by construction, through grammars) comes in M6; the prefix cache (on by default) reuses a conversation's earlier prompt blocks but assumes one tenant, and recomputes the latest reply with the next turn; one model family, Qwen3 (the sizes and how far each is checked are in [Supported models](#supported-models)); sampling runs on the CPU, with temperature, top-k, top-p, presence and frequency penalties and a seed, and no logprobs.
 
@@ -51,24 +47,24 @@ Three ways, shortest first. All need a DGX Spark or another GB10 machine (comput
 **Container image.** The host also needs the NVIDIA Container Toolkit, which DGX OS ships too.
 
 ```sh
-docker pull ghcr.io/torclm/torclm:0.1.0
+docker pull ghcr.io/torclm/torclm:0.2.0
 ```
 
 The image holds the release's binary and nothing else. There are two flavours of it, with the same binary:
 
 | Tag | What it is |
 | --- | --- |
-| `0.1.0`, `0.1`, `latest` | on a distroless base, no shell |
-| `0.1.0-ubuntu24.04`, `0.1-ubuntu24.04`, `latest-ubuntu24.04` | on Ubuntu 24.04, with a shell |
+| `0.2.0`, `0.2`, `latest` | on a distroless base, no shell |
+| `0.2.0-ubuntu24.04`, `0.2-ubuntu24.04`, `latest-ubuntu24.04` | on Ubuntu 24.04, with a shell |
 
-An exact tag such as `0.1.0` is never overwritten. To pin one build, use its digest: `ghcr.io/torclm/torclm@sha256:…`. The tags, the digests and how to check an image's provenance are in [serving](docs/serving.md#the-container-image).
+An exact tag such as `0.2.0` is never overwritten. To pin one build, use its digest: `ghcr.io/torclm/torclm@sha256:…`. The tags, the digests and how to check an image's provenance are in [serving](docs/serving.md#the-container-image).
 
-**Release archive.** Download `torclm-0.1.0-aarch64-linux-sm_121a.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/torclm/torclm/releases/tag/v0.1.0), then:
+**Release archive.** Download `torclm-0.2.0-aarch64-linux-sm_121a.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/torclm/torclm/releases/tag/v0.2.0), then:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar xzf torclm-0.1.0-aarch64-linux-sm_121a.tar.gz
-./torclm-0.1.0-aarch64-linux-sm_121a/torclm check
+tar xzf torclm-0.2.0-aarch64-linux-sm_121a.tar.gz
+./torclm-0.2.0-aarch64-linux-sm_121a/torclm check
 ```
 
 The archive holds the `torclm` binary (its kernels compiled in for `sm_121a`), `LICENSE`, `NOTICE`, the changelog and the third-party licences. The binary links only the system C libraries (glibc 2.34 or newer) and loads the NVIDIA driver at run time. `torclm check` says whether a machine qualifies.
@@ -87,7 +83,7 @@ docker run --rm --gpus all \
   -e TORCLM_API_KEY -e HF_HUB_CACHE=/hf/hub \
   -v "$HOME/.cache/huggingface/hub:/hf/hub:ro" \
   -p 127.0.0.1:8000:8000 \
-  ghcr.io/torclm/torclm:0.1.0 \
+  ghcr.io/torclm/torclm:0.2.0 \
   serve --model Qwen/Qwen3-8B --offline --host 0.0.0.0
 ```
 
@@ -112,18 +108,18 @@ curl -sN http://127.0.0.1:8000/v1/chat/completions \
 
 **Connect a client.** Any OpenAI-compatible client, such as OpenCode, works with the base URL `http://127.0.0.1:8000/v1`, the key in `TORCLM_API_KEY` and the model name `Qwen/Qwen3-8B`.
 
-**The other commands.** `torclm` also checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`) and talks with a model in the terminal (`torclm chat --model <folder or hub id>`: one turn a line, the reply streamed; `--no-think`, `--max-model-len`, `--max-tokens`, `--temperature`, `--seed`). With Docker, `torclm check` runs as `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.1.0 check`.
+**The other commands.** `torclm` also checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`) and talks with a model in the terminal (`torclm chat --model <folder or hub id>`: one turn a line, the reply streamed; `--no-think`, `--max-model-len`, `--max-tokens`, `--temperature`, `--seed`). With Docker, `torclm check` runs as `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.2.0 check`.
 
 **Options.** `--model` takes a folder or a hub id, see [serving](docs/serving.md#the-model-a-folder-or-a-hub-id). `--override-generation-config '{"max_new_tokens": N}'` caps every reply, see [the output cap](docs/serving.md#the-output-cap). The server has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy, see [exposure and the key](docs/serving.md#exposure-and-the-key). [docs/serving.md](docs/serving.md) has every option, [long contexts with YaRN](docs/serving.md#long-contexts-yarn) and [the prefix cache](docs/serving.md#the-prefix-cache), and says how a request travels through the server and the engine.
 
 ## Supported models
 
-Only the Qwen3 family is supported in 0.1.0 (the next models are listed in [What it will be](#what-it-will-be)). Two levels: **checked against `transformers`** means the output matches Hugging Face `transformers`, alone and batched, under tolerances committed before the check (8B and 4B); **runs** means it loads, answers and calls tools, with no comparison yet. [Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means. Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176`, measured once, so 8B shows 13.8 here against the 14.2 in the speed table in [Status](#status), which comes with a receipt.
+Only the Qwen3 family is supported in 0.2.0 (the next models are listed in [What it will be](#what-it-will-be)). Two levels: **checked against `transformers`** means the output matches Hugging Face `transformers`, alone and batched, under tolerances committed before the check (8B and 4B); **runs** means it loads, answers and calls tools, with no comparison yet. [Qwen3](docs/qwen3.md#the-checkpoints-it-runs) has the revisions, the memory and what each level means. Decode is information: one request, a 200-token reply, `torclm serve` at commit `b240176` (0.1.0's kernels), measured once, so 8B shows 13.8 here against the 14.41 of 0.2.0 in the speed table in [Status](#status), which comes with a receipt.
 
 | Checkpoint | Level of checking | Decode, one request |
 | --- | --- | --- |
 | Qwen3-8B | checked against `transformers`, alone and batched; the model the engine is tuned on | 13.8 tokens/s |
-| Qwen3-4B | checked against `transformers`, alone and batched, under its own tolerances, looser than 8B's (top-1 bound 0.62 against 0.27) | 25 tokens/s |
+| Qwen3-4B | checked against `transformers` under its own tolerances, looser than 8B's (top-1 bound 0.62 against 0.27): on 0.2.0's code the comparison passes under `--exact`; batched (E1), the default schedules are above the current corpus limit (0.004270 against 0.003800), as on 0.1.0's code, and a diagnosis is open | 25 tokens/s |
 | Qwen3-0.6B, 1.7B | runs: loads, answers, calls tools | 119, 54 tokens/s |
 | Qwen3-4B-Instruct-2507 | runs: loads, answers, calls tools | 25 tokens/s |
 | Qwen3-14B, 32B | runs: loads, answers, calls tools | 7.8, 3.4 tokens/s |
