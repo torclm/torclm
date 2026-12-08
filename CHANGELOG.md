@@ -4,7 +4,7 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
-To be released as 0.2.0: Qwen3-8B in BF16, faster (M4a). Measured with `torclm bench` against the build before this work, on the same machine and day: the first token of a 4,000-token prompt comes in 0.96 s instead of 1.49, of a 32,000-token prompt in 13.3 s instead of 44.3, of a 120,000-token prompt (YaRN) in 1.9 min instead of 9.1; one request decodes at 14.4 tokens/s instead of 14.0, eight at 1K at 103 instead of 101. No CUDA graphs yet (planned for 0.5.0). Outputs under `--exact` are 0.1.0's; the default rounds the prompt attention's weights to BF16 ([precision](docs/serving.md#precision)).
+Planned for 0.2.0: Qwen3-8B in BF16, faster (M4a). Measured with `torclm bench` at `2b7bd42` against the build before this work, on a DGX Spark on 8 December 2026: the first token of a 4,000-token prompt comes in 0.96 s instead of 1.49, of a 32,000-token prompt in 13.3 s instead of 44.3, of a 120,000-token prompt (YaRN) in 1.9 min instead of 9.1; one request decodes at 14.4 tokens/s instead of 14.0, eight at 1K at 103 instead of 101. The prompt targets for time to first token were met; the decode targets and the prompt projections' share of the peak were not ([README](README.md#status)). No CUDA graphs yet (planned for 0.5.0). Under `--exact` the oracle comparison gives 0.1.0's figures (corpus NLL difference 0.000910, YaRN 0.000648); the default rounds the prompt attention's weights to BF16 ([precision](docs/serving.md#precision)).
 
 ### Added
 
