@@ -106,6 +106,7 @@ pub(super) fn attention_fast_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<
             positions: vec![2047],
             table: leaked.table.clone(),
             q: leaked.q.clone(),
+            heads: HEADS,
         };
         let want = exact_reference(&pool, std::slice::from_ref(&truth));
         let got = run_with_scale(gpu, kind, &pool, &Launch::of(&[leaked]), 0.5)?;
@@ -239,6 +240,7 @@ pub(super) fn attention_fast_survives_a_huge_score(
                 positions: vec![(context - 1) as u32],
                 table: (0..context.div_ceil(BLOCK_SIZE) as u32).collect(),
                 q: vec![8.0; ROW],
+                heads: HEADS,
             };
             let what = format!("attention_fast huge score, {kind:?}, context {context}");
             let (want, bound) = reference(&pool, &request, kind);
@@ -469,6 +471,7 @@ pub(super) fn attention_fast_ignores_bad_tables(gpu: &Gpu, _scratch: &Path) -> R
             positions,
             seq,
             tables,
+            heads: HEADS,
         };
         let marker = random_bf16(830, rows * ROW, 1.0);
         let (want_good, bound_good) = reference(&pool, &good, kind);

@@ -20,10 +20,12 @@ const ROW: usize = HEADS * HEAD_DIM;
 /// The rows `first..first + rows` of `prompt` as a request of their own (same table, same
 /// queries): a chunk of the prompt.
 pub(super) fn chunk(prompt: &Request, first: usize, rows: usize) -> Request {
+    let row = prompt.heads * HEAD_DIM;
     Request {
         positions: prompt.positions[first..first + rows].to_vec(),
         table: prompt.table.clone(),
-        q: prompt.q[first * ROW..(first + rows) * ROW].to_vec(),
+        q: prompt.q[first * row..(first + rows) * row].to_vec(),
+        heads: prompt.heads,
     }
 }
 
