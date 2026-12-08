@@ -4,10 +4,11 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+To be released as 0.2.0: Qwen3-8B in BF16, faster (M4a). Measured with `torclm bench` against the build before this work, on the same machine and day: the first token of a 4,000-token prompt comes in 0.96 s instead of 1.49, of a 32,000-token prompt in 13.3 s instead of 44.3, of a 120,000-token prompt (YaRN) in 1.9 min instead of 9.1; one request decodes at 14.4 tokens/s instead of 14.0, eight at 1K at 103 instead of 101. No CUDA graphs yet (planned for 0.5.0). Outputs under `--exact` are 0.1.0's; the default rounds the prompt attention's weights to BF16 ([precision](docs/serving.md#precision)).
+
 ### Added
 
 - `torclm bench`: the engine's speed on fixed workloads (decode at batch 1, 4 and 8 after prompts of a line, 1K and 4K tokens; time to first token at 4K and 32K, cold and warm, and at 120K with YaRN), each line with its median, its range and its share of the day's memory ceiling (decode) or tensor-core peak (prompts), a receipt header and `--csv` ([measuring speed](docs/bench.md)).
-
 - The precision configuration (design §5.8): the lossy choices a model is served with, printed at start-up (`precision attention_p=bf16`), on every `torclm bench` line and in its CSV (a last column, `precision`), and named in the prefix cache's root. `--exact` on `serve`, `chat` and `bench` turns them all off ([precision](docs/serving.md#precision)).
 - Tensor-core attention for prompt rows (`attention_prefill_mma_flash`): FlashAttention-2's structure on the tensor cores, the four query heads of a key/value head in one block, the softmax weights rounded to BF16 (`attention_p=bf16`, the default). The FP32 kernel stays, under `--exact` ([kernels](docs/kernels.md#tensor-core-prompt-attention-attention_prefill_mma_flash)).
 - Fused row kernels (`add_rmsnorm_rows`: the residual add and the RMSNorm after it; `qk_norm_rope_store`: the per-head norms of the queries and keys, RoPE and the KV-cache write, one warp a head), each with the bits of the kernels it replaces, checked bit for bit against them: a decode step of Qwen3-8B makes 10 launches a layer instead of 14 ([kernels](docs/kernels.md#fused-row-kernels-add_rmsnorm_rows-and-qk_norm_rope_store)).
@@ -16,12 +17,17 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ### Changed
 
+- The q, k and v projections of a layer run as one product, over their weights laid side by side at load (`[6144][4096]` for Qwen3-8B), and gate and up as one (`[24576][4096]`); each output keeps the bits of the separate product. The prompt GEMM's ring is in dynamic shared memory, and a third configuration, `gemm_mma_deep` (256 x 128 tiles, 4 stages, 96 KiB), serves products whose `k` is more than twice their `n` (the down projection) from 1,024 rows; a row gets the same bits from all three configurations ([kernels](docs/kernels.md)).
 - The activation workspace holds 2 KiB less a row for Qwen3-8B (other sizes in proportion to their heads and width): the normalized queries and keys are no longer kept (the fused kernel writes the rotated queries and the cache directly), and a projection's output before its residual add has its own buffer.
 - Decode attention at short contexts: the split kernel keeps its table entries in shared memory, spreads a short split's scores over its warps, loads eight values at a time, and gives each query head a block of its own when a launch has little work. The outputs are bit-identical; a batch-1 decode step of Qwen3-8B after a short prompt takes 69.4 ms instead of 70.7 ([kernels](docs/kernels.md#fast-attention-attention_prefill_tiled-and-attention_decode_split--attention_decode_merge)). `attention_decode_grid` (GPU checks) times the decode attention with the L2 cache cleared.
 - The GPU checks' per-kernel `INFO bench` lines time the device with CUDA events instead of the host's wall time around a launch and a synchronization; short kernels read faster than before.
 - The prefix cache's root names the precision configuration (encoding `v2`): blocks computed under `--exact` are never served to the default configuration, nor the other way round.
 - `torclm bench` runs the prompt workloads before the decode ones, so a long decode does not heat the GPU before a prompt is timed.
 - `attention_decode_split`'s pinned shared memory is 16,560 bytes (was 16,420): the kernel keeps its split's 32 table entries in shared memory, and the kernel module now declares dynamic shared memory, so `ptxas` rounds each kernel's static arrays up to its 16-byte alignment.
+
+### Security
+
+- `serde_json` 1.0.157 (was 1.0.154), which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. Release 0.1.0 carries the older version; no 0.1.1 is planned, so upgrading to 0.2.0 is the fix.
 
 ## [0.1.0] - 2026-12-06
 

@@ -75,3 +75,17 @@ The first six columns name the run, so rows of several runs appended to one file
 ## Reading a result
 
 Speed is a target, never a gate on its own: what blocks a change is being slower than the release before it on these workloads. A claim of a few percent is measured A-B-B-A (the old build, the new, the new, the old) with nothing else running on the GPU, and a run that overlapped other GPU work is redone. The GPU checks' speed receipts (`--only speed`, [checks](checks.md)) are built on the same code (`torclm_engine::bench`).
+
+## Context: vLLM on the same machine
+
+TorcLM is measured against its own yardsticks, not against another engine. For context, vLLM was run once on the same DGX Spark (GB10) on 8 December 2026, the same day as M4a's receipts, with Qwen/Qwen3-8B in BF16 at the same revision. Settings: vLLM 0.34.0 from its official `vllm/vllm-openai` image (arm64), the settings of vLLM's DGX Spark article (`--gpu-memory-utilization 0.85`, prefix caching on, CUDA graphs on, both its defaults), `--max-model-len 40960`, everything else at its defaults (FlashAttention backend, chunked prefill, torch.compile). The prompts were the ones `torclm bench` makes, sent as token ids to its OpenAI completions endpoint and streamed; a cold prompt started with a fresh nonce so no block was cached; a decode figure counts the ids all requests produced over a window of 128 steps, median of 5. vLLM's figures go through HTTP, `torclm bench`'s through the engine core, so a difference of a few percent says little.
+
+| Workload | vLLM 0.34.0 | TorcLM (`main`, `torclm bench`) |
+| --- | --- | --- |
+| First token, 4K prompt, cold / warm | 0.843 s / 0.084 s | 0.962 s / 0.083 s |
+| First token, 32K prompt, cold / warm | 10.21 s / 0.131 s | 13.28 s / 0.151 s |
+| Decode, one request, short / 1K / 4K | 13.95 / 13.81 / 13.45 tokens/s | 14.41 / 14.17 / 13.88 tokens/s |
+| Decode, 4 requests, short / 1K / 4K | 57.9 / 57.0 / 54.9 tokens/s | 56.9 / 54.4 / 48.6 tokens/s |
+| Decode, 8 requests, short / 1K / 4K | 114.3 / 112.0 / 105.8 tokens/s | 110.2 / 103.0 / 84.6 tokens/s |
+
+The largest differences are in batched decode at long contexts and in prompt processing, the two places where TorcLM's own measurements show the most room: decode attention takes about 20 ms of a 95 ms step for 8 requests at 4K, and the prompt's matrix products reach about 64 % of the tensor cores' peak ([kernels](kernels.md)).
