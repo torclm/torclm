@@ -4,6 +4,14 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- A third reference for the `--exact` sets of Qwen3-4B and Qwen3-8B (the owner's decision of 8 December 2026): `oracle/generate.py --attention torclm_gemm` computes every projection as the engine's tensor-core GEMM does (`oracle/gemm_route.py`, bit for bit with `gemm_mma` on real rows of both models) and attention as `--exact` does. `cargo xtask oracle-tolerances --third <folder>` takes ε_nll_corpus from the widest of the three pairwise standard errors; the `-v3` files derived this way keep the `-v2` limits, since the widest pair is still eager and sdpa ([checks](docs/checks.md#the-oracle-comparison-rule-cratestorclm-oracle)).
+
+### Changed
+
+- A reference set without a tolerances file of the standard file's version (`-v3`) takes its own latest one, and each set's run prints the file it took.
+
 ## [0.2.0] - 2026-12-08
 
 Qwen3-8B in BF16, faster (M4a): tensor-core attention for prompts, fused projections and row kernels, a faster decode attention at short contexts, and `torclm bench` to measure them. Measured with `torclm bench` at `2b7bd42` (where Qwen3-8B runs the same kernels as in this release) against the build before this work, on a DGX Spark on 8 December 2026: the first token of a 4,000-token prompt comes in 0.96 s instead of 1.49, of a 32,000-token prompt in 13.3 s instead of 44.3, of a 120,000-token prompt (YaRN) in 1.9 min instead of 9.1; one request decodes at 14.4 tokens/s instead of 14.0, eight at 1K at 103 instead of 101. The prompt targets for time to first token were met; the decode targets and the prompt projections' share of the peak were not ([README](README.md#status)). No CUDA graphs yet (planned for 0.5.0). The default now rounds the prompt attention's weights to BF16 and is held to references made with the same rounding; `--exact` keeps 0.1.0's FP32 attention and its figures (corpus NLL difference 0.000910, YaRN 0.000648) ([precision](docs/serving.md#precision)).

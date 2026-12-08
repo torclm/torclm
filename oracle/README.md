@@ -101,6 +101,37 @@ with the same arguments (`--delta-from` for the long pair). Folders: `<revision>
 `-bf16p-yarn4-long-efficient`, `-bf16p-long30k`, `-bf16p-long30k-efficient`; tolerances
 `tolerances-<rev8>-bf16p.json` and its `-yarn4`, `-yarn4-long`, `-long30k` siblings.
 
+## A third reference for `--exact`: `torclm_gemm`
+
+The owner's decision of 8 December 2026. Qwen3-4B's batching check (E1) under `--exact` went over
+its corpus limit with no engine defect found: when a request's decode rows share a step with
+another request's prompt chunk, their projections run on the tensor-core GEMM instead of the
+decode GEMV, a route the default mode allows, and the limit came from two references that both
+compute projections another way. So the `--exact` sets of Qwen3-4B and Qwen3-8B get a third
+reference, made with `--attention torclm_gemm --teacher-forced-from <eager folder>`
+(`gemm_route.py`):
+
+- **Every projection as the engine's GEMM route computes it** (`gemm_route_linear`): BF16 inputs,
+  one FP32 accumulator per output to which the tensor cores add `k` in steps of 16 in increasing
+  order, no split of `k`, one rounding to BF16. A Triton kernel issues those instructions (one
+  `tl.dot` of 16 values of `k` at a time). cuBLAS, which `F.linear` and so the eager reference
+  use, chooses kernels by shape, and some of them split `k` or reduce in BF16.
+- **Attention as the `--exact` path computes it** (`exact_attention`): FP32 scores, softmax and
+  weighted sum, the output rounded to BF16 once.
+- Nothing else changes (embeddings, norms, RoPE, SiLU and residual adds are transformers' own).
+
+Before any reference was made, `gemm_route_linear` was compared with the engine's `gemm_mma` on
+real inputs of both models: the q, k, v, o, gate, up and down projections of the first, middle and
+last layers and `lm_head`, 64 prompt rows in one call and the same rows one at a time. Every
+output was bit-identical. The criterion was written before the measurement: at most a quarter of
+the differences the engine's own GEMV route shows against its GEMM. cuBLAS with reduced-precision
+reduction disallowed matched too, except on k and v (and on Qwen3-8B's down projection), where it
+takes other kernels, so it was not used.
+
+Folders `<revision>-gemm`, with their manifest's `gemm_route_py_sha256`, `triton` and `fp32_matmul`.
+`cargo xtask oracle-tolerances --third <folder>` derives the `-v3` files from the three references
+(`docs/checks.md`).
+
 ## Long contexts: YaRN
 
 Qwen3 reaches 131,072 positions only with YaRN, a change of the RoPE frequencies (Qwen's model
