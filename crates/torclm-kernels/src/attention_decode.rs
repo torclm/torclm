@@ -145,10 +145,10 @@ mod kernels {
         Some((row, position, s * width))
     }
 
-    /// Block `b` is split `b % splits` of query heads `n c .. n c + n` (`n = heads_per_block`,
-    /// 1 to 4; `c` the next index, below `ceil(group / n)`, `group = heads / kv_heads`) of
-    /// key/value head `kv` (the next) of entry `g = b / (splits * ceil(group / n) * kv_heads)` of
-    /// the group, which is entry `first + g` of
+    /// Block `b` is split `b % splits` of query heads `n c .. n c + n` (`n = heads_per_block`:
+    /// the host sends 1 or 4, the kernel takes 1 to 4; `c` the next index, below
+    /// `ceil(group / n)`, `group = heads / kv_heads`) of key/value head `kv` (the next) of entry
+    /// `g = b / (splits * ceil(group / n) * kv_heads)` of the group, which is entry `first + g` of
     /// `rows` (`g < group_rows`). For each of its heads, writes `m_s`, `l_s` and `o_s` at
     /// `((g * heads + head) * max_splits + split) * 130` of `scratch`.
     ///

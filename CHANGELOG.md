@@ -21,7 +21,7 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 - The GPU checks' per-kernel `INFO bench` lines time the device with CUDA events instead of the host's wall time around a launch and a synchronization; short kernels read faster than before.
 - The prefix cache's root names the precision configuration (encoding `v2`): blocks computed under `--exact` are never served to the default configuration, nor the other way round.
 - `torclm bench` runs the prompt workloads before the decode ones, so a long decode does not heat the GPU before a prompt is timed.
-- `attention_decode_split`'s pinned shared memory is 16,432 bytes (was 16,420): the kernel module now declares dynamic shared memory, so `ptxas` rounds each kernel's static arrays up to its 16-byte alignment.
+- `attention_decode_split`'s pinned shared memory is 16,560 bytes (was 16,420): the kernel keeps its split's 32 table entries in shared memory, and the kernel module now declares dynamic shared memory, so `ptxas` rounds each kernel's static arrays up to its 16-byte alignment.
 
 ## [0.1.0] - 2026-12-06
 

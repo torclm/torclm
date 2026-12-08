@@ -26,14 +26,21 @@ fn decode_rows(seed: u64, n: usize, shift: usize) -> Vec<Request> {
         .collect()
 }
 
-/// Launches of 1 row (context 32,768), 7 rows (contexts 1 to 513) and 40 rows (every context;
-/// three groups of 16, 16 and 8), every output within `bounds::attention_rescaled` (depth 10, one
+/// Launches of 1 row (context 32,768), 7 rows (contexts 1 to 513), 40 rows (every context;
+/// three groups of 16, 16 and 8) and 1 row at 17 and at 513 (one or two splits: one query head a
+/// split block, `attention_decode::heads_per_block`), every output within `bounds::attention_rescaled` (depth 10, one
 /// rescale past 512 keys). Planted, through the same comparator: one table entry of the row at
 /// 4,096 (block 100, positions 1,600 to 1,615) points at the pool's free block; that row fails.
 pub(super) fn attention_decode_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let pool = Pool::random(gpu, 30, BLOCKS)?;
-    for (n, shift) in [(1usize, 8usize), (7, 0), (40, 0)] {
-        let requests = decode_rows(1000 + n as u64, n, shift);
+    for (n, shift, seed) in [
+        (1usize, 8usize, 1001u64),
+        (7, 0, 1007),
+        (40, 0, 1040),
+        (1, 3, 1101),
+        (1, 6, 1102),
+    ] {
+        let requests = decode_rows(seed, n, shift);
         let launch = Launch::of(&requests);
         let (want, bound) = want_of(&pool, &requests, Kind::Decode);
         let got = run(gpu, Kind::Decode, &pool, &launch, None, None)?;
@@ -65,33 +72,37 @@ pub(super) fn attention_decode_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result
     Ok(())
 }
 
-/// A row at context 4,096 computed alone, then as row 7 of 16 rows of other contexts and tables,
-/// then as row 20 of 40 (the second group of 16): bit-identical, because its splits are aligned to
-/// absolute positions and merged in split order whatever the batch.
+/// A row computed alone, then as row 7 of 16 rows of other contexts and tables, then as row 20 of
+/// 40 (the second group of 16): bit-identical, because its splits are aligned to absolute
+/// positions and merged in split order whatever the batch, and a head's arithmetic does not depend
+/// on how many heads its split block takes. Rows at contexts 4,096 (four heads a block alone and
+/// in a batch), 19 and 600 (one head a block alone, four in a batch).
 pub(super) fn attention_decode_batch_invariance(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let pool = Pool::random(gpu, 40, BLOCKS)?;
-    let target = || Request::new(5000, 4095, 1, BLOCKS);
-    let alone = run(
-        gpu,
-        Kind::Decode,
-        &pool,
-        &Launch::of(&[target()]),
-        None,
-        None,
-    )?;
-    for (n, at) in [(16usize, 7usize), (40, 20)] {
-        let mut requests = decode_rows(6000 + n as u64, n - 1, 3);
-        requests.insert(at, target());
-        let got = run(gpu, Kind::Decode, &pool, &Launch::of(&requests), None, None)?;
-        if let Some(diff) = first_difference(&alone, &got[at * ROW..][..ROW]) {
-            return Err(format!(
-                "attention_decode: the row at 4,096 alone and as row {at} of {n}: {diff}"
-            ));
+    for (context, seed) in [(4096usize, 5000u64), (19, 5010), (600, 5020)] {
+        let target = || Request::new(seed, context - 1, 1, BLOCKS);
+        let alone = run(
+            gpu,
+            Kind::Decode,
+            &pool,
+            &Launch::of(&[target()]),
+            None,
+            None,
+        )?;
+        for (n, at) in [(16usize, 7usize), (40, 20)] {
+            let mut requests = decode_rows(6000 + n as u64, n - 1, 3);
+            requests.insert(at, target());
+            let got = run(gpu, Kind::Decode, &pool, &Launch::of(&requests), None, None)?;
+            if let Some(diff) = first_difference(&alone, &got[at * ROW..][..ROW]) {
+                return Err(format!(
+                    "attention_decode: the row at {context} alone and as row {at} of {n}: {diff}"
+                ));
+            }
         }
     }
     println!(
-        "INFO attention_decode: the row at context 4,096 is bit-identical alone, as row 7 of 16 \
-         and as row 20 of 40"
+        "INFO attention_decode: the rows at contexts 4,096, 19 and 600 are bit-identical alone, \
+         as row 7 of 16 and as row 20 of 40"
     );
     Ok(())
 }

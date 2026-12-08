@@ -22,7 +22,8 @@ const ROW: usize = HEADS * HEAD_DIM;
 
 /// The reduced case the sanitizer runs (`--only attention_fast_small`): a prefill of three
 /// requests (70 rows from 0, 30 from 100 and 9 from 1,000) on both prefill kernels, and decode
-/// rows at contexts 1, 17, 600 and 1,100 (two and three splits), each within its bound.
+/// rows at contexts 1, 17, 600 and 1,100 (two and three splits) in one launch (4 heads a split
+/// block), then the row at 600 alone (one head a block), each within its bound.
 pub(super) fn attention_fast_small(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let pool = Pool::random(gpu, 50, 128)?;
     let prompts = [
@@ -39,6 +40,7 @@ pub(super) fn attention_fast_small(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
         (Kind::Prefill, &prompts[..]),
         (Kind::PrefillMma, &prompts[..]),
         (Kind::Decode, &decodes[..]),
+        (Kind::Decode, &decodes[2..3]),
     ] {
         let launch = Launch::of(requests);
         let (want, bound) = want_of(&pool, requests, kind);
