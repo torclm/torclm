@@ -85,6 +85,7 @@ fn lend(a: &Path, b: &Path, out: &Path, from: &Path) -> Result<String, String> {
         &Options {
             reference: a.to_path_buf(),
             second: b.to_path_buf(),
+            third: None,
             out: out.to_path_buf(),
             delta_from: Some(from.to_path_buf()),
             supersedes: None,
@@ -103,6 +104,7 @@ fn delta_from_lends_a_checked_delta_and_records_it() {
         &Options {
             reference: a.clone(),
             second: b.clone(),
+            third: None,
             out: out.clone(),
             delta_from: None,
             supersedes: None,
@@ -287,6 +289,7 @@ fn derives_and_refuses_to_overwrite() {
     let options = Options {
         reference: a.clone(),
         second: b.clone(),
+        third: None,
         out: out.clone(),
         delta_from: None,
         supersedes: None,
@@ -319,6 +322,7 @@ fn a_superseding_file_names_the_old_one_and_why() {
     let first = Options {
         reference: a.clone(),
         second: b.clone(),
+        third: None,
         out: old.clone(),
         delta_from: None,
         supersedes: None,
@@ -382,6 +386,7 @@ fn a_zero_spread_writes_nothing() {
         &Options {
             reference: a,
             second: b,
+            third: None,
             out: out.clone(),
             delta_from: None,
             supersedes: None,
@@ -390,5 +395,85 @@ fn a_zero_spread_writes_nothing() {
     )
     .unwrap_err();
     assert!(err.contains("zero"), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_third_reference_sets_the_corpus_limit_from_the_widest_pair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, out) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("ref-gemm"),
+        tmp.path().join("tol.json"),
+    );
+    write(&a, "eager", None);
+    // The second is 0.0625 above the first on the greedy id, the third 0.03125 below it: the
+    // widest pair is the second and the third, 0.09375 apart (one position, one prompt).
+    write(&b, "sdpa", Some((0.0625, 0.0)));
+    write(&c, "torclm_gemm", Some((-0.03125, 0.0)));
+    assert_eq!(
+        parse_args(&args(&[
+            "--reference",
+            "x",
+            "--second",
+            "y",
+            "--third",
+            "z",
+            "--out",
+            "o"
+        ]))
+        .unwrap()
+        .third
+        .as_deref()
+        .and_then(Path::to_str),
+        Some("z")
+    );
+    let options = Options {
+        reference: a,
+        second: b,
+        third: Some(c),
+        out: out.clone(),
+        delta_from: None,
+        supersedes: None,
+    };
+    let printed = derive(&options, "2026-12-08").unwrap();
+    assert!(printed.contains("second and third"), "{printed}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(v["third_reference"], "ref-gemm");
+    assert_eq!(v["epsilon_nll_corpus"], 2.0 * 0.09375);
+    // The other tolerances stay the first pair's.
+    assert_eq!(v["epsilon"], 0.125);
+    let pairs = v["corpus_standard_errors"].as_array().unwrap();
+    assert_eq!(pairs.len(), 3);
+    assert_eq!(pairs[2]["nll_corpus_standard_error"], 0.09375);
+}
+
+#[test]
+fn a_third_reference_outside_the_rule_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, out) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("ref-gemm"),
+        tmp.path().join("tol.json"),
+    );
+    write(&a, "eager", None);
+    write(&b, "sdpa", Some((0.0625, 0.0)));
+    // Its top-1 moves by 0.5, four times the first pair's ε (0.125).
+    write(&c, "torclm_gemm", Some((0.5, 0.0)));
+    let err = derive(
+        &Options {
+            reference: a,
+            second: b,
+            third: Some(c),
+            out: out.clone(),
+            delta_from: None,
+            supersedes: None,
+        },
+        "2026-12-08",
+    )
+    .unwrap_err();
+    assert!(err.contains("third reference does not pass"), "{err}");
     assert!(!out.exists());
 }

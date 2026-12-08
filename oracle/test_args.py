@@ -28,6 +28,14 @@ class Args(unittest.TestCase):
         self.rejected(["--dump-hidden", "01-one-line"])  # needs --dump-dir
         self.rejected(["--dump-dir", "d"])               # needs --dump-hidden
 
+    def test_third_reference_flags(self):
+        a = generate.parse_args(self.base + ["--attention", "torclm_gemm",
+                                             "--teacher-forced-from", "r"])
+        self.assertEqual((a.attention, a.teacher_forced_from), ("torclm_gemm", "r"))
+        self.rejected(["--attention", "torclm_gemm"])  # a third reference is teacher-forced
+        self.rejected(["--attention", "torclm_gemm", "--teacher-forced-from", "r",
+                       "--long-prompts", "p.json"])
+
     def test_dump_flags_together(self):
         a = generate.parse_args(self.base + ["--dump-hidden", "01-one-line", "--dump-dir", "d"])
         self.assertEqual((a.dump_hidden, a.dump_dir), ("01-one-line", "d"))
