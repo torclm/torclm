@@ -158,7 +158,7 @@ fn gemm_mma_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         (16, 33, 32),
         (130, 33, 64),
         (300, 260, 96),
-        // gemm_mma_deep (k at least twice n, 1,024 rows or more): rows off the 256-row tile,
+        // gemm_mma_deep (k more than twice n, 1,024 rows or more): rows off the 256-row tile,
         // columns off the 128-column tile.
         (1030, 260, 1024),
         (1024, 1, 64),

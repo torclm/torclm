@@ -20,7 +20,7 @@ pub mod workloads;
 pub mod yardstick;
 
 pub use lab::Borrowed;
-pub use report::{CSV_HEADER, Line, Measured, RunInfo};
+pub use report::{CSV_HEADER, GpuState, Line, Measured, RunInfo};
 pub use run::{Bench, Outcome, Prompts, needs};
 pub use stats::{Repeats, Summary, median, repeat};
 pub use workloads::{ALL, DECODE_STEPS, PromptSize, Workload, parse_workloads};

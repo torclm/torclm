@@ -64,14 +64,30 @@ A query row at position `p` (counting from 1) multiplies against `p` keys and `p
 
 ## The header and the CSV
 
-The header names the start time (UTC), the build (`torclm --version`'s release and commit), the checkpoint (hub id, revision, the SHA-256 of its `config.json`), the command line, the operator's note, the device and driver, `MemAvailable` before and after the load, the ceiling, the 1 GiB figure and the peak, the [precision configuration](serving.md#precision) (`precision attention_p=bf16`, or `attention_p=f32` under `--exact`), and the engine's limits and mode. Every workload's line ends with the precision it ran under (`[precision attention_p=bf16]`). The CSV has one row a workload under the header line:
+The header names the start time (UTC), the build (`torclm --version`'s release and commit), the checkpoint (hub id, revision, the SHA-256 of its `config.json`), the command line, the operator's note, the device and driver, `MemAvailable` before and after the load, the ceiling, the 1 GiB figure and the peak, the [precision configuration](serving.md#precision) (`precision attention_p=bf16`, or `attention_p=f32` under `--exact`), and the engine's limits and mode. Every workload's line ends with the precision it ran under and the GPU's temperature and SM clock when the workload started (`[precision attention_p=bf16; GPU at start 64 C, 2405 MHz]`, from `nvidia-smi`; `n/a` when it cannot be read). The CSV has one row a workload under the header line:
 
 ```
-date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,yardstick_unit,share_pct,precision,launches_per_step
+date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,yardstick_unit,share_pct,precision,launches_per_step,gpu_temperature_c,sm_clock_mhz
 ```
 
-The first six columns name the run, so rows of several runs appended to one file stay apart: the start time (UTC, RFC 3339), the build, the checkpoint's revision (or its `config.json` SHA-256 for a folder outside the cache), the mode (`default` or `reproducible`), the YaRN factor (or `none`) and `--max-model-len`. `unit` is `tokens/s` for decode and `s` for a prompt; `work` is the bytes a step reads (decode) or the FLOP computed (a prompt); `yardstick` is the ceiling in GB/s or the peak in TFLOP/s. Then come the precision configuration (`attention_p=bf16`) and, for decode, the launches a step (empty for a prompt); both came at the end in M4a so the columns before them keep their places in the files written before them. Rows of several runs append to a dated file per machine.
+The first six columns name the run, so rows of several runs appended to one file stay apart: the start time (UTC, RFC 3339), the build, the checkpoint's revision (or its `config.json` SHA-256 for a folder outside the cache), the mode (`default` or `reproducible`), the YaRN factor (or `none`) and `--max-model-len`. `unit` is `tokens/s` for decode and `s` for a prompt; `work` is the bytes a step reads (decode) or the FLOP computed (a prompt); `yardstick` is the ceiling in GB/s or the peak in TFLOP/s. Then come the precision configuration (`attention_p=bf16`), for decode the launches a step (empty for a prompt), and the GPU's temperature (°C) and SM clock (MHz) at the workload's start (empty when not read); they came at the end in M4a so the columns before them keep their places in the files written before them. The bench records the GPU's state but does not control it: it neither waits for the GPU to cool nor fixes its clocks. A compute-bound prompt timed right after a long decode, on a GPU near 80 °C, ran about 3 % slower than on a cool one; the default order runs the prompts first for that reason, and two builds compared A-B-B-A run in fresh processes in the same order. Rows of several runs append to a dated file per machine.
 
 ## Reading a result
 
 Speed is a target, never a gate on its own: what blocks a change is being slower than the release before it on these workloads. A claim of a few percent is measured A-B-B-A (the old build, the new, the new, the old) with nothing else running on the GPU, and a run that overlapped other GPU work is redone. The GPU checks' speed receipts (`--only speed`, [checks](checks.md)) are built on the same code (`torclm_engine::bench`).
+
+## vLLM on the same machine, for information
+
+vLLM was measured once on the same DGX Spark (GB10) on 8 December 2026, the day of M4a's receipts, with Qwen/Qwen3-8B in BF16 at the same revision. These figures are information, not a target.
+
+- Version: vLLM 0.34.0, official image `vllm/vllm-openai:v0.34.0` (arm64), digest `sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1`.
+- Settings: those of vLLM's DGX Spark article, `--gpu-memory-utilization 0.85`, with prefix caching and CUDA graphs on (both its defaults); `--max-model-len 40960`; everything else at its defaults (FlashAttention backend, chunked prefill, torch.compile).
+- Method: the prompts `torclm bench` makes, sent as token ids to vLLM's OpenAI completions endpoint and streamed over HTTP; a cold prompt starts with a fresh nonce, so no block of it is cached; warm is the same prompt sent just before; a decode figure counts the ids all requests produced over a window of 128 steps, median of 5 runs after 1 warm-up. `torclm bench` measures through the engine core, without HTTP, so the two methods differ.
+
+| Workload | vLLM 0.34.0 |
+| --- | --- |
+| First token, 4K prompt, cold / warm | 0.843 s / 0.084 s |
+| First token, 32K prompt, cold / warm | 10.21 s / 0.131 s |
+| Decode, one request, short / 1K / 4K | 13.95 / 13.81 / 13.45 tokens/s |
+| Decode, 4 requests, short / 1K / 4K | 57.9 / 57.0 / 54.9 tokens/s |
+| Decode, 8 requests, short / 1K / 4K | 114.3 / 112.0 / 105.8 tokens/s |

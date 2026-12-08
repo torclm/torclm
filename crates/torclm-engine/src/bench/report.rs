@@ -62,10 +62,47 @@ pub struct RunInfo {
     pub precision: String,
 }
 
-/// The CSV file's first line; [`Line::csv_row`] gives the others.
+/// The GPU's temperature and SM clock when a workload started, recorded beside its figures (a
+/// compute-bound prompt runs about 3 % slower on a GPU a long decode left at 80 C). Each is
+/// `None` when it could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuState {
+    /// Degrees Celsius.
+    pub temperature_c: Option<u32>,
+    /// The SM clock, MHz.
+    pub sm_clock_mhz: Option<u32>,
+}
+
+impl GpuState {
+    /// Parses one line of `nvidia-smi --query-gpu=temperature.gpu,clocks.sm
+    /// --format=csv,noheader,nounits` (`64, 2405`); a field that is not a number (`[N/A]`) is
+    /// `None`.
+    pub fn from_nvidia_smi(line: &str) -> Self {
+        let mut fields = line.trim().split(',').map(|f| f.trim().parse::<u32>().ok());
+        Self {
+            temperature_c: fields.next().flatten(),
+            sm_clock_mhz: fields.next().flatten(),
+        }
+    }
+
+    /// `GPU at start 64 C, 2405 MHz`, `n/a` for a field not read.
+    pub fn text(&self) -> String {
+        let field = |v: Option<u32>, unit: &str| {
+            v.map_or_else(|| "n/a".to_string(), |v| format!("{v} {unit}"))
+        };
+        format!(
+            "GPU at start {}, {}",
+            field(self.temperature_c, "C"),
+            field(self.sm_clock_mhz, "MHz")
+        )
+    }
+}
+
+/// The CSV file's first line; [`Line::csv_row`] gives the others. Later columns are appended at
+/// the end, so the columns before them keep their places in older files.
 pub const CSV_HEADER: &str = "date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,\
 batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,\
-yardstick_unit,share_pct,precision,launches_per_step";
+yardstick_unit,share_pct,precision,launches_per_step,gpu_temperature_c,sm_clock_mhz";
 
 /// A count of launches a step: a whole number as one (`365`), a mean that is not one with a
 /// decimal (`365.5`).
@@ -155,8 +192,8 @@ impl Line {
         }
     }
 
-    /// Its CSV row under [`CSV_HEADER`], named by `run`.
-    pub fn csv_row(&self, run: &RunInfo, yardstick: &Yardstick) -> String {
+    /// Its CSV row under [`CSV_HEADER`], named by `run`, with the GPU's state at its start.
+    pub fn csv_row(&self, run: &RunInfo, yardstick: &Yardstick, gpu: GpuState) -> String {
         let (cached, unit, s, step, work, work_unit, stick, stick_unit, launched) =
             match self.measured {
                 Measured::Decode {
@@ -193,7 +230,7 @@ impl Line {
             };
         format!(
             "{},{},{},{},{},{},{},{},{},{cached},{},{unit},{:.4},{:.4},{:.4},{step},{work:.0},\
-             {work_unit},{stick:.1},{stick_unit},{:.1},{},{launched}",
+             {work_unit},{stick:.1},{stick_unit},{:.1},{},{launched},{},{}",
             csv_field(&run.date),
             csv_field(&run.commit),
             csv_field(&run.revision),
@@ -208,7 +245,10 @@ impl Line {
             s.min,
             s.max,
             self.share(yardstick) * 100.0,
-            csv_field(&run.precision)
+            csv_field(&run.precision),
+            gpu.temperature_c
+                .map_or_else(String::new, |v| v.to_string()),
+            gpu.sm_clock_mhz.map_or_else(String::new, |v| v.to_string())
         )
     }
 }
@@ -236,6 +276,11 @@ mod tests {
             precision: "attention_p=bf16".to_string(),
         }
     }
+
+    const WARM_GPU: GpuState = GpuState {
+        temperature_c: Some(64),
+        sm_clock_mhz: Some(2405),
+    };
 
     fn summary(median: f64, min: f64, max: f64) -> Summary {
         Summary {
@@ -294,19 +339,20 @@ mod tests {
              to 1.600), 58.10 TFLOP, 38.7 TFLOP/s, 33.3% of the tensor-core peak"
         );
         assert_eq!(
-            line.csv_row(&run("default"), &DAY),
+            line.csv_row(&run("default"), &DAY, GpuState::default()),
             "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
              ttft-4k-warm,1,4012,4000,5,s,1.5000,1.4900,1.6000,,58100000000000,FLOP,116.2,\
-             TFLOP/s,33.3,attention_p=bf16,"
+             TFLOP/s,33.3,attention_p=bf16,,,"
         );
     }
 
     #[test]
     fn the_csv_header_and_a_decode_row() {
         let columns: Vec<&str> = CSV_HEADER.split(',').collect();
-        assert_eq!(columns.len(), 23);
+        assert_eq!(columns.len(), 25);
         assert_eq!(columns[21], "precision");
         assert_eq!(columns[22], "launches_per_step");
+        assert_eq!(columns[23..], ["gpu_temperature_c", "sm_clock_mhz"]);
         assert_eq!(
             columns[..6],
             [
@@ -318,21 +364,21 @@ mod tests {
                 "max_model_len"
             ]
         );
-        let row = decode().csv_row(&run("default"), &DAY);
+        let row = decode().csv_row(&run("default"), &DAY, WARM_GPU);
         assert_eq!(
             row,
             "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
              decode-b1-short,1,19,0,5,tokens/s,14.1400,14.1000,14.2000,70.70,15140000000,bytes,\
-             251.8,GB/s,85.0,attention_p=bf16,365"
+             251.8,GB/s,85.0,attention_p=bf16,365,64,2405"
         );
-        assert_eq!(row.split(',').count(), 23);
+        assert_eq!(row.split(',').count(), 25);
         assert_eq!(csv_field("a,\"b\""), "\"a,\"\"b\"\"\"");
     }
 
     #[test]
     fn a_default_and_a_reproducible_row_differ_in_the_mode_column() {
-        let default = decode().csv_row(&run("default"), &DAY);
-        let reproducible = decode().csv_row(&run("reproducible"), &DAY);
+        let default = decode().csv_row(&run("default"), &DAY, WARM_GPU);
+        let reproducible = decode().csv_row(&run("reproducible"), &DAY, WARM_GPU);
         let differ: Vec<usize> = default
             .split(',')
             .zip(reproducible.split(','))
@@ -346,12 +392,12 @@ mod tests {
 
     #[test]
     fn an_exact_row_differs_in_the_precision_column_only() {
-        let default = decode().csv_row(&run("default"), &DAY);
+        let default = decode().csv_row(&run("default"), &DAY, WARM_GPU);
         let exact_run = RunInfo {
             precision: "attention_p=f32".to_string(),
             ..run("default")
         };
-        let exact = decode().csv_row(&exact_run, &DAY);
+        let exact = decode().csv_row(&exact_run, &DAY, WARM_GPU);
         let differ: Vec<usize> = default
             .split(',')
             .zip(exact.split(','))
@@ -361,5 +407,18 @@ mod tests {
             .collect();
         assert_eq!(differ, [21], "only the precision column differs");
         assert_eq!(exact.split(',').nth(21), Some("attention_p=f32"));
+    }
+
+    #[test]
+    fn the_gpu_state_is_read_from_nvidia_smi_and_may_be_missing() {
+        assert_eq!(GpuState::from_nvidia_smi("64, 2405\n"), WARM_GPU);
+        assert_eq!(WARM_GPU.text(), "GPU at start 64 C, 2405 MHz");
+        let partial = GpuState::from_nvidia_smi("71, [N/A]");
+        assert_eq!(partial.temperature_c, Some(71));
+        assert_eq!(partial.sm_clock_mhz, None);
+        assert_eq!(GpuState::from_nvidia_smi(""), GpuState::default());
+        assert_eq!(GpuState::default().text(), "GPU at start n/a, n/a");
+        let row = decode().csv_row(&run("default"), &DAY, partial);
+        assert!(row.ends_with(",365,71,"), "{row}");
     }
 }

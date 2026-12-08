@@ -8,14 +8,15 @@
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use torclm_api::{ChatTemplate, Message, RenderOptions, Tokenizer, sized_prompt};
 use torclm_engine::bench::{
-    Bench, CSV_HEADER, Costs, DECODE_STEPS, Outcome, PromptSize, Prompts, RunInfo, Workload,
-    Yardstick, needs, parse_workloads,
+    Bench, CSV_HEADER, Costs, DECODE_STEPS, GpuState, Outcome, PromptSize, Prompts, RunInfo,
+    Workload, Yardstick, needs, parse_workloads,
 };
 use torclm_engine::{EngineConfig, Session, SessionOptions};
 use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
@@ -338,11 +339,17 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     let mut failed = None;
     for workload in workloads {
         info!("running {}", workload.name());
+        let state = gpu_state();
         match bench.run(workload, &prompts) {
             Ok(Outcome::Measured(line)) => {
                 // Every line names the precision it ran under (design §5.8).
-                println!("{} [precision {}]", line.text(&yardstick), run.precision);
-                rows.push(line.csv_row(&run, &yardstick));
+                println!(
+                    "{} [precision {}; {}]",
+                    line.text(&yardstick),
+                    run.precision,
+                    state.text()
+                );
+                rows.push(line.csv_row(&run, &yardstick, state));
             }
             Ok(Outcome::Skipped(why)) => println!("{}: skipped: {why}", workload.name()),
             Err(e) => {
@@ -359,6 +366,53 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         Some(e) => Err(CliError::failed(e)),
         None => Ok(()),
     }
+}
+
+/// How long `nvidia-smi` may take before the bench goes on without its reading.
+const GPU_STATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The GPU's temperature and SM clock now, from `nvidia-smi` (the NVIDIA container runtime
+/// provides it with the driver); both `None` when it is missing, fails or takes longer than
+/// [`GPU_STATE_TIMEOUT`]. Recorded, not controlled: the bench neither waits for the GPU to cool
+/// nor fixes its clocks.
+fn gpu_state() -> GpuState {
+    let mut command = Command::new("nvidia-smi");
+    command.args([
+        "--query-gpu=temperature.gpu,clocks.sm",
+        "--format=csv,noheader,nounits",
+        "--id=0",
+    ]);
+    output_within(command, GPU_STATE_TIMEOUT)
+        .map(|out| GpuState::from_nvidia_smi(&out))
+        .unwrap_or_default()
+}
+
+/// The standard output of `command` if it exits successfully within `timeout`; `None` if it
+/// cannot start, fails, or is still running then (it is killed). Its output is a line, so the
+/// pipe cannot fill while it runs.
+fn output_within(mut command: Command, timeout: Duration) -> Option<String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Now, UTC, RFC 3339 to the second (`2026-12-07T09:36:01Z`).
@@ -382,6 +436,27 @@ fn write_csv(path: &Path, rows: &[String]) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_that_outlasts_its_timeout_gives_nothing() {
+        let mut quick = Command::new("echo");
+        quick.arg("64, 2405");
+        assert_eq!(
+            output_within(quick, Duration::from_secs(5)).as_deref(),
+            Some("64, 2405\n")
+        );
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let started = Instant::now();
+        assert_eq!(output_within(slow, Duration::from_millis(200)), None);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(
+            output_within(Command::new("false"), Duration::from_secs(5)),
+            None
+        );
+        let missing = Command::new("torclm-no-such-program");
+        assert_eq!(output_within(missing, Duration::from_secs(5)), None);
+    }
 
     #[test]
     fn the_built_in_prompts_hold_the_two_the_workloads_use() {
