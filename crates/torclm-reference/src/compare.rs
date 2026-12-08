@@ -205,6 +205,31 @@ pub mod bounds {
         0.0
     }
 
+    /// RoPE of RMSNorm outputs, the two in one kernel (`qk_norm_rope_store`): the rotation of an
+    /// output pair is exact on its inputs ([`rope`]), but its inputs are norm outputs, each off
+    /// the reference's by at most [`rms_norm`] of it. For an output `round(round(a c) + round(b
+    /// s))` (`b` the pair's other member, negated for the first half) whose reference inputs `a`
+    /// and `b` the kernel holds off by at most `ea` and `eb`: a product is off by at most
+    /// `|c| ea` before its rounding, and its rounding and the reference's add at most a BF16 step
+    /// at the larger magnitude, `|a c| + |c| ea` (each rounding at most half a step, steps grow
+    /// with the magnitude): `dp = |c| ea + ulp(|a c| + |c| ea)`, and `dq` the same for `b` and
+    /// `s`. The sum is then off by `d = dp + dq` before the last rounding, and the two last
+    /// roundings add a step at the larger magnitude, at most `|want| + ulp(want) + d` (the
+    /// reference's unrounded sum is within half a step of `want`).
+    pub fn rope_of_norm(
+        want: f64,
+        (a, ea): (f64, f64),
+        (b, eb): (f64, f64),
+        c: f64,
+        s: f64,
+    ) -> f64 {
+        let (c, s) = (c.abs(), s.abs());
+        let dp = c * ea + ulp(a.abs() * c + c * ea);
+        let dq = s * eb + ulp(b.abs() * s + s * eb);
+        let d = dp + dq;
+        d + ulp(want.abs() + ulp(want) + d)
+    }
+
     /// The most ulps the kernel's FP32 `expf` is assumed to be off the correctly rounded value
     /// (the CUDA math library documents 2 ulp for `expf`; the claim is the library's, not
     /// measured here).

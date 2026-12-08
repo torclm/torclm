@@ -11,6 +11,7 @@ use cuda_core::CudaContext;
 use torclm_gpu::{GpuError, KernelResources};
 
 use crate::add::{self, AddKernels};
+use crate::add_rmsnorm::{self, AddRmsnormKernels};
 use crate::attention::{self, AttentionKernels};
 use crate::attention_decode::{self, AttentionDecodeKernels};
 use crate::attention_prefill::{self, AttentionPrefillKernels};
@@ -21,6 +22,7 @@ use crate::gemm_mma::{self, GemmMmaKernels};
 use crate::gemv::{self, GemvKernels};
 use crate::mma_probe::{self, MmaProbeKernels};
 use crate::probe::{self, ProbeKernels};
+use crate::qk_norm_rope::{self, QkNormRopeKernels};
 use crate::rmsnorm::{self, RmsnormKernels};
 use crate::rope::{self, RopeKernels};
 use crate::swiglu::{self, SwigluKernels};
@@ -44,6 +46,8 @@ pub const MODULES: &[ModuleInfo] = &[
     swiglu::INFO,
     rmsnorm::INFO,
     rope::INFO,
+    add_rmsnorm::INFO,
+    qk_norm_rope::INFO,
     attention::INFO,
     attention_prefill::INFO,
     attention_prefill_mma::INFO,
@@ -70,6 +74,11 @@ pub struct Kernels {
     pub rmsnorm: RmsnormKernels,
     /// RoPE with the KV-cache write.
     pub rope: RopeKernels,
+    /// The residual add and RMSNorm, fused (`add` then `rmsnorm`, the same bits).
+    pub add_rmsnorm: AddRmsnormKernels,
+    /// The per-head norms of the queries and keys, RoPE and the KV-cache write, fused (two
+    /// `rmsnorm` and `rope`, the same bits).
+    pub qk_norm_rope: QkNormRopeKernels,
     /// The reference attention (readable, checked; not on the serving path).
     pub attention: AttentionKernels,
     /// The tiled prefill attention, FP32 weights: every prompt row under [`AttentionP::F32`]
@@ -150,6 +159,8 @@ impl Kernels {
             swiglu: SwigluKernels::load(ctx)?,
             rmsnorm: RmsnormKernels::load(ctx)?,
             rope: RopeKernels::load(ctx)?,
+            add_rmsnorm: AddRmsnormKernels::load(ctx)?,
+            qk_norm_rope: QkNormRopeKernels::load(ctx)?,
             attention: AttentionKernels::load(ctx)?,
             attention_prefill: AttentionPrefillKernels::load(ctx)?,
             attention_prefill_mma: AttentionPrefillMmaKernels::load(ctx)?,
@@ -172,6 +183,8 @@ impl Kernels {
         all.extend(self.swiglu.resources()?);
         all.extend(self.rmsnorm.resources()?);
         all.extend(self.rope.resources()?);
+        all.extend(self.add_rmsnorm.resources()?);
+        all.extend(self.qk_norm_rope.resources()?);
         all.extend(self.attention.resources()?);
         all.extend(self.attention_prefill.resources()?);
         all.extend(self.attention_prefill_mma.resources()?);

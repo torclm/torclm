@@ -111,7 +111,7 @@ pub(super) fn swiglu_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
 /// their sum of squares with other values: four twos (16) become one 4 and three zeros, and 64
 /// twos (256) become one 16 and 63 zeros. The sum of squares, `4 * width`, is exact in FP32 in
 /// every order, so only a wrong kernel can miss it, and the normalized values are exact.
-fn mean_square_four_rows(rows: usize, width: usize, seed: u64) -> Vec<f64> {
+pub(crate) fn mean_square_four_rows(rows: usize, width: usize, seed: u64) -> Vec<f64> {
     assert!(width.is_multiple_of(64));
     let mut state = seed;
     let mut x = Vec::with_capacity(rows * width);

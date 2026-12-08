@@ -46,6 +46,16 @@ registers = 28
 local_bytes = 0
 shared_bytes = 0
 
+[add_rmsnorm_rows]
+registers = 22
+local_bytes = 0
+shared_bytes = 32
+
+[qk_norm_rope_store]
+registers = 32
+local_bytes = 0
+shared_bytes = 32
+
 [attention_reference]
 registers = 40
 local_bytes = 0

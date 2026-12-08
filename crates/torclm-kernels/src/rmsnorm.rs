@@ -8,7 +8,9 @@
 //! values in a fixed order, a butterfly adds the 32 lanes of each warp, and the eight warps are
 //! added in order. The normalized value is rounded to BF16 before the weight multiply, then the
 //! product is rounded again, which is where the model rounds. The kernel is its own readable
-//! reference; fusing the residual add into it is a later step.
+//! reference; the forward pass runs it fused with the residual add before it
+//! ([`add_rmsnorm`](crate::add_rmsnorm)) or, per head, with RoPE after it
+//! ([`qk_norm_rope`](crate::qk_norm_rope)), both with its arithmetic.
 //!
 //! Accumulation depth, for the error bound of the sum of squares (`gamma(depth)` of
 //! `torclm_reference::compare::bounds`): the square (1), the terms one thread adds
