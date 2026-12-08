@@ -52,9 +52,9 @@ local_bytes = 0
 shared_bytes = 32
 
 [qk_norm_rope_store]
-registers = 32
+registers = 38
 local_bytes = 0
-shared_bytes = 32
+shared_bytes = 0
 
 [attention_reference]
 registers = 40
