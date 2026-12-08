@@ -14,6 +14,7 @@
 mod bench;
 mod decode;
 mod edges;
+mod grid;
 mod long;
 mod mma;
 mod prefill;
@@ -84,6 +85,7 @@ pub fn all() -> Vec<Check> {
             bench::attention_fast_vs_reference,
         ),
         ("attention_fast_bench", bench::attention_fast_bench),
+        ("attention_decode_grid", grid::attention_decode_grid),
     ]
 }
 
