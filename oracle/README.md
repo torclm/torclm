@@ -98,8 +98,8 @@ the second is made as before (sdpa, or the memory-efficient backend for the long
 teacher-forced from the new first, and the tolerances come from `cargo xtask oracle-tolerances`
 with the same arguments (`--delta-from` for the long pair). Folders: `<revision>-bf16p`,
 `-bf16p-sdpa`, `-bf16p-yarn4`, `-bf16p-yarn4-sdpa`, `-bf16p-yarn4-long`,
-`-bf16p-yarn4-long-efficient`; tolerances `tolerances-<rev8>-bf16p.json` and its `-yarn4`,
-`-yarn4-long` siblings.
+`-bf16p-yarn4-long-efficient`, `-bf16p-long30k`, `-bf16p-long30k-efficient`; tolerances
+`tolerances-<rev8>-bf16p.json` and its `-yarn4`, `-yarn4-long`, `-long30k` siblings.
 
 ## Long contexts: YaRN
 
