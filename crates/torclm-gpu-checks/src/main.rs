@@ -172,10 +172,13 @@ fn main() -> ExitCode {
             println!("INFO {} skipped: {}", set.name, missing.unwrap_or_default());
             continue;
         };
-        let (folder, tol) = set.paths(oracles, tol, precision().is_exact(), &|p: &Path| {
-            p.is_file()
-        });
-        println!("INFO {} tolerances {}", set.name, tol.display());
+        let (folder, tol) = set.paths(oracles, tol, precision().is_exact(), &|p: &Path| p.exists());
+        println!(
+            "INFO {} references {}, tolerances {}",
+            set.name,
+            folder.display(),
+            tol.display()
+        );
         if !folder.is_dir() {
             // A set `--only` names must run: missing references are a failure, not a pass.
             let named = only

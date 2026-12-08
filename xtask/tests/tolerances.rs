@@ -373,6 +373,45 @@ fn a_superseding_file_names_the_old_one_and_why() {
 }
 
 #[test]
+fn a_regenerated_reference_may_supersede_the_file_of_the_one_it_replaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("ref"), tmp.path().join("ref-sdpa"));
+    write(&a, "eager", None);
+    write(&b, "sdpa", Some((0.0625, 0.0)));
+    let old = tmp.path().join("tol.json");
+    let first = Options {
+        reference: a,
+        second: b,
+        third: None,
+        out: old.clone(),
+        delta_from: None,
+        supersedes: None,
+    };
+    derive(&first, "2026-12-08").unwrap();
+    let (a2, b2) = (
+        tmp.path().join("ref-fp32r"),
+        tmp.path().join("ref-fp32r-sdpa"),
+    );
+    write(&a2, "eager", None);
+    write(&b2, "sdpa", Some((0.0625, 0.0)));
+    let new = tmp.path().join("tol-v4.json");
+    derive(
+        &Options {
+            reference: a2,
+            second: b2,
+            out: new.clone(),
+            supersedes: Some((old, "regenerated with FP32 reductions".to_string())),
+            ..first
+        },
+        "2026-12-09",
+    )
+    .unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&new).unwrap()).unwrap();
+    assert_eq!(v["reference"], "ref-fp32r");
+    assert_eq!(v["supersedes"]["file"], "tol.json");
+}
+
+#[test]
 fn a_zero_spread_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b, out) = (

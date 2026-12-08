@@ -420,12 +420,18 @@ struct Replaced {
     reason: String,
 }
 
-/// Reads the `--supersedes` file: one derived for the reference folder `reference`.
+/// Reads the `--supersedes` file: one derived for the reference folder `reference`, or for the
+/// folder it regenerates (`reference` is that folder's name and `-fp32r`).
 fn replaced(file: &Path, reason: &str, reference: &str) -> Result<Replaced, String> {
     let at = |m: String| format!("--supersedes {}: {m}", file.display());
     let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
     let doc: Value = serde_json::from_slice(&bytes).map_err(|e| at(e.to_string()))?;
-    if doc.get("reference").and_then(Value::as_str) != Some(reference) {
+    // The same reference folder, or the folder that replaced it when the references were
+    // regenerated with FP32 reductions only (`<folder>-fp32r` for `<folder>`, the owner's decision
+    // of 9 December 2026).
+    let old = doc.get("reference").and_then(Value::as_str).unwrap_or("");
+    let regenerated = !old.is_empty() && reference == format!("{old}-fp32r");
+    if old != reference && !regenerated {
         return Err(at(format!("not derived for the reference {reference}")));
     }
     let epsilon_nll_corpus = doc

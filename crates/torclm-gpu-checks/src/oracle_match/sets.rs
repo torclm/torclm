@@ -25,6 +25,11 @@ pub struct OracleSet {
     pub informative_by_default: bool,
 }
 
+/// The suffix of the `--exact` standard references regenerated with FP32 reductions only (the
+/// owner's decision of 9 December 2026): `<revision>-fp32r`. The other sets were not regenerated:
+/// a set whose `<revision>-fp32r<set>` folder does not exist keeps its `<revision><set>` one.
+pub const FP32_REDUCTIONS: &str = "-fp32r";
+
 /// The sets of references besides the standard one, in the order they run.
 pub const SETS: [OracleSet; 3] = [
     OracleSet {
@@ -83,7 +88,9 @@ impl OracleSet {
     /// standard file's name without `.json`. A standard file of a later version than a set's
     /// (`…-v3.json`, from a third reference made for the standard set only) leaves the set on its
     /// own latest file: when `<stem><set>.json` does not exist (`exists`), the same name with each
-    /// earlier version (`-v2`, then none) is tried, and the first that exists is the set's.
+    /// earlier version (`-v2`, then none) is tried, and the first that exists is the set's. In the
+    /// same way, a standard folder `<revision>-fp32r` ([`FP32_REDUCTIONS`]) whose set has no
+    /// `<revision>-fp32r<set>` folder leaves the set on `<revision><set>`.
     pub fn paths(
         &self,
         oracle_dir: &str,
@@ -97,13 +104,19 @@ impl OracleSet {
         } else {
             self.folder_bf16p
         };
+        let own_folder = PathBuf::from(format!("{oracle_dir}{folder}"));
+        let folder = oracle_dir
+            .strip_suffix(FP32_REDUCTIONS)
+            .map(|earlier| PathBuf::from(format!("{earlier}{folder}")))
+            .filter(|earlier| !exists(&own_folder) && exists(earlier))
+            .unwrap_or(own_folder);
         let own = PathBuf::from(format!("{stem}{}.json", self.tolerances));
         let tolerances = earlier_versions(stem)
             .map(|earlier| PathBuf::from(format!("{earlier}{}.json", self.tolerances)))
             .find(|p| exists(p))
             .filter(|_| !exists(&own))
             .unwrap_or(own);
-        (PathBuf::from(format!("{oracle_dir}{folder}")), tolerances)
+        (folder, tolerances)
     }
 }
 
@@ -183,6 +196,15 @@ mod tests {
             ["t-r-v2", "t-r"]
         );
         assert_eq!(earlier_versions("t-r-bf16p").count(), 0);
+        // A standard folder regenerated with FP32 reductions: a set without its own keeps the
+        // revision's; with its own, its own.
+        let files = have(&["o/r-yarn4", "o/tolerances-r-v2-yarn4.json"]);
+        let (folder, tol) = yarn.paths("o/r-fp32r", "o/tolerances-r-v4.json", true, &files);
+        assert_eq!(folder, PathBuf::from("o/r-yarn4"));
+        assert_eq!(tol, PathBuf::from("o/tolerances-r-v2-yarn4.json"));
+        let files = have(&["o/r-yarn4", "o/r-fp32r-yarn4"]);
+        let (folder, _) = yarn.paths("o/r-fp32r", "o/tolerances-r-v4.json", true, &files);
+        assert_eq!(folder, PathBuf::from("o/r-fp32r-yarn4"));
     }
 
     #[test]
