@@ -14,8 +14,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use torclm_api::{ChatTemplate, Message, RenderOptions, Tokenizer, sized_prompt};
 use torclm_engine::bench::{
-    Bench, CSV_HEADER, Costs, DECODE_STEPS, Outcome, PromptSize, Prompts, RunInfo, Workload,
-    Yardstick, needs, parse_workloads,
+    Bench, CSV_HEADER, Costs, DECODE_STEPS, GpuState, Outcome, PromptSize, Prompts, RunInfo,
+    Workload, Yardstick, needs, parse_workloads,
 };
 use torclm_engine::{EngineConfig, Session, SessionOptions};
 use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
@@ -338,11 +338,17 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     let mut failed = None;
     for workload in workloads {
         info!("running {}", workload.name());
+        let state = gpu_state();
         match bench.run(workload, &prompts) {
             Ok(Outcome::Measured(line)) => {
                 // Every line names the precision it ran under (design §5.8).
-                println!("{} [precision {}]", line.text(&yardstick), run.precision);
-                rows.push(line.csv_row(&run, &yardstick));
+                println!(
+                    "{} [precision {}; {}]",
+                    line.text(&yardstick),
+                    run.precision,
+                    state.text()
+                );
+                rows.push(line.csv_row(&run, &yardstick, state));
             }
             Ok(Outcome::Skipped(why)) => println!("{}: skipped: {why}", workload.name()),
             Err(e) => {
@@ -359,6 +365,23 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         Some(e) => Err(CliError::failed(e)),
         None => Ok(()),
     }
+}
+
+/// The GPU's temperature and SM clock now, from `nvidia-smi` (the NVIDIA container runtime
+/// provides it with the driver); both `None` when it is missing or fails. Recorded, not
+/// controlled: the bench neither waits for the GPU to cool nor fixes its clocks.
+fn gpu_state() -> GpuState {
+    std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=temperature.gpu,clocks.sm",
+            "--format=csv,noheader,nounits",
+            "--id=0",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| GpuState::from_nvidia_smi(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default()
 }
 
 /// Now, UTC, RFC 3339 to the second (`2026-12-07T09:36:01Z`).
