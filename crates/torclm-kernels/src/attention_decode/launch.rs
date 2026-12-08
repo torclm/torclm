@@ -12,6 +12,25 @@ use crate::Bf16;
 use crate::attention_prefill::check_launch;
 use crate::paged::{PagedRows, RowSet};
 
+/// Launches of at most this many (row, split) pairs give each query head a split block of its
+/// own (one head a block); larger ones give a block 4 heads, which read each key and value once
+/// for the 4. Only the work's spread changes: each head's arithmetic is the same either way, so
+/// its bits are.
+pub const ONE_HEAD_WORK: usize = 4;
+
+/// Query heads a split block computes for a group of `group_rows` rows cut into `splits` splits:
+/// 1 when `group_rows x splits` is at most [`ONE_HEAD_WORK`], else [`HEADS_PER_BLOCK`]. With
+/// little work the 4-head blocks leave most of the GPU idle (8 blocks for one row at a short
+/// context); with more, one-head blocks read each key and value 4 times and run slower (M4a S3
+/// measured both: one row at 4,096 positions, 8 splits, is slower on one-head blocks).
+pub fn heads_per_block(group_rows: usize, splits: usize) -> usize {
+    if group_rows.saturating_mul(splits) <= ONE_HEAD_WORK {
+        1
+    } else {
+        HEADS_PER_BLOCK
+    }
+}
+
 /// The split-K decode attention kernels, loaded on a device.
 pub struct AttentionDecodeKernels {
     module: kernels::LoadedModule,
@@ -78,18 +97,22 @@ impl AttentionDecodeKernels {
                 paged.positions_end()
             )));
         }
-        let subgroups = (heads / kv_heads).div_ceil(HEADS_PER_BLOCK);
         let grid = |a: usize, b: usize| {
             a.checked_mul(b)
                 .and_then(|x| u32::try_from(x).ok())
                 .ok_or_else(|| fail(format!("a grid of {a} x {b} blocks")))
         };
-        let split_blocks = grid(DECODE_GROUP * kv_heads * subgroups, splits)?;
+        // The largest split grid, a group of DECODE_GROUP rows at 4 heads a block or at one.
+        grid(DECODE_GROUP * heads, splits)?;
         grid(DECODE_GROUP, heads)?;
         let mut first = 0usize;
         while first < rows.len() {
             let group_rows = (rows.len() - first).min(DECODE_GROUP);
-            let blocks = split_blocks / DECODE_GROUP as u32 * group_rows as u32;
+            let hpb = heads_per_block(group_rows, splits);
+            let blocks = grid(
+                group_rows * kv_heads * (heads / kv_heads).div_ceil(hpb),
+                splits,
+            )?;
             let config = LaunchConfig1D::new(blocks, SPLIT_THREADS, 0);
             let prepared = self
                 .module
@@ -117,6 +140,7 @@ impl AttentionDecodeKernels {
                     paged.pool_blocks() as u64,
                     splits as u64,
                     max_splits as u64,
+                    hpb as u64,
                     scale,
                     &mut *scratch,
                 )

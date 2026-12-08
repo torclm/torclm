@@ -111,13 +111,14 @@ registers = 247
 local_bytes = 0
 shared_bytes = 0
 
-# 16,420 bytes of arrays, rounded up to 16 by ptxas since the module declares dynamic shared
+# 16,548 bytes of arrays (the scores, the quarters' sums, m and l, and the split's 32 table
+# entries), rounded up to 16 by ptxas since the module declares dynamic shared
 # memory (aligned to 16) for attention_prefill_mma_flash: the dynamic pool starts after the
 # static arrays of whichever kernel runs.
 [attention_decode_split]
 registers = 48
 local_bytes = 0
-shared_bytes = 16432
+shared_bytes = 16560
 
 [attention_decode_merge]
 registers = 40

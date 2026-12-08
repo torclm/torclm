@@ -5,9 +5,10 @@
 //! It computes what the reference kernel ([`crate::attention`]) computes for a row at position
 //! `p` (its context is `p + 1` keys), in two launches over a group of up to [`DECODE_GROUP`] rows:
 //!
-//! - `attention_decode_split`: one block per (row, key/value head, split `s`, up to
-//!   [`HEADS_PER_BLOCK`] query heads of the group): positions `512 s .. 512 s + 512` (those up to
-//!   `p`). Each key and value is read once from the pool for the query heads that share it. For
+//! - `attention_decode_split`: one block per (row, key/value head, split `s`, 1 or
+//!   [`HEADS_PER_BLOCK`] query heads of the group, [`heads_per_block`]): positions
+//!   `512 s .. 512 s + 512` (those up to `p`). Each key and value is read once from the pool for
+//!   the query heads of the block. For
 //!   each head it writes, in FP32, the split's largest score `m_s`, its sum of weights
 //!   `l_s = sum exp(score - m_s)` and its 128 weighted values `o_s = sum exp(score - m_s) v`.
 //! - `attention_decode_merge`: one block per (row, head) takes the splits `0..=p / 512` in order:
@@ -16,7 +17,8 @@
 //!
 //! **Why absolute splits.** A row's splits are fixed by its position alone, and so is every sum's
 //! order: the rows beside it in the step, their number and the group it fell in change nothing,
-//! so a row gets the same bits alone or in a batch (`attention_decode_batch_invariance`).
+//! so a row gets the same bits alone or in a batch (`attention_decode_batch_invariance`). How
+//! many heads a block takes does not change a head's arithmetic either.
 //!
 //! The partial results live in a scratch buffer of FP32 values, `[row of the group][head][split]
 //! [130]` (`m_s`, `l_s`, then `o_s`), [`scratch_len`] long, reused by every group.
@@ -35,7 +37,7 @@ use crate::registry::ModuleInfo;
 
 mod launch;
 
-pub use launch::AttentionDecodeKernels;
+pub use launch::{AttentionDecodeKernels, ONE_HEAD_WORK, heads_per_block};
 
 /// Positions of a split; split `s` holds positions `512 s .. 512 s + 512`.
 pub const SPLIT: usize = 512;
@@ -43,7 +45,7 @@ pub const SPLIT: usize = 512;
 /// Rows a pair of launches takes; the scratch holds this many rows' partial results.
 pub const DECODE_GROUP: usize = 16;
 
-/// Query heads of one key/value head a split block computes together.
+/// The most query heads of one key/value head a split block computes together.
 pub const HEADS_PER_BLOCK: usize = 4;
 
 /// Threads of a split block; the kernel's `block = (256, 1, 1)`, kept equal by hand.
@@ -78,6 +80,17 @@ pub fn scratch_len(heads: usize, head_dim: usize, max_positions: usize) -> Optio
 /// The value the split kernel writes as `l_s` for a row it must ignore: no sum of weights is
 /// negative, so the merge recognises it and writes nothing.
 const IGNORED: f32 = -1.0;
+
+/// Keys of a split one quarter of the split block's threads weighs values over, in order.
+const QUARTER: usize = SPLIT / 4;
+
+/// Keys whose values a thread loads before it weighs them: the loads of a batch are in flight
+/// together, the weighting keeps the keys' order.
+const VALUE_BATCH: usize = 8;
+
+/// Table entries of a split: warp 0 reads them, one a lane.
+const ENTRIES: usize = SPLIT / BLOCK_SIZE;
+const _: () = assert!(ENTRIES <= 32 && SPLIT.is_multiple_of(BLOCK_SIZE) && SPLIT.is_multiple_of(4));
 
 /// Values of the split block's shared arrays.
 const S_LEN: usize = HEADS_PER_BLOCK * SPLIT;
@@ -132,9 +145,10 @@ mod kernels {
         Some((row, position, s * width))
     }
 
-    /// Block `b` is split `b % splits` of query heads `4 c .. 4 c + 4` (`c` the next index, below
-    /// `ceil(group / 4)`, `group = heads / kv_heads`) of key/value head `kv` (the next) of entry
-    /// `g = b / (splits * ceil(group / 4) * kv_heads)` of the group, which is entry `first + g` of
+    /// Block `b` is split `b % splits` of query heads `n c .. n c + n` (`n = heads_per_block`:
+    /// the host sends 1 or 4, the kernel takes 1 to 4; `c` the next index, below
+    /// `ceil(group / n)`, `group = heads / kv_heads`) of key/value head `kv` (the next) of entry
+    /// `g = b / (splits * ceil(group / n) * kv_heads)` of the group, which is entry `first + g` of
     /// `rows` (`g < group_rows`). For each of its heads, writes `m_s`, `l_s` and `o_s` at
     /// `((g * heads + head) * max_splits + split) * 130` of `scratch`.
     ///
@@ -173,6 +187,7 @@ mod kernels {
         pool_blocks: u64,
         splits: u64,
         max_splits: u64,
+        heads_per_block: u64,
         scale: f32,
         mut scratch: DisjointSlice<f32>,
     ) {
@@ -182,14 +197,24 @@ mod kernels {
         static mut PART: SharedArray<f32, PART_LEN> = SharedArray::UNINIT;
         /// `m_s` and `l_s` of each head; then whether a table entry is outside the pool.
         static mut ML: SharedArray<f32, ML_LEN> = SharedArray::UNINIT;
+        /// The split's table entries, entry `e` for positions `start + 16 e ..`.
+        static mut TABLE: SharedArray<u32, ENTRIES> = SharedArray::UNINIT;
 
         let (n_rows, heads, kv_heads) = (n_rows as usize, heads as usize, kv_heads as usize);
         let (splits, max_splits) = (splits as usize, max_splits as usize);
-        if head_dim != 128 || heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || splits == 0 {
+        let hpb = heads_per_block as usize;
+        if head_dim != 128
+            || heads == 0
+            || kv_heads == 0
+            || heads % kv_heads != 0
+            || splits == 0
+            || hpb == 0
+            || hpb > HEADS_PER_BLOCK
+        {
             return;
         }
         let group = heads / kv_heads;
-        let subgroups = group.div_ceil(HEADS_PER_BLOCK);
+        let subgroups = group.div_ceil(hpb);
         let tid = thread::threadIdx_x() as usize;
         let (lane, warp_id) = (tid % 32, tid / 32);
         let mut b = thread::blockIdx_x() as usize;
@@ -202,11 +227,11 @@ mod kernels {
         if g >= group_rows as usize || g >= DECODE_GROUP {
             return;
         }
-        let h0 = kv * group + sub * HEADS_PER_BLOCK;
-        let nh = if group - sub * HEADS_PER_BLOCK < HEADS_PER_BLOCK {
-            group - sub * HEADS_PER_BLOCK
+        let h0 = kv * group + sub * hpb;
+        let nh = if group - sub * hpb < hpb {
+            group - sub * hpb
         } else {
-            HEADS_PER_BLOCK
+            hpb
         };
         let width = table_width as usize;
         let row = rows.get(first as usize + g).map(|&r| r as usize);
@@ -240,16 +265,24 @@ mod kernels {
         } else {
             SPLIT
         };
-        // The table entries of the split are blocks of the pool: warp 0 checks the (at most 32)
-        // entries, lane e entry start / 16 + e.
+        // The table entries of the split are blocks of the pool: warp 0 reads and checks the (at
+        // most 32) entries, lane e entry start / 16 + e, and keeps them for the loops below.
         if warp_id == 0 {
             let entries = (start + keys - 1) / BLOCK_SIZE - start / BLOCK_SIZE + 1;
-            // SAFETY: ok means the row's position is inside its table (start / 16 + e <=
-            // position / 16 < width), so table + start / 16 + e < tables.len().
-            let bad = ok
-                && lane < entries
-                && u64::from(unsafe { *tables.get_unchecked(table + start / BLOCK_SIZE + lane) })
-                    >= pool_blocks;
+            let read = ok && lane < entries;
+            let entry = if read {
+                // SAFETY: ok means the row's position is inside its table (start / 16 + e <=
+                // position / 16 < width), so table + start / 16 + e < tables.len().
+                unsafe { *tables.get_unchecked(table + start / BLOCK_SIZE + lane) }
+            } else {
+                0
+            };
+            if read {
+                // SAFETY: lane < entries <= 32 = ENTRIES (keys <= SPLIT); one writer a slot,
+                // read after the barrier below.
+                unsafe { TABLE[lane] = entry };
+            }
+            let bad = read && u64::from(entry) >= pool_blocks;
             let any_bad = warp::ballot_sync(u32::MAX, bad) != 0;
             if lane == 0 {
                 // SAFETY: index 8 < 9; one writer, read after the barrier.
@@ -269,14 +302,13 @@ mod kernels {
             return;
         }
 
-        // The slot of key j of the split. SAFETY of each call: j < keys, so start + j <=
-        // position, whose table entry is inside the table and a block of the pool (checked
-        // above); the slot is below pool_blocks * 16.
+        // The slot of key j of the split. Each call has j < keys, so start + j <= position, whose
+        // table entry warp 0 kept (entry j / 16, start being a multiple of 16) and checked to be
+        // a block of the pool: the slot is below pool_blocks * 16.
         let slot = |j: usize| -> usize {
-            let p = start + j;
-            // SAFETY: as above.
-            let entry = unsafe { *tables.get_unchecked(table + p / BLOCK_SIZE) } as usize;
-            entry * BLOCK_SIZE + p % BLOCK_SIZE
+            // SAFETY: j / 16 < entries <= ENTRIES, written before the barrier above.
+            let entry = unsafe { TABLE[j / BLOCK_SIZE] } as usize;
+            entry * BLOCK_SIZE + j % BLOCK_SIZE
         };
 
         // The query: lane i holds dimensions 4 i .. 4 i + 4 of each head.
@@ -298,9 +330,12 @@ mod kernels {
             h += 1;
         }
 
-        // Scores: warp v takes keys 64 v .. 64 v + 64, four at a time.
-        let mut j0 = warp_id * 64;
-        while j0 < warp_id * 64 + 64 {
+        // Scores: warp v takes keys `chunk v .. chunk (v + 1)`, four at a time, `chunk` the keys
+        // rounded up to 32 over the 8 warps (64 for a whole split), so a short split spreads over
+        // the warps. Each score is the same arithmetic whichever warp does it.
+        let chunk = keys.div_ceil(32) * 4;
+        let mut j0 = warp_id * chunk;
+        while j0 < warp_id * chunk + chunk {
             let mut kw = [[0u32; 2]; 4];
             let mut u = 0usize;
             while u < 4 {
@@ -325,7 +360,8 @@ mod kernels {
                             dot = qf[h][3].mul_add(k[3], dot);
                             let dot = warp::reduce_sum_f32(dot);
                             if lane == h {
-                                // SAFETY: h < 4, j0 + u < 512: inside S; one writer a slot.
+                                // SAFETY: h < 4, j0 + u < keys <= 512: inside S; one writer a
+                                // slot.
                                 unsafe { S[h * SPLIT + j0 + u] = dot * scale };
                             }
                         }
@@ -383,31 +419,46 @@ mod kernels {
         thread::sync_threads();
 
         // Weighted values: thread t takes dimensions 2 (t % 64) and the next, over the keys of
-        // quarter t / 64 (keys 128 (t / 64) ..), in increasing order.
+        // quarter t / 64 (keys 128 (t / 64) ..), in increasing order; the values of 8 keys are
+        // loaded together, then weighed one key after the other.
         let (quarter, pair) = (tid / 64, tid % 64);
         let mut acc = [[0.0f32; 2]; HEADS_PER_BLOCK];
-        let end = if (quarter + 1) * 128 < keys {
-            (quarter + 1) * 128
+        let end = if (quarter + 1) * QUARTER < keys {
+            (quarter + 1) * QUARTER
         } else {
             keys
         };
-        let mut j = quarter * 128;
+        let mut j = quarter * QUARTER;
         while j < end {
-            let at = (slot(j) * kv_heads + kv) * HEAD_DIM + 2 * pair;
-            // SAFETY: as for the keys, in v_cache, 4-byte aligned.
-            let w = unsafe { *v_cache.as_ptr().add(at).cast::<u32>() };
-            let (a, c) = (lo(w), hi(w));
-            let mut h = 0usize;
-            while h < HEADS_PER_BLOCK {
-                if h < nh {
-                    // SAFETY: h < 4, j < 512: inside S, written before the barrier above.
-                    let p = unsafe { S[h * SPLIT + j] };
-                    acc[h][0] = p.mul_add(a, acc[h][0]);
-                    acc[h][1] = p.mul_add(c, acc[h][1]);
+            let mut vw = [0u32; VALUE_BATCH];
+            let mut u = 0usize;
+            while u < VALUE_BATCH {
+                if j + u < end {
+                    let at = (slot(j + u) * kv_heads + kv) * HEAD_DIM + 2 * pair;
+                    // SAFETY: as for the keys, in v_cache, 4-byte aligned.
+                    vw[u] = unsafe { *v_cache.as_ptr().add(at).cast::<u32>() };
                 }
-                h += 1;
+                u += 1;
             }
-            j += 1;
+            let mut u = 0usize;
+            while u < VALUE_BATCH {
+                if j + u < end {
+                    let (a, c) = (lo(vw[u]), hi(vw[u]));
+                    let mut h = 0usize;
+                    while h < HEADS_PER_BLOCK {
+                        if h < nh {
+                            // SAFETY: h < 4, j + u < keys <= 512: inside S, written before the
+                            // barrier above.
+                            let p = unsafe { S[h * SPLIT + j + u] };
+                            acc[h][0] = p.mul_add(a, acc[h][0]);
+                            acc[h][1] = p.mul_add(c, acc[h][1]);
+                        }
+                        h += 1;
+                    }
+                }
+                u += 1;
+            }
+            j += VALUE_BATCH;
         }
         let mut h = 0usize;
         while h < HEADS_PER_BLOCK {
