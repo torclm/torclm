@@ -1,0 +1,34 @@
+{
+ "model": "Qwen/Qwen3-8B",
+ "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+ "dtype": "bfloat16",
+ "attention_implementation": "eager",
+ "decoding": "greedy (do_sample=False), batch 1",
+ "new_tokens": 64,
+ "top_logprobs": 20,
+ "eos_token_ids": [
+  151643,
+  151645
+ ],
+ "weight_blobs": {
+  "model-00001-of-00005.safetensors": "d5896122818183507065a14a89ab73d7c90784031154ad074896049c30f607d7",
+  "model-00002-of-00005.safetensors": "9a29f7c79ee4a1e5902d54bd8197bd28a4facd1f7b79c71c2321dee7a758e34b",
+  "model-00003-of-00005.safetensors": "eb5ff94ab9f166bee2bde126be1685b655f9857949505ab9ef0f20b522e6f200",
+  "model-00004-of-00005.safetensors": "03e5a8f00169473ee4be2b67cf8ce228bd13ea708b211424c7527ad2a062900c",
+  "model-00005-of-00005.safetensors": "00fc0074a30b3f49de8ac046752beeb14efe64c145ff83879c04888b6c1a51d8"
+ },
+ "transformers": "5.23.0",
+ "torch": "2.13.0a0+9186a08b2c.nv26.07",
+ "cuda_runtime": "13.3",
+ "driver": "580.173.02",
+ "gpu": "NVIDIA GB10",
+ "deterministic_algorithms": true,
+ "cublas_workspace_config": ":4096:8",
+ "image_base": "nvcr.io/nvidia/pytorch@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
+ "date": "2026-12-08",
+ "generate_py_sha256": "01b5f7c4c49de1310aff1fe4ec2f2148c2bb74af8918256f09c1454f9dd3e29a",
+ "prompts_json_sha256": "7af99afeb8d3cb3fadf9500254ff6c1a08fd213365c25cfa7407abd38b978d01",
+ "reruns": 2,
+ "reruns_identical": true,
+ "matmul_reductions": "FP32: BF16 and FP16 reduced-precision reductions disallowed, TF32 off"
+}

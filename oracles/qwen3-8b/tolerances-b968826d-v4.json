@@ -1,0 +1,112 @@
+{
+  "reference": "b968826d9c46dd6066d109eabc6255188de91218-fp32r",
+  "second_reference": "b968826d9c46dd6066d109eabc6255188de91218-fp32r-sdpa",
+  "multiplier": 2,
+  "spread": {
+    "gap_shift": 0.7500000298023224,
+    "top1": 0.3083105981349945,
+    "mean_abs": 0.1190756648176639,
+    "nll": 0.007199614266312437,
+    "nll_corpus": 0.0026824643572297955,
+    "nll_corpus_standard_error": 0.0013505659278504952
+  },
+  "corpus_limit": "epsilon_nll_corpus is twice the widest of the three pairwise standard errors of the corpus NLL difference among the three references (first and second, first and third, second and third): for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts; the other tolerances are twice the first pair's spread; the engine's numbers play no part",
+  "delta": 1.5000000596046448,
+  "epsilon": 0.616621196269989,
+  "epsilon_mean": 0.2381513296353278,
+  "epsilon_nll": 0.014399228532624875,
+  "epsilon_nll_corpus": 0.0027011318557009904,
+  "uncertain_gap": 1.0,
+  "plausible_logprob": -10.0,
+  "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
+  "free_run_consequences": [
+    {
+      "prompt": "01-one-line",
+      "positions": 11,
+      "compared_exactly": 11,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "02-long-text",
+      "positions": 64,
+      "compared_exactly": 45,
+      "stopped_at_near_tie": 45
+    },
+    {
+      "prompt": "03-three-turns",
+      "positions": 16,
+      "compared_exactly": 16,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "04-tools",
+      "positions": 62,
+      "compared_exactly": 62,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "05-thinking-on",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "06-thinking-off",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "07-french-chinese",
+      "positions": 63,
+      "compared_exactly": 63,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "positions": 64,
+      "compared_exactly": 5,
+      "stopped_at_near_tie": 5
+    }
+  ],
+  "date": "2026-12-08",
+  "rule": "derived after TorcLM had been compared with these references, for the reason given; never loosened without a stated reason; a change is a new file saying why",
+  "third_reference": "b968826d9c46dd6066d109eabc6255188de91218-fp32r-gemm",
+  "spread_third": {
+    "gap_shift": 0.5000000298023224,
+    "top1": 0.18852642178535461,
+    "mean_abs": 0.11355218187427447,
+    "nll": 0.005473174011308757,
+    "nll_corpus": 0.0022923026459024305,
+    "nll_corpus_standard_error": 0.001339945729777999
+  },
+  "corpus_standard_errors": [
+    {
+      "pair": [
+        "first",
+        "second"
+      ],
+      "nll_corpus_standard_error": 0.0013505659278504952
+    },
+    {
+      "pair": [
+        "first",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.001339945729777999
+    },
+    {
+      "pair": [
+        "second",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.0007863916658905288
+    }
+  ],
+  "supersedes": {
+    "file": "tolerances-b968826d-v3.json",
+    "sha256": "3ba5007021d79ae5a88f8658aac7b784f45238a13bb71a1cb6c2b39d4db8dcf7",
+    "epsilon_nll_corpus": 0.0025825103181780253
+  },
+  "reason": "the owner's decision of 9 December 2026 (option A after the third reference left Qwen3-4B's E1 over its limit): the --exact standard references regenerated with FP32 reductions only (PyTorch's BF16/FP16 reduced-precision reductions disallowed, TF32 off), as <revision>-fp32r, -fp32r-sdpa and -fp32r-gemm; tolerances derived by the same method (three references, epsilon_nll_corpus from the widest pairwise standard error), from the references only, after TorcLM had been compared with the earlier ones"
+}

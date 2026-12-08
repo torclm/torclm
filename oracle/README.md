@@ -27,6 +27,20 @@ project and is released with it under Apache-2.0.
 - Attention implementation `eager` by default (`--attention`): the plain attention maths, so a from-scratch kernel can be
   compared with the simplest possible reference.
 - `torch.use_deterministic_algorithms(True)` with `CUBLAS_WORKSPACE_CONFIG=:4096:8`.
+- **The precision rule** (the owner's decision of 9 December 2026): every BF16 product accumulates
+  in FP32 to the end. `generate.py` disallows PyTorch's BF16 and FP16 reduced-precision
+  reductions (`torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False`, and the
+  FP16 one) and TF32, and refuses `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`; the manifest records it
+  (`matmul_reductions`). PyTorch's default lets cuBLAS add split-`k` partial sums in BF16: on real
+  rows of Qwen3-4B and Qwen3-8B that moved 27 to 50 % of the outputs of some projections (o and
+  down for 4B, q and o for 8B) by a BF16 step against one FP32 accumulation, more than anything
+  the rule is meant to measure. With it off, a projection of many rows gives the engine's GEMM
+  bits on every projection but k and v (cuBLAS splits `k` there and adds the parts in FP32: other
+  FP32 roundings), and a one-row (decode) step differs from the engine's GEMM as much as the
+  engine's own GEMV does (cuBLAS takes a vector kernel there). The `--exact` standard references
+  of Qwen3-4B and Qwen3-8B were regenerated under this rule (`<revision>-fp32r`, `-fp32r-sdpa`,
+  `-fp32r-gemm`); the folders made before it (`<revision>`, `-sdpa`, `-gemm`, the YaRN, long and
+  `-bf16p` sets) stay as they were, and their manifests do not have the field.
 - The run happens in a container with the GPU, **no network**, `HF_HUB_OFFLINE=1`, the model cache
   mounted read-only and only the output folder writable.
 - The image is the pinned NVIDIA PyTorch base (by digest) plus the packages in `requirements.txt`,
