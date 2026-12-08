@@ -17,10 +17,11 @@
 //!   [`GROUP_M`] row tiles, so the tiles running at once share their rows of `x` and of `w` in
 //!   the L2. Deeper rings and wider tiles (4 stages; 128 x 256 and 256 x 128 tiles, 96 KiB)
 //!   measured no faster on the GB10 for every served shape but `down` (`docs/kernels.md`).
-//! - `gemm_mma_deep` (at least [`DEEP_MIN_ROWS`] rows, `k` at least twice `n`: the down
-//!   projection of a prompt chunk): `gemm_mma_large` with a 256 x 128 tile (warps 4 x 2, each
-//!   64 x 64, 128 accumulators a thread) and 4 stages, 96 KiB of dynamic shared memory (the
-//!   launch opts in), one block a multiprocessor. Each row of `w` loaded serves 256 rows of
+//! - `gemm_mma_deep` (at least [`DEEP_MIN_ROWS`] rows, `k` more than twice `n`: the down
+//!   projection of a prompt chunk, the only such product of the served checkpoints):
+//!   `gemm_mma_large` with a 256 x 128 tile (warps 4 x 2, each 64 x 64, 128 accumulators a
+//!   thread) and 4 stages, 96 KiB of dynamic shared memory (the launch opts in), one block a
+//!   multiprocessor. Each row of `w` loaded serves 256 rows of
 //!   `x`; on the deep product that measured faster at 2,048 rows and more.
 //!
 //! In both, a stage holds rows of 32 values (64 bytes, four 16-byte chunks); chunk `q` of row

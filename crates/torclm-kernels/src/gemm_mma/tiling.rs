@@ -79,7 +79,7 @@ const _: () = assert!(
 pub(super) const WARP_TILES_M: usize = WARP_M / MMA_M;
 pub(super) const WARP_TILES_N: usize = WARP_N / MMA_N;
 
-/// `gemm_mma_deep`, the configuration of a deep product (`k` at least [`DEEP_MIN_K_OVER_N`]
+/// `gemm_mma_deep`, the configuration of a deep product (`k` more than [`DEEP_MIN_K_OVER_N`]
 /// times `n`, a projection back from the feed-forward width) of at least [`DEEP_MIN_ROWS`]
 /// rows: a 256 x 128 tile of `y` (8 warps as 4 x 2, each a 64 x 64 piece, 4 x 8 MMA tiles),
 /// 4 stages, 96 KiB of dynamic shared memory, one block a multiprocessor. Each block reads
@@ -92,7 +92,10 @@ pub const DEEP_STAGES: usize = 4;
 /// The fewest rows a launch has for `gemm_mma_deep`: below, its 256-row tiles leave too few
 /// blocks for 48 multiprocessors (measured slower at 512 rows).
 pub const DEEP_MIN_ROWS: usize = 1024;
-/// How many times `n` `k` must be for `gemm_mma_deep`.
+/// How many times `n` `k` must exceed for `gemm_mma_deep`. Strictly: of the served checkpoints'
+/// projections only `down` passes (`k` 3 to 5 times `n`); the smallest checkpoint's attention
+/// output projection, whose `k` is exactly twice `n` (2,048 x 1,024), stays on
+/// `gemm_mma_large`, where it was never measured against the deep tile.
 pub const DEEP_MIN_K_OVER_N: usize = 2;
 pub(super) const DEEP_A_STAGE: usize = DEEP_TILE_M * ROW_WORDS;
 pub(super) const DEEP_B_STAGE: usize = DEEP_TILE_N * ROW_WORDS;
@@ -128,7 +131,7 @@ pub enum Config {
 pub const fn config(m: usize, n: usize, k: usize) -> Config {
     if m <= SMALL_MAX_ROWS {
         Config::Small
-    } else if m >= DEEP_MIN_ROWS && k >= DEEP_MIN_K_OVER_N * n {
+    } else if m >= DEEP_MIN_ROWS && k > DEEP_MIN_K_OVER_N * n {
         Config::Deep
     } else {
         Config::Large
@@ -328,8 +331,16 @@ mod tests {
 
     #[test]
     fn the_deep_configuration_takes_long_deep_products_only() {
-        // The served shapes: only `down` (4,096 x 12,288) of 1,024 rows or more.
-        for (n, k) in [(6144, 4096), (4096, 4096), (24_576, 4096), (151_936, 4096)] {
+        // The tuned model's shapes: only `down` (4,096 x 12,288) of 1,024 rows or more. The
+        // smallest served checkpoint's attention output (1,024 x 2,048: `k` exactly twice `n`)
+        // is not deep; its `down` (1,024 x 3,072) is.
+        for (n, k) in [
+            (6144, 4096),
+            (4096, 4096),
+            (24_576, 4096),
+            (151_936, 4096),
+            (1024, 2048),
+        ] {
             for m in [17, 1024, 2048, 4096] {
                 assert_eq!(config(m, n, k), Config::Large, "{m} x {n} x {k}");
             }
@@ -338,6 +349,9 @@ mod tests {
         assert_eq!(config(1024, 4096, 12_288), Config::Deep);
         assert_eq!(config(4096, 4096, 12_288), Config::Deep);
         assert_eq!(config(16, 4096, 12_288), Config::Small);
+        assert_eq!(config(1024, 1024, 3072), Config::Deep);
+        // The next depth a launch takes (a multiple of 32) past twice `n`.
+        assert_eq!(config(1024, 1024, 2080), Config::Deep);
         for (m, n) in [(1024usize, 4096usize), (2048, 4096), (1500, 300)] {
             let (tiles_m, tiles_n) = (m.div_ceil(DEEP_TILE_M), n.div_ceil(DEEP_TILE_N));
             let mut seen = vec![false; tiles_m * tiles_n];
