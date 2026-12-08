@@ -16,7 +16,7 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ### Changed
 
-- The activation workspace holds 2 KiB less a row: the normalized queries and keys are no longer kept (the fused kernel writes the rotated queries and the cache directly), and a projection's output before its residual add has its own buffer.
+- The activation workspace holds 2 KiB less a row for Qwen3-8B (other sizes in proportion to their heads and width): the normalized queries and keys are no longer kept (the fused kernel writes the rotated queries and the cache directly), and a projection's output before its residual add has its own buffer.
 - Decode attention at short contexts: the split kernel keeps its table entries in shared memory, spreads a short split's scores over its warps, loads eight values at a time, and gives each query head a block of its own when a launch has little work. The outputs are bit-identical; a batch-1 decode step of Qwen3-8B after a short prompt takes 69.4 ms instead of 70.7 ([kernels](docs/kernels.md#fast-attention-attention_prefill_tiled-and-attention_decode_split--attention_decode_merge)). `attention_decode_grid` (GPU checks) times the decode attention with the L2 cache cleared.
 - The GPU checks' per-kernel `INFO bench` lines time the device with CUDA events instead of the host's wall time around a launch and a synchronization; short kernels read faster than before.
 - The prefix cache's root names the precision configuration (encoding `v2`): blocks computed under `--exact` are never served to the default configuration, nor the other way round.
