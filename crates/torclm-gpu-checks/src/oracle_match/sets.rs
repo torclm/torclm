@@ -1,6 +1,6 @@
 //! The sets of references beside the standard one, and where each mode finds them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A set of references beside the standard one: its check, and the suffixes that name its
 /// folder (after `--oracle-dir`) and its tolerances (before the `.json` of `--tolerances`).
@@ -79,19 +79,51 @@ impl OracleSet {
     }
 
     /// The set's folder and tolerances, from the standard ones' paths, for the run's precision
-    /// (`exact`: the `--exact` references).
-    pub fn paths(&self, oracle_dir: &str, tolerances: &str, exact: bool) -> (PathBuf, PathBuf) {
+    /// (`exact`: the `--exact` references). The tolerances are `<stem><set>.json`, `<stem>` the
+    /// standard file's name without `.json`. A standard file of a later version than a set's
+    /// (`…-v3.json`, from a third reference made for the standard set only) leaves the set on its
+    /// own latest file: when `<stem><set>.json` does not exist (`exists`), the same name with each
+    /// earlier version (`-v2`, then none) is tried, and the first that exists is the set's.
+    pub fn paths(
+        &self,
+        oracle_dir: &str,
+        tolerances: &str,
+        exact: bool,
+        exists: &dyn Fn(&Path) -> bool,
+    ) -> (PathBuf, PathBuf) {
         let stem = tolerances.strip_suffix(".json").unwrap_or(tolerances);
         let folder = if exact {
             self.folder
         } else {
             self.folder_bf16p
         };
-        (
-            PathBuf::from(format!("{oracle_dir}{folder}")),
-            PathBuf::from(format!("{stem}{}.json", self.tolerances)),
-        )
+        let own = PathBuf::from(format!("{stem}{}.json", self.tolerances));
+        let tolerances = earlier_versions(stem)
+            .map(|earlier| PathBuf::from(format!("{earlier}{}.json", self.tolerances)))
+            .find(|p| exists(p))
+            .filter(|_| !exists(&own))
+            .unwrap_or(own);
+        (PathBuf::from(format!("{oracle_dir}{folder}")), tolerances)
     }
+}
+
+/// The stems of a versioned tolerances file's earlier versions, latest first: `…-v3` gives
+/// `…-v2` then `…` (the first file had no suffix); an unversioned stem gives none.
+fn earlier_versions(stem: &str) -> impl Iterator<Item = String> + '_ {
+    let (base, version) = match stem.rsplit_once("-v") {
+        Some((base, v)) => match v.parse::<u32>() {
+            Ok(v) if v >= 2 => (base, v),
+            _ => (stem, 1),
+        },
+        None => (stem, 1),
+    };
+    (1..version).rev().map(move |v| {
+        if v == 1 {
+            base.to_string()
+        } else {
+            format!("{base}-v{v}")
+        }
+    })
 }
 
 #[cfg(test)]
@@ -101,22 +133,56 @@ mod tests {
     #[test]
     fn each_mode_finds_its_own_sets() {
         let (dir, tol) = ("oracles/q/r-bf16p", "oracles/q/tolerances-r-bf16p.json");
-        let long = SETS[1].paths(dir, tol, false);
+        let none = |_: &Path| false;
+        let long = SETS[1].paths(dir, tol, false, &none);
         assert_eq!(long.0, PathBuf::from("oracles/q/r-bf16p-yarn4-long"));
         assert_eq!(
             long.1,
             PathBuf::from("oracles/q/tolerances-r-bf16p-yarn4-long.json")
         );
-        let exact = SETS[1].paths("oracles/q/r", "oracles/q/tolerances-r-v2.json", true);
+        let exact = SETS[1].paths("oracles/q/r", "oracles/q/tolerances-r-v2.json", true, &none);
         assert_eq!(exact.0, PathBuf::from("oracles/q/r-yarn4-long-flash"));
         assert_eq!(
             exact.1,
             PathBuf::from("oracles/q/tolerances-r-v2-yarn4-long.json")
         );
         assert_eq!(
-            SETS[0].paths(dir, tol, false).0,
+            SETS[0].paths(dir, tol, false, &none).0,
             PathBuf::from("oracles/q/r-bf16p-yarn4")
         );
+    }
+
+    #[test]
+    fn a_later_standard_file_leaves_a_set_on_its_own_latest() {
+        let have = |names: &'static [&'static str]| {
+            move |p: &Path| names.iter().any(|n| p == Path::new(n))
+        };
+        let yarn = &SETS[0];
+        // The standard set has a -v3 file, the YaRN set only -v2 and the first: -v2 is taken.
+        let files = have(&["o/tolerances-r-v2-yarn4.json", "o/tolerances-r-yarn4.json"]);
+        let (_, tol) = yarn.paths("o/r", "o/tolerances-r-v3.json", true, &files);
+        assert_eq!(tol, PathBuf::from("o/tolerances-r-v2-yarn4.json"));
+        // Its own -v3, when it exists, wins.
+        let files = have(&[
+            "o/tolerances-r-v3-yarn4.json",
+            "o/tolerances-r-v2-yarn4.json",
+        ]);
+        let (_, tol) = yarn.paths("o/r", "o/tolerances-r-v3.json", true, &files);
+        assert_eq!(tol, PathBuf::from("o/tolerances-r-v3-yarn4.json"));
+        // Only the first file: taken. None at all: the set's own name (the read then fails).
+        let files = have(&["o/tolerances-r-yarn4.json"]);
+        let (_, tol) = yarn.paths("o/r", "o/tolerances-r-v3.json", true, &files);
+        assert_eq!(tol, PathBuf::from("o/tolerances-r-yarn4.json"));
+        let (_, tol) = yarn.paths("o/r", "o/tolerances-r-v3.json", true, &|_: &Path| false);
+        assert_eq!(tol, PathBuf::from("o/tolerances-r-v3-yarn4.json"));
+        // The default mode's stems carry no version: nothing else is tried.
+        let (_, tol) = yarn.paths("o/r-bf16p", "o/tolerances-r-bf16p.json", false, &files);
+        assert_eq!(tol, PathBuf::from("o/tolerances-r-bf16p-yarn4.json"));
+        assert_eq!(
+            earlier_versions("t-r-v3").collect::<Vec<_>>(),
+            ["t-r-v2", "t-r"]
+        );
+        assert_eq!(earlier_versions("t-r-bf16p").count(), 0);
     }
 
     #[test]
