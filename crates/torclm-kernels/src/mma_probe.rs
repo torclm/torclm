@@ -296,6 +296,7 @@ impl MmaProbeKernels {
             .module
             .prepare_mma_probe_fragment(config)
             .map_err(|e| fail(e.to_string()))?;
+        crate::launches::record();
         self.module
             .mma_probe_fragment(stream, &prepared, a, b, k as u64, plant.code(), d)
             .map_err(|e| fail(e.to_string()))
@@ -327,6 +328,7 @@ impl MmaProbeKernels {
             .module
             .prepare_mma_probe_peak(config)
             .map_err(|e| fail(e.to_string()))?;
+        crate::launches::record();
         self.module
             .mma_probe_peak(stream, &prepared, iterations, threads, out)
             .map_err(|e| fail(e.to_string()))

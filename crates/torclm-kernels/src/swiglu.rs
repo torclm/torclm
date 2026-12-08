@@ -110,6 +110,7 @@ impl SwigluKernels {
             .module
             .prepare_swiglu_apply(config)
             .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
         self.module
             .swiglu_apply(stream, &prepared, gate_up, rows as u64, inter as u64, out)
             .map_err(|e| launch_error(e.to_string()))

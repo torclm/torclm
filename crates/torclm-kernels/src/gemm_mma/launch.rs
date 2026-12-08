@@ -83,6 +83,7 @@ impl GemmMmaKernels {
                     .module
                     .prepare_gemm_mma_small(launch)
                     .map_err(text(kernel))?;
+                crate::launches::record();
                 self.module.gemm_mma_small(s, &prepared, x, w, m, n, k, y)
             }
             Config::Large => {
@@ -92,6 +93,7 @@ impl GemmMmaKernels {
                     .module
                     .prepare_gemm_mma_large(launch)
                     .map_err(text(kernel))?;
+                crate::launches::record();
                 self.module.gemm_mma_large(s, &prepared, x, w, m, n, k, y)
             }
             Config::Deep => {
@@ -101,6 +103,7 @@ impl GemmMmaKernels {
                     .module
                     .prepare_gemm_mma_deep(launch)
                     .map_err(text(kernel))?;
+                crate::launches::record();
                 self.module.gemm_mma_deep(s, &prepared, x, w, m, n, k, y)
             }
         }

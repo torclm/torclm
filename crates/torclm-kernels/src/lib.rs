@@ -11,6 +11,7 @@
 //! refuse a kernel that is missing from any of them.
 
 pub mod add;
+pub mod add_rmsnorm;
 pub mod attention;
 pub mod attention_decode;
 pub mod attention_prefill;
@@ -21,10 +22,12 @@ pub mod embed;
 pub mod gemm;
 pub mod gemm_mma;
 pub mod gemv;
+pub mod launches;
 pub mod mma_probe;
 pub mod mma_tile;
 pub mod paged;
 pub mod probe;
+pub mod qk_norm_rope;
 pub mod registry;
 pub mod rmsnorm;
 pub mod rope;

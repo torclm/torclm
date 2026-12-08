@@ -518,3 +518,43 @@ fn rope_tables_from_given_frequencies() {
         assert_ne!(a, b);
     }
 }
+
+#[test]
+fn rope_of_norm_adds_the_input_errors_and_the_roundings() {
+    use torclm_reference::compare::bounds;
+    // Exact inputs (no norm error) and a product and sum inside one binade: a step for the
+    // products' roundings and one for the sum's, nothing more.
+    let (a, b, c, s) = (1.5, 0.75, 0.5, 0.5);
+    let want = ops::rope(&[a, b], 1, 2, &[c, s])[0];
+    assert_eq!(want, 0.375);
+    let bound = bounds::rope_of_norm(want, (a, 0.0), (b, 0.0), c, s);
+    // ulp(0.75) + ulp(0.375) + ulp(0.375 + ulp(0.375)).
+    assert_eq!(bound, 2f64.powi(-8) + 2.0 * 2f64.powi(-9));
+    // A norm error of 3 steps on `a` moves the product by `c` times it.
+    let ea = bounds::rms_norm(a);
+    let with = bounds::rope_of_norm(want, (a, ea), (b, 0.0), c, s);
+    assert!(with > bound + c * ea - 1e-12);
+    // A perturbation of the inputs inside the norm's bound stays inside the derived bound.
+    for (da, db) in [
+        (ea, 0.0),
+        (-ea, bounds::rms_norm(b)),
+        (0.0, -bounds::rms_norm(b)),
+    ] {
+        let (pa, pb) = (bf16::round(a + da), bf16::round(b + db));
+        let got = ops::rope(&[pa, pb], 1, 2, &[c, s]);
+        let want_pair = ops::rope(&[a, b], 1, 2, &[c, s]);
+        for i in 0..2 {
+            let (x, y) = if i == 0 { (a, b) } else { (b, a) };
+            let (ex, ey) = if i == 0 {
+                (bounds::rms_norm(a), bounds::rms_norm(b))
+            } else {
+                (bounds::rms_norm(b), bounds::rms_norm(a))
+            };
+            let bound = bounds::rope_of_norm(want_pair[i], (x, ex), (y, ey), c, s);
+            assert!(
+                (got[i] - want_pair[i]).abs() <= bound,
+                "{i}: {got:?} {want_pair:?}"
+            );
+        }
+    }
+}

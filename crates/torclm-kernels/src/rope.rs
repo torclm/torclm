@@ -190,24 +190,25 @@ mod kernels {
             }
         }
     }
+}
 
-    /// The first half of a rotated pair `(a, b)`: `round(round(a * cos) + round(-b * sin))`,
-    /// the model's `(x * cos) + (rotate_half(x) * sin)` where `rotate_half` puts `-b` there.
-    /// Each product is exact in FP32 (two BF16 values) before its rounding to BF16.
-    #[inline(always)]
-    fn rotate_first(a: f32, b: f32, cos: f32, sin: f32) -> Bf16 {
-        let ac = Bf16::from_f32(a * cos).to_f32();
-        let bs = Bf16::from_f32(-b * sin).to_f32();
-        Bf16::from_f32(ac + bs)
-    }
+/// The first half of a rotated pair `(a, b)`: `round(round(a * cos) + round(-b * sin))`,
+/// the model's `(x * cos) + (rotate_half(x) * sin)` where `rotate_half` puts `-b` there.
+/// Each product is exact in FP32 (two BF16 values) before its rounding to BF16. Device code,
+/// shared by `rope_apply_and_store` and `qk_norm_rope_store`: one rotation for both.
+#[inline(always)]
+pub(crate) fn rotate_first(a: f32, b: f32, cos: f32, sin: f32) -> Bf16 {
+    let ac = Bf16::from_f32(a * cos).to_f32();
+    let bs = Bf16::from_f32(-b * sin).to_f32();
+    Bf16::from_f32(ac + bs)
+}
 
-    /// The second half: `round(round(b * cos) + round(a * sin))`.
-    #[inline(always)]
-    fn rotate_second(a: f32, b: f32, cos: f32, sin: f32) -> Bf16 {
-        let bc = Bf16::from_f32(b * cos).to_f32();
-        let a_s = Bf16::from_f32(a * sin).to_f32();
-        Bf16::from_f32(bc + a_s)
-    }
+/// The second half: `round(round(b * cos) + round(a * sin))`.
+#[inline(always)]
+pub(crate) fn rotate_second(a: f32, b: f32, cos: f32, sin: f32) -> Bf16 {
+    let bc = Bf16::from_f32(b * cos).to_f32();
+    let a_s = Bf16::from_f32(a * sin).to_f32();
+    Bf16::from_f32(bc + a_s)
 }
 
 /// The first problem with the rows of a RoPE launch, if any, as text naming the row: lengths
@@ -401,6 +402,11 @@ impl RopeRows {
     pub fn slots(&self) -> &DeviceBuffer<u32> {
         &self.slots
     }
+
+    /// Each row's position, on the device.
+    pub(crate) fn positions(&self) -> &DeviceBuffer<u32> {
+        &self.positions
+    }
 }
 
 /// The RoPE kernel, loaded on a device.
@@ -511,6 +517,7 @@ impl RopeKernels {
             .module
             .prepare_rope_apply_and_store(config)
             .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
         self.module
             .rope_apply_and_store(
                 stream,

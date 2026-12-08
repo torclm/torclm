@@ -26,17 +26,16 @@ pub struct Workspace {
     pub stream_a: DeviceBuffer<Bf16>,
     /// The other residual buffer.
     pub stream_b: DeviceBuffer<Bf16>,
-    /// A normalized copy of the stream, `rows x hidden`.
+    /// A normalized copy of the stream, `rows x hidden`: the input of the projection after it.
     pub normed: DeviceBuffer<Bf16>,
+    /// A projection's output before its residual add (`o_proj`, `down_proj`), `rows x hidden`.
+    /// Its own buffer, because the add that reads it also writes the norm of its sum to `normed`.
+    pub proj: DeviceBuffer<Bf16>,
     /// The fused q/k/v projection's output, `rows x ((heads + 2 kv_heads) * head_dim)`: each row
     /// holds the token's queries, keys and values side by side.
     pub qkv: DeviceBuffer<Bf16>,
-    /// Queries after the per-head norm, `rows x (heads * head_dim)`.
-    pub q_normed: DeviceBuffer<Bf16>,
-    /// Keys after the per-head norm, `rows x (kv_heads * head_dim)`.
-    pub k_normed: DeviceBuffer<Bf16>,
     /// Queries after the per-head norm and RoPE (what attention reads), `rows x (heads *
-    /// head_dim)`.
+    /// head_dim)`; the keys go straight to the KV cache.
     pub q: DeviceBuffer<Bf16>,
     /// The attention output, `rows x (heads * head_dim)`.
     pub attn: DeviceBuffer<Bf16>,
@@ -75,14 +74,13 @@ impl Workspace {
 
     fn checked_bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> Option<u64> {
         let sizes = Sizes::new(shape, rows, logit_rows)?;
-        // 3 of hidden (two streams, normed); 4 of the queries' width (q, q_normed, attn, and in
-        // qkv) and 3 of the keys' (k_normed, and the keys and values in qkv); 3 of intermediate
-        // (gate_up, act).
+        // 4 of hidden (two streams, normed, proj); 3 of the queries' width (q, attn, and in qkv)
+        // and 2 of the keys' (the keys and values in qkv); 3 of intermediate (gate_up, act).
         let bf16_values = sizes
             .hidden
-            .checked_mul(3)?
-            .checked_add(sizes.heads.checked_mul(4)?)?
-            .checked_add(sizes.kv.checked_mul(3)?)?
+            .checked_mul(4)?
+            .checked_add(sizes.heads.checked_mul(3)?)?
+            .checked_add(sizes.kv.checked_mul(2)?)?
             .checked_add(sizes.inter.checked_mul(3)?)?
             .checked_add(sizes.logit_in)?
             .checked_add(sizes.logits)?;
@@ -131,14 +129,13 @@ impl Workspace {
             stream_a: bf16(sizes.hidden)?,
             stream_b: bf16(sizes.hidden)?,
             normed: bf16(sizes.hidden)?,
+            proj: bf16(sizes.hidden)?,
             qkv: bf16(
                 sizes
                     .heads
                     .checked_add(sizes.kv.checked_mul(2).ok_or_else(overflow)?)
                     .ok_or_else(overflow)?,
             )?,
-            q_normed: bf16(sizes.heads)?,
-            k_normed: bf16(sizes.kv)?,
             q: bf16(sizes.heads)?,
             attn: bf16(sizes.heads)?,
             gate_up: bf16(sizes.inter.checked_mul(2).ok_or_else(overflow)?)?,

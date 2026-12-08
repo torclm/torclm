@@ -312,6 +312,7 @@ impl AttentionKernels {
             .module
             .prepare_attention_reference(config)
             .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
         self.module
             .attention_reference(
                 stream,

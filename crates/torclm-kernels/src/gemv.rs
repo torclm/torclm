@@ -319,6 +319,7 @@ impl GemvKernels {
             .module
             .prepare_gemv_reference(config)
             .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
         self.module
             .gemv_reference(stream, &prepared, x, w, n as u64, k as u64, y)
             .map_err(|e| launch_error(e.to_string()))
@@ -358,6 +359,7 @@ impl GemvKernels {
             .module
             .prepare_gemv_rows(config)
             .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
         self.module
             .gemv_rows(stream, &prepared, x, w, m as u64, n as u64, k as u64, y)
             .map_err(|e| launch_error(e.to_string()))

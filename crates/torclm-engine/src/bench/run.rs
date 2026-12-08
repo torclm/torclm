@@ -122,6 +122,7 @@ impl Bench<'_, '_> {
                         mean(&pick(|w| w.held_at_start)),
                         DECODE_STEPS,
                     ),
+                    launches_per_step: mean(&pick(|w| w.launches_per_step)),
                 }
             }
             Workload::Ttft { warm, .. } => {

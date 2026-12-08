@@ -1,26 +1,28 @@
-//! The two blocks that touch the KV cache: [`rope_and_store`] writes it, [`attention`] reads it.
-//! Re-exported by [`blocks`](super), so families name them `blocks::rope_and_store` and
-//! `blocks::attention`.
+//! The two blocks that touch the KV cache: [`qk_norm_rope_and_store`] writes it, [`attention`]
+//! reads it. Re-exported by [`blocks`](super), so families name them
+//! `blocks::qk_norm_rope_and_store` and `blocks::attention`.
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
+use torclm_kernels::Bf16;
+use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_kernels::registry::{AttentionP, Kernels};
-use torclm_kernels::{Bf16, Strided};
 
 use super::{holds, product, shape_error};
 use crate::{DeviceBatch, LayerKv, LayerKvMut, ModelError, ModelShape};
 
-// ---- rope_and_store ------------------------------------------------------------------------
+// ---- qk_norm_rope_and_store ----------------------------------------------------------------
 
-/// Sizes of the buffers `rope_and_store` touches, in values.
+/// Sizes of the buffers `qk_norm_rope_and_store` touches, in values.
 #[derive(Debug, Clone, Copy)]
 pub struct RopeLens {
-    /// `q` and `q_out`.
-    pub q: usize,
-    /// `k`.
-    pub k: usize,
-    /// `v`, whose rows are where [`check_rope_and_store`]'s `v_at` says.
-    pub v: usize,
+    /// The fused q/k/v projection's output, read where [`check_qk_norm_rope_and_store`]'s layout
+    /// says.
+    pub qkv: usize,
+    /// The shorter of the two per-head norm weights (queries' and keys').
+    pub norm_weight: usize,
+    /// The rotated queries' output.
+    pub q_out: usize,
     /// Each cache buffer.
     pub cache: usize,
     /// The angle table: `shape.max_positions` rows of `head_dim` values.
@@ -29,17 +31,17 @@ pub struct RopeLens {
     pub positions: usize,
 }
 
-/// `rows` tokens of `shape.heads` query heads and `shape.kv_heads` key/value heads, stored in a
-/// pool of `capacity` slots, rotated by a table of the model's `shape.max_positions` positions;
-/// the values' rows of `kv_heads * head_dim` are read from `v` at `v_at`.
-pub fn check_rope_and_store(
+/// `rows` tokens of `shape.heads` query heads and `shape.kv_heads` key/value heads read from the
+/// fused q/k/v output at `at`, stored in a pool of `capacity` slots, rotated by a table of the
+/// model's `shape.max_positions` positions.
+pub fn check_qk_norm_rope_and_store(
     shape: &ModelShape,
     rows: usize,
     capacity: usize,
     lens: RopeLens,
-    v_at: Strided,
+    at: QkvAt,
 ) -> Result<(), ModelError> {
-    const B: &str = "rope_and_store";
+    const B: &str = "qk_norm_rope_and_store";
     if lens.positions != rows {
         return Err(shape_error(
             B,
@@ -49,20 +51,19 @@ pub fn check_rope_and_store(
             ),
         ));
     }
+    let q_width = product(B, shape.heads, shape.head_dim)?;
     let kv_width = product(B, shape.kv_heads, shape.head_dim)?;
-    holds(
-        B,
-        "q",
-        lens.q,
-        product(B, rows, shape.heads * shape.head_dim)?,
-    )?;
-    holds(B, "k", lens.k, product(B, rows, kv_width)?)?;
-    v_at.check(kv_width)
-        .map_err(|detail| shape_error(B, detail))?;
-    let v_needed = v_at
-        .needed(rows, kv_width)
-        .ok_or_else(|| shape_error(B, format!("{rows} rows of v at {v_at:?} overflow")))?;
-    holds(B, "v", lens.v, v_needed)?;
+    let mut qkv_needed = 0;
+    for (view, width) in at.views().into_iter().zip([q_width, kv_width, kv_width]) {
+        view.check(width).map_err(|detail| shape_error(B, detail))?;
+        let needed = view
+            .needed(rows, width)
+            .ok_or_else(|| shape_error(B, format!("{rows} rows at {at:?} overflow")))?;
+        qkv_needed = qkv_needed.max(needed);
+    }
+    holds(B, "qkv", lens.qkv, qkv_needed)?;
+    holds(B, "norm weight", lens.norm_weight, shape.head_dim)?;
+    holds(B, "q_out", lens.q_out, product(B, rows, q_width)?)?;
     holds(B, "cache", lens.cache, product(B, capacity, kv_width)?)?;
     holds(
         B,
@@ -85,20 +86,22 @@ fn same_pool(block: &'static str, uploaded: usize, capacity: usize) -> Result<()
     Ok(())
 }
 
-/// Rotates the queries and keys by their positions and writes the keys (rotated) and values
-/// into the layer's cache, each row at its slot of the pool (its request's block table). The
-/// values are read where they are (`v_at`: inside the fused q/k/v output). The
-/// batch is the step's [`DeviceBatch`]: its checked `RopeRows` are the only way positions and
-/// slots reach the kernel, and what is inside the batch is no concern of the model family.
+/// The per-head RMSNorm of the queries (`q_norm`) and keys (`k_norm`), read where they are in
+/// the fused q/k/v output (`at`), their rotation by the rows' positions, and the write of the keys
+/// (rotated) and values into the layer's cache, each row at its slot of the pool (its request's
+/// block table); the rotated queries go to `q_out`, where attention reads them. One kernel
+/// (`qk_norm_rope_store`), with the bits of the two norms and the rotation it replaces. The batch
+/// is the step's [`DeviceBatch`]: its checked `RopeRows` are the only way positions and slots
+/// reach the kernel, and what is inside the batch is no concern of the model family.
 #[allow(clippy::too_many_arguments)]
-pub fn rope_and_store(
+pub fn qk_norm_rope_and_store(
     gpu: &Gpu,
     kernels: &Kernels,
     shape: &ModelShape,
     rows: usize,
-    q: &DeviceBuffer<Bf16>,
-    k: &DeviceBuffer<Bf16>,
-    (v, v_at): (&DeviceBuffer<Bf16>, Strided),
+    (qkv, at): (&DeviceBuffer<Bf16>, QkvAt),
+    (q_norm, k_norm): (&DeviceBuffer<Bf16>, &DeviceBuffer<Bf16>),
+    eps: f32,
     batch: &DeviceBatch,
     table: &DeviceBuffer<Bf16>,
     q_out: &mut DeviceBuffer<Bf16>,
@@ -112,25 +115,27 @@ pub fn rope_and_store(
     let rope_rows = batch.rope_rows()?;
     let lens = RopeLens {
         positions: rope_rows.len(),
-        q: q.len().min(q_out.len()),
-        k: k.len(),
-        v: v.len(),
+        qkv: qkv.len(),
+        norm_weight: q_norm.len().min(k_norm.len()),
+        q_out: q_out.len(),
         cache: k_cache.len().min(v_cache.len()),
         table: table.len(),
     };
-    check_rope_and_store(shape, rows, capacity, lens, v_at)?;
-    same_pool("rope_and_store", rope_rows.slot_capacity(), capacity)?;
-    Ok(kernels.rope.apply_and_store(
+    check_qk_norm_rope_and_store(shape, rows, capacity, lens, at)?;
+    same_pool(
+        "qk_norm_rope_and_store",
+        rope_rows.slot_capacity(),
+        capacity,
+    )?;
+    Ok(kernels.qk_norm_rope.norm_rope_and_store(
         gpu.stream(),
-        q,
-        k,
-        (v, v_at),
+        (qkv, at),
+        (q_norm, k_norm),
         rope_rows,
         table,
         rows,
-        shape.heads,
-        shape.kv_heads,
-        shape.head_dim,
+        (shape.heads, shape.kv_heads, shape.head_dim),
+        eps,
         q_out,
         k_cache,
         v_cache,
@@ -171,7 +176,7 @@ pub fn check_attention(
 
 /// Causal grouped-query attention of each row against its request's positions up to its own,
 /// read through its block table, with the softmax scale `1 / sqrt(head_dim)`. The rows' keys
-/// and values must be stored already (`rope_and_store`).
+/// and values must be stored already (`qk_norm_rope_and_store`).
 ///
 /// **The kernel is chosen by row kind and precision, never by row count.** Decode rows go to the
 /// split-K decode attention (`attention_decode`); prompt rows to the tensor-core prefill attention

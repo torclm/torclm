@@ -24,15 +24,17 @@
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
+use torclm_kernels::Bf16;
 use torclm_kernels::gemv::MAX_ROWS as GEMV_MAX_ROWS;
 use torclm_kernels::registry::{Kernels, LinearRoute};
-use torclm_kernels::{Bf16, Strided};
 
 use crate::{MAX_LOGIT_ROWS, ModelError};
 
 mod attention;
 
-pub use attention::{RopeLens, attention, check_attention, check_rope_and_store, rope_and_store};
+pub use attention::{
+    RopeLens, attention, check_attention, check_qk_norm_rope_and_store, qk_norm_rope_and_store,
+};
 
 fn shape_error(block: &'static str, detail: String) -> ModelError {
     ModelError::Shape { block, detail }
@@ -113,8 +115,8 @@ pub fn check_rms_norm(
     holds("rms_norm", "out", out_len, values)
 }
 
-/// RMSNorm of each of `rows` rows of `width` values. For a per-head norm, pass `rows * heads`
-/// rows of `head_dim`, or use [`rms_norm_heads`] to read the heads where they are.
+/// RMSNorm of each of `rows` rows of `width` values (the per-head norms of the queries and keys
+/// are part of [`qk_norm_rope_and_store`]).
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm(
     gpu: &Gpu,
@@ -130,57 +132,6 @@ pub fn rms_norm(
     Ok(kernels
         .rmsnorm
         .rmsnorm(gpu.stream(), x, weight, out, rows, width, eps)?)
-}
-
-/// `tokens` tokens of `heads` rows of `width` values read from `x` at `at` (each token's heads
-/// side by side, as in a fused projection's output), into `tokens * heads` contiguous rows.
-#[allow(clippy::too_many_arguments)]
-pub fn check_rms_norm_heads(
-    tokens: usize,
-    heads: usize,
-    width: usize,
-    at: Strided,
-    x_len: usize,
-    weight_len: usize,
-    out_len: usize,
-) -> Result<(), ModelError> {
-    const B: &str = "rms_norm_heads";
-    let token_width = product(B, heads, width)?;
-    at.check(token_width)
-        .map_err(|detail| shape_error(B, detail))?;
-    let needed = at
-        .needed(tokens, token_width)
-        .ok_or_else(|| shape_error(B, format!("{tokens} tokens at {at:?} overflow")))?;
-    holds(B, "x", x_len, needed)?;
-    holds(B, "weight", weight_len, width)?;
-    holds(B, "out", out_len, product(B, tokens, token_width)?)
-}
-
-/// The per-head RMSNorm of `tokens` tokens of `heads` heads of `width` values, read from `x` at
-/// `at` (a per-head norm of the queries or of the keys, straight out of the fused q/k/v output),
-/// into `out` as `[token][head][width]`. Each row gets the bits [`rms_norm`] gives it from a
-/// contiguous copy: the kernel and its arithmetic are the same, only the addresses differ.
-#[allow(clippy::too_many_arguments)]
-pub fn rms_norm_heads(
-    gpu: &Gpu,
-    kernels: &Kernels,
-    (x, at): (&DeviceBuffer<Bf16>, Strided),
-    weight: &DeviceBuffer<Bf16>,
-    (tokens, heads): (usize, usize),
-    width: usize,
-    eps: f32,
-    out: &mut DeviceBuffer<Bf16>,
-) -> Result<(), ModelError> {
-    check_rms_norm_heads(tokens, heads, width, at, x.len(), weight.len(), out.len())?;
-    Ok(kernels.rmsnorm.rmsnorm_strided(
-        gpu.stream(),
-        (x, at),
-        weight,
-        out,
-        (tokens, heads),
-        width,
-        eps,
-    )?)
 }
 
 // ---- linear --------------------------------------------------------------------------------
@@ -253,7 +204,7 @@ pub fn linear(
     Ok(())
 }
 
-// ---- swiglu and add ------------------------------------------------------------------------
+// ---- swiglu, add, add_rms_norm ----------------------------------------------------------------
 
 /// `n` values from each of two inputs into an output.
 fn check_elementwise(
@@ -313,6 +264,51 @@ pub fn add(
 ) -> Result<(), ModelError> {
     check_add(n, a.len(), b.len(), out.len())?;
     Ok(kernels.add.add(gpu.stream(), a, b, out, n)?)
+}
+
+/// The sizes `add_rms_norm` needs: `rows` rows of `width` values in each of the two inputs and
+/// the two outputs, and a `width`-long weight.
+pub fn check_add_rms_norm(
+    rows: usize,
+    width: usize,
+    (a_len, b_len): (usize, usize),
+    weight_len: usize,
+    (sum_len, out_len): (usize, usize),
+) -> Result<(), ModelError> {
+    const B: &str = "add_rms_norm";
+    let values = product(B, rows, width)?;
+    holds(B, "a", a_len, values)?;
+    holds(B, "b", b_len, values)?;
+    holds(B, "weight", weight_len, width)?;
+    holds(B, "sum", sum_len, values)?;
+    holds(B, "out", out_len, values)
+}
+
+/// A residual add and the RMSNorm of its result, in one kernel: `sum = round(a + b)` (`sum` is
+/// the other stream) and `out` the RMSNorm of `sum` scaled by `weight`, for `rows` rows of
+/// `width` values; the bits of [`add`] then [`rms_norm`].
+#[allow(clippy::too_many_arguments)]
+pub fn add_rms_norm(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    (a, b): (&DeviceBuffer<Bf16>, &DeviceBuffer<Bf16>),
+    weight: &DeviceBuffer<Bf16>,
+    rows: usize,
+    width: usize,
+    eps: f32,
+    sum: &mut DeviceBuffer<Bf16>,
+    out: &mut DeviceBuffer<Bf16>,
+) -> Result<(), ModelError> {
+    check_add_rms_norm(
+        rows,
+        width,
+        (a.len(), b.len()),
+        weight.len(),
+        (sum.len(), out.len()),
+    )?;
+    Ok(kernels
+        .add_rmsnorm
+        .add_rmsnorm(gpu.stream(), (a, b), weight, sum, out, rows, width, eps)?)
 }
 
 // ---- logits --------------------------------------------------------------------------------

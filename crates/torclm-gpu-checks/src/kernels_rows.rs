@@ -9,6 +9,8 @@
 mod gather_add;
 mod swiglu_norm;
 
+pub(crate) use swiglu_norm::mean_square_four_rows;
+
 use std::path::Path;
 
 use cuda_core::DeviceBuffer;
