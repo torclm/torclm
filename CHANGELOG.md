@@ -4,12 +4,14 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
-Planned for 0.2.0: Qwen3-8B in BF16, faster (M4a). Measured with `torclm bench` at `2b7bd42` against the build before this work, on a DGX Spark on 8 December 2026: the first token of a 4,000-token prompt comes in 0.96 s instead of 1.49, of a 32,000-token prompt in 13.3 s instead of 44.3, of a 120,000-token prompt (YaRN) in 1.9 min instead of 9.1; one request decodes at 14.4 tokens/s instead of 14.0, eight at 1K at 103 instead of 101. The prompt targets for time to first token were met; the decode targets and the prompt projections' share of the peak were not ([README](README.md#status)). No CUDA graphs yet (planned for 0.5.0). Under `--exact` the oracle comparison gives 0.1.0's figures (corpus NLL difference 0.000910, YaRN 0.000648); the default rounds the prompt attention's weights to BF16 ([precision](docs/serving.md#precision)).
+## [0.2.0] - 2026-12-08
+
+Qwen3-8B in BF16, faster (M4a): tensor-core attention for prompts, fused projections and row kernels, a faster decode attention at short contexts, and `torclm bench` to measure them. Measured with `torclm bench` at `2b7bd42` (where Qwen3-8B runs the same kernels as in this release) against the build before this work, on a DGX Spark on 8 December 2026: the first token of a 4,000-token prompt comes in 0.96 s instead of 1.49, of a 32,000-token prompt in 13.3 s instead of 44.3, of a 120,000-token prompt (YaRN) in 1.9 min instead of 9.1; one request decodes at 14.4 tokens/s instead of 14.0, eight at 1K at 103 instead of 101. The prompt targets for time to first token were met; the decode targets and the prompt projections' share of the peak were not ([README](README.md#status)). No CUDA graphs yet (planned for 0.5.0). The default now rounds the prompt attention's weights to BF16 and is held to references made with the same rounding; `--exact` keeps 0.1.0's FP32 attention and its figures (corpus NLL difference 0.000910, YaRN 0.000648) ([precision](docs/serving.md#precision)).
 
 ### Added
 
 - `torclm bench`: the engine's speed on fixed workloads (decode at batch 1, 4 and 8 after prompts of a line, 1K and 4K tokens; time to first token at 4K and 32K, cold and warm, and at 120K with YaRN), each line with its median, its range and its share of the day's memory ceiling (decode) or tensor-core peak (prompts), a receipt header and `--csv` ([measuring speed](docs/bench.md)).
-- The precision configuration (design §5.8): the lossy choices a model is served with, printed at start-up (`precision attention_p=bf16`), on every `torclm bench` line and in its CSV (a last column, `precision`), and named in the prefix cache's root. `--exact` on `serve`, `chat` and `bench` turns them all off ([precision](docs/serving.md#precision)).
+- The precision configuration (design §5.8): the lossy choices a model is served with, printed at start-up (`precision attention_p=bf16`), on every `torclm bench` line and in its CSV (a column, `precision`), and named in the prefix cache's root. `--exact` on `serve`, `chat` and `bench` turns them all off ([precision](docs/serving.md#precision)).
 - Tensor-core attention for prompt rows (`attention_prefill_mma_flash`): FlashAttention-2's structure on the tensor cores, the four query heads of a key/value head in one block, the softmax weights rounded to BF16 (`attention_p=bf16`, the default). The FP32 kernel stays, under `--exact` ([kernels](docs/kernels.md#tensor-core-prompt-attention-attention_prefill_mma_flash)).
 - Fused row kernels (`add_rmsnorm_rows`: the residual add and the RMSNorm after it; `qk_norm_rope_store`: the per-head norms of the queries and keys, RoPE and the KV-cache write, one warp a head), each with the bits of the kernels it replaces, checked bit for bit against them: a decode step of Qwen3-8B makes 10 launches a layer instead of 14 ([kernels](docs/kernels.md#fused-row-kernels-add_rmsnorm_rows-and-qk_norm_rope_store)).
 - `torclm bench` prints the kernel launches a decode step, on each decode line and in a CSV column, `launches_per_step`, and the GPU's temperature and SM clock at each workload's start (`nvidia-smi`), on each line and in the last two CSV columns, `gpu_temperature_c` and `sm_clock_mhz` ([measuring speed](docs/bench.md)).
@@ -17,17 +19,36 @@ Planned for 0.2.0: Qwen3-8B in BF16, faster (M4a). Measured with `torclm bench` 
 
 ### Changed
 
+- **Replies in the default mode can differ from 0.1.0's.** The prompt rows' attention weights are rounded to BF16 before they multiply the values, so the numbers of a prompt's forward pass, and through them a reply, can change in their last bits; `--exact` computes them in FP32, as 0.1.0 did. Decode rows' attention is unchanged (FP32), and `--reproducible` still makes a reply bit-identical whatever runs beside it, in either mode.
 - The q, k and v projections of a layer run as one product, over their weights laid side by side at load (`[6144][4096]` for Qwen3-8B), and gate and up as one (`[24576][4096]`); each output keeps the bits of the separate product. The prompt GEMM's ring is in dynamic shared memory, and a third configuration, `gemm_mma_deep` (256 x 128 tiles, 4 stages, 96 KiB), serves products whose `k` is more than twice their `n` (the down projection) from 1,024 rows; a row gets the same bits from all three configurations ([kernels](docs/kernels.md)).
-- The activation workspace holds 2 KiB less a row for Qwen3-8B (other sizes in proportion to their heads and width): the normalized queries and keys are no longer kept (the fused kernel writes the rotated queries and the cache directly), and a projection's output before its residual add has its own buffer.
+- The activation workspace holds 6 KiB more a row for Qwen3-8B than in 0.1.0 (about 12 MiB at steps of 2,048 rows; other sizes in proportion to their width and heads): a projection's output before its residual add has its own buffer, so the fused add can write the next norm; the normalized queries and keys are no longer kept (the fused kernel writes the rotated queries and the cache directly).
 - Decode attention at short contexts: the split kernel keeps its table entries in shared memory, spreads a short split's scores over its warps, loads eight values at a time, and gives each query head a block of its own when a launch has little work. The outputs are bit-identical; a batch-1 decode step of Qwen3-8B after a short prompt takes 69.4 ms instead of 70.7 ([kernels](docs/kernels.md#fast-attention-attention_prefill_tiled-and-attention_decode_split--attention_decode_merge)). `attention_decode_grid` (GPU checks) times the decode attention with the L2 cache cleared.
 - The GPU checks' per-kernel `INFO bench` lines time the device with CUDA events instead of the host's wall time around a launch and a synchronization; short kernels read faster than before.
 - The prefix cache's root names the precision configuration (encoding `v2`): blocks computed under `--exact` are never served to the default configuration, nor the other way round.
+- The archive's binary needs glibc 2.39 or newer (0.1.0's needed 2.34): it now refers to `pidfd_spawnp` and `pidfd_getpid`, versioned 2.39, through the Rust standard library's process spawning. DGX OS, on Ubuntu 24.04, ships 2.39.
 - `torclm bench` runs the prompt workloads before the decode ones, so a long decode does not heat the GPU before a prompt is timed.
 - `attention_decode_split`'s pinned shared memory is 16,560 bytes (was 16,420): the kernel keeps its split's 32 table entries in shared memory, and the kernel module now declares dynamic shared memory, so `ptxas` rounds each kernel's static arrays up to its 16-byte alignment.
 
 ### Security
 
 - `serde_json` 1.0.157 (was 1.0.154), which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. Release 0.1.0 carries the older version; no 0.1.1 is planned, so upgrading to 0.2.0 is the fix.
+
+### Checked
+
+Measured on a DGX Spark with Qwen3-8B on the release's code (commit `e0a714a` of the release pull request; its later commits change only documentation), no CI job running; receipts in the release pull request:
+
+- `torclm bench`, two more runs of each workload, each in a fresh process: every figure within 1.1 % of the ones above (first token at 4,000 tokens 0.96 s, at 32,000 13.2 s, at 120,000 with YaRN 1.9 min; one request after a short prompt 14.40 tokens/s, four at 1K 55.0, eight at 1K 103.2).
+- The GPU checks: 119 pass, none fail, with and without the driver's PTX JIT. In the default mode, against the `-bf16p` references: corpus NLL difference 0.000635 against 0.0014274, YaRN 0.000481 against 0.0029665, the 29,888-token prompt 0.003507 against 0.0062402. The long YaRN set, informative in this mode, is over its limit on its 40,000-token prompt as it was on `main` (NLL difference 0.00399 against 0.00333; set corpus 0.00218 against 0.00183) and passes with the engine's own RoPE table. Under `--exact`, against the original references: 0.000910 against 0.0025825 and YaRN 0.000648 against 0.0024952, as in 0.1.0, and E1 passes. The eleven engine equality tests pass.
+- compute-sanitizer (memcheck, racecheck, synccheck) finds no error on the reduced cases of every kernel changed since 0.1.0.
+- Qwen3-4B, under `--exact`, against its own references: the oracle comparison passes (corpus NLL difference 0.003521 against the current limit, 0.003800). Its batching check, E1, is above that limit in the default schedules (0.004270 and 0.004891), as on 0.1.0's code (0.004270), and passes in the reproducible ones (0.003711). A diagnosis is open.
+
+### Limits
+
+The limits of 0.1.0 hold, with these changes:
+
+- **Long prompts start faster**: a cold 32,000-token prompt takes about 13 s and a 120,000-token one (YaRN) about 2 minutes, against 45 s and 9 minutes in 0.1.0; the prefix cache still answers a conversation's next turn from the blocks it holds.
+- **Decode speed has barely moved**: one request decodes at about 14.4 tokens/s (0.1.0: 14.0), the decode targets of M4a were missed, and the GPU still idles between kernel launches until CUDA graphs (0.5.0).
+- **Qwen3-4B**: its batching check (E1) is above the current corpus limit in the default schedules, as on 0.1.0's code; a diagnosis is open. The default mode's BF16 attention weights have references for Qwen3-8B only.
 
 ## [0.1.0] - 2026-12-06
 
@@ -120,5 +141,6 @@ Honest limits of 0.1.0:
 - **No proxy support for hub downloads**: `HTTPS_PROXY` and the like are ignored; behind a proxy, download with `hf download` and run TorcLM on the cache (`--offline`).
 - **No packages**: one archive for aarch64 Linux, `sm_121a`; other machines build from source.
 
-[Unreleased]: https://github.com/torclm/torclm/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/torclm/torclm/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/torclm/torclm/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/torclm/torclm/releases/tag/v0.1.0
