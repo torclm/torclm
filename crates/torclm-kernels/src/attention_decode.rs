@@ -79,6 +79,17 @@ pub fn scratch_len(heads: usize, head_dim: usize, max_positions: usize) -> Optio
 /// negative, so the merge recognises it and writes nothing.
 const IGNORED: f32 = -1.0;
 
+/// Keys of a split one quarter of the split block's threads weighs values over, in order.
+const QUARTER: usize = SPLIT / 4;
+
+/// Keys whose values a thread loads before it weighs them: the loads of a batch are in flight
+/// together, the weighting keeps the keys' order.
+const VALUE_BATCH: usize = 8;
+
+/// Table entries of a split: warp 0 reads them, one a lane.
+const ENTRIES: usize = SPLIT / BLOCK_SIZE;
+const _: () = assert!(ENTRIES <= 32 && SPLIT % BLOCK_SIZE == 0 && SPLIT % 4 == 0);
+
 /// Values of the split block's shared arrays.
 const S_LEN: usize = HEADS_PER_BLOCK * SPLIT;
 const PART_LEN: usize = 4 * HEADS_PER_BLOCK * HEAD_DIM;
@@ -182,6 +193,8 @@ mod kernels {
         static mut PART: SharedArray<f32, PART_LEN> = SharedArray::UNINIT;
         /// `m_s` and `l_s` of each head; then whether a table entry is outside the pool.
         static mut ML: SharedArray<f32, ML_LEN> = SharedArray::UNINIT;
+        /// The split's table entries, entry `e` for positions `start + 16 e ..`.
+        static mut TABLE: SharedArray<u32, ENTRIES> = SharedArray::UNINIT;
 
         let (n_rows, heads, kv_heads) = (n_rows as usize, heads as usize, kv_heads as usize);
         let (splits, max_splits) = (splits as usize, max_splits as usize);
@@ -240,16 +253,24 @@ mod kernels {
         } else {
             SPLIT
         };
-        // The table entries of the split are blocks of the pool: warp 0 checks the (at most 32)
-        // entries, lane e entry start / 16 + e.
+        // The table entries of the split are blocks of the pool: warp 0 reads and checks the (at
+        // most 32) entries, lane e entry start / 16 + e, and keeps them for the loops below.
         if warp_id == 0 {
             let entries = (start + keys - 1) / BLOCK_SIZE - start / BLOCK_SIZE + 1;
+            let read = ok && lane < entries;
             // SAFETY: ok means the row's position is inside its table (start / 16 + e <=
             // position / 16 < width), so table + start / 16 + e < tables.len().
-            let bad = ok
-                && lane < entries
-                && u64::from(unsafe { *tables.get_unchecked(table + start / BLOCK_SIZE + lane) })
-                    >= pool_blocks;
+            let entry = if read {
+                unsafe { *tables.get_unchecked(table + start / BLOCK_SIZE + lane) }
+            } else {
+                0
+            };
+            if read {
+                // SAFETY: lane < entries <= 32 = ENTRIES (keys <= SPLIT); one writer a slot,
+                // read after the barrier below.
+                unsafe { TABLE[lane] = entry };
+            }
+            let bad = read && u64::from(entry) >= pool_blocks;
             let any_bad = warp::ballot_sync(u32::MAX, bad) != 0;
             if lane == 0 {
                 // SAFETY: index 8 < 9; one writer, read after the barrier.
@@ -269,14 +290,13 @@ mod kernels {
             return;
         }
 
-        // The slot of key j of the split. SAFETY of each call: j < keys, so start + j <=
-        // position, whose table entry is inside the table and a block of the pool (checked
-        // above); the slot is below pool_blocks * 16.
+        // The slot of key j of the split. Each call has j < keys, so start + j <= position, whose
+        // table entry warp 0 kept (entry j / 16, start being a multiple of 16) and checked to be
+        // a block of the pool: the slot is below pool_blocks * 16.
         let slot = |j: usize| -> usize {
-            let p = start + j;
-            // SAFETY: as above.
-            let entry = unsafe { *tables.get_unchecked(table + p / BLOCK_SIZE) } as usize;
-            entry * BLOCK_SIZE + p % BLOCK_SIZE
+            // SAFETY: j / 16 < entries <= ENTRIES, written before the barrier above.
+            let entry = unsafe { TABLE[j / BLOCK_SIZE] } as usize;
+            entry * BLOCK_SIZE + j % BLOCK_SIZE
         };
 
         // The query: lane i holds dimensions 4 i .. 4 i + 4 of each head.
@@ -298,9 +318,12 @@ mod kernels {
             h += 1;
         }
 
-        // Scores: warp v takes keys 64 v .. 64 v + 64, four at a time.
-        let mut j0 = warp_id * 64;
-        while j0 < warp_id * 64 + 64 {
+        // Scores: warp v takes keys `chunk v .. chunk (v + 1)`, four at a time, `chunk` the keys
+        // rounded up to 32 over the 8 warps (64 for a whole split), so a short split spreads over
+        // the warps. Each score is the same arithmetic whichever warp does it.
+        let chunk = keys.div_ceil(32) * 4;
+        let mut j0 = warp_id * chunk;
+        while j0 < warp_id * chunk + chunk {
             let mut kw = [[0u32; 2]; 4];
             let mut u = 0usize;
             while u < 4 {
@@ -325,7 +348,8 @@ mod kernels {
                             dot = qf[h][3].mul_add(k[3], dot);
                             let dot = warp::reduce_sum_f32(dot);
                             if lane == h {
-                                // SAFETY: h < 4, j0 + u < 512: inside S; one writer a slot.
+                                // SAFETY: h < 4, j0 + u < keys <= 512: inside S; one writer a
+                                // slot.
                                 unsafe { S[h * SPLIT + j0 + u] = dot * scale };
                             }
                         }
@@ -383,31 +407,46 @@ mod kernels {
         thread::sync_threads();
 
         // Weighted values: thread t takes dimensions 2 (t % 64) and the next, over the keys of
-        // quarter t / 64 (keys 128 (t / 64) ..), in increasing order.
+        // quarter t / 64 (keys 128 (t / 64) ..), in increasing order; the values of 8 keys are
+        // loaded together, then weighed one key after the other.
         let (quarter, pair) = (tid / 64, tid % 64);
         let mut acc = [[0.0f32; 2]; HEADS_PER_BLOCK];
-        let end = if (quarter + 1) * 128 < keys {
-            (quarter + 1) * 128
+        let end = if (quarter + 1) * QUARTER < keys {
+            (quarter + 1) * QUARTER
         } else {
             keys
         };
-        let mut j = quarter * 128;
+        let mut j = quarter * QUARTER;
         while j < end {
-            let at = (slot(j) * kv_heads + kv) * HEAD_DIM + 2 * pair;
-            // SAFETY: as for the keys, in v_cache, 4-byte aligned.
-            let w = unsafe { *v_cache.as_ptr().add(at).cast::<u32>() };
-            let (a, c) = (lo(w), hi(w));
-            let mut h = 0usize;
-            while h < HEADS_PER_BLOCK {
-                if h < nh {
-                    // SAFETY: h < 4, j < 512: inside S, written before the barrier above.
-                    let p = unsafe { S[h * SPLIT + j] };
-                    acc[h][0] = p.mul_add(a, acc[h][0]);
-                    acc[h][1] = p.mul_add(c, acc[h][1]);
+            let mut vw = [0u32; VALUE_BATCH];
+            let mut u = 0usize;
+            while u < VALUE_BATCH {
+                if j + u < end {
+                    let at = (slot(j + u) * kv_heads + kv) * HEAD_DIM + 2 * pair;
+                    // SAFETY: as for the keys, in v_cache, 4-byte aligned.
+                    vw[u] = unsafe { *v_cache.as_ptr().add(at).cast::<u32>() };
                 }
-                h += 1;
+                u += 1;
             }
-            j += 1;
+            let mut u = 0usize;
+            while u < VALUE_BATCH {
+                if j + u < end {
+                    let (a, c) = (lo(vw[u]), hi(vw[u]));
+                    let mut h = 0usize;
+                    while h < HEADS_PER_BLOCK {
+                        if h < nh {
+                            // SAFETY: h < 4, j + u < keys <= 512: inside S, written before the
+                            // barrier above.
+                            let p = unsafe { S[h * SPLIT + j + u] };
+                            acc[h][0] = p.mul_add(a, acc[h][0]);
+                            acc[h][1] = p.mul_add(c, acc[h][1]);
+                        }
+                        h += 1;
+                    }
+                }
+                u += 1;
+            }
+            j += VALUE_BATCH;
         }
         let mut h = 0usize;
         while h < HEADS_PER_BLOCK {
