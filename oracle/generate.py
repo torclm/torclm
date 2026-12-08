@@ -364,13 +364,19 @@ def main():
     from transformers import AutoModelForCausalLM, AutoTokenizer
     torch.use_deterministic_algorithms(True)
     torch.backends.cudnn.benchmark = False
+    # The references' precision rule (the owner's decision of 9 December 2026): every BF16
+    # product accumulates in FP32 to the end. PyTorch lets cuBLAS reduce split-k partial sums in
+    # BF16 (or FP16) by default, which moved up to half the outputs of some projections by a BF16
+    # step; disallowed here. FP32 products are FP32, not TF32 (NVIDIA's images can force TF32 by
+    # variable, which is refused).
+    if os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "0") != "0":
+        sys.exit("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE forces TF32: unset it")
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
     if args.attention in ("torclm_bf16p", "torclm_gemm"):
-        # FP32 products must be FP32, not TF32 (NVIDIA's images can force TF32 by variable).
-        if os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "0") != "0":
-            sys.exit(f"TORCH_ALLOW_TF32_CUBLAS_OVERRIDE forces TF32: unset it for {args.attention}")
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-        torch.set_float32_matmul_precision("highest")
         sys.path.insert(0, str(here))
     if args.attention == "torclm_bf16p":
         import bf16p_attention
@@ -438,6 +444,7 @@ def main():
             "generate_py_sha256": sha256(__file__),
             "prompts_json_sha256": sha256(prompts_path),
             "reruns": args.reruns, "reruns_identical": True if args.reruns > 1 else None,
+            "matmul_reductions": "FP32: BF16 and FP16 reduced-precision reductions disallowed, TF32 off",
         }
         # Only with the new options, so the manifests made without them keep their shape.
         if args.hf_overrides is not None:
