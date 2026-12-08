@@ -117,7 +117,7 @@ shared_bytes = 0
 [attention_decode_split]
 registers = 48
 local_bytes = 0
-shared_bytes = 16432
+shared_bytes = 16560
 
 [attention_decode_merge]
 registers = 40
