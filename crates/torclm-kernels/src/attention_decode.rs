@@ -5,9 +5,10 @@
 //! It computes what the reference kernel ([`crate::attention`]) computes for a row at position
 //! `p` (its context is `p + 1` keys), in two launches over a group of up to [`DECODE_GROUP`] rows:
 //!
-//! - `attention_decode_split`: one block per (row, key/value head, split `s`, up to
-//!   [`HEADS_PER_BLOCK`] query heads of the group): positions `512 s .. 512 s + 512` (those up to
-//!   `p`). Each key and value is read once from the pool for the query heads that share it. For
+//! - `attention_decode_split`: one block per (row, key/value head, split `s`, 1 or
+//!   [`HEADS_PER_BLOCK`] query heads of the group, [`heads_per_block`]): positions
+//!   `512 s .. 512 s + 512` (those up to `p`). Each key and value is read once from the pool for
+//!   the query heads of the block. For
 //!   each head it writes, in FP32, the split's largest score `m_s`, its sum of weights
 //!   `l_s = sum exp(score - m_s)` and its 128 weighted values `o_s = sum exp(score - m_s) v`.
 //! - `attention_decode_merge`: one block per (row, head) takes the splits `0..=p / 512` in order:
@@ -16,7 +17,8 @@
 //!
 //! **Why absolute splits.** A row's splits are fixed by its position alone, and so is every sum's
 //! order: the rows beside it in the step, their number and the group it fell in change nothing,
-//! so a row gets the same bits alone or in a batch (`attention_decode_batch_invariance`).
+//! so a row gets the same bits alone or in a batch (`attention_decode_batch_invariance`). How
+//! many heads a block takes does not change a head's arithmetic either.
 //!
 //! The partial results live in a scratch buffer of FP32 values, `[row of the group][head][split]
 //! [130]` (`m_s`, `l_s`, then `o_s`), [`scratch_len`] long, reused by every group.
@@ -35,7 +37,7 @@ use crate::registry::ModuleInfo;
 
 mod launch;
 
-pub use launch::AttentionDecodeKernels;
+pub use launch::{AttentionDecodeKernels, ONE_HEAD_WORK, heads_per_block};
 
 /// Positions of a split; split `s` holds positions `512 s .. 512 s + 512`.
 pub const SPLIT: usize = 512;
@@ -43,7 +45,7 @@ pub const SPLIT: usize = 512;
 /// Rows a pair of launches takes; the scratch holds this many rows' partial results.
 pub const DECODE_GROUP: usize = 16;
 
-/// Query heads of one key/value head a split block computes together.
+/// The most query heads of one key/value head a split block computes together.
 pub const HEADS_PER_BLOCK: usize = 4;
 
 /// Threads of a split block; the kernel's `block = (256, 1, 1)`, kept equal by hand.
@@ -88,7 +90,7 @@ const VALUE_BATCH: usize = 8;
 
 /// Table entries of a split: warp 0 reads them, one a lane.
 const ENTRIES: usize = SPLIT / BLOCK_SIZE;
-const _: () = assert!(ENTRIES <= 32 && SPLIT % BLOCK_SIZE == 0 && SPLIT % 4 == 0);
+const _: () = assert!(ENTRIES <= 32 && SPLIT.is_multiple_of(BLOCK_SIZE) && SPLIT.is_multiple_of(4));
 
 /// Values of the split block's shared arrays.
 const S_LEN: usize = HEADS_PER_BLOCK * SPLIT;
@@ -143,9 +145,10 @@ mod kernels {
         Some((row, position, s * width))
     }
 
-    /// Block `b` is split `b % splits` of query heads `4 c .. 4 c + 4` (`c` the next index, below
-    /// `ceil(group / 4)`, `group = heads / kv_heads`) of key/value head `kv` (the next) of entry
-    /// `g = b / (splits * ceil(group / 4) * kv_heads)` of the group, which is entry `first + g` of
+    /// Block `b` is split `b % splits` of query heads `n c .. n c + n` (`n = heads_per_block`,
+    /// 1 to 4; `c` the next index, below `ceil(group / n)`, `group = heads / kv_heads`) of
+    /// key/value head `kv` (the next) of entry `g = b / (splits * ceil(group / n) * kv_heads)` of
+    /// the group, which is entry `first + g` of
     /// `rows` (`g < group_rows`). For each of its heads, writes `m_s`, `l_s` and `o_s` at
     /// `((g * heads + head) * max_splits + split) * 130` of `scratch`.
     ///
@@ -184,6 +187,7 @@ mod kernels {
         pool_blocks: u64,
         splits: u64,
         max_splits: u64,
+        heads_per_block: u64,
         scale: f32,
         mut scratch: DisjointSlice<f32>,
     ) {
@@ -198,11 +202,19 @@ mod kernels {
 
         let (n_rows, heads, kv_heads) = (n_rows as usize, heads as usize, kv_heads as usize);
         let (splits, max_splits) = (splits as usize, max_splits as usize);
-        if head_dim != 128 || heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || splits == 0 {
+        let hpb = heads_per_block as usize;
+        if head_dim != 128
+            || heads == 0
+            || kv_heads == 0
+            || heads % kv_heads != 0
+            || splits == 0
+            || hpb == 0
+            || hpb > HEADS_PER_BLOCK
+        {
             return;
         }
         let group = heads / kv_heads;
-        let subgroups = group.div_ceil(HEADS_PER_BLOCK);
+        let subgroups = group.div_ceil(hpb);
         let tid = thread::threadIdx_x() as usize;
         let (lane, warp_id) = (tid % 32, tid / 32);
         let mut b = thread::blockIdx_x() as usize;
@@ -215,11 +227,11 @@ mod kernels {
         if g >= group_rows as usize || g >= DECODE_GROUP {
             return;
         }
-        let h0 = kv * group + sub * HEADS_PER_BLOCK;
-        let nh = if group - sub * HEADS_PER_BLOCK < HEADS_PER_BLOCK {
-            group - sub * HEADS_PER_BLOCK
+        let h0 = kv * group + sub * hpb;
+        let nh = if group - sub * hpb < hpb {
+            group - sub * hpb
         } else {
-            HEADS_PER_BLOCK
+            hpb
         };
         let width = table_width as usize;
         let row = rows.get(first as usize + g).map(|&r| r as usize);
@@ -258,9 +270,9 @@ mod kernels {
         if warp_id == 0 {
             let entries = (start + keys - 1) / BLOCK_SIZE - start / BLOCK_SIZE + 1;
             let read = ok && lane < entries;
-            // SAFETY: ok means the row's position is inside its table (start / 16 + e <=
-            // position / 16 < width), so table + start / 16 + e < tables.len().
             let entry = if read {
+                // SAFETY: ok means the row's position is inside its table (start / 16 + e <=
+                // position / 16 < width), so table + start / 16 + e < tables.len().
                 unsafe { *tables.get_unchecked(table + start / BLOCK_SIZE + lane) }
             } else {
                 0
