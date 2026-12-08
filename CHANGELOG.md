@@ -10,10 +10,13 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 - The precision configuration (design §5.8): the lossy choices a model is served with, printed at start-up (`precision attention_p=bf16`), on every `torclm bench` line and in its CSV (a last column, `precision`), and named in the prefix cache's root. `--exact` on `serve`, `chat` and `bench` turns them all off ([precision](docs/serving.md#precision)).
 - Tensor-core attention for prompt rows (`attention_prefill_mma_flash`): FlashAttention-2's structure on the tensor cores, the four query heads of a key/value head in one block, the softmax weights rounded to BF16 (`attention_p=bf16`, the default). The FP32 kernel stays, under `--exact` ([kernels](docs/kernels.md#tensor-core-prompt-attention-attention_prefill_mma_flash)).
+- Fused row kernels (`add_rmsnorm_rows`: the residual add and the RMSNorm after it; `qk_norm_rope_store`: the per-head norms of the queries and keys, RoPE and the KV-cache write, one warp a head), each with the bits of the kernels it replaces, checked bit for bit against them: a decode step of Qwen3-8B makes 10 launches a layer instead of 14 ([kernels](docs/kernels.md#fused-row-kernels-add_rmsnorm_rows-and-qk_norm_rope_store)).
+- `torclm bench` prints the kernel launches a decode step, on each decode line and in a last CSV column, `launches_per_step` ([measuring speed](docs/bench.md)).
 - The default mode's own references: `oracle/generate.py --attention torclm_bf16p` (`oracle/bf16p_attention.py`, the kernel's rounding points) and the `-bf16p` reference sets and tolerances of Qwen3-8B, derived by the usual method before the engine was compared with them; `--exact` keeps the references it had ([checks](docs/checks.md)).
 
 ### Changed
 
+- The activation workspace holds 2 KiB less a row: the normalized queries and keys are no longer kept (the fused kernel writes the rotated queries and the cache directly), and a projection's output before its residual add has its own buffer.
 - The GPU checks' per-kernel `INFO bench` lines time the device with CUDA events instead of the host's wall time around a launch and a synchronization; short kernels read faster than before.
 - The prefix cache's root names the precision configuration (encoding `v2`): blocks computed under `--exact` are never served to the default configuration, nor the other way round.
 - `torclm bench` runs the prompt workloads before the decode ones, so a long decode does not heat the GPU before a prompt is timed.
