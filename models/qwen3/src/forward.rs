@@ -15,11 +15,17 @@
 //!
 //! The embedding comes before the layers; the head (the final norm and `lm_head`, on the rows
 //! whose logits are wanted) after. The buffers are the workspace's: `normed` holds a norm's
-//! output and, once that is consumed, a projection's output before its residual add.
+//! output, `proj` a projection's output before its residual add.
+//!
+//! Some lines are one kernel (fused row kernels, each with the bits of the kernels it replaces):
+//! the per-head norms, RoPE and the cache write (`qk_norm_rope_and_store`); each residual add and
+//! the norm after it (`add_rms_norm`), the feed-forward's add making the next layer's input norm,
+//! so only the first layer of a range runs `rms_norm` on its input and only the last a plain
+//! `add`.
 //!
 //! The fused weights (`weights::fused_weights`) are the checkpoint's tensors loaded back to
 //! back: one matrix product writes each row's queries, keys and values side by side, and the
-//! per-head norms and the cache write read them there ([`Strided`] views, no copy). Each output
+//! per-head norms and the cache write read them there (a [`QkvAt`] layout, no copy). Each output
 //! value is the one the separate product gave (the same row of the input, the same row of the
 //! weight, the same kernel arithmetic: only the width of the product changes).
 
@@ -27,10 +33,11 @@ use std::ops::Range;
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{Arena, Gpu, Region};
-use torclm_kernels::{Bf16, Strided};
+use torclm_kernels::Bf16;
+use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_model::blocks::{
-    add, attention, embed, gather_logit_rows, linear, lm_head, rms_norm, rms_norm_heads,
-    rope_and_store, swiglu,
+    add, add_rms_norm, attention, embed, gather_logit_rows, linear, lm_head,
+    qk_norm_rope_and_store, rms_norm, swiglu,
 };
 use torclm_model::rope::{upload_rope_table, upload_rope_table_from_pos_freqs};
 use torclm_model::{Forward, ModelError, ModelShape, Run, StepBatch, WeightMap};
@@ -118,8 +125,12 @@ impl Qwen3Forward {
 
     /// Decoder layer `i` over the `rows` rows of the residual stream (`ws.stream_a`), one block
     /// per line like the listing at the top of this file (so `rustfmt` is told to leave it).
+    /// `ws.normed` holds the layer's input norm when `normed_in` is true (the previous layer's
+    /// last add wrote it); otherwise the layer makes it first. The layer's last residual add also
+    /// makes the input norm of layer `next`, when given (`add_rms_norm`), or is a plain add.
     #[rustfmt::skip]
-    fn layer(&self, run: &mut Run<'_>, rows: usize, i: usize) -> Result<(), ModelError> {
+    fn layer(&self, run: &mut Run<'_>, rows: usize, i: usize, normed_in: bool, next: Option<usize>)
+        -> Result<(), ModelError> {
         let (gpu, kern, arena): (&Gpu, _, &Arena) = (run.gpu, run.kernels, run.arena);
         let (ws, kv) = (&mut *run.ws, &mut *run.kv);
         let s = &self.shape;
@@ -130,27 +141,33 @@ impl Qwen3Forward {
         let qkv_w = arena.view_as::<Bf16>(gpu, &self.fused[i].qkv)?;
         let gate_up_w = arena.view_as::<Bf16>(gpu, &self.fused[i].gate_up)?;
         // Where the queries, keys and values are in each row of `ws.qkv`.
-        let at = |offset| Strided { offset, stride: qkv_width };
-        let (q_at, k_at, v_at) = (at(0), at(q_width), at(q_width + kv_width));
+        let at = QkvAt::fused(q_width, kv_width);
 
         // Attention: x + o_proj(attention(rope(q_norm(q)), rope(k_norm(k)), v)).
-        rms_norm(gpu, kern, &ws.stream_a, &w.input_norm, rows, hidden, eps, &mut ws.normed)?;
+        if !normed_in {
+            rms_norm(gpu, kern, &ws.stream_a, &w.input_norm, rows, hidden, eps, &mut ws.normed)?;
+        }
         linear(gpu, kern, &ws.normed, &qkv_w, rows, qkv_width, hidden, &mut ws.qkv)?;
-        rms_norm_heads(gpu, kern, (&ws.qkv, q_at), &w.q_norm, (rows, s.heads), hd, eps, &mut ws.q_normed)?;
-        rms_norm_heads(gpu, kern, (&ws.qkv, k_at), &w.k_norm, (rows, s.kv_heads), hd, eps, &mut ws.k_normed)?;
-        rope_and_store(gpu, kern, s, rows, &ws.q_normed, &ws.k_normed, (&ws.qkv, v_at),
+        qk_norm_rope_and_store(gpu, kern, s, rows, (&ws.qkv, at), (&w.q_norm, &w.k_norm), eps,
             &ws.batch, &self.rope_table, &mut ws.q, kv.layer_mut(i))?;
         attention(gpu, kern, s, rows, &ws.q, kv.layer(i), &ws.batch, &mut ws.attn)?;
-        linear(gpu, kern, &ws.attn, &w.o_proj, rows, hidden, q_width, &mut ws.normed)?;
-        add(gpu, kern, &ws.stream_a, &ws.normed, rows * hidden, &mut ws.stream_b)?;
+        linear(gpu, kern, &ws.attn, &w.o_proj, rows, hidden, q_width, &mut ws.proj)?;
+        add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &w.post_norm, rows, hidden, eps,
+            &mut ws.stream_b, &mut ws.normed)?;
         ws.swap_streams();
 
         // Feed-forward: x + down_proj(silu(gate_proj(n)) * up_proj(n)), n = post_norm(x).
-        rms_norm(gpu, kern, &ws.stream_a, &w.post_norm, rows, hidden, eps, &mut ws.normed)?;
         linear(gpu, kern, &ws.normed, &gate_up_w, rows, gate_up_width, hidden, &mut ws.gate_up)?;
         swiglu(gpu, kern, &ws.gate_up, rows, inter, &mut ws.act)?;
-        linear(gpu, kern, &ws.act, &w.down_proj, rows, hidden, inter, &mut ws.normed)?;
-        add(gpu, kern, &ws.stream_a, &ws.normed, rows * hidden, &mut ws.stream_b)?;
+        linear(gpu, kern, &ws.act, &w.down_proj, rows, hidden, inter, &mut ws.proj)?;
+        match next {
+            Some(n) => {
+                let next_norm = arena.view_as::<Bf16>(gpu, &self.layers[n].input_norm)?;
+                add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &next_norm, rows, hidden, eps,
+                    &mut ws.stream_b, &mut ws.normed)?;
+            }
+            None => add(gpu, kern, &ws.stream_a, &ws.proj, rows * hidden, &mut ws.stream_b)?,
+        }
         ws.swap_streams();
         Ok(())
     }
@@ -203,8 +220,11 @@ impl Forward for Qwen3Forward {
                 detail: format!("layers {layers:?} of a model of {}", self.layers.len()),
             });
         }
-        for i in layers {
-            self.layer(run, batch.rows().len(), i)?;
+        // Each layer but the range's last makes the next one's input norm with its last add.
+        let rows = batch.rows().len();
+        for i in layers.clone() {
+            let next = (i + 1 < layers.end).then_some(i + 1);
+            self.layer(run, rows, i, i > layers.start, next)?;
         }
         Ok(())
     }
