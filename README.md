@@ -67,7 +67,7 @@ tar xzf torclm-0.2.0-aarch64-linux-sm_121a.tar.gz
 ./torclm-0.2.0-aarch64-linux-sm_121a/torclm check
 ```
 
-The archive holds the `torclm` binary (its kernels compiled in for `sm_121a`), `LICENSE`, `NOTICE`, the changelog and the third-party licences. The binary links only the system C libraries (glibc 2.34 or newer) and loads the NVIDIA driver at run time. `torclm check` says whether a machine qualifies.
+The archive holds the `torclm` binary (its kernels compiled in for `sm_121a`), `LICENSE`, `NOTICE`, the changelog and the third-party licences. The binary links only the system C libraries (glibc 2.39 or newer, as on DGX OS) and loads the NVIDIA driver at run time. `torclm check` says whether a machine qualifies.
 
 **From source.** [CONTRIBUTING.md](CONTRIBUTING.md#the-torclm-command) says how to build and run it.
 

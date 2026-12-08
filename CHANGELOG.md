@@ -25,6 +25,7 @@ Qwen3-8B in BF16, faster (M4a): tensor-core attention for prompts, fused project
 - Decode attention at short contexts: the split kernel keeps its table entries in shared memory, spreads a short split's scores over its warps, loads eight values at a time, and gives each query head a block of its own when a launch has little work. The outputs are bit-identical; a batch-1 decode step of Qwen3-8B after a short prompt takes 69.4 ms instead of 70.7 ([kernels](docs/kernels.md#fast-attention-attention_prefill_tiled-and-attention_decode_split--attention_decode_merge)). `attention_decode_grid` (GPU checks) times the decode attention with the L2 cache cleared.
 - The GPU checks' per-kernel `INFO bench` lines time the device with CUDA events instead of the host's wall time around a launch and a synchronization; short kernels read faster than before.
 - The prefix cache's root names the precision configuration (encoding `v2`): blocks computed under `--exact` are never served to the default configuration, nor the other way round.
+- The archive's binary needs glibc 2.39 or newer (0.1.0's needed 2.34): it now refers to `pidfd_spawnp` and `pidfd_getpid`, versioned 2.39, through the Rust standard library's process spawning. DGX OS, on Ubuntu 24.04, ships 2.39.
 - `torclm bench` runs the prompt workloads before the decode ones, so a long decode does not heat the GPU before a prompt is timed.
 - `attention_decode_split`'s pinned shared memory is 16,560 bytes (was 16,420): the kernel keeps its split's 32 table entries in shared memory, and the kernel module now declares dynamic shared memory, so `ptxas` rounds each kernel's static arrays up to its 16-byte alignment.
 
@@ -34,7 +35,7 @@ Qwen3-8B in BF16, faster (M4a): tensor-core attention for prompts, fused project
 
 ### Checked
 
-Measured on a DGX Spark with Qwen3-8B on the release's code (commit `e0a714a` of the release pull request; the last commit changes only this changelog, the README and three docs pages), no CI job running; receipts in the release pull request:
+Measured on a DGX Spark with Qwen3-8B on the release's code (commit `e0a714a` of the release pull request; its later commits change only this changelog, the README and three docs pages), no CI job running; receipts in the release pull request:
 
 - `torclm bench`, two more runs of each workload, each in a fresh process: every figure within 1.1 % of the ones above (first token at 4,000 tokens 0.96 s, at 32,000 13.2 s, at 120,000 with YaRN 1.9 min; one request after a short prompt 14.40 tokens/s, four at 1K 55.0, eight at 1K 103.2).
 - The GPU checks: 119 pass, none fail, with and without the driver's PTX JIT. In the default mode, against the `-bf16p` references: corpus NLL difference 0.000635 against 0.0014274, YaRN 0.000481 against 0.0029665, the 29,888-token prompt 0.003507 against 0.0062402. The long YaRN set, informative in this mode, is over its limit on its 40,000-token prompt as it was on `main` (NLL difference 0.00399 against 0.00333; set corpus 0.00218 against 0.00183) and passes with the engine's own RoPE table. Under `--exact`, against the original references: 0.000910 against 0.0025825 and YaRN 0.000648 against 0.0024952, as in 0.1.0, and E1 passes. The eleven engine equality tests pass.
