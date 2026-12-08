@@ -215,7 +215,7 @@ fn add_rmsnorm_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         expect_pass(&format!("{what}, norm"), &out, &want, &|_| bounds::exact())?;
     }
     // Planted faults: one weight value negated shows in the norm at that column only; one `b`
-    // value changed shows in the sum at that place first.
+    // value changed (to 64, which no random `b` holds) shows in the sum at that place first.
     const COLUMN: usize = 1000;
     let (rows, width) = (17, HIDDEN);
     let (a, b) = (
@@ -239,7 +239,7 @@ fn add_rmsnorm_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     )?;
     let at = 7 * width + 2053;
     let mut faulty = b.clone();
-    faulty[at] = b[at] + 64.0;
+    faulty[at] = 64.0;
     let (sum, _) = run(&a, &faulty, &weight, width, EPS)?;
     let want_sum = ops::add(&a, &b);
     expect_planted(

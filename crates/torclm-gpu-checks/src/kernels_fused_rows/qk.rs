@@ -329,19 +329,20 @@ pub(super) fn bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 }
 
 /// The refusals of `norm_rope_and_store`, with nothing launched: 2 rows of 2 query heads and 1
-/// key head of 4, a pool of 4 slots and a table of 8 positions.
+/// key head of 128 (fused rows of 512), a pool of 4 slots and a table of 8 positions.
 pub(super) fn refusals(gpu: &Gpu) -> Result<(), String> {
     let kernels = QkNormRopeKernels::load(gpu.context()).map_err(text)?;
     let s = gpu.stream();
     let buffer = |n: usize| upload(gpu, &random_bf16(n as u64, n, 1.0));
-    let (qkv, short_qkv, w, short_w) = (buffer(32)?, buffer(31)?, buffer(4)?, buffer(3)?);
-    let table = buffer(32)?;
+    let (qkv, short_qkv) = (buffer(1024)?, buffer(1023)?);
+    let (w, short_w) = (buffer(128)?, buffer(127)?);
+    let table = buffer(1024)?;
     let rows = RopeRows::new(s, &[0, 7], &[0, 3], 8, 4).map_err(text)?;
     let long_table = RopeRows::new(s, &[0, 8], &[0, 3], 9, 4).map_err(text)?;
-    let good = QkvAt::fused(8, 4);
+    let good = QkvAt::fused(256, 128);
     let (mut q_out, mut k_cache, mut v_cache) =
-        (zeroed(gpu, 16)?, zeroed(gpu, 16)?, zeroed(gpu, 16)?);
-    let mut short = zeroed(gpu, 15)?;
+        (zeroed(gpu, 512)?, zeroed(gpu, 512)?, zeroed(gpu, 512)?);
+    let mut short = zeroed(gpu, 511)?;
     // The launch with one thing changed at a time.
     struct Case<'a> {
         qkv: &'a DeviceBuffer<Bf16>,
@@ -358,7 +359,7 @@ pub(super) fn refusals(gpu: &Gpu) -> Result<(), String> {
         w: (&w, &w),
         rows: &rows,
         n: 2,
-        dims: (2, 1, 4),
+        dims: (2, 1, HEAD_DIM),
         eps: EPS,
     };
     let mut launch = |c: &Case<'_>, out: Option<usize>| {
@@ -384,23 +385,23 @@ pub(super) fn refusals(gpu: &Gpu) -> Result<(), String> {
     };
     let cases = [
         (
-            "head_dim odd",
+            "a head size other than 128",
             Case {
-                dims: (2, 1, 3),
+                dims: (2, 1, 64),
                 ..base
             },
         ),
         (
             "no query heads",
             Case {
-                dims: (0, 1, 4),
+                dims: (0, 1, HEAD_DIM),
                 ..base
             },
         ),
         (
             "no key heads",
             Case {
-                dims: (2, 0, 4),
+                dims: (2, 0, HEAD_DIM),
                 ..base
             },
         ),
@@ -416,14 +417,17 @@ pub(super) fn refusals(gpu: &Gpu) -> Result<(), String> {
         (
             "a row narrower than the queries",
             Case {
-                at: QkvAt { stride: 7, ..good },
+                at: QkvAt {
+                    stride: 255,
+                    ..good
+                },
                 ..base
             },
         ),
         (
             "values running into the next row",
             Case {
-                at: QkvAt { v: 13, ..good },
+                at: QkvAt { v: 385, ..good },
                 ..base
             },
         ),

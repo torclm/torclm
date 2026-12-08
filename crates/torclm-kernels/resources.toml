@@ -47,7 +47,7 @@ local_bytes = 0
 shared_bytes = 0
 
 [add_rmsnorm_rows]
-registers = 22
+registers = 20
 local_bytes = 0
 shared_bytes = 32
 

@@ -222,7 +222,7 @@ pub(super) fn matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     )?;
     let at = 7 * ROW + Q_WIDTH + KV_WIDTH + 2 * HEAD_DIM + 9;
     let mut faulty = qkv.clone();
-    faulty[at] = qkv[at] + 64.0;
+    faulty[at] = 64.0;
     let [_, _, v] = launch(&faulty, &q_w, &k_w)?;
     let want_v = scatter(&cache_start, &values(&qkv), &slots);
     let planted = slots[7] as usize * SLOT + 2 * HEAD_DIM + 9;

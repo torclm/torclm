@@ -2,20 +2,25 @@
 //! keys and values into the KV cache, in one launch: the chain `rmsnorm_rows` (queries),
 //! `rmsnorm_rows` (keys), `rope_apply_and_store`, fused, with the same arithmetic in the same order.
 //!
-//! One block of 256 threads per head of a row: the row's query heads, then its key heads. The
-//! block reads its head straight out of the fused q/k/v projection's output (a [`QkvAt`] layout,
-//! no copy), makes the head's sum of squares exactly as `rmsnorm_rows` makes it for a row of
-//! `head_dim` values (thread `t` adds the squares of values `t`, `t + 256`, ... in that order, a
-//! butterfly adds the 32 lanes of each warp, the eight warp sums are added in order) and the same
-//! `1 / sqrt(sum / head_dim + eps)`. Each thread then writes the outputs of its values: the
-//! normalized pair `(i, i + head_dim / 2)` its value belongs to, each member
-//! `round(round(x * inv) * weight)` as `rmsnorm_rows` writes it, rotated by
-//! [`rope::rotate_first`](crate::rope) or `rotate_second`, the functions `rope_apply_and_store`
-//! calls, with the same BF16 `cos` and `sin` from the same table. A query goes to `q_out`
-//! (`[row][head][head_dim]`); a key goes to the KV cache at the row's slot, and the thread copies
-//! the value at the same place of `v` beside it. So every value written has the bits the chain
-//! gives it (checked bit for bit by `qk_norm_rope_equals_chain`), and the float64 bound of the
-//! chain carries over: `torclm_reference::compare::bounds::rope_of_norm`.
+//! One warp per head of a row (the row's query heads, then its key heads), eight heads a block of
+//! 256 threads. The warp reads its head's 128 values straight out of the fused q/k/v projection's
+//! output (a [`QkvAt`] layout, no copy): lane `l` holds values `l`, `l + 32`, `l + 64` and
+//! `l + 96`, so its four squares are what lane `l` of warps 0 to 3 of `rmsnorm_rows` holds for a
+//! row of 128. The warp adds each of the four by the butterfly `rmsnorm_rows` uses
+//! (`warp::reduce_sum_f32`, the same lanes, the same order), then the four sums in order from
+//! zero, as `rmsnorm_rows` adds its warp sums (its warps 4 to 7 hold only zeros, and adding a
+//! zero to a sum of squares changes no bit). The inverse is the same `1 / sqrt(sum / 128 + eps)`.
+//! Each member of the lane's two RoPE pairs, `(l, l + 64)` and `(l + 32, l + 96)`, is then
+//! normalized as `rmsnorm_rows` writes it, `round(round(x * inv) * weight)`, and the pair is
+//! rotated by [`rope::rotate_first`](crate::rope) and `rotate_second`, the functions
+//! `rope_apply_and_store` calls, with the same BF16 `cos` and `sin` from the same table. A query
+//! goes to `q_out` (`[row][head][128]`); a key goes to the KV cache at the row's slot, and the lane
+//! copies the values at the same places of `v` beside it. So every value written has the bits the
+//! chain gives it (checked bit for bit by `qk_norm_rope_equals_chain`), and the float64 bound of
+//! the chain carries over: `torclm_reference::compare::bounds::rope_of_norm`. No shared memory and
+//! no barrier: the head is the warp's alone, and both members of each pair are in one lane.
+//!
+//! The head size is 128, as for the attention kernels ([`HEAD_DIM`]); another is refused.
 //!
 //! The rows' positions and slots are the checked [`RopeRows`] of the chain: no slot twice, each
 //! position inside the table and each slot inside the cache; the kernel checks the ranges again
@@ -24,19 +29,23 @@
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
-use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread, warp};
+use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread, warp};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
+use crate::attention::HEAD_DIM;
 use crate::registry::ModuleInfo;
 use crate::rope::{RopeRows, rotate_first, rotate_second};
 use crate::{Bf16, Strided};
 
-/// Threads in a block: the kernel's `block = (256, 1, 1)`, kept equal by hand. Eight warps, as
-/// `rmsnorm_rows`: the sum of squares must be made by the same lanes in the same order.
+/// Threads in a block: the kernel's `block = (256, 1, 1)`, kept equal by hand. Eight warps, one
+/// head each.
 pub const BLOCK_THREADS: u32 = 256;
 
-/// Warps in a block: one partial sum each in shared memory.
-const WARPS: usize = BLOCK_THREADS as usize / 32;
+/// Heads a block: one a warp.
+const HEADS_PER_BLOCK: usize = BLOCK_THREADS as usize / 32;
+
+/// Pairs a lane rotates: `(l, l + 64)` and `(l + 32, l + 96)`.
+const LANE_PAIRS: usize = HEAD_DIM / 64;
 
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
@@ -84,30 +93,30 @@ impl QkvAt {
 mod kernels {
     use super::*;
 
-    /// One block per head: block `b` is head `b % (heads + kv_heads)` of row
-    /// `b / (heads + kv_heads)`, a query head below `heads`, a key head from there. The head's
-    /// `head_dim` values start at `q_offset` (or `k_offset`) `+ row * stride + head * head_dim` of
-    /// `qkv`. The block makes the head's inverse RMS as `rmsnorm_rows` does, then thread `t` writes
-    /// the outputs `t`, `t + 256`, ... of the head: the normalized and rotated value to `q_out`
-    /// (a query) or to `k_cache[slot][kv_head]` with the matching value of `v` to `v_cache` (a
-    /// key). A position at or past `table_positions` or a slot at or past `slot_capacity` writes
-    /// nothing for the row: the CPU refuses them first, and a launch contract cannot see device
-    /// memory, so the kernel checks them too.
+    /// One warp per head: warp `w` of block `b` is head `h = (8 b + w) % (heads + kv_heads)` of
+    /// row `(8 b + w) / (heads + kv_heads)`, a query head below `heads`, a key head from there.
+    /// The head's 128 values start at `q_offset` (or `k_offset`) `+ row * stride + head * 128` of
+    /// `qkv`; lane `l` reads values `l + 32 e`, `e < 4`, makes the head's inverse RMS as the module
+    /// doc says, and writes the outputs of the same four places: the normalized and rotated value
+    /// to `q_out` (a query) or to `k_cache[slot][kv_head]` with the matching value of `v` to
+    /// `v_cache` (a key). A position at or past `table_positions` or a slot at or past
+    /// `slot_capacity` writes nothing for the row: the CPU refuses them first, and a launch
+    /// contract cannot see device memory, so the kernel checks them too.
     #[kernel]
     #[allow(clippy::too_many_arguments)]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
         requires = (
-            qkv.len() + stride >= q_offset + rows * stride + heads * head_dim,
-            qkv.len() + stride >= k_offset + rows * stride + kv_heads * head_dim,
-            qkv.len() + stride >= v_offset + rows * stride + kv_heads * head_dim,
-            q_weight.len() >= head_dim,
-            k_weight.len() >= head_dim,
-            table.len() >= table_positions * head_dim,
-            q_out.len() >= rows * heads * head_dim,
-            k_cache.len() >= slot_capacity * kv_heads * head_dim,
-            v_cache.len() >= slot_capacity * kv_heads * head_dim
+            qkv.len() + stride >= q_offset + rows * stride + heads * 128,
+            qkv.len() + stride >= k_offset + rows * stride + kv_heads * 128,
+            qkv.len() + stride >= v_offset + rows * stride + kv_heads * 128,
+            q_weight.len() >= 128,
+            k_weight.len() >= 128,
+            table.len() >= table_positions * 128,
+            q_out.len() >= rows * heads * 128,
+            k_cache.len() >= slot_capacity * kv_heads * 128,
+            v_cache.len() >= slot_capacity * kv_heads * 128
         )
     )]
     pub fn qk_norm_rope_store(
@@ -120,7 +129,6 @@ mod kernels {
         rows: u64,
         heads: u64,
         kv_heads: u64,
-        head_dim: u64,
         table_positions: u64,
         slot_capacity: u64,
         stride: u64,
@@ -132,17 +140,15 @@ mod kernels {
         mut k_cache: DisjointSlice<Bf16>,
         mut v_cache: DisjointSlice<Bf16>,
     ) {
-        /// One partial sum per warp.
-        static mut WARP_SUMS: SharedArray<f32, WARPS> = SharedArray::UNINIT;
-
         let per_row = heads + kv_heads;
-        let block = thread::blockIdx_x() as u64;
-        // Every early return below depends on the block only, so the barrier is reached by all
-        // threads of a block that gets there.
-        if per_row == 0 || block >= rows * per_row {
+        let tid = thread::threadIdx_x() as usize;
+        let warp_head = thread::blockIdx_x() as u64 * HEADS_PER_BLOCK as u64 + (tid / 32) as u64;
+        // Every return below depends on the warp only (its row and head), so a warp that reaches
+        // the butterflies has all 32 lanes.
+        if per_row == 0 || warp_head >= rows * per_row {
             return;
         }
-        let row = (block / per_row) as usize;
+        let row = (warp_head / per_row) as usize;
         if row >= positions.len() || row >= slots.len() {
             return;
         }
@@ -157,7 +163,7 @@ mod kernels {
             return;
         }
         let (position, slot) = (position as usize, slot as usize);
-        let head_in_row = block % per_row;
+        let head_in_row = warp_head % per_row;
         let is_query = head_in_row < heads;
         let (head, offset) = if is_query {
             (head_in_row as usize, q_offset)
@@ -165,94 +171,78 @@ mod kernels {
             ((head_in_row - heads) as usize, k_offset)
         };
         let weight = if is_query { q_weight } else { k_weight };
-        let tid = thread::threadIdx_x() as usize;
-        let width = head_dim as usize;
-        let half = width / 2;
-        let base = (offset + row as u64 * stride) as usize + head * width;
+        let lane = tid % 32;
+        let base = (offset + row as u64 * stride) as usize + head * HEAD_DIM;
 
-        // The sum of squares: `rmsnorm_rows`' loop, lanes and order.
-        let mut acc = 0.0f32;
-        let mut j = tid;
-        while j < width {
-            // SAFETY: row < rows and head < heads (or kv_heads), so base + j < offset +
-            // (rows - 1) stride + heads (or kv_heads) * head_dim <= qkv.len() (launch contract).
-            let v = unsafe { qkv.get_unchecked(base + j) }.to_f32();
-            acc += v * v;
-            j += BLOCK_THREADS as usize;
-        }
-        let warp_sum = warp::reduce_sum_f32(acc);
-        if warp::lane_id() == 0 {
-            // SAFETY: tid < 256 (the exact block of the launch contract), so tid / 32 < WARPS; one
-            // lane per warp writes its own slot, and the barrier below orders it before any read.
-            unsafe { WARP_SUMS[tid / 32] = warp_sum };
-        }
-        thread::sync_threads();
-        let mut total = 0.0f32;
-        let mut w = 0usize;
-        while w < WARPS {
-            // SAFETY: w < WARPS; every slot was written before the barrier, and none is written after.
-            total += unsafe { WARP_SUMS[w] };
-            w += 1;
-        }
-        let inv = 1.0 / (total / width as f32 + eps).sqrt();
+        // The four values of the lane, and their squares added as `rmsnorm_rows` adds them:
+        // each of `rmsnorm_rows`' warps 0 to 3 by its butterfly, then the warp sums in order.
+        // SAFETY: row < rows and head < heads (or kv_heads), so base + 127 < offset +
+        // (rows - 1) stride + heads (or kv_heads) * 128 <= qkv.len() (launch contract).
+        let x = unsafe {
+            [
+                qkv.get_unchecked(base + lane).to_f32(),
+                qkv.get_unchecked(base + lane + 32).to_f32(),
+                qkv.get_unchecked(base + lane + 64).to_f32(),
+                qkv.get_unchecked(base + lane + 96).to_f32(),
+            ]
+        };
+        let s0 = warp::reduce_sum_f32(x[0] * x[0]);
+        let s1 = warp::reduce_sum_f32(x[1] * x[1]);
+        let s2 = warp::reduce_sum_f32(x[2] * x[2]);
+        let s3 = warp::reduce_sum_f32(x[3] * x[3]);
+        let total = 0.0f32 + s0 + s1 + s2 + s3;
+        let inv = 1.0 / (total / HEAD_DIM as f32 + eps).sqrt();
 
-        let mut j = tid;
-        while j < width {
-            // Output `j` is the first member of pair `i` below `half`, the second from there.
-            let i = if j < half { j } else { j - half };
-            // SAFETY: i + half < width, so both reads are inside the head (as for the sum above)
-            // and inside the weight (width <= weight.len(), launch contract).
-            let (a, b) = unsafe {
+        let mut e = 0usize;
+        // Unrolled, so `x` stays in registers (indexed by a constant in each copy).
+        #[unroll]
+        while e < LANE_PAIRS {
+            // Pair `i = lane + 32 e`: values `i` (x[e]) and `i + 64` (x[e + 2]).
+            let i = lane + 32 * e;
+            // SAFETY: i + 64 < 128 <= weight.len() (launch contract); position < table_positions
+            // and i < 64, so the cos entry and the sin entry 64 further are inside the position's
+            // row of the table (launch contract).
+            let (a, b, cos, sin) = unsafe {
                 (
-                    normalized(qkv.get_unchecked(base + i), weight.get_unchecked(i), inv),
-                    normalized(
-                        qkv.get_unchecked(base + i + half),
-                        weight.get_unchecked(i + half),
-                        inv,
-                    ),
+                    normalized(x[e], weight.get_unchecked(i), inv),
+                    normalized(x[e + 2], weight.get_unchecked(i + 64), inv),
+                    table.get_unchecked(position * HEAD_DIM + i).to_f32(),
+                    table.get_unchecked(position * HEAD_DIM + 64 + i).to_f32(),
                 )
             };
-            // SAFETY: position < table_positions and i < half, so the cos entry and the sin entry
-            // `half` further are inside the position's row of the table (launch contract).
-            let (cos, sin) = unsafe {
-                (
-                    table.get_unchecked(position * width + i).to_f32(),
-                    table.get_unchecked(position * width + half + i).to_f32(),
-                )
-            };
-            let rotated = if j < half {
-                rotate_first(a, b, cos, sin)
-            } else {
-                rotate_second(a, b, cos, sin)
-            };
+            let (first, second) = (rotate_first(a, b, cos, sin), rotate_second(a, b, cos, sin));
             if is_query {
-                // SAFETY: row < rows and head < heads, so the index is below rows * heads *
-                // head_dim <= q_out.len() (launch contract); one block per (row, head) and one
-                // thread per j: this thread alone writes it.
+                let to = (row * heads as usize + head) * HEAD_DIM + i;
+                // SAFETY: row < rows and head < heads, so to + 64 < rows * heads * 128 <=
+                // q_out.len() (launch contract); one warp per (row, head) and one lane per i:
+                // this lane alone writes these two values.
                 unsafe {
-                    *q_out.get_unchecked_mut((row * heads as usize + head) * width + j) = rotated
-                };
+                    *q_out.get_unchecked_mut(to) = first;
+                    *q_out.get_unchecked_mut(to + 64) = second;
+                }
             } else {
-                let to = (slot * kv_heads as usize + head) * width + j;
-                let v_from = (v_offset + row as u64 * stride) as usize + head * width + j;
-                // SAFETY: slot < slot_capacity and head < kv_heads, so `to` is below
-                // slot_capacity * kv_heads * head_dim <= both caches' lengths; v_from is inside
-                // the row's values (launch contract, as for the sum above). The rows of a launch
-                // have distinct slots (`RopeRows`), so only this thread writes these two values.
+                let to = (slot * kv_heads as usize + head) * HEAD_DIM + i;
+                let v_from = (v_offset + row as u64 * stride) as usize + head * HEAD_DIM + i;
+                // SAFETY: slot < slot_capacity and head < kv_heads, so to + 64 is below
+                // slot_capacity * kv_heads * 128 <= both caches' lengths; v_from + 64 is inside
+                // the row's values (launch contract, as for the reads above). The rows of a launch
+                // have distinct slots (`RopeRows`), so only this lane writes these values.
                 unsafe {
-                    *k_cache.get_unchecked_mut(to) = rotated;
+                    *k_cache.get_unchecked_mut(to) = first;
+                    *k_cache.get_unchecked_mut(to + 64) = second;
                     *v_cache.get_unchecked_mut(to) = *qkv.get_unchecked(v_from);
+                    *v_cache.get_unchecked_mut(to + 64) = *qkv.get_unchecked(v_from + 64);
                 }
             }
-            j += BLOCK_THREADS as usize;
+            e += 1;
         }
     }
 
     /// `round(round(x * inv) * weight)` as `rmsnorm_rows` writes it, returned as FP32 (the BF16
     /// value `rope_apply_and_store` reads back).
     #[inline(always)]
-    fn normalized(x: &Bf16, weight: &Bf16, inv: f32) -> f32 {
-        let n = Bf16::from_f32(x.to_f32() * inv).to_f32();
+    fn normalized(x: f32, weight: &Bf16, inv: f32) -> f32 {
+        let n = Bf16::from_f32(x * inv).to_f32();
         Bf16::from_f32(n * weight.to_f32()).to_f32()
     }
 }
@@ -274,7 +264,7 @@ impl QkNormRopeKernels {
     }
 
     /// Normalizes each of the `heads` query heads (by `q_weight`) and `kv_heads` key heads (by
-    /// `k_weight`, both `head_dim` values) of `rows` tokens read from `qkv` at `at`, rotates them
+    /// `k_weight`, both `head_dim` values, which must be [`HEAD_DIM`]) of `rows` tokens read from `qkv` at `at`, rotates them
     /// by the rows' positions, writes the queries to `q_out` (`[row][head][head_dim]`) and the
     /// keys, with the values unchanged, to the caches at the rows' slots
     /// (`[slot][kv_head][head_dim]`). `rope_rows` and `table` are those of
@@ -282,8 +272,8 @@ impl QkNormRopeKernels {
     /// written value has the bits that `rmsnorm_strided` twice and then `apply_and_store` give it.
     /// Asynchronous: ordered on `stream`.
     ///
-    /// Refused ([`GpuError::KernelLaunch`]) when `head_dim` is zero or odd, `heads` or `kv_heads`
-    /// is zero, `eps` is negative or not finite, `rope_rows` does not hold `rows` rows, a view of
+    /// Refused ([`GpuError::KernelLaunch`]) when `head_dim` is not 128, `heads` or `kv_heads` is
+    /// zero, `eps` is negative or not finite, `rope_rows` does not hold `rows` rows, a view of
     /// `at` would run into the next row, a size overflows, the grid would be too large, or a
     /// buffer is shorter than the sizes above need.
     #[allow(clippy::too_many_arguments)]
@@ -305,9 +295,10 @@ impl QkNormRopeKernels {
             kernel: "qk_norm_rope_store",
             detail,
         };
-        if head_dim == 0 || !head_dim.is_multiple_of(2) || heads == 0 || kv_heads == 0 {
+        if head_dim != HEAD_DIM || heads == 0 || kv_heads == 0 {
             return Err(launch_error(format!(
-                "heads {heads}, kv_heads {kv_heads}, head_dim {head_dim}: all must be positive and head_dim even"
+                "heads {heads}, kv_heads {kv_heads}, head_dim {head_dim}: the heads must be \
+                 positive and head_dim {HEAD_DIM}"
             )));
         }
         if !(eps.is_finite() && eps >= 0.0) {
@@ -354,7 +345,7 @@ impl QkNormRopeKernels {
             }
         }
         let heads_total = size(rows, heads + kv_heads, 1)?;
-        let blocks = u32::try_from(heads_total)
+        let blocks = u32::try_from(heads_total.div_ceil(HEADS_PER_BLOCK))
             .map_err(|_| launch_error(format!("{heads_total} heads do not fit one grid")))?;
         if blocks == 0 {
             return Ok(());
@@ -378,7 +369,6 @@ impl QkNormRopeKernels {
                 rows as u64,
                 heads as u64,
                 kv_heads as u64,
-                head_dim as u64,
                 table_positions as u64,
                 slot_capacity as u64,
                 at.stride as u64,
