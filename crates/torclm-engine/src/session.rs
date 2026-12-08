@@ -230,18 +230,8 @@ impl<'g> Session<'g> {
         self.kernels.linear_route == LinearRoute::MmaAlways
     }
 
-    /// Serves the next steps under `precision` ([`SessionOptions::precision`]). Only the kernel
-    /// choice changes, so one load serves both the default and `--exact` (the checks run both on
-    /// one session).
-    ///
-    /// The configuration changes a prompt row's K and V bits, so it is part of the prefix cache's
-    /// chain root ([`prefix_root`](crate::prefix_root)): never switch it under a live
-    /// [`EngineCore`](crate::EngineCore) with the cache on.
-    pub fn set_precision(&mut self, precision: PrecisionConfig) {
-        precision.apply(&mut self.kernels);
-    }
-
-    /// The precision configuration the session runs ([`set_precision`](Session::set_precision)).
+    /// The precision configuration the session runs, fixed when it opens
+    /// ([`SessionOptions::precision`]).
     pub fn precision(&self) -> PrecisionConfig {
         PrecisionConfig::of(&self.kernels)
     }
