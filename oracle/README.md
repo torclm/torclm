@@ -143,8 +143,9 @@ reduction disallowed matched too, except on k and v (and on Qwen3-8B's down proj
 takes other kernels, so it was not used.
 
 Folders `<revision>-gemm`, with their manifest's `gemm_route_py_sha256`, `triton` and `fp32_matmul`.
-`cargo xtask oracle-tolerances --third <folder>` derives the `-v3` files from the three references
-(`docs/checks.md`).
+`cargo xtask oracle-tolerances --third <folder>` derives tolerances from the three references
+(`docs/checks.md`). Made first next to the earlier references (`<revision>-gemm`, files `-v3`), then
+again under the precision rule above (`<revision>-fp32r-gemm`, files `-v4`).
 
 ## Long contexts: YaRN
 

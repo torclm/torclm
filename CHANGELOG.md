@@ -6,11 +6,12 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ### Added
 
-- A third reference for the `--exact` sets of Qwen3-4B and Qwen3-8B (the owner's decision of 8 December 2026): `oracle/generate.py --attention torclm_gemm` computes every projection as the engine's tensor-core GEMM does (`oracle/gemm_route.py`, bit for bit with `gemm_mma` on real rows of both models) and attention as `--exact` does. `cargo xtask oracle-tolerances --third <folder>` takes ε_nll_corpus from the widest of the three pairwise standard errors; the `-v3` files derived this way keep the `-v2` limits, since the widest pair is still eager and sdpa ([checks](docs/checks.md#the-oracle-comparison-rule-cratestorclm-oracle)).
+- A third reference for the `--exact` sets of Qwen3-4B and Qwen3-8B (the owner's decision of 8 December 2026): `oracle/generate.py --attention torclm_gemm` computes every projection as the engine's tensor-core GEMM does (`oracle/gemm_route.py`, bit for bit with `gemm_mma` on real rows of both models) and attention as `--exact` does. `cargo xtask oracle-tolerances --third <folder>` takes ε_nll_corpus from the widest of the three pairwise standard errors ([checks](docs/checks.md#the-oracle-comparison-rule-cratestorclm-oracle)).
 
 ### Changed
 
-- A reference set without a tolerances file of the standard file's version (`-v3`) takes its own latest one, and each set's run prints the file it took.
+- The references accumulate in FP32 to the end (the owner's decision of 9 December 2026): `oracle/generate.py` disallows PyTorch's BF16 and FP16 reduced-precision reductions and TF32 for every run and records it in the manifest. PyTorch's default had moved 27 to 50 % of the outputs of some projections by a BF16 step. The `--exact` standard references of Qwen3-4B and Qwen3-8B were regenerated this way (`<revision>-fp32r`) with their third references, and the `-v4` tolerances derived from them: ε_nll_corpus 0.0026507 for Qwen3-4B (was 0.0038004) and 0.0027011 for Qwen3-8B (was 0.0025825), δ 1.5 for both. Qwen3-4B's batching check (E1) under `--exact`, over its limit before, now passes (corpus 0.001780 and 0.002329 against 0.0026507) ([checks](docs/checks.md#the-oracle-comparison-rule-cratestorclm-oracle), [oracle](oracle/README.md)).
+- A reference set without a folder or a tolerances file of its own for the standard set's newer references (`-fp32r`, `-v4`) keeps its latest ones, and each set's run prints the folder and the file it took.
 
 ## [0.2.0] - 2026-12-08
 
