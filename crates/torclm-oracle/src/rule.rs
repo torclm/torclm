@@ -384,6 +384,33 @@ pub fn corpus_nll_standard_error(reference: &[OracleFile], candidate: &[&[Positi
     squares.sqrt() / n as f64
 }
 
+/// The standard error of the corpus NLL difference between two candidates scored against the
+/// same `reference` (both teacher-forced from it), as [`corpus_nll_standard_error`] computes it
+/// between the reference and one candidate: `S_i` is the sum over prompt `i`'s positions of
+/// (−log-probability of the reference's greedy id, `b` minus `a`), and the value is
+/// `sqrt(Σ S_i²) / N`. With three references (the first, and two teacher-forced from it), this
+/// gives the pair of the two teacher-forced ones.
+pub fn corpus_nll_standard_error_between(
+    reference: &[OracleFile],
+    a: &[&[PositionScores]],
+    b: &[&[PositionScores]],
+) -> f64 {
+    let (mut squares, mut n) = (0.0_f64, 0_usize);
+    for ((r, sa), sb) in reference.iter().zip(a).zip(b) {
+        let mut sum = 0.0_f64;
+        for (i, ((top, ca), cb)) in r.top_logprobs.iter().zip(*sa).zip(*sb).enumerate() {
+            let at = top
+                .iter()
+                .position(|&(id, _)| id == r.greedy_ids[i])
+                .unwrap_or(0);
+            sum += ca.of_reference_top[at] - cb.of_reference_top[at];
+            n += 1;
+        }
+        squares += sum * sum;
+    }
+    squares.sqrt() / n as f64
+}
+
 /// Clause (f): the corpus-level NLL difference must be within `tol.epsilon_nll_corpus`. Returns
 /// the measured difference. Refused, naming what differs, when the candidate does not have the
 /// reference's shape (prompts, positions per prompt, log-probabilities per position), and when

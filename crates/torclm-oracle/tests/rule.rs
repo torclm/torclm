@@ -477,6 +477,48 @@ fn the_corpus_standard_error_does_not_cancel() {
 }
 
 #[test]
+fn the_standard_error_between_two_candidates_pairs_them_directly() {
+    // Against the same reference: `a` is 0.3 worse on prompt one, `b` 0.1 better on prompt two.
+    // Between them (NLL of `b` minus `a`), S = (-0.3, -0.1) over 4 positions; a candidate
+    // against itself gives zero.
+    let r1 = reference(&[10, 11], &[2.0, 2.0], &[]);
+    let r2 = reference(&[12, 13], &[2.0, 2.0], &[]);
+    let shifted = |f: &OracleFile, by: f64| -> Vec<PositionScores> {
+        f.top_logprobs
+            .iter()
+            .enumerate()
+            .map(|(i, top)| {
+                let mut of_reference_top: Vec<f64> = top.iter().map(|t| t.1).collect();
+                if i == 0 {
+                    of_reference_top[0] += by;
+                }
+                PositionScores {
+                    top: top.clone(),
+                    of_reference_top,
+                }
+            })
+            .collect()
+    };
+    let (a1, a2) = (shifted(&r1, -0.3), shifted(&r2, 0.0));
+    let (b1, b2) = (shifted(&r1, 0.0), shifted(&r2, 0.1));
+    let files = [r1, r2];
+    let a: Vec<&[PositionScores]> = vec![&a1, &a2];
+    let b: Vec<&[PositionScores]> = vec![&b1, &b2];
+    let se = torclm_oracle::corpus_nll_standard_error_between(&files, &a, &b);
+    assert!((se - (0.1f64).sqrt() / 4.0).abs() < 1e-12, "{se}");
+    assert_eq!(
+        torclm_oracle::corpus_nll_standard_error_between(&files, &a, &a),
+        0.0
+    );
+    // The pair (reference, candidate) is the one-candidate form.
+    let exact: Vec<Vec<PositionScores>> = files.iter().map(|f| shifted(f, 0.0)).collect();
+    let exact: Vec<&[PositionScores]> = exact.iter().map(Vec::as_slice).collect();
+    let one = torclm_oracle::corpus_nll_standard_error(&files, &a);
+    let between = torclm_oracle::corpus_nll_standard_error_between(&files, &exact, &a);
+    assert!((one - between).abs() < 1e-15);
+}
+
+#[test]
 fn corpus_nll_refuses_a_candidate_of_another_shape() {
     let r = reference(&[10, 11], &[2.0, 2.0], &[]);
     let full: Vec<PositionScores> = r

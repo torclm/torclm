@@ -1,4 +1,4 @@
-//! `cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file> [--delta-from <file>]`
+//! `cargo xtask oracle-tolerances --reference <dir> --second <dir> [--third <dir>] --out <file> [--delta-from <file>]`
 //!
 //! Derives the oracle tolerances from two references and writes them down: twice the largest
 //! difference between the second reference's teacher-forced scores and the first reference's
@@ -30,6 +30,13 @@
 //! replaces and why: `--supersedes <old tolerances file> --reason <text>`, both or neither. The
 //! old file must be one derived for the same reference; it stays as it is, and the new file
 //! records its name, SHA-256 and ε_nll_corpus.
+//!
+//! `--third <dir>`: a third reference, teacher-forced from the first like the second (for
+//! `--exact`, the projections computed as the engine's tensor-core GEMM route does,
+//! `oracle/gemm_route.py`; the owner's decision of 8 December 2026). It must pass the rule
+//! against the first as the second does. ε_nll_corpus is then twice the widest of the three
+//! pairwise standard errors (first and second, first and third, second and third); every other
+//! tolerance is twice the first pair's spread, as without it.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,11 +46,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torclm_oracle::{
-    FreeRun, PLAUSIBLE_LOGPROB, PositionScores, UNCERTAIN_GAP, corpus_nll, free_run, read_dir,
-    spread, teacher_forced, tolerances,
+    FreeRun, PLAUSIBLE_LOGPROB, PositionScores, UNCERTAIN_GAP, corpus_nll,
+    corpus_nll_standard_error_between, free_run, read_dir, spread, teacher_forced, tolerances,
 };
 
-const USAGE: &str = "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> --out <file> [--delta-from <tolerances file>] [--supersedes <tolerances file> --reason <text>]";
+const USAGE: &str = "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> [--third <dir>] --out <file> [--delta-from <tolerances file>] [--supersedes <tolerances file> --reason <text>]";
 
 /// A near-tie width above this makes position 0 of the three-turn oracle (gap 0.125) a near-tie,
 /// which ends its free run before it starts. The owner lifted the stop at this value (decision
@@ -57,6 +64,9 @@ pub struct Options {
     pub reference: PathBuf,
     /// The second reference's folder.
     pub second: PathBuf,
+    /// A third reference's folder, teacher-forced from the first: ε_nll_corpus from the widest
+    /// pairwise standard error of the three.
+    pub third: Option<PathBuf>,
     /// The file to write; it must not exist.
     pub out: PathBuf,
     /// A tolerances file to take δ from, only when this pair has no uncertain position.
@@ -69,7 +79,7 @@ pub struct Options {
 /// Parses the arguments after `oracle-tolerances`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let (mut reference, mut second, mut out, mut delta_from) = (None, None, None, None);
-    let (mut supersedes, mut reason) = (None, None);
+    let (mut supersedes, mut reason, mut third) = (None, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it
@@ -78,6 +88,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         match flag.as_str() {
             "--reference" => reference = Some(PathBuf::from(value)),
             "--second" => second = Some(PathBuf::from(value)),
+            "--third" => third = Some(PathBuf::from(value)),
             "--out" => out = Some(PathBuf::from(value)),
             "--delta-from" => delta_from = Some(PathBuf::from(value)),
             "--supersedes" => supersedes = Some(PathBuf::from(value)),
@@ -98,6 +109,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         (Some(reference), Some(second), Some(out)) => Ok(Options {
             reference,
             second,
+            third,
             out,
             delta_from,
             supersedes,
@@ -148,7 +160,7 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     let (manifest, first) = read_dir(&options.reference).map_err(|e| e.to_string())?;
     let (_, second) = read_dir(&options.second).map_err(|e| e.to_string())?;
     let measured = spread(&first, &second).map_err(|e| e.to_string())?;
-    let (tol, delta_from) = match &options.delta_from {
+    let (mut tol, delta_from) = match &options.delta_from {
         None => (tolerances(&measured).map_err(|e| e.to_string())?, None),
         Some(file) => {
             let uncertain = uncertain_positions(&first);
@@ -169,6 +181,38 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             (tol, Some(lender))
         }
     };
+    // The third reference, if any: the corpus limit from the widest pairwise standard error.
+    let third = match &options.third {
+        None => None,
+        Some(dir) => {
+            let (_, files) = read_dir(dir).map_err(|e| e.to_string())?;
+            let against_first = spread(&first, &files).map_err(|e| e.to_string())?;
+            let scores = |set: &[torclm_oracle::OracleFile]| -> Vec<Vec<PositionScores>> {
+                set.iter()
+                    .map(|s| {
+                        s.teacher_forced
+                            .as_ref()
+                            .map(|t| t.scores.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            };
+            let (second_scores, third_scores) = (scores(&second), scores(&files));
+            let second_slices: Vec<&[PositionScores]> =
+                second_scores.iter().map(Vec::as_slice).collect();
+            let third_slices: Vec<&[PositionScores]> =
+                third_scores.iter().map(Vec::as_slice).collect();
+            let between = corpus_nll_standard_error_between(&first, &second_slices, &third_slices);
+            let pairs = [
+                ("first", "second", measured.nll_corpus_standard_error),
+                ("first", "third", against_first.nll_corpus_standard_error),
+                ("second", "third", between),
+            ];
+            let widest = pairs.iter().map(|p| p.2).fold(0.0_f64, f64::max);
+            tol.epsilon_nll_corpus = 2.0 * widest;
+            Some((folder_name(dir), files, against_first, pairs))
+        }
+    };
     let replaced = match &options.supersedes {
         Some((file, reason)) => Some(replaced(file, reason, &folder_name(&options.reference))?),
         None => None,
@@ -184,8 +228,17 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             measured.nll_corpus_standard_error
         ),
         format!(
-            "tolerances: delta {} epsilon {} epsilon_mean {} epsilon_nll {} epsilon_nll_corpus {}",
-            tol.delta, tol.epsilon, tol.epsilon_mean, tol.epsilon_nll, tol.epsilon_nll_corpus
+            "tolerances: delta {} epsilon {} epsilon_mean {} epsilon_nll {} epsilon_nll_corpus {}{}",
+            tol.delta,
+            tol.epsilon,
+            tol.epsilon_mean,
+            tol.epsilon_nll,
+            tol.epsilon_nll_corpus,
+            if third.is_some() {
+                " (the widest pairwise standard error of three references, twice)"
+            } else {
+                ""
+            }
         ),
     ];
 
@@ -235,6 +288,43 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             broken.join("\n  ")
         ));
     }
+    if let Some((name, files, against_first, pairs)) = &third {
+        lines.push(format!(
+            "third reference {name}: spread top1 {} mean_abs {} nll {} nll_corpus {}",
+            against_first.top1, against_first.mean_abs, against_first.nll, against_first.nll_corpus
+        ));
+        for (a, b, se) in pairs {
+            lines.push(format!("corpus standard error, {a} and {b}: {se}"));
+        }
+        for (r, s) in first.iter().zip(files) {
+            let free = free_run(r, &s.greedy_ids, tol.delta);
+            if !matches!(free, FreeRun::Pass { .. }) {
+                broken.push(format!("{}: free run {free:?}", r.id));
+            }
+            let scores = &s
+                .teacher_forced
+                .as_ref()
+                .ok_or("third reference lost its teacher_forced")?
+                .scores;
+            if let Err(e) = teacher_forced(r, scores, &tol) {
+                broken.push(format!("{}: teacher-forced {e}", r.id));
+            }
+        }
+        let scores: Vec<&[PositionScores]> = files
+            .iter()
+            .filter_map(|s| s.teacher_forced.as_ref().map(|t| t.scores.as_slice()))
+            .collect();
+        match corpus_nll(&first, &scores, &tol) {
+            Ok(diff) => lines.push(format!("third reference corpus: nll_diff {diff}")),
+            Err(e) => broken.push(format!("corpus: {e}")),
+        }
+        if !broken.is_empty() {
+            return Err(format!(
+                "the third reference does not pass the rule against the first, nothing written:\n  {}",
+                broken.join("\n  ")
+            ));
+        }
+    }
     if let Some(lender) = &delta_from {
         lines.push(format!(
             "delta {} from {} (sha256 {}): no uncertain position in this pair",
@@ -270,6 +360,24 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         "date": date,
         "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
     });
+    if let Some((name, _, against_first, pairs)) = &third {
+        doc["third_reference"] = json!(name);
+        doc["spread_third"] = json!({
+            "gap_shift": against_first.gap_shift, "top1": against_first.top1,
+            "mean_abs": against_first.mean_abs, "nll": against_first.nll,
+            "nll_corpus": against_first.nll_corpus,
+            "nll_corpus_standard_error": against_first.nll_corpus_standard_error,
+        });
+        doc["corpus_standard_errors"] = json!(
+            pairs
+                .iter()
+                .map(|(a, b, se)| json!({"pair": [a, b], "nll_corpus_standard_error": se}))
+                .collect::<Vec<_>>()
+        );
+        doc["corpus_limit"] = json!(
+            "epsilon_nll_corpus is twice the widest of the three pairwise standard errors of the corpus NLL difference among the three references (first and second, first and third, second and third): for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts; the other tolerances are twice the first pair's spread; the engine's numbers play no part"
+        );
+    }
     if let Some(old) = replaced {
         lines.push(format!(
             "supersedes {} (sha256 {}): epsilon_nll_corpus {} -> {}",
@@ -312,12 +420,18 @@ struct Replaced {
     reason: String,
 }
 
-/// Reads the `--supersedes` file: one derived for the reference folder `reference`.
+/// Reads the `--supersedes` file: one derived for the reference folder `reference`, or for the
+/// folder it regenerates (`reference` is that folder's name and `-fp32r`).
 fn replaced(file: &Path, reason: &str, reference: &str) -> Result<Replaced, String> {
     let at = |m: String| format!("--supersedes {}: {m}", file.display());
     let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
     let doc: Value = serde_json::from_slice(&bytes).map_err(|e| at(e.to_string()))?;
-    if doc.get("reference").and_then(Value::as_str) != Some(reference) {
+    // The same reference folder, or the folder that replaced it when the references were
+    // regenerated with FP32 reductions only (`<folder>-fp32r` for `<folder>`, the owner's decision
+    // of 9 December 2026).
+    let old = doc.get("reference").and_then(Value::as_str).unwrap_or("");
+    let regenerated = !old.is_empty() && reference == format!("{old}-fp32r");
+    if old != reference && !regenerated {
         return Err(at(format!("not derived for the reference {reference}")));
     }
     let epsilon_nll_corpus = doc

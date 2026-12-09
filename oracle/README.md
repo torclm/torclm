@@ -27,6 +27,20 @@ project and is released with it under Apache-2.0.
 - Attention implementation `eager` by default (`--attention`): the plain attention maths, so a from-scratch kernel can be
   compared with the simplest possible reference.
 - `torch.use_deterministic_algorithms(True)` with `CUBLAS_WORKSPACE_CONFIG=:4096:8`.
+- **The precision rule** (the owner's decision of 9 December 2026): every BF16 product accumulates
+  in FP32 to the end. `generate.py` disallows PyTorch's BF16 and FP16 reduced-precision
+  reductions (`torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False`, and the
+  FP16 one) and TF32, and refuses `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`; the manifest records it
+  (`matmul_reductions`). PyTorch's default lets cuBLAS add split-`k` partial sums in BF16: on real
+  rows of Qwen3-4B and Qwen3-8B that moved 27 to 50 % of the outputs of some projections (o and
+  down for 4B, q and o for 8B) by a BF16 step against one FP32 accumulation, more than anything
+  the rule is meant to measure. With it off, a projection of many rows gives the engine's GEMM
+  bits on every projection but k and v (cuBLAS splits `k` there and adds the parts in FP32: other
+  FP32 roundings), and a one-row (decode) step differs from the engine's GEMM as much as the
+  engine's own GEMV does (cuBLAS takes a vector kernel there). The `--exact` standard references
+  of Qwen3-4B and Qwen3-8B were regenerated under this rule (`<revision>-fp32r`, `-fp32r-sdpa`,
+  `-fp32r-gemm`); the folders made before it (`<revision>`, `-sdpa`, `-gemm`, the YaRN, long and
+  `-bf16p` sets) stay as they were, and their manifests do not have the field.
 - The run happens in a container with the GPU, **no network**, `HF_HUB_OFFLINE=1`, the model cache
   mounted read-only and only the output folder writable.
 - The image is the pinned NVIDIA PyTorch base (by digest) plus the packages in `requirements.txt`,
@@ -100,6 +114,42 @@ with the same arguments (`--delta-from` for the long pair). Folders: `<revision>
 `-bf16p-sdpa`, `-bf16p-yarn4`, `-bf16p-yarn4-sdpa`, `-bf16p-yarn4-long`,
 `-bf16p-yarn4-long-efficient`, `-bf16p-long30k`, `-bf16p-long30k-efficient`; tolerances
 `tolerances-<rev8>-bf16p.json` and its `-yarn4`, `-yarn4-long`, `-long30k` siblings.
+
+## A third reference for `--exact`: `torclm_gemm`
+
+The owner's decision of 8 December 2026. Qwen3-4B's batching check (E1) under `--exact` went over
+its corpus limit with no engine defect found: when a request's decode rows share a step with
+another request's prompt chunk, their projections run on the tensor-core GEMM instead of the
+decode GEMV, a route the default mode allows, and the limit came from two references that both
+compute projections another way. So the `--exact` sets of Qwen3-4B and Qwen3-8B get a third
+reference, made with `--attention torclm_gemm --teacher-forced-from <eager folder>`
+(`gemm_route.py`):
+
+- **Every projection as the engine's GEMM route computes it** (`gemm_route_linear`): BF16 inputs,
+  one FP32 accumulator per output to which the tensor cores add `k` in steps of 16 in increasing
+  order, no split of `k`, one rounding to BF16. A Triton kernel issues those instructions (one
+  `tl.dot` of 16 values of `k` at a time). cuBLAS, which `F.linear` and so the eager reference
+  use, chooses kernels by shape, and some of them split `k` or reduce in BF16.
+- **Attention as the `--exact` path computes it** (`exact_attention`): FP32 scores, softmax and
+  weighted sum, the output rounded to BF16 once.
+- Nothing else changes (embeddings, norms, RoPE, SiLU and residual adds are transformers' own).
+
+Before any reference was made, `gemm_route_linear` was compared with the engine's `gemm_mma` on
+real inputs of both models: the q, k, v, o, gate, up and down projections of the first, middle and
+last layers and `lm_head`, 64 prompt rows in one call and the same rows one at a time. Every
+output was bit-identical. The criterion was written before the measurement: at most a quarter of
+the differences the engine's own GEMV route shows against its GEMM. cuBLAS with reduced-precision
+reduction disallowed matched too, except on k and v (and on Qwen3-8B's down projection), where it
+takes other kernels, so it was not used.
+
+`gemm_route.py`'s docstring says the figures are in "TorcLM knowledge records" and the pull
+request: those records are the maintainers' notes and are not published. The result is the one stated here
+(every output bit-identical). The file is left as it is because the references record its SHA-256.
+
+Folders `<revision>-gemm`, with their manifest's `gemm_route_py_sha256`, `triton` and `fp32_matmul`.
+`cargo xtask oracle-tolerances --third <folder>` derives tolerances from the three references
+(`docs/checks.md`). Made first next to the earlier references (`<revision>-gemm`, files `-v3`), then
+again under the precision rule above (`<revision>-fp32r-gemm`, files `-v4`).
 
 ## Long contexts: YaRN
 

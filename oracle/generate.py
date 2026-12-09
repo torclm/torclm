@@ -1,6 +1,6 @@
 """Writes the reference outputs ("oracles") for one model, with Hugging Face transformers.
 
-    python generate.py --model <snapshot folder> --out <new folder> [--attention eager|sdpa|torclm_bf16p]
+    python generate.py --model <snapshot folder> --out <new folder> [--attention eager|sdpa|torclm_bf16p|torclm_gemm]
                        [--teacher-forced-from <oracle folder>] [--reruns 2]
                        [--dump-hidden <prompt id> --dump-dir <folder>]
                        [--hf-overrides <json>]
@@ -37,6 +37,12 @@ prompt rows' attention with the engine's rounding points, the softmax weights ro
 against a running maximum over key tiles of 64 (`bf16p_attention.py`, which says each rounding
 point). It runs in FP32 matrix products with TF32 off. It also runs the long prompts, without
 `--sdpa-backend` (its score block is bounded by computing 64 query rows at a time).
+
+`--attention torclm_gemm` is the third reference of the `--exact` sets (the owner's decision of 8
+December 2026): every projection computed as the engine's tensor-core GEMM route does (BF16
+inputs, FP32 accumulation over k ascending in steps of 16, one rounding to BF16 per output) and
+attention as the `--exact` path does (FP32 weights), `gemm_route.py`, which says each rounding
+point. It runs teacher-forced from the eager reference (`--teacher-forced-from`), with TF32 off.
 
 `--dump-hidden <prompt id> --dump-dir <folder>` writes `hidden-<id>.safetensors` with the
 embeddings and the output of each decoder layer over the prompt's tokens (BF16,
@@ -168,9 +174,11 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True, help="snapshot folder: .../snapshots/<revision>")
     ap.add_argument("--out", required=True, help="new folder for the results")
-    ap.add_argument("--attention", choices=["eager", "sdpa", "torclm_bf16p"], default="eager",
+    ap.add_argument("--attention", choices=["eager", "sdpa", "torclm_bf16p", "torclm_gemm"],
+                    default="eager",
                     help="attention implementation (eager: the plain maths, no fused kernel; "
-                         "torclm_bf16p: the engine's default-mode rounding, bf16p_attention.py)")
+                         "torclm_bf16p: the engine's default-mode rounding, bf16p_attention.py; "
+                         "torclm_gemm: the --exact engine's projections and attention, gemm_route.py)")
     ap.add_argument("--teacher-forced-from", metavar="DIR",
                     help="oracle folder whose greedy ids are fed back after the prefilled prompt, one at a time with the KV cache")
     ap.add_argument("--reruns", type=int, default=2,
@@ -199,6 +207,9 @@ def parse_args(argv=None):
         ap.error("--long-prompts needs --sdpa-backend (or --attention torclm_bf16p)")
     if args.sdpa_backend and args.attention != "sdpa":
         ap.error("--sdpa-backend needs --attention sdpa")
+    if args.attention == "torclm_gemm" and (args.long_prompts or not args.teacher_forced_from):
+        ap.error("--attention torclm_gemm is a third reference: it needs --teacher-forced-from "
+                 "and runs the standard prompts only")
     if args.long_prompts and args.dump_hidden:
         ap.error("--dump-hidden reads prompts.json, not --long-prompts")
     return args
@@ -353,21 +364,36 @@ def main():
     from transformers import AutoModelForCausalLM, AutoTokenizer
     torch.use_deterministic_algorithms(True)
     torch.backends.cudnn.benchmark = False
-    if args.attention == "torclm_bf16p":
-        # FP32 products must be FP32, not TF32 (NVIDIA's images can force TF32 by variable).
-        if os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "0") != "0":
-            sys.exit("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE forces TF32: unset it for torclm_bf16p")
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-        torch.set_float32_matmul_precision("highest")
+    # The references' precision rule (the owner's decision of 9 December 2026): every BF16
+    # product accumulates in FP32 to the end. PyTorch lets cuBLAS reduce split-k partial sums in
+    # BF16 (or FP16) by default, which moved up to half the outputs of some projections by a BF16
+    # step; disallowed here. FP32 products are FP32, not TF32 (NVIDIA's images can force TF32 by
+    # variable, which is refused).
+    if os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "0") != "0":
+        sys.exit("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE forces TF32: unset it")
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
+    if args.attention in ("torclm_bf16p", "torclm_gemm"):
         sys.path.insert(0, str(here))
+    if args.attention == "torclm_bf16p":
         import bf16p_attention
         bf16p_attention.register()
+    if args.attention == "torclm_gemm":
+        import gemm_route
+        gemm_route.register()
     tok = AutoTokenizer.from_pretrained(Path(args.model))
     config = load_config(Path(args.model), args.hf_overrides)
     model = AutoModelForCausalLM.from_pretrained(
         Path(args.model), config=config, dtype=torch.bfloat16,
         attn_implementation=args.attention).to("cuda").eval()
+    if args.attention == "torclm_gemm":
+        routed = gemm_route.route_linears(model)
+        expected = 7 * model.config.num_hidden_layers + 1  # q, k, v, o, gate, up, down; lm_head
+        if routed != expected:
+            sys.exit(f"torclm_gemm routed {routed} projections, expected {expected}")
     rope = rope_facts(model, args.hf_overrides)
     attention = contextlib.nullcontext  # a new context for each run: sdpa_kernel's is single-use
     if args.sdpa_backend:
@@ -418,6 +444,7 @@ def main():
             "generate_py_sha256": sha256(__file__),
             "prompts_json_sha256": sha256(prompts_path),
             "reruns": args.reruns, "reruns_identical": True if args.reruns > 1 else None,
+            "matmul_reductions": "FP32: BF16 and FP16 reduced-precision reductions disallowed, TF32 off",
         }
         # Only with the new options, so the manifests made without them keep their shape.
         if args.hf_overrides is not None:
@@ -427,6 +454,11 @@ def main():
         if args.attention == "torclm_bf16p":
             manifest["bf16p_attention_py_sha256"] = sha256(here / "bf16p_attention.py")
             manifest["fp32_matmul"] = "TF32 off"
+        if args.attention == "torclm_gemm":
+            import triton
+            manifest["gemm_route_py_sha256"] = sha256(here / "gemm_route.py")
+            manifest["fp32_matmul"] = "TF32 off"
+            manifest["triton"] = triton.__version__
         if args.long_prompts:
             manifest["prompts_file"] = prompts_path.name
         if args.sdpa_backend:

@@ -304,6 +304,7 @@ mod tests {
         let rev = "b968826d9c46dd6066d109eabc6255188de91218";
         for (set, tolerances) in [
             ("", "-v2"),
+            ("", "-v3"),
             ("-yarn4", "-yarn4"),
             ("-yarn4", "-v2-yarn4"),
             ("-yarn4-long-flash", "-yarn4-long"),
