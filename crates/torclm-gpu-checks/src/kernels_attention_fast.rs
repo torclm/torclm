@@ -15,6 +15,7 @@ mod bench;
 mod decode;
 mod edges;
 mod grid;
+mod heads;
 mod long;
 mod mma;
 mod prefill;
@@ -52,6 +53,14 @@ pub fn all() -> Vec<Check> {
             mma::attention_prefill_mma_chunk_start_invariance,
         ),
         (
+            "attention_prefill_mma_head_groups",
+            heads::attention_prefill_mma_head_groups,
+        ),
+        (
+            "attention_prefill_mma_head_groups_chunk_start_invariance",
+            heads::attention_prefill_mma_head_groups_chunk_start_invariance,
+        ),
+        (
             "attention_decode_matches_cpu",
             decode::attention_decode_matches_cpu,
         ),
@@ -64,6 +73,10 @@ pub fn all() -> Vec<Check> {
             long::attention_long_contexts_match_cpu,
         ),
         ("attention_fast_small", edges::attention_fast_small),
+        (
+            "attention_fast_small_head_groups",
+            heads::attention_fast_small_head_groups,
+        ),
         (
             "attention_fast_exact_inputs",
             edges::attention_fast_exact_inputs,
@@ -200,30 +213,46 @@ pub(crate) fn random_table(seed: u64, held: usize, blocks: usize) -> Vec<u32> {
 }
 
 /// One request of a launch: rows at positions `first..first + rows` (or the listed positions),
-/// its table over the pool, and its queries.
+/// its table over the pool, and its queries of `heads` query heads a row (the served model's
+/// [`HEADS`] unless a check of other head counts says otherwise; the pool's key/value heads are
+/// always [`KV_HEADS`]).
 pub(crate) struct Request {
     pub(crate) positions: Vec<u32>,
     pub(crate) table: Vec<u32>,
     pub(crate) q: Vec<f64>,
+    pub(crate) heads: usize,
 }
 
 impl Request {
     /// Rows at `first..first + rows` with a random table and queries in [-1, 1].
     pub(crate) fn new(seed: u64, first: usize, rows: usize, blocks: usize) -> Request {
-        Request::at(
-            seed,
-            (first..first + rows).map(|p| p as u32).collect(),
-            blocks,
-        )
+        Request::with_heads(seed, first, rows, blocks, HEADS)
+    }
+
+    /// [`Request::new`] with `heads` query heads a row.
+    pub(crate) fn with_heads(
+        seed: u64,
+        first: usize,
+        rows: usize,
+        blocks: usize,
+        heads: usize,
+    ) -> Request {
+        let positions = (first..first + rows).map(|p| p as u32).collect();
+        Request::at_with_heads(seed, positions, blocks, heads)
     }
 
     /// Rows at `positions` (any order, any gaps) with a random table and queries in [-1, 1].
     pub(crate) fn at(seed: u64, positions: Vec<u32>, blocks: usize) -> Request {
+        Request::at_with_heads(seed, positions, blocks, HEADS)
+    }
+
+    fn at_with_heads(seed: u64, positions: Vec<u32>, blocks: usize, heads: usize) -> Request {
         let held = positions.iter().map(|&p| p as usize + 1).max().unwrap_or(0);
         Request {
             table: random_table(seed, held, blocks),
-            q: random_bf16(seed + 1, positions.len() * HEADS * HEAD_DIM, 1.0),
+            q: random_bf16(seed + 1, positions.len() * heads * HEAD_DIM, 1.0),
             positions,
+            heads,
         }
     }
 
@@ -240,7 +269,7 @@ impl Request {
 /// The float64 reference of a request's rows and the bound of every output, for `kind`.
 pub(crate) fn reference(pool: &Pool, r: &Request, kind: Kind) -> (Vec<f64>, Vec<f64>) {
     let (k, v) = pool.gather(&r.table, r.held());
-    let width = HEADS * HEAD_DIM;
+    let width = r.heads * HEAD_DIM;
     let (mut want, mut bound) = (Vec::new(), Vec::new());
     // `ops::attention` takes consecutive rows; one call per row keeps any position list.
     for (i, &p) in r.positions.iter().enumerate() {
@@ -250,7 +279,7 @@ pub(crate) fn reference(pool: &Pool, r: &Request, kind: Kind) -> (Vec<f64>, Vec<
             &r.q[i * width..][..width],
             &k[..seen],
             &v[..seen],
-            HEADS,
+            r.heads,
             KV_HEADS,
             HEAD_DIM,
             p,
@@ -272,15 +301,23 @@ pub(crate) struct Launch {
     pub(crate) positions: Vec<u32>,
     pub(crate) seq: Vec<u32>,
     pub(crate) tables: Vec<Vec<u32>>,
+    /// The query heads of every row (one count for the whole launch, as the kernels take it).
+    pub(crate) heads: usize,
 }
 
 impl Launch {
     pub(crate) fn of(requests: &[Request]) -> Launch {
+        let heads = requests.first().map_or(HEADS, |r| r.heads);
+        assert!(
+            requests.iter().all(|r| r.heads == heads),
+            "the requests of one launch have one head count"
+        );
         let mut launch = Launch {
             q: Vec::new(),
             positions: Vec::new(),
             seq: Vec::new(),
             tables: Vec::new(),
+            heads,
         };
         for (s, r) in requests.iter().enumerate() {
             launch.q.extend_from_slice(&r.q);
@@ -352,7 +389,7 @@ pub(crate) fn run_paged(
                     v,
                     paged,
                     &set,
-                    HEADS,
+                    launch.heads,
                     KV_HEADS,
                     HEAD_DIM,
                     scale(),
@@ -371,7 +408,7 @@ pub(crate) fn run_paged(
                     v,
                     paged,
                     &set,
-                    HEADS,
+                    launch.heads,
                     KV_HEADS,
                     HEAD_DIM,
                     scale(),
@@ -382,7 +419,7 @@ pub(crate) fn run_paged(
         Kind::Decode => {
             let kernels = AttentionDecodeKernels::load(gpu.context()).map_err(text)?;
             let set = RowSet::new(s, rows, launch.rows()).map_err(text)?;
-            let mut scratch = decode_scratch(gpu, paged.positions_end())?;
+            let mut scratch = decode_scratch_for(gpu, launch.heads, paged.positions_end())?;
             kernels
                 .attention(
                     s,
@@ -391,7 +428,7 @@ pub(crate) fn run_paged(
                     v,
                     paged,
                     &set,
-                    HEADS,
+                    launch.heads,
                     KV_HEADS,
                     HEAD_DIM,
                     scale(),
@@ -409,7 +446,16 @@ pub(crate) fn decode_scratch(
     gpu: &Gpu,
     positions: usize,
 ) -> Result<cuda_core::DeviceBuffer<f32>, String> {
-    let len = attention_decode::scratch_len(HEADS, HEAD_DIM, positions.max(1))
+    decode_scratch_for(gpu, HEADS, positions)
+}
+
+/// [`decode_scratch`] for `heads` query heads a row.
+fn decode_scratch_for(
+    gpu: &Gpu,
+    heads: usize,
+    positions: usize,
+) -> Result<cuda_core::DeviceBuffer<f32>, String> {
+    let len = attention_decode::scratch_len(heads, HEAD_DIM, positions.max(1))
         .ok_or("the scratch size overflows")?;
     cuda_core::DeviceBuffer::<f32>::zeroed(gpu.stream(), len).map_err(text)
 }
@@ -427,14 +473,19 @@ pub(crate) fn want_of(pool: &Pool, requests: &[Request], kind: Kind) -> (Vec<f64
 
 /// The first value whose bits differ between two outputs, as text naming its row.
 pub(crate) fn first_difference(a: &[f64], b: &[f64]) -> Option<String> {
+    first_difference_in(a, b, HEADS)
+}
+
+/// [`first_difference`] for rows of `heads` query heads.
+pub(crate) fn first_difference_in(a: &[f64], b: &[f64], heads: usize) -> Option<String> {
     a.iter()
         .zip(b)
         .position(|(x, y)| x.to_bits() != y.to_bits())
         .map(|i| {
             format!(
                 "value {i} (row {}, head {}) is {} then {}",
-                i / (HEADS * HEAD_DIM),
-                i / HEAD_DIM % HEADS,
+                i / (heads * HEAD_DIM),
+                i / HEAD_DIM % heads,
                 a[i],
                 b[i]
             )

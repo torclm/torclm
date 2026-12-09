@@ -12,8 +12,8 @@ use torclm_reference::compare::bounds;
 use torclm_reference::ops;
 
 use super::qk::{
-    HALF, Inputs, KV_WIDTH, Outputs, Q_WIDTH, ROW, SLOTS, fused, positions_and_slots, qkv_rows,
-    table, to_bf16,
+    HALF, Inputs, KV_WIDTH, Outputs, Q_WIDTH, ROW, SERVED, SLOTS, fused, positions_and_slots,
+    qkv_rows, table, to_bf16,
 };
 use crate::kernels_attention::{HEAD_DIM, HEADS, KV_HEADS, SLOT, rows_of_table, scatter};
 use crate::kernels_rows::{EPS, mean_square_four_rows, text};
@@ -78,6 +78,7 @@ fn run_f64(
         k_w: &k_w,
         table,
         eps,
+        heads: SERVED,
     };
     let rows = RopeRows::new(
         gpu.stream(),

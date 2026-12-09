@@ -27,8 +27,12 @@ const TABLE_POSITIONS: usize = 40_960;
 /// The cache's slots (more than the 4,096 rows of the largest case).
 pub(super) const SLOTS: usize = 4096;
 
-pub(super) fn at() -> QkvAt {
-    QkvAt::fused(Q_WIDTH, KV_WIDTH)
+/// The served model's query and key heads a row.
+pub(super) const SERVED: (usize, usize) = (HEADS, KV_HEADS);
+
+/// The fused layout of rows of `heads` query and `kv_heads` key heads.
+pub(super) fn at((heads, kv_heads): (usize, usize)) -> QkvAt {
+    QkvAt::fused(heads * HEAD_DIM, kv_heads * HEAD_DIM)
 }
 
 pub(super) fn table(positions: usize) -> Vec<f64> {
@@ -107,6 +111,8 @@ pub(super) struct Inputs<'a> {
     pub(super) k_w: &'a DeviceBuffer<Bf16>,
     pub(super) table: &'a DeviceBuffer<Bf16>,
     pub(super) eps: f32,
+    /// The query and key heads of a row (`qkv`'s rows are laid out by [`at`]).
+    pub(super) heads: (usize, usize),
 }
 
 pub(super) fn fused(
@@ -119,12 +125,12 @@ pub(super) fn fused(
     kernels
         .norm_rope_and_store(
             gpu.stream(),
-            (input.qkv, at()),
+            (input.qkv, at(input.heads)),
             (input.q_w, input.k_w),
             rows,
             input.table,
             rows.len(),
-            (HEADS, KV_HEADS, HEAD_DIM),
+            (input.heads.0, input.heads.1, HEAD_DIM),
             input.eps,
             &mut out.q_out,
             &mut out.k_cache,
@@ -145,14 +151,14 @@ fn chain(
     out: &mut Outputs,
 ) -> Result<(), GpuError> {
     let (s, n) = (gpu.stream(), rows.len());
-    let [q_at, k_at, v_at] = at().views();
-    let eps = input.eps;
+    let [q_at, k_at, v_at] = at(input.heads).views();
+    let (eps, (heads, kv_heads)) = (input.eps, input.heads);
     rmsnorm.rmsnorm_strided(
         s,
         (input.qkv, q_at),
         input.q_w,
         q_normed,
-        (n, HEADS),
+        (n, heads),
         HEAD_DIM,
         eps,
     )?;
@@ -161,7 +167,7 @@ fn chain(
         (input.qkv, k_at),
         input.k_w,
         k_normed,
-        (n, KV_HEADS),
+        (n, kv_heads),
         HEAD_DIM,
         eps,
     )?;
@@ -173,8 +179,8 @@ fn chain(
         rows,
         input.table,
         n,
-        HEADS,
-        KV_HEADS,
+        heads,
+        kv_heads,
         HEAD_DIM,
         &mut out.q_out,
         &mut out.k_cache,
@@ -199,14 +205,25 @@ pub(super) fn equals_chain(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let start_q = to_bf16(&random_bf16(502, 2048 * Q_WIDTH, 4.0));
     let start_k = to_bf16(&random_bf16(503, SLOTS * SLOT, 4.0));
     let start_v = to_bf16(&random_bf16(504, SLOTS * SLOT, 4.0));
-    let compare = |what: &str, n: usize, positions: &[u32], slots: &[u32], new: bool| {
-        let qkv = upload(gpu, &qkv_rows(n, 510 + n as u64))?;
+    let compare = |what: &str,
+                   heads: (usize, usize),
+                   n: usize,
+                   (positions, slots): (&[u32], &[u32]),
+                   new: bool| {
+        let q_width = heads.0 * HEAD_DIM;
+        let qkv = if heads == SERVED {
+            qkv_rows(n, 510 + n as u64)
+        } else {
+            random_bf16(540 + n as u64, n * at(heads).stride, 4.0)
+        };
+        let qkv = upload(gpu, &qkv)?;
         let input = Inputs {
             qkv: &qkv,
             q_w: &q_w,
             k_w: &k_w,
             table: &table,
             eps: EPS,
+            heads,
         };
         let s = gpu.stream();
         let rows = if new {
@@ -215,10 +232,13 @@ pub(super) fn equals_chain(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
             RopeRows::new_allowing_out_of_range(s, positions, slots, TABLE_POSITIONS, SLOTS)
         }
         .map_err(text)?;
-        let start = (&start_q[..n * Q_WIDTH], &start_k[..], &start_v[..]);
+        let start = (&start_q[..n * q_width], &start_k[..], &start_v[..]);
         let (mut got, mut want) = (Outputs::new(gpu, start)?, Outputs::new(gpu, start)?);
         fused(gpu, &kernels, &input, &rows, &mut got)?;
-        let mut normed = (zeroed(gpu, n * Q_WIDTH)?, zeroed(gpu, n * KV_WIDTH)?);
+        let mut normed = (
+            zeroed(gpu, n * q_width)?,
+            zeroed(gpu, n * heads.1 * HEAD_DIM)?,
+        );
         let normed = (&mut normed.0, &mut normed.1);
         chain(gpu, (&rmsnorm, &rope), &input, &rows, normed, &mut want).map_err(text)?;
         let (got, want) = (got.bits(gpu)?, want.bits(gpu)?);
@@ -232,17 +252,30 @@ pub(super) fn equals_chain(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     };
     for n in chain_rows() {
         let (positions, slots) = positions_and_slots(n, 520 + n as u64, TABLE_POSITIONS);
-        compare(&format!("{n} rows"), n, &positions, &slots, true)?;
+        compare(&format!("{n} rows"), SERVED, n, (&positions, &slots), true)?;
     }
     println!(
         "INFO qk_norm_rope: Q and both caches bit-identical to rmsnorm_rows (queries, keys) then \
          rope_apply_and_store at 1 to 32, 63, 64, 65, 1207 and 2048 rows, every value"
     );
+    // The idle warps of the last block: every served shape has a multiple of 8 heads a row (a
+    // block's eight warps), so its grid has none. 2 + 1 and 5 + 1 heads a row leave 1 to 7 warps
+    // idle at most row counts; they must write nothing, and the live ones as the chain.
+    for heads in [(2, 1), (5, 1)] {
+        for n in chain_rows() {
+            let (positions, slots) = positions_and_slots(n, 550 + n as u64, TABLE_POSITIONS);
+            let what = format!("{} + {} heads, {n} rows", heads.0, heads.1);
+            compare(&what, heads, n, (&positions, &slots), true)?;
+        }
+    }
+    println!(
+        "INFO qk_norm_rope: the same at 2 + 1 and 5 + 1 heads a row (idle warps in the last block)"
+    );
     // A row at a position past the table and a row at a slot past the cache write nothing.
     let (mut positions, mut slots) = positions_and_slots(5, 530, TABLE_POSITIONS);
     positions[1] = TABLE_POSITIONS as u32;
     slots[3] = SLOTS as u32;
-    let [q, ..] = compare("out of range", 5, &positions, &slots, false)?;
+    let [q, ..] = compare("out of range", SERVED, 5, (&positions, &slots), false)?;
     let start_bits: Vec<u16> = start_q[..5 * Q_WIDTH].iter().map(|v| v.to_bits()).collect();
     for row in [1, 3] {
         let at = row * Q_WIDTH..(row + 1) * Q_WIDTH;
@@ -276,6 +309,7 @@ pub(super) fn bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         k_w: &k_w,
         table: &table,
         eps: EPS,
+        heads: SERVED,
     };
     let (positions, slots) = positions_and_slots(n, 4, TABLE_POSITIONS);
     let rows =
@@ -297,7 +331,7 @@ pub(super) fn bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         &mut || {
             kernels.norm_rope_and_store(
                 s,
-                (&qkv, at()),
+                (&qkv, at(SERVED)),
                 (&q_w, &k_w),
                 &rows,
                 &table,

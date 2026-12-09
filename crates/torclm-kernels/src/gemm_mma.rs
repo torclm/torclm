@@ -63,7 +63,7 @@ use ring::{Operands, copy_chunk, issue_ring, x4_address};
 
 use tiling::*;
 pub use tiling::{
-    Config, DEEP_MIN_K_OVER_N, DEEP_MIN_ROWS, DEEP_SHARED_BYTES, DEEP_STAGES, DEEP_TILE_M,
+    Config, DEEP_K_OVER_N_ABOVE, DEEP_MIN_ROWS, DEEP_SHARED_BYTES, DEEP_STAGES, DEEP_TILE_M,
     DEEP_TILE_N, GROUP_M, K_TILE, LARGE_SHARED_BYTES, LARGE_STAGES, LARGE_THREADS, LARGE_TILE_M,
     LARGE_TILE_N, MAX_ROWS, SMALL_MAX_ROWS, SMALL_STAGES, SMALL_THREADS, SMALL_TILE_N, config,
     deep_tile, large_tile,
