@@ -142,6 +142,10 @@ the differences the engine's own GEMV route shows against its GEMM. cuBLAS with 
 reduction disallowed matched too, except on k and v (and on Qwen3-8B's down projection), where it
 takes other kernels, so it was not used.
 
+`gemm_route.py`'s docstring says the figures are in "TorcLM knowledge records" and the pull
+request: those records are the maintainers' notes and are not published. The result is the one stated here
+(every output bit-identical). The file is left as it is because the references record its SHA-256.
+
 Folders `<revision>-gemm`, with their manifest's `gemm_route_py_sha256`, `triton` and `fp32_matmul`.
 `cargo xtask oracle-tolerances --third <folder>` derives tolerances from the three references
 (`docs/checks.md`). Made first next to the earlier references (`<revision>-gemm`, files `-v3`), then

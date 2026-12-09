@@ -119,7 +119,7 @@ Only the Qwen3 family is supported in 0.2.0 (the next models are listed in [What
 | Checkpoint | Level of checking | Decode, one request |
 | --- | --- | --- |
 | Qwen3-8B | checked against `transformers`, alone and batched; the model the engine is tuned on | 13.8 tokens/s |
-| Qwen3-4B | checked against `transformers` under its own tolerances, looser than 8B's (top-1 bound 0.62 against 0.27): on 0.2.0's code the comparison passes under `--exact`; batched (E1), the default schedules are above the current corpus limit (0.004270 against 0.003800), as on 0.1.0's code, and a diagnosis is open | 25 tokens/s |
+| Qwen3-4B | checked against `transformers`, alone and batched, under its own tolerances: under `--exact` the comparison passes (corpus NLL difference 0.002398 against 0.0026507) and so does the batching check E1 (0.001780 and 0.002329) | 25 tokens/s |
 | Qwen3-0.6B, 1.7B | runs: loads, answers, calls tools | 119, 54 tokens/s |
 | Qwen3-4B-Instruct-2507 | runs: loads, answers, calls tools | 25 tokens/s |
 | Qwen3-14B, 32B | runs: loads, answers, calls tools | 7.8, 3.4 tokens/s |
