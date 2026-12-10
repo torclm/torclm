@@ -69,7 +69,7 @@ pub const MAX_ROWS: usize = 16;
 pub const STAGE_WORDS: usize = 64;
 
 /// The stage in 32-bit words: [`MAX_ROWS`] rows of [`STAGE_WORDS`] 16-byte words (16 KiB).
-const STAGE_U32: usize = MAX_ROWS * STAGE_WORDS * 4;
+pub(crate) const STAGE_U32: usize = MAX_ROWS * STAGE_WORDS * 4;
 
 /// The longest chain of rounded FP32 operations from a product to an output, for the bound
 /// `bounds::dot_output`. A lane adds the products of its words one after the other: at most
@@ -77,6 +77,18 @@ const STAGE_U32: usize = MAX_ROWS * STAGE_WORDS * 4;
 /// of two BF16 values is exact in FP32 (barring underflow), so only the additions round.
 pub fn accumulation_depth(k: usize) -> usize {
     (k / WORD_VALUES).div_ceil(32) * WORD_VALUES + 5
+}
+
+/// The sum of the 32 lanes' values by a butterfly (xor 16, 8, 4, 2, 1): every lane ends with the
+/// same sum. Shared with the FP8 GEMV (`gemv_fp8`), whose bits depend on this order too.
+#[inline(always)]
+pub(crate) fn sum_over_warp(mut v: f32) -> f32 {
+    v += warp::shuffle_xor_f32(v, 16);
+    v += warp::shuffle_xor_f32(v, 8);
+    v += warp::shuffle_xor_f32(v, 4);
+    v += warp::shuffle_xor_f32(v, 2);
+    v += warp::shuffle_xor_f32(v, 1);
+    v
 }
 
 #[cuda_module]
@@ -98,17 +110,6 @@ mod kernels {
             j += 1;
         }
         acc
-    }
-
-    /// The sum of the 32 lanes' values by a butterfly: every lane ends with the same sum.
-    #[inline(always)]
-    fn sum_over_warp(mut v: f32) -> f32 {
-        v += warp::shuffle_xor_f32(v, 16);
-        v += warp::shuffle_xor_f32(v, 8);
-        v += warp::shuffle_xor_f32(v, 4);
-        v += warp::shuffle_xor_f32(v, 2);
-        v += warp::shuffle_xor_f32(v, 1);
-        v
     }
 
     /// `y[row]` for the row of the calling warp: one 16-byte load at a time per lane.
