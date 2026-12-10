@@ -94,7 +94,7 @@ impl Loaded {
         let ckpt = family.loadable(&ckpt).map_err(text)?;
         let spec = family.state_spec();
         let request = run_request(
-            ckpt.device_bytes() + family.bound_bytes(),
+            family.planned_weight_bytes(&ckpt),
             &spec,
             family.shape(),
             context,

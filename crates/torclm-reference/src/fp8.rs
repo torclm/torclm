@@ -50,25 +50,27 @@ fn bf16_bits(x: f32) -> u16 {
 /// The `[n][k]` e4m3 matrix `weight` (row-major) dequantized to BF16 bits, row-major: value
 /// `(r, c)` is `bf16_rne(e4m3_to_f32(weight[r k + c]) × grid[(r / 128) (k / 128) + c / 128])`,
 /// the product in FP32. `grid` holds one FP32 scale per 128 × 128 block, `[n / 128][k / 128]`.
-/// Refused when `n` or `k` is not a multiple of 128, when the lengths do not match, or at the
-/// first NaN byte (named by its row and column).
+/// Refused when `n` or `k` is zero or not a multiple of 128, when the lengths do not match, or
+/// at the first NaN byte (named by its row and column).
 pub fn dequantize(weight: &[u8], grid: &[f32], n: usize, k: usize) -> Result<Vec<u16>, String> {
-    if !n.is_multiple_of(BLOCK) || !k.is_multiple_of(BLOCK) {
+    if n == 0 || k == 0 || !n.is_multiple_of(BLOCK) || !k.is_multiple_of(BLOCK) {
         return Err(format!(
             "a [{n}][{k}] matrix is not made of whole {BLOCK} x {BLOCK} blocks"
         ));
     }
     let cells = (n / BLOCK) * (k / BLOCK);
-    if weight.len() != n * k || grid.len() != cells {
+    let values = n
+        .checked_mul(k)
+        .ok_or_else(|| format!("a [{n}][{k}] matrix has more values than this machine counts"))?;
+    if weight.len() != values || grid.len() != cells {
         return Err(format!(
-            "a [{n}][{k}] matrix needs {} bytes and {cells} scales; given {} and {}",
-            n * k,
+            "a [{n}][{k}] matrix needs {values} bytes and {cells} scales; given {} and {}",
             weight.len(),
             grid.len()
         ));
     }
     let width = k / BLOCK;
-    let mut out = Vec::with_capacity(n * k);
+    let mut out = Vec::with_capacity(values);
     for (row, bytes) in weight.chunks_exact(k).enumerate() {
         let scales = &grid[(row / BLOCK) * width..][..width];
         for (col, &byte) in bytes.iter().enumerate() {

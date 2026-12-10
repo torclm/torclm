@@ -100,3 +100,30 @@ fn per_tensor_f32_scale_rounds_in_fp32_then_bf16() {
     let out = dequantize(&one_block(0x39), &[scale], 128, 128).unwrap();
     assert_eq!(out[0], 0x3f92);
 }
+
+#[test]
+fn every_block_takes_its_own_scale() {
+    // A [256][384] matrix: 2 x 3 blocks with six distinct power-of-two scales (exact products),
+    // every byte 4.0 (0x48). A transposed or wrong-width scale index puts another block's scale
+    // at one of the corners checked: rows 0, 127, 128, 255 and columns 0, 127, 128, 255, 256,
+    // 383, and one interior cell.
+    let (n, k) = (256, 384);
+    assert_eq!(e4m3_to_f32(0x48), Some(4.0));
+    let grid: Vec<f32> = (1..=6).map(|i| 2f32.powi(-i)).collect();
+    let out = dequantize(&vec![0x48; n * k], &grid, n, k).unwrap();
+    let mut cells = vec![(200, 300)];
+    for row in [0, 127, 128, 255] {
+        for col in [0, 127, 128, 255, 256, 383] {
+            cells.push((row, col));
+        }
+    }
+    for (row, col) in cells {
+        let want = 4.0 * grid[(row / 128) * 3 + col / 128];
+        assert_eq!(bf16(out[row * k + col]), want, "row {row}, column {col}");
+    }
+    // The transposed index would differ: block (0, 1) and block (1, 0) hold other scales.
+    assert_ne!(grid[1], grid[3]);
+    // Zero dimensions are refused, not a panic.
+    assert!(dequantize(&[], &[], 0, 128).is_err());
+    assert!(dequantize(&[], &[], 128, 0).is_err());
+}

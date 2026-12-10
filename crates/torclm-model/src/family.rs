@@ -188,10 +188,17 @@ pub trait Family {
         0
     }
 
+    /// The weights a memory plan counts for `loaded` (a checkpoint from [`Family::loadable`]):
+    /// its arena ([`Checkpoint::device_bytes`]) and the [`Family::bound_bytes`], saturating, so
+    /// an overflow stays a size no plan accepts. Every planning site uses this.
+    fn planned_weight_bytes(&self, loaded: &Checkpoint) -> u64 {
+        loaded.device_bytes().saturating_add(self.bound_bytes())
+    }
+
     /// The checkpoint as it is loaded: checked by [`Family::check_weights`], without the
     /// [`Family::skipped_tensors`], with the [`Family::fused_weights`] and the
     /// [`Family::host_tensors`]. Every caller that sizes or loads weights goes through this, and
-    /// plans `device_bytes() + bound_bytes()` as the weights.
+    /// plans [`Family::planned_weight_bytes`] as the weights.
     fn loadable(&self, ckpt: &Checkpoint) -> Result<Checkpoint, ModelError> {
         self.check_weights(ckpt)?;
         Ok(ckpt

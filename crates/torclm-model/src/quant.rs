@@ -102,8 +102,10 @@ fn only(map: &Map<String, Value>, path: &str, known: &[&str]) -> Result<(), Mode
         .iter()
         .find(|(key, value)| !value.is_null() && !known.contains(&key.as_str()))
     {
+        // A key comes from a downloaded file: escaped, so it cannot carry control characters
+        // to the terminal (values are printed as JSON, which escapes them).
         Some((key, value)) => Err(refuse(
-            &format!("{path}.{key}"),
+            &format!("{path}.{}", key.escape_debug()),
             format!("{value}; this engine does not read this key"),
         )),
         None => Ok(()),
@@ -202,7 +204,7 @@ fn modelopt_fp8(q: &Map<String, Value>) -> Result<WeightFormat, ModelError> {
         ));
     }
     for (name, group) in groups {
-        let path = format!("{groups_path}.{name}");
+        let path = format!("{groups_path}.{}", name.escape_debug());
         let group = object(group, &path)?;
         only(group, &path, &["weights", "input_activations", "targets"])?;
         for part in ["weights", "input_activations"] {
@@ -271,6 +273,19 @@ mod tests {
             Some("weight_scale")
         );
         assert_eq!(WeightFormat::Bf16.scale_suffix(), None);
+    }
+
+    #[test]
+    fn an_unknown_key_is_named_escaped() {
+        let refused = parse(serde_json::json!({ "quantization_config": {
+            "quant_method": "fp8", "weight_block_size": [128, 128], "x\u{1b}[2Jy": 1
+        }}))
+        .unwrap_err();
+        let ModelError::Config { field, .. } = &refused else {
+            panic!("{refused:?}")
+        };
+        assert_eq!(field, "quantization_config.x\\u{1b}[2Jy");
+        assert!(!refused.to_string().contains('\u{1b}'));
     }
 
     #[test]

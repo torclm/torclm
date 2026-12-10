@@ -114,8 +114,6 @@ pub fn start_engine(
 ) -> Result<Started, CliError> {
     let family = torclm_families::open_with(dir, overrides)?;
     let position_note = family.position_note();
-    let weights = family.weight_format();
-    let weight_notes = family.weight_notes(&Checkpoint::open(dir)?);
     check_model_len(&*family, session.context)?;
     session
         .check()
@@ -123,6 +121,10 @@ pub fn start_engine(
     config
         .check()
         .map_err(|e| CliError::Usage(format!("engine limits: {e}")))?;
+    // The notes read the headers once more here (milliseconds), after the usage checks: the
+    // session that opens them runs on the engine thread and hands back only its figures.
+    let weights = family.weight_format();
+    let weight_notes = family.weight_notes(&Checkpoint::open(dir)?);
     let started = Instant::now();
     let precision = session.precision;
     info!(folder = %dir.display(), "opening model");
@@ -291,8 +293,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     ) {
         (None, Some(fraction)) => {
             // Weights and workspace are counted as the memory plan counts them, with no pool.
-            let weights =
-                family.loadable(&Checkpoint::open(dir)?)?.device_bytes() + family.bound_bytes();
+            let weights = family.planned_weight_bytes(&family.loadable(&Checkpoint::open(dir)?)?);
             let fixed = serve_request(
                 weights,
                 &spec,

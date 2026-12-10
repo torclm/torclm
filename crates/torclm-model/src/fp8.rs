@@ -12,7 +12,7 @@
 //! The grids are built on the host at bind time from the scale tensors (read with
 //! [`TensorInfo::read_bytes`]), never placed in the weight arena.
 
-use crate::{Dtype, ModelError, TensorInfo, WeightFormat};
+use crate::{Dtype, ModelError, ModelShape, TensorInfo, WeightFormat};
 
 /// The side of the square block of weights that shares one scale.
 pub const FP8_BLOCK: usize = 128;
@@ -20,6 +20,23 @@ pub const FP8_BLOCK: usize = 128;
 /// Cells of the grid of an `[n][k]` matrix: `(n / 128) · (k / 128)`.
 pub fn grid_cells(n: usize, k: usize) -> usize {
     (n / FP8_BLOCK) * (k / FP8_BLOCK)
+}
+
+/// Cells of the grids of every projection of a model of `shape` (q, k, v, o, gate, up, down in
+/// each layer): the one count the memory plan and the bench's byte count share (423,936 for
+/// the 8B checkpoint the engine is measured on, 4 bytes each).
+pub fn projection_grid_cells(shape: &ModelShape) -> u64 {
+    let (hidden, inter) = (shape.hidden, shape.intermediate);
+    let (q, kv) = (
+        shape.heads * shape.head_dim,
+        shape.kv_heads * shape.head_dim,
+    );
+    let layer = grid_cells(q, hidden)
+        + 2 * grid_cells(kv, hidden)
+        + grid_cells(hidden, q)
+        + 2 * grid_cells(inter, hidden)
+        + grid_cells(hidden, inter);
+    (shape.layers as u64).saturating_mul(layer as u64)
 }
 
 fn refuse(name: &str, detail: impl Into<String>) -> ModelError {
@@ -113,9 +130,24 @@ pub fn scale_grid(
 }
 
 /// The grid of a fused weight whose members' rows are stacked: the members' grids, one after
-/// the other (each member's rows are whole blocks, and every part is `k / 128` wide).
-pub fn stack_grids(parts: &[&[f32]]) -> Vec<f32> {
-    parts.concat()
+/// the other. Every part must be whole rows of `width` cells (`k / 128`, the members sharing
+/// their row width `k`); a part of another width would stack into a wrong grid, so it is refused
+/// (`width` 0 too).
+pub fn stack_grids(parts: &[&[f32]], width: usize) -> Result<Vec<f32>, ModelError> {
+    if let Some((i, part)) = parts
+        .iter()
+        .enumerate()
+        .find(|(_, p)| width == 0 || !p.len().is_multiple_of(width))
+    {
+        return Err(ModelError::Shape {
+            block: "stack_grids",
+            detail: format!(
+                "part {i} has {} cells, not whole rows of {width}",
+                part.len()
+            ),
+        });
+    }
+    Ok(parts.concat())
 }
 
 #[cfg(test)]
@@ -176,7 +208,7 @@ mod tests {
         let q = scalar("self_attn.q_proj.weight_scale", 0.5).unwrap();
         let k = scalar("self_attn.k_proj.weight_scale", 0.25).unwrap();
         let v = scalar("self_attn.v_proj.weight_scale", 0.125).unwrap();
-        let qkv = stack_grids(&[&q, &k, &v]);
+        let qkv = stack_grids(&[&q, &k, &v], 32).unwrap();
         assert_eq!(qkv.len(), 48 * 32);
         assert!(qkv[..32 * 32].iter().all(|&s| s == 0.5));
         assert!(qkv[32 * 32..40 * 32].iter().all(|&s| s == 0.25));
@@ -191,6 +223,26 @@ mod tests {
             128,
         );
         assert!(matches!(refused, Err(ModelError::TensorShape { .. })));
+    }
+
+    #[test]
+    fn stacking_refuses_a_part_of_another_width() {
+        let (a, b) = (vec![1.0f32; 2 * 32], vec![2.0f32; 3 * 96]);
+        assert_eq!(stack_grids(&[&a, &a], 32).unwrap().len(), 4 * 32);
+        let refused = stack_grids(&[&a, &b[..95]], 32).unwrap_err().to_string();
+        assert!(refused.contains("part 1 has 95 cells"), "{refused}");
+        assert!(stack_grids(&[&a], 0).is_err());
+        let eight_b = ModelShape {
+            hidden: 4096,
+            layers: 36,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 12_288,
+            vocab: 151_936,
+            max_positions: 40_960,
+        };
+        assert_eq!(projection_grid_cells(&eight_b), 423_936);
     }
 
     #[test]

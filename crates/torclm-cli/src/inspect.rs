@@ -37,7 +37,7 @@ impl RunSizing {
         check_model_len(family, context)?;
         let ckpt = &family.loadable(ckpt)?;
         RunSizing::new(
-            ckpt.device_bytes() + family.bound_bytes(),
+            family.planned_weight_bytes(ckpt),
             &family.state_spec(),
             family.shape(),
             context,

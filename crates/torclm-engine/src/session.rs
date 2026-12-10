@@ -153,7 +153,7 @@ impl<'g> Session<'g> {
         let spec = family.state_spec();
         // The weights: the arena, and what the family allocates at bind (FP8 scale grids).
         let request = serve_request(
-            ckpt.device_bytes() + family.bound_bytes(),
+            family.planned_weight_bytes(&ckpt),
             &spec,
             family.shape(),
             options.kv_tokens,

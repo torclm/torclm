@@ -15,7 +15,7 @@
 
 use std::collections::BTreeSet;
 
-use torclm_model::fp8::grid_cells;
+use torclm_model::fp8::projection_grid_cells;
 use torclm_model::{Checkpoint, Dtype, FusedWeight, ModelError, WeightFormat};
 
 use crate::Qwen3Config;
@@ -299,20 +299,7 @@ pub fn scale_grid_bytes(c: &Qwen3Config) -> u64 {
     if !c.weight_format.is_fp8() {
         return 0;
     }
-    let shapes = LayerTensors::shapes(c);
-    let cells: usize = [
-        &shapes.q_proj,
-        &shapes.k_proj,
-        &shapes.v_proj,
-        &shapes.o_proj,
-        &shapes.gate_proj,
-        &shapes.up_proj,
-        &shapes.down_proj,
-    ]
-    .iter()
-    .map(|s| grid_cells(s[0] as usize, s[1] as usize))
-    .sum();
-    4 * (c.num_hidden_layers * cells) as u64
+    4u64.saturating_mul(projection_grid_cells(&c.shape()))
 }
 
 /// The note `serve`, `chat` and `inspect` print when the checkpoint ships KV cache scales

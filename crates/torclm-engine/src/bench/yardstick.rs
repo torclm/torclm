@@ -21,7 +21,7 @@
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::bandwidth::{CEILING_METHOD, LARGE_BUFFER_METHOD, ceiling, measure_streaming};
 use torclm_kernels::mma_probe::measure_peak;
-use torclm_model::fp8::grid_cells;
+use torclm_model::fp8::projection_grid_cells;
 use torclm_model::{ModelShape, WeightFormat};
 
 /// Bytes of one value of the head (BF16, whatever the projections' format) and of a scale.
@@ -65,13 +65,6 @@ impl Costs {
         .map(|v| v as u64);
         let attention = 2 * hidden * heads * head_dim + 2 * hidden * kv_heads * head_dim;
         let mlp = 3 * hidden * inter;
-        let (q, kv) = (heads * head_dim, kv_heads * head_dim);
-        let cells = |n: u64, k: u64| grid_cells(n as usize, k as usize) as u64;
-        let layer_cells = cells(q, hidden)
-            + 2 * cells(kv, hidden)
-            + cells(hidden, q)
-            + 2 * cells(inter, hidden)
-            + cells(hidden, inter);
         Costs {
             layer_projection_params: shape.layers as u64 * (attention + mlp),
             head_params: shape.vocab as u64 * hidden,
@@ -80,7 +73,7 @@ impl Costs {
             heads,
             head_dim,
             format,
-            scale_cells: shape.layers as u64 * layer_cells,
+            scale_cells: projection_grid_cells(shape),
         }
     }
 
