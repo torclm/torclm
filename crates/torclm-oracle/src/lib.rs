@@ -36,5 +36,6 @@ pub use rule::{
 };
 pub use sensitivity::{PromptSensitivity, Sensitivity};
 pub use tolerances::{
-    PromptSpread, Spread, Tolerances, prompt_spread, read_tolerances_for, spread, tolerances,
+    PromptSpread, Spread, Tolerances, prompt_spread, prompt_spread_between, read_tolerances_for,
+    spread, spread_between, tolerances,
 };

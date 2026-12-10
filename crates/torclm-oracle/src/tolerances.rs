@@ -13,7 +13,10 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::files::{OracleError, OracleFile, PositionScores, TeacherForced};
-use crate::rule::{PLAUSIBLE_LOGPROB, UNCERTAIN_GAP, corpus_nll_diff, corpus_nll_standard_error};
+use crate::rule::{
+    PLAUSIBLE_LOGPROB, UNCERTAIN_GAP, corpus_nll_diff, corpus_nll_standard_error,
+    corpus_nll_standard_error_between,
+};
 
 /// The measured spread between two references (the unit is natural-log probability).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -119,23 +122,55 @@ pub fn prompt_spread(
     what: &str,
 ) -> Result<PromptSpread, OracleError> {
     let tf = forced_from(reference, run, what)?;
+    let own: Vec<Vec<f64>> = reference
+        .top_logprobs
+        .iter()
+        .map(|top| top.iter().map(|&(_, lp)| lp).collect())
+        .collect();
+    Ok(pair_spread(reference, &own, &tf.scores))
+}
+
+/// One prompt's measures between two runs both teacher-forced from `reference` (`a` and `b`,
+/// named in the messages): [`prompt_spread`]'s measures with `a`'s log-probabilities of the
+/// reference's top-20 ids in place of the reference's own. The reference still decides which
+/// positions are uncertain (its gap below [`UNCERTAIN_GAP`]), which ids are plausible and which id
+/// is the greedy one, so the three pairs of three references are measured on the same ground.
+pub fn prompt_spread_between(
+    reference: &OracleFile,
+    a: (&OracleFile, &str),
+    b: (&OracleFile, &str),
+) -> Result<PromptSpread, OracleError> {
+    let ta = forced_from(reference, a.0, a.1)?;
+    let tb = forced_from(reference, b.0, b.1)?;
+    let values: Vec<Vec<f64>> = ta
+        .scores
+        .iter()
+        .map(|s| s.of_reference_top.clone())
+        .collect();
+    Ok(pair_spread(reference, &values, &tb.scores))
+}
+
+/// The per-prompt measures between `a` (one row of log-probabilities of the reference's top-20 ids
+/// per position) and `b`'s scores, on the reference's positions and ids.
+fn pair_spread(reference: &OracleFile, a: &[Vec<f64>], b: &[PositionScores]) -> PromptSpread {
     let mut out = PromptSpread {
         gap_shift: 0.0,
         top1: 0.0,
         mean_abs: 0.0,
         nll: 0.0,
     };
-    let (mut sum, mut count, mut nll_r, mut nll_s) = (0.0, 0_usize, 0.0, 0.0);
-    for (i, (top, sc)) in reference.top_logprobs.iter().zip(&tf.scores).enumerate() {
+    let (mut sum, mut count, mut nll_a, mut nll_b) = (0.0, 0_usize, 0.0, 0.0);
+    for (i, ((top, va), sc)) in reference.top_logprobs.iter().zip(a).zip(b).enumerate() {
         let own = &sc.of_reference_top;
-        let gap_ref = top[0].1 - top[1].1;
-        if gap_ref < UNCERTAIN_GAP {
-            out.gap_shift = out.gap_shift.max((gap_ref - (own[0] - own[1])).abs());
+        if top[0].1 - top[1].1 < UNCERTAIN_GAP {
+            out.gap_shift = out
+                .gap_shift
+                .max(((va[0] - va[1]) - (own[0] - own[1])).abs());
         }
-        out.top1 = out.top1.max((top[0].1 - own[0]).abs());
-        for (&(_, a), &b) in top.iter().zip(own) {
-            if a > PLAUSIBLE_LOGPROB {
-                sum += (a - b).abs();
+        out.top1 = out.top1.max((va[0] - own[0]).abs());
+        for ((&(_, r), &x), &y) in top.iter().zip(va).zip(own) {
+            if r > PLAUSIBLE_LOGPROB {
+                sum += (x - y).abs();
                 count += 1;
             }
         }
@@ -143,14 +178,75 @@ pub fn prompt_spread(
             .iter()
             .position(|&(id, _)| id == reference.greedy_ids[i])
             .unwrap_or(0);
-        nll_r -= top[at].1;
-        nll_s -= own[at];
+        nll_a -= va[at];
+        nll_b -= own[at];
     }
     let n = reference.greedy_ids.len() as f64;
     if count > 0 {
         out.mean_abs = sum / count as f64;
     }
-    out.nll = ((nll_r - nll_s) / n).abs();
+    out.nll = ((nll_a - nll_b) / n).abs();
+    out
+}
+
+/// The teacher-forced scores of each file of a set.
+fn forced_scores(set: &[OracleFile]) -> Vec<&[PositionScores]> {
+    set.iter()
+        .filter_map(|s| s.teacher_forced.as_ref().map(|t| t.scores.as_slice()))
+        .collect()
+}
+
+/// The spread between two runs both teacher-forced from `reference` (the second and third
+/// references), prompt by prompt ([`prompt_spread_between`]) and over the corpus: the NLL
+/// difference between them and its standard error ([`corpus_nll_standard_error_between`]).
+pub fn spread_between(
+    reference: &[OracleFile],
+    second: &[OracleFile],
+    third: &[OracleFile],
+) -> Result<Spread, OracleError> {
+    if reference.len() != second.len() || reference.len() != third.len() {
+        return Err(OracleError::Inconsistent(format!(
+            "{} reference files, {} second files, {} third files",
+            reference.len(),
+            second.len(),
+            third.len()
+        )));
+    }
+    let mut out = Spread {
+        gap_shift: 0.0,
+        top1: 0.0,
+        mean_abs: 0.0,
+        nll: 0.0,
+        nll_corpus: 0.0,
+        nll_corpus_standard_error: 0.0,
+    };
+    let (mut nll_sum, mut n) = (0.0_f64, 0_usize);
+    for ((r, s), t) in reference.iter().zip(second).zip(third) {
+        let p = prompt_spread_between(r, (s, "the second reference"), (t, "the third reference"))?;
+        out.gap_shift = out.gap_shift.max(p.gap_shift);
+        out.top1 = out.top1.max(p.top1);
+        out.mean_abs = out.mean_abs.max(p.mean_abs);
+        out.nll = out.nll.max(p.nll);
+        let (ss, ts) = (
+            &forced_from(r, s, "")?.scores,
+            &forced_from(r, t, "")?.scores,
+        );
+        for (i, ((top, a), b)) in r.top_logprobs.iter().zip(ss).zip(ts).enumerate() {
+            let at = top
+                .iter()
+                .position(|&(id, _)| id == r.greedy_ids[i])
+                .unwrap_or(0);
+            nll_sum += a.of_reference_top[at] - b.of_reference_top[at];
+            n += 1;
+        }
+    }
+    out.nll_corpus = if n == 0 {
+        0.0
+    } else {
+        (nll_sum / n as f64).abs()
+    };
+    out.nll_corpus_standard_error =
+        corpus_nll_standard_error_between(reference, &forced_scores(second), &forced_scores(third));
     Ok(out)
 }
 

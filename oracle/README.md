@@ -244,7 +244,7 @@ python generate.py --model <snapshot> --dequantize-fp8 --attention sdpa --teache
 python generate.py --model <snapshot> --dequantize-fp8 --attention torclm_gemm_bf16p --teacher-forced-from <rev>-bf16p --out <rev>-bf16p-gemm
 python generate.py --model <snapshot> --dequantize-fp8 --attention torclm_bf16p --nudge-rope-freq --teacher-forced-from <rev>-bf16p --out <rev>-bf16p-nudge
 python generate.py --model <snapshot> --dequantize-fp8 --teacher-forced-from <bf16 model's -fp32r folder> --out <rev>-quality
-cargo xtask oracle-tolerances --reference <rev>-bf16p --second <rev>-bf16p-sdpa --third <rev>-bf16p-gemm --out tolerances-<rev8>-bf16p.json
+cargo xtask oracle-tolerances --reference <rev>-bf16p --second <rev>-bf16p-sdpa --third <rev>-bf16p-gemm --widest-pair --out tolerances-<rev8>-bf16p.json
 cargo xtask oracle-sensitivity --reference <rev>-bf16p --nudged <rev>-bf16p-nudge --tolerances tolerances-<rev8>-bf16p.json --out tolerances-<rev8>-bf16p.sensitivity.json
 cargo xtask oracle-quality --reference <bf16 model's -fp32r folder> --candidate <rev>-quality --out quality-<rev8>.json
 ```

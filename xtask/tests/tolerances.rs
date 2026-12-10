@@ -86,6 +86,7 @@ fn lend(a: &Path, b: &Path, out: &Path, from: &Path) -> Result<String, String> {
             reference: a.to_path_buf(),
             second: b.to_path_buf(),
             third: None,
+            widest_pair: false,
             out: out.to_path_buf(),
             delta_from: Some(from.to_path_buf()),
             supersedes: None,
@@ -105,6 +106,7 @@ fn delta_from_lends_a_checked_delta_and_records_it() {
             reference: a.clone(),
             second: b.clone(),
             third: None,
+            widest_pair: false,
             out: out.clone(),
             delta_from: None,
             supersedes: None,
@@ -290,6 +292,7 @@ fn derives_and_refuses_to_overwrite() {
         reference: a.clone(),
         second: b.clone(),
         third: None,
+        widest_pair: false,
         out: out.clone(),
         delta_from: None,
         supersedes: None,
@@ -323,6 +326,7 @@ fn a_superseding_file_names_the_old_one_and_why() {
         reference: a.clone(),
         second: b.clone(),
         third: None,
+        widest_pair: false,
         out: old.clone(),
         delta_from: None,
         supersedes: None,
@@ -383,6 +387,7 @@ fn a_regenerated_reference_may_supersede_the_file_of_the_one_it_replaces() {
         reference: a,
         second: b,
         third: None,
+        widest_pair: false,
         out: old.clone(),
         delta_from: None,
         supersedes: None,
@@ -426,6 +431,7 @@ fn a_zero_spread_writes_nothing() {
             reference: a,
             second: b,
             third: None,
+            widest_pair: false,
             out: out.clone(),
             delta_from: None,
             supersedes: None,
@@ -472,6 +478,7 @@ fn a_third_reference_sets_the_corpus_limit_from_the_widest_pair() {
         reference: a,
         second: b,
         third: Some(c),
+        widest_pair: false,
         out: out.clone(),
         delta_from: None,
         supersedes: None,
@@ -506,6 +513,7 @@ fn a_third_reference_outside_the_rule_writes_nothing() {
             reference: a,
             second: b,
             third: Some(c),
+            widest_pair: false,
             out: out.clone(),
             delta_from: None,
             supersedes: None,
@@ -534,6 +542,7 @@ fn a_second_reference_of_another_checkpoint_is_refused() {
         reference: a,
         second: b,
         third: None,
+        widest_pair: false,
         out: out.clone(),
         delta_from: None,
         supersedes: None,
@@ -560,6 +569,7 @@ fn a_nudged_first_or_a_run_forced_from_another_revision_is_refused() {
         reference: a.clone(),
         second: b.clone(),
         third: None,
+        widest_pair: false,
         out: out.clone(),
         delta_from: None,
         supersedes: None,
@@ -579,4 +589,100 @@ fn a_nudged_first_or_a_run_forced_from_another_revision_is_refused() {
     let err = derive(&options, "2026-12-10").unwrap_err();
     assert!(err.contains("sensitivity run"), "{err}");
     assert!(!out.exists());
+}
+
+/// A one-position folder whose top-20 starts with three plausible ids; `shifts` moves a teacher-
+/// forced run's scores of those three.
+fn write3(dir: &Path, attention: &str, shifts: Option<[f64; 3]>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let manifest = json!({"model": "m", "revision": "r", "eos_token_ids": [2], "new_tokens": 1, "attention_implementation": attention});
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    let top = top20(&[(10, -0.5), (11, -1.0), (12, -3.0)]);
+    let mut file = json!({"id": "p", "input_ids": [1], "greedy_ids": [10], "top_logprobs": [top]});
+    if let Some(d) = shifts {
+        let moved: Vec<(u32, f64)> = top
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, lp))| (id, lp + if i < 3 { d[i] } else { 0.0 }))
+            .collect();
+        file["teacher_forced"] =
+            json!({"ids": [10], "top_logprobs": [top], "reference_top_logprobs": [moved]});
+    }
+    std::fs::write(dir.join("p.json"), file.to_string()).unwrap();
+}
+
+#[test]
+fn widest_pair_takes_each_limit_from_its_own_widest_pair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, out) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("ref-gemm"),
+        tmp.path().join("tol.json"),
+    );
+    write3(&a, "torclm_bf16p", None);
+    write3(&b, "sdpa", Some([0.0625, 0.0, 0.75]));
+    write3(&c, "torclm_gemm_bf16p", Some([-0.03125, -0.25, 0.5]));
+    let options = parse_args(&args(&[
+        "--reference",
+        a.to_str().unwrap(),
+        "--second",
+        b.to_str().unwrap(),
+        "--third",
+        c.to_str().unwrap(),
+        "--widest-pair",
+        "--out",
+        out.to_str().unwrap(),
+    ]))
+    .unwrap();
+    assert!(options.widest_pair);
+    let printed = derive(&options, "2026-12-10").unwrap();
+    assert!(printed.contains("widest top1"), "{printed}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(v["limits_method"], "widest_pair");
+    assert!(
+        v["method"]
+            .as_str()
+            .unwrap()
+            .contains("widest of the three pairs")
+    );
+    let close = |x: &Value, y: f64| (x.as_f64().unwrap() - y).abs() < 1e-12;
+    // Gap shift: first and third (|0.5 - 0.71875|), over second and third (0.15625).
+    assert!(close(&v["delta"], 2.0 * 0.21875));
+    assert_eq!(v["spread_widest"]["gap_shift"]["pair"], "first and third");
+    // Top-1: second and third (0.09375).
+    assert!(close(&v["epsilon"], 2.0 * 0.09375));
+    assert_eq!(v["spread_widest"]["top1"]["pair"], "second and third");
+    // Mean over the three plausible ids: first and second (0.8125 / 3).
+    assert!(close(&v["epsilon_mean"], 2.0 * (0.0625 + 0.75) / 3.0));
+    assert_eq!(v["spread_widest"]["mean_abs"]["pair"], "first and second");
+    // NLL and the corpus standard error: second and third (0.09375).
+    assert!(close(&v["epsilon_nll"], 2.0 * 0.09375));
+    assert_eq!(v["spread_widest"]["nll"]["pair"], "second and third");
+    assert!(close(&v["epsilon_nll_corpus"], 2.0 * 0.09375));
+    assert!(close(&v["spread_second_third"]["gap_shift"], 0.15625));
+    // The first pair's spread is still recorded as measured.
+    assert!(close(&v["spread"]["top1"], 0.0625));
+}
+
+#[test]
+fn widest_pair_needs_a_third_reference() {
+    let base = [
+        "--reference",
+        "a",
+        "--second",
+        "b",
+        "--out",
+        "c",
+        "--widest-pair",
+    ];
+    let err = parse_args(&args(&base)).unwrap_err();
+    assert!(err.contains("needs --third"), "{err}");
+    let mut lent = base.to_vec();
+    lent.extend(["--third", "t", "--delta-from", "d.json"]);
+    assert!(parse_args(&args(&lent)).is_err());
+    let mut ok = base.to_vec();
+    ok.extend(["--third", "t"]);
+    assert!(parse_args(&args(&ok)).unwrap().widest_pair);
+    assert!(!parse_args(&args(&base[..6])).unwrap().widest_pair);
 }
