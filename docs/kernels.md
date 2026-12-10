@@ -86,6 +86,8 @@ Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of
 | `gemm_reference` | Prefill projections, `lm_head` | 35 | 2,176 B | `dot_output`, depth `k` | m = 1,143: 1.48 to 1.59 TFLOP/s |
 | `gemv_reference` | Projections of one row (a step of one row; `lm_head` when one row wants logits) | 36 | 0 | `dot_output`; bit-exact to the CPU order | 84.5 to 96.9% of the ceiling |
 | `gemv_rows` | Projections of 2 to 16 rows (a step of 2 to 16 rows; `lm_head` when 2 to 16 rows want logits) | 58 | 16 KiB | `dot_output`, the GEMV's depth; each row bit-identical to `gemv_reference` on that row alone | `m` 2 to 16: 72 to 96% of the ceiling |
+| `fp8_dequantize` | FP8 (e4m3) weights and their 128 × 128 scale grid to BF16, by either conversion route (the checks' reference for the FP8 kernels; off the serving path) | 16 | 0 | `exact()`: the CPU rule's bits | — |
+| `gemv_fp8_reference`, `gemv_fp8_rows` | The decode GEMV on FP8 weights (W8A16): `gemv_reference`'s and `gemv_rows`' walks, each weight dequantized to BF16 first | 38, 72 | 0, 16 KiB | `dot_output`, the GEMV's depth, on the dequantized weights; bit-identical to `gemv_reference` / `gemv_rows` on the dequantized matrix | one row: 92 to 96% of the ceiling (FP8 bytes and the grid counted); `m` 2 to 4: 86 to 98%; 8: 77 to 87%; 16: 57 to 63% (M4b F3) |
 | `view_copy_words` | Test kernel for arena views | 8 | 0 | exact | — |
 | `mma_probe_fragment` | Tensor-core probe: one 16 x 8 tile through `cp.async`, `ldmatrix`, `mma.sync` | 54 | 768 B | `dot_mma_output`; zero on exact inputs | — (one warp) |
 | `mma_probe_peak` | Tensor-core peak: MMAs from registers | 44 | 0 | — | 116.1 TFLOP/s dense BF16 (116.2 when Task 2 measured it) |
@@ -370,6 +372,69 @@ Speed (`gemv_rows_bench`, the method of `gemv_bench`, weights from memory), from
 | 151,936 x 4,096 | 5,151 us, 97.1% | 5,165 us, 96.9% | 5,171 us, 96.9% | 5,213 us, 96.3% |
 
 At 4 rows a layer's seven projections take about 1.62 ms against 1.98 ms on `gemm_mma_small` (Task 13's bench), and `lm_head` 5.2 ms against 6.4. The key and value projections (`n` = 1,024: 128 blocks for 48 multiprocessors) are the weakest shape, as for `gemv_reference`.
+
+### FP8 weights: `fp8_dequantize`, `gemv_fp8_reference`, `gemv_fp8_rows`
+
+What they compute (M4b, `crates/torclm-kernels/src/fp8.rs` and `gemv_fp8.rs`): the decode GEMV of an FP8 checkpoint's projections, W8A16. The weight is an `[n][k]` e4m3 matrix, one byte a value, as the checkpoint stores it, with an FP32 grid of one scale per 128 × 128 block (`[n / 128][k / 128]`; the loader builds it from either checkpoint's scales, `torclm_model::fp8`). `x` and `y` are BF16, as for the BF16 GEMV.
+
+**The rule.** Each weight is widened to FP32 (exact: every e4m3 value is an FP32 value), multiplied by its block's scale in FP32, and rounded once to BF16, to nearest even. That is the rule the references' dequantized copies follow (`torclm_reference::fp8::dequantize` on the CPU, `oracle/fp8_dequantize.py` for the oracles). After it, the kernels do exactly what the BF16 GEMV does with that BF16 value. So **an FP8 kernel gives, bit for bit, what the BF16 kernel gives on the dequantized matrix**, and everything already checked about the BF16 GEMV carries over. The design calls this the exact path for FP8 weights. The alternative, scales applied to FP32 partial sums as block-FP8 GEMMs do elsewhere, is a little more precise, but it needs references of its own and loses this check.
+
+**Two routes to the FP32 value** (`fp8::ConvertRoute`), which give the same bits:
+- `Cvt`: `cvt.rn.f16x2.e4m3x2` turns two bytes into two FP16 values (exact: FP16 holds every e4m3 value), and each widens to FP32 (exact).
+- `Integer`: the byte's exponent and mantissa bits are moved into an FP32 (bits 26-20, the sign to bit 31). That FP32 is the e4m3 value times `2^-120`, subnormals included, so multiplying it by `scale · 2^120` gives the product with the scale, rounded once. This holds while `scale · 2^120` is an FP32 value, that is `scale < 2^8`.
+
+Both routes end in `cvt.rn.bf16x2.f32`, and the BF16 pair widens back by a shift. `fp8::dequant` and `fp8::dequant_group` are the device helpers the GEMV uses, and the FP8 GEMM will use them too. They take `fp8::KERNEL_ROUTE`, which is **`Cvt`**: the faster route in the micro-bench below, and the one with no limit on the scale. `fp8_dequantize` takes either route as a parameter (one thread a group of 8 values), so the checks hold both routes to the CPU rule. The e4m3 NaN codes (`0x7f`, `0xff`) are not values, and the loader refuses a checkpoint that holds one. The two routes read them differently: NaN through `cvt`, ±480 through the integer route.
+
+**The walk.** `gemv_fp8_reference` is `gemv_reference`'s walk:
+- one warp per output row, eight rows a block;
+- lane `l` takes the 8-value groups `l`, `l + 32`, `l + 64`, ... of the row: 8 bytes of FP8, and beside them the 16-byte word of `x` that covers the same 8 positions;
+- each group is dequantized with its block's scale (group `c` of weight row `r` takes cell `(r / 128, c / 16)`);
+- the eight products go into the lane's accumulator in value order, where `gemv_reference`'s `add_word` adds those of a BF16 word;
+- then the same butterfly (`gemv::sum_over_warp`, shared by both modules) and one rounding to BF16.
+
+`gemv_fp8_rows` keeps `gemv_rows`' structure for 1 to 16 rows of `x`. Each group is loaded and dequantized once, then applied to every row of `x`, each row in its own accumulator. `x` is staged through shared memory, 64 words of each row at a time. A warp's two groups and their scales are loaded before the stage is copied. Per row, the order is the reference's, so every row has the bits `gemv_fp8_reference` gives it alone.
+
+Contract: `n` and `k` non-zero multiples of 128; the grid exactly `(n / 128) · (k / 128)` values (a grid of another shape belongs to another matrix); `w` at least `n · k` bytes, on an 8-byte boundary; `x` on a 16-byte boundary, with at least `m · k` values; `y` at least `m · n`; `1 <= m <= 16` for `gemv_fp8_rows`. `fp8_dequantize` needs `n · k` values of output. Otherwise `KernelLaunch`, and nothing is launched.
+
+Bound: the BF16 GEMV's, on the dequantized weights, `dot_output(want, gemv::accumulation_depth(k), sum_abs)`. A dequantized weight is a BF16 value, so each product is BF16 × BF16, exact in FP32, and the additions are the BF16 GEMV's, with the same depth. The float64 reference is `ops::matmul_t` over the matrix that `torclm_reference::fp8::dequantize` makes. This was derived and committed before the kernels first ran, and needed no new bound.
+
+Checks (`crates/torclm-gpu-checks/src/kernels_gemv_fp8.rs` and `kernels_gemv_fp8/`):
+- `fp8_dequantize_all_codes`: the 254 finite codes, each in every position of a group and beside another code, under four scales: 1; `2^-9`, a BF16 scale; 0.0123 as an FP32, a ModelOpt-style scale whose product rounds twice; and 1/448. Both routes, against the CPU rule, bound zero. The two routes' outputs are also compared with each other, bit for bit.
+- `gemv_fp8_matches_cpu`: the four served projections and edges (`k` of 128, 384 and 4,224: lanes with no group, lanes with one more, a short last stage). `gemv_fp8_reference`, and `gemv_fp8_rows` at 1, 2, 3, 4, 8 and 16 rows. Every output is compared with float64.
+- `gemv_fp8_exact_inputs`: integer weights from −16 to 16 with scales 1, 1/2 and 1/4 by cell, and integer `x` from −16 to 16. Every partial sum is a multiple of 1/4 that FP32 holds (`k · 1024 < 2^24`), so the bound is zero. A cell read from the wrong block moves the sum.
+- `gemv_fp8_equals_bf16_on_dequantized`: `fp8_dequantize` (by the route the kernels do not take) gives the CPU rule's matrix bit for bit. On that matrix, `gemv_fp8_reference` equals `gemv_reference`, and `gemv_fp8_rows` equals `gemv_rows` at every `m` from 1 to 16, bit for bit, for `(n, k)` of (128, 128), (384, 4,096), (4,096, 4,096), (6,144, 4,096), (24,576, 4,096) and (4,096, 12,288).
+- `gemv_fp8_rows_equals_gemv_fp8`: every row of batches of 1 to 16 rows against `gemv_fp8_reference` on that row alone, bit for bit.
+- `gemv_fp8_fused_bands`: a `[6,144][4,096]` weight stacked from q, k and v, each with its own scalar scale (0.5, 0.25, 0.125), the grids stacked by the loader's `stack_grids`. Both kernels' outputs equal the three separate products bit for bit on every row, the band edges 4,095 / 4,096 and 5,119 / 5,120 and the last row 6,143 included.
+- `gemv_fp8_planted`: four faults, each planted after the float64 reference was made, and each must fail at its place in both kernels: block row 3 of the grid shifted one block in `k`; the same block row given block row 4's scales; one cell inverted (`1 / s`); one byte's sign bit flipped (a weight of 448 at row 777).
+- `gemv_fp8_refuses_bad_shapes`: every refusal above, for the three launchers. The launch count does not move, the output keeps its values, the same buffers at aligned offsets are accepted, and a valid launch still runs.
+- Compute-sanitizer `memcheck`, `racecheck` and `synccheck` on `fp8_dequantize_all_codes`, `gemv_fp8_exact_inputs` and `gemv_fp8_refuses_bad_shapes`: 0 errors, 0 hazards.
+
+Resources: 16, 38 and 72 registers; 16,384 bytes of shared memory for `gemv_fp8_rows`; no local memory.
+
+**The route micro-bench** (`gemv_fp8_bench`, CUDA events; a build with `KERNEL_ROUTE = Integer` against this one, run in the order cvt, integer, integer, cvt, each a fresh process with CI idle; 10 December 2026). The times are µs per launch, the two runs of each route:
+
+| `n` x `k` | rows | `cvt` | integer |
+| --- | --- | --- | --- |
+| 6,144 x 4,096 | 1 | 104.6, 105.1 | 105.2, 106.2 |
+| 4,096 x 4,096 | 1 | 73.1, 73.3 | 72.4, 72.4 |
+| 24,576 x 4,096 | 1 | 415.8, 433.5 | 425.8, 418.6 |
+| 4,096 x 12,288 | 1 | 211.9, 214.4 | 217.7, 215.7 |
+| 6,144 x 4,096 | 16 | 174.5, 174.8 | 178.1, 178.4 |
+| 24,576 x 4,096 | 16 | 645.4, 647.9 | 659.5, 659.5 |
+| 4,096 x 12,288 | 16 | 332.2, 332.7 | 338.1, 338.1 |
+
+With one row the two routes are level within the noise. At 8 and 16 rows `cvt` is 1 to 2 % faster on every shape. So the kernels take `cvt`, which also has no limit on the scale. The integer route stays as `fp8_dequantize`'s check route.
+
+Speed (`gemv_fp8_bench`, the method of `gemv_bench`: weights rotated through copies of at least 256 MiB, so each launch reads from memory; median of 20 batches of 8 launches). Bytes are counted as stored: the FP8 weight, its grid at 4 bytes a cell, `x` and `y`. Full check run, first pass, against the day's ceiling of 250.3 GB/s:
+
+| `n` x `k` | 1 row (`gemv_fp8_reference`) | `m` = 2 | 4 | 8 | 16 |
+| --- | --- | --- | --- | --- | --- |
+| 6,144 x 4,096 | 104.4 us, 96.4% | 108.5 us, 92.9% | 112.9 us, 89.3% | 127.7 us, 79.3% | 175.0 us, 58.2% |
+| 4,096 x 4,096 | 73.0 us, 91.9% | 75.8 us, 88.6% | 78.0 us, 86.3% | 88.2 us, 76.6% | 118.6 us, 57.4% |
+| 24,576 x 4,096 | 417.9 us, 96.3% | 413.2 us, 97.5% | 416.3 us, 96.8% | 464.6 us, 87.0% | 645.9 us, 62.8% |
+| 4,096 x 12,288 | 212.0 us, 94.9% | 221.6 us, 90.9% | 226.5 us, 89.0% | 253.6 us, 79.7% | 333.2 us, 61.0% |
+
+With one row, the FP8 GEMV streams at 92 to 96 % of the ceiling, as the BF16 one does: the BF16 walk order costs nothing measurable there. For a layer's seven projections that is about 0.81 ms against about 1.61 ms in BF16 (the same run's `gemv_bench`). The batched kernel holds 86 to 98 % up to 4 rows, and drops to 77 to 87 % at 8 rows and 57 to 63 % at 16. Per byte of weight it does twice the BF16 kernel's arithmetic: two values a byte, each multiplied into every row's accumulator in FP32, with every `x` value widened from BF16 for each row. With 16 rows that work, not memory, sets the time. Even there the FP8 kernel is faster than `gemv_rows` on BF16 weights: 118.6 against 149.8 us at 4,096 x 4,096, 645.9 against 831.8 us for gate/up, 333.2 against 471.6 us for down.
 
 ### Tensor cores on sm_121: what was proven
 
