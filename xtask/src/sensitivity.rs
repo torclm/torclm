@@ -98,6 +98,54 @@ fn parent(path: &Path) -> Option<PathBuf> {
     dir.unwrap_or(Path::new(".")).canonicalize().ok()
 }
 
+/// Refuses a nudge that did not happen: the manifest's `nudge_inv_freq0` must name two
+/// different values, and the nudged run's scores must differ from the reference's somewhere (a
+/// nudge that never reached the forward pass would class every prompt as not sensitive).
+fn nudge_took(
+    dir: &Path,
+    reference: &[torclm_oracle::OracleFile],
+    nudged: &[torclm_oracle::OracleFile],
+) -> Result<(), String> {
+    let path = dir.join("manifest.json");
+    let raw: serde_json::Value = std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let value = |key: &str| {
+        raw.pointer(&format!("/nudge_inv_freq0/{key}"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    match (value("from"), value("to")) {
+        (Some(from), Some(to)) if from != to => {}
+        (from, to) => {
+            return Err(format!(
+                "{}: nudge_inv_freq0 is {from:?} to {to:?}: the nudge changed no value",
+                path.display()
+            ));
+        }
+    }
+    let unchanged = reference.iter().zip(nudged).all(|(r, n)| {
+        n.teacher_forced.as_ref().is_some_and(|tf| {
+            tf.scores.iter().zip(&r.top_logprobs).all(|(s, top)| {
+                s.top == *top
+                    && s.of_reference_top
+                        .iter()
+                        .zip(top)
+                        .all(|(a, b)| a.to_bits() == b.1.to_bits())
+            })
+        })
+    });
+    if unchanged {
+        return Err(format!(
+            "{}: every score is bit for bit the reference's: the nudge changed nothing in the \
+             forward pass",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Measures, checks and writes the sensitivity file; returns what to print.
 pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     if options.out.exists() {
@@ -152,6 +200,7 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             manifest.hf_overrides
         ));
     }
+    nudge_took(&options.nudged, &reference, &nudged)?;
     let tol = read_tolerances_for(
         &options.tolerances,
         &options.reference,

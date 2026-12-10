@@ -22,17 +22,18 @@ product cast to the model's dtype); `--cross-check-transformers` compares every 
 it, bit for bit: through the loader when `accelerate` is installed, else by calling that
 conversion on the stored tensors (the oracle image has no `accelerate`).
 
-Refused, naming the tensor: a NaN byte (`0x7f` or `0xff`, which e4m3 has no other use for), an
-FP8 tensor without its scale, a scale without its weight, a scale of the other layout, a grid of
-the wrong shape, a scale that is not finite and positive, a quantization other than the two
-above.
+Refused, naming the tensor or field: a NaN byte (`0x7f` or `0xff`, which e4m3 has no other use
+for), an FP8 tensor without its scale, a scale without its weight, a scale of the other layout, a
+grid of the wrong shape, a scale that is not finite and positive, a projection left in BF16, an
+FP8 tensor that is not a projection (`lm_head` included), a `quantization_config` the engine's
+loader refuses (the same fields, the same values).
 
 `--hashes-out <file>` writes `{tensor name: SHA-256 of its BF16 little-endian bytes}` for every
 dequantized projection (`hashes_json`); `generate.py --dequantize-fp8` records the SHA-256 of
 that same text as its manifest's `dequantized_sha256`. Nothing else is written: the BF16 copy is
 never saved.
 """
-import argparse, hashlib, inspect, json, sys
+import argparse, hashlib, inspect, json, re, sys
 from pathlib import Path
 
 import torch
@@ -47,26 +48,72 @@ class Fp8Error(ValueError):
     """A checkpoint this rule does not read, with the reason (naming the tensor or field)."""
 
 
+def _refuse(path, value, reads):
+    raise Fp8Error(f"{path} {json.dumps(value)}: only {reads} is read")
+
+
+def _object(value, path):
+    if not isinstance(value, dict):
+        _refuse(path, value, "an object")
+    return value
+
+
+def _only(q, path, known):
+    """Refuses a key outside `known` whose value is not null (the engine loader's rule)."""
+    for key, value in q.items():
+        if value is not None and key not in known:
+            raise Fp8Error(f"{path}.{key} {json.dumps(value)}: a key the engine does not read")
+
+
+def _equals(q, path, key, want):
+    if key not in q or q[key] != want or type(q[key]) is not type(want):
+        _refuse(f"{path}.{key}", q.get(key, "missing"), json.dumps(want))
+
+
+def _static_fp8(scheme_, path):
+    """A ModelOpt scheme of 8-bit floats with static scales."""
+    _only(_object(scheme_, path), path, ("num_bits", "type", "dynamic"))
+    _equals(scheme_, path, "num_bits", 8)
+    _equals(scheme_, path, "type", "float")
+    _equals(scheme_, path, "dynamic", False)
+
+
 def scheme(quantization_config):
-    """`block` or `tensor` from a `quantization_config`; Fp8Error for anything else."""
-    q = quantization_config
-    if not isinstance(q, dict):
-        raise Fp8Error("quantization_config must be a JSON object")
+    """`block` or `tensor` from a `quantization_config`; Fp8Error for anything else. It accepts
+    what the engine's loader accepts (`torclm_model::quant::parse_quantization_config`), field
+    by field: unknown keys with a value are refused, as are a modelopt checkpoint without
+    `ignore: ["lm_head"]` and modelopt schemes other than static 8-bit floats."""
+    path = "quantization_config"
+    q = _object(quantization_config, path)
     method = q.get("quant_method")
     if method == "fp8":
-        if q.get("fmt", "e4m3") != "e4m3":
-            raise Fp8Error(f"quantization_config.fmt {q.get('fmt')!r}: only e4m3 is read")
-        if list(q.get("weight_block_size") or []) != [BLOCK, BLOCK]:
-            raise Fp8Error(f"quantization_config.weight_block_size {q.get('weight_block_size')!r}: "
-                           f"only [{BLOCK}, {BLOCK}] is read")
+        _only(q, path, ("quant_method", "fmt", "weight_block_size", "activation_scheme"))
+        if q.get("fmt") is not None:
+            _equals(q, path, "fmt", "e4m3")
+        _equals(q, path, "weight_block_size", [BLOCK, BLOCK])
         return "block"
     if method == "modelopt":
-        if q.get("quant_algo") != "FP8":
-            raise Fp8Error(f"quantization_config.quant_algo {q.get('quant_algo')!r}: only FP8 is read")
-        if q.get("ignore", ["lm_head"]) != ["lm_head"]:
-            raise Fp8Error(f"quantization_config.ignore {q.get('ignore')!r}: only [\"lm_head\"] is read")
+        _only(q, path, ("quant_method", "quant_algo", "config_groups", "ignore",
+                        "kv_cache_scheme", "producer"))
+        _equals(q, path, "quant_algo", "FP8")
+        groups = _object(q.get("config_groups"), f"{path}.config_groups")
+        if len(groups) != 1:
+            _refuse(f"{path}.config_groups", groups, "exactly one group")
+        for name, group in groups.items():
+            gpath = f"{path}.config_groups.{name}"
+            _only(_object(group, gpath), gpath, ("weights", "input_activations", "targets"))
+            for part in ("weights", "input_activations"):
+                _static_fp8(group.get(part), f"{gpath}.{part}")
+            _equals(group, gpath, "targets", ["Linear"])
+        _equals(q, path, "ignore", ["lm_head"])
+        if q.get("kv_cache_scheme") is not None:
+            _static_fp8(q["kv_cache_scheme"], f"{path}.kv_cache_scheme")
         return "tensor"
-    raise Fp8Error(f"quantization_config.quant_method {method!r}: only fp8 and modelopt FP8 are read")
+    _refuse(f"{path}.quant_method", method, "\"fp8\" or \"modelopt\" (FP8)")
+
+
+# The projections of a layer: FP8 with their scale in an FP8 checkpoint, and nothing else is.
+PROJECTION = re.compile(r"\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)\.weight$")
 
 
 def find_nan(fp8):
@@ -151,7 +198,12 @@ def dequantize_with_names(snapshot):
                 raise Fp8Error(f"{name}: unexpected in a block-scale checkpoint")
             continue
         tensor = get(name)
-        if tensor.dtype == torch.float8_e4m3fn:
+        is_fp8 = tensor.dtype == torch.float8_e4m3fn
+        if is_fp8 != bool(PROJECTION.search(name)):
+            raise Fp8Error(f"{name}: {tensor.dtype}; in an FP8 checkpoint the seven projections of "
+                           "every layer are e4m3 and nothing else is (embeddings, norms and "
+                           "lm_head stay BF16)")
+        if is_fp8:
             scale = name[: -len(".weight")] + SCALE_SUFFIX[kind] if name.endswith(".weight") else None
             if scale is None or scale not in names:
                 raise Fp8Error(f"{name}: an FP8 tensor without its scale {scale or '(not a .weight)'}")

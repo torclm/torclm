@@ -44,16 +44,21 @@ def fp8(values):
 @unittest.skipIf(torch is None, "needs torch")
 class Rule(unittest.TestCase):
     def test_block_scales_expand_per_128(self):
-        # 256 x 256, every byte 4.0 (0x48), four block scales: each block takes its own.
-        w = fp8([[0x48] * 256] * 256)
-        scales = torch.tensor([[2.0 ** -1, 2.0 ** -2], [2.0 ** -3, 2.0 ** -4]], dtype=torch.bfloat16)
-        out = fd.dequantize_weight("w", w, scales, "block")
+        # 256 x 256 with a byte that depends on the place ((row + column) mod 0x70: finite,
+        # positive codes), four power-of-two block scales (exact products): every value is its
+        # own byte times its own block's scale, so a block boundary off by one row or column,
+        # a transposed grid or a misplaced value fails somewhere.
+        rows = [[(r + c) % 0x70 for c in range(256)] for r in range(256)]
+        w = fp8(rows)
+        grid = [[2.0 ** -1, 2.0 ** -2], [2.0 ** -3, 2.0 ** -4]]
+        out = fd.dequantize_weight("w", w, torch.tensor(grid, dtype=torch.bfloat16), "block")
         self.assertEqual(out.dtype, torch.bfloat16)
-        for (r, c), s in {(0, 0): 0.5, (0, 1): 0.25, (1, 0): 0.125, (1, 1): 0.0625}.items():
-            block = out[r * 128:(r + 1) * 128, c * 128:(c + 1) * 128].float()
-            self.assertTrue(bool((block == 4.0 * s).all()), (r, c))
-        # The transposed grid would put 0.25 at block (1, 0): it does not.
-        self.assertEqual(out[128, 0].item(), 0.5)
+        got = out.float().tolist()
+        for r in range(256):
+            for c in range(256):
+                want = e4m3(rows[r][c]) * grid[r // 128][c // 128]
+                if got[r][c] != want:
+                    self.fail(f"row {r}, column {c}: {got[r][c]} != {want}")
 
     def test_per_tensor_scale(self):
         w = fp8([[0x48, 0x38], [0xC8, 0x00]] * 64)  # 4.0, 1.0, -4.0, 0
@@ -149,8 +154,12 @@ def write_snapshot(folder, kind, edit=None, layers=1, hidden=256, inter=384):
         config["quantization_config"] = {"activation_scheme": "dynamic", "fmt": "e4m3",
                                          "quant_method": "fp8", "weight_block_size": [128, 128]}
     else:
-        config["quantization_config"] = {"quant_method": "modelopt", "quant_algo": "FP8",
-                                         "ignore": ["lm_head"]}
+        fp8_static = {"dynamic": False, "num_bits": 8, "type": "float"}
+        config["quantization_config"] = {
+            "config_groups": {"group_0": {"input_activations": dict(fp8_static),
+                                          "weights": dict(fp8_static), "targets": ["Linear"]}},
+            "ignore": ["lm_head"], "quant_algo": "FP8", "kv_cache_scheme": dict(fp8_static),
+            "producer": {"name": "modelopt", "version": "0.35.0"}, "quant_method": "modelopt"}
 
     def bf16(*shape):
         return (torch.randn(*shape, generator=gen) * 0.05).to(torch.bfloat16)
@@ -256,6 +265,46 @@ class Snapshot(unittest.TestCase):
             t[q + "weight"] = b.view(torch.float8_e4m3fn)
         self.refused("block", nan, "row 3, column 4")
 
+    def test_what_the_engine_loader_refuses_is_refused(self):
+        # A projection left in BF16, and an FP8 lm_head (with its scale).
+        o = "model.layers.0.self_attn.o_proj."
+
+        def bf16_projection(t):
+            t[o + "weight"] = t[o + "weight"].float().to(torch.bfloat16)
+            t.pop(o + "weight_scale_inv")
+        self.refused("block", bf16_projection, o + "weight")
+
+        def fp8_head(t):
+            t["lm_head.weight"] = t["lm_head.weight"].to(torch.float8_e4m3fn)
+            t["lm_head.weight_scale_inv"] = torch.ones(4, 2, dtype=torch.bfloat16)
+        self.refused("block", fp8_head, "lm_head.weight")
+        # The modelopt fields, as the loader reads them.
+        good = {"quant_method": "modelopt", "quant_algo": "FP8", "ignore": ["lm_head"],
+                "config_groups": {"g": {"weights": {"num_bits": 8, "type": "float",
+                                                    "dynamic": False},
+                                        "input_activations": {"num_bits": 8, "type": "float",
+                                                              "dynamic": False},
+                                        "targets": ["Linear"]}}}
+        self.assertEqual(fd.scheme(good), "tensor")
+        for edit, says in (
+                (lambda q: q.pop("ignore"), "ignore"),
+                (lambda q: q.update(ignore=["lm_head", "model.layers.0.mlp.down_proj"]), "ignore"),
+                (lambda q: q["config_groups"]["g"]["weights"].update(dynamic=True), "dynamic"),
+                (lambda q: q["config_groups"]["g"]["weights"].update(num_bits=4), "num_bits"),
+                (lambda q: q["config_groups"]["g"].update(targets=["Conv"]), "targets"),
+                (lambda q: q.update(kv_cache_scheme={"num_bits": 8, "type": "int",
+                                                     "dynamic": False}), "type"),
+                (lambda q: q.update(extra=1), "extra")):
+            q = json.loads(json.dumps(good))
+            edit(q)
+            with self.assertRaises(fd.Fp8Error) as e:
+                fd.scheme(q)
+            self.assertIn(says, str(e.exception))
+        with self.assertRaises(fd.Fp8Error):
+            fd.scheme({"quant_method": "fp8", "weight_block_size": [128, 128], "other": 1})
+        self.assertEqual(fd.scheme({"quant_method": "fp8", "weight_block_size": [128, 128],
+                                    "activation_scheme": "dynamic"}), "block")
+
     def test_not_an_fp8_checkpoint_refused(self):
         with self.assertRaises(fd.Fp8Error):
             fd.scheme({"quant_method": "compressed-tensors"})
@@ -300,6 +349,32 @@ class Transformers(unittest.TestCase):
         for route in routes:
             self.assertEqual(fd.cross_check_transformers(self.folder, state, names, route),
                              [names[0]], route)
+
+    def test_the_quality_run_checks_the_base_model(self):
+        import generate
+        from transformers import AutoConfig
+        cache = Path(self.tmp.name) / "hub"
+        rev = "1" * 40
+        fp8_dir = cache / "models--o--m-fp8" / "snapshots" / rev
+        fp8_dir.mkdir(parents=True)
+        config = json.loads((self.folder / "config.json").read_text())
+        (fp8_dir / "config.json").write_text(json.dumps(config))
+        ref = {"model": "o/m", "revision": "2" * 40}
+        base_dir = generate.base_snapshot(fp8_dir, ref)
+        self.assertEqual(base_dir, cache / "models--o--m" / "snapshots" / ("2" * 40))
+        base_dir.mkdir(parents=True)
+        bf16 = dict(config)
+        bf16.pop("quantization_config")
+        (base_dir / "config.json").write_text(json.dumps(bf16))
+        quant = json.loads(json.dumps(config))
+        fp8_config = generate.load_config(fp8_dir, None, {k: v for k, v in quant.items()
+                                                          if k != "quantization_config"})
+        base = AutoConfig.from_pretrained(base_dir)
+        self.assertEqual(generate.config_differences(fp8_config, base), [])
+        bf16["hidden_size"] = 512
+        (base_dir / "config.json").write_text(json.dumps(bf16))
+        other = AutoConfig.from_pretrained(base_dir)
+        self.assertIn("hidden_size", generate.config_differences(fp8_config, other))
 
     def test_generate_loads_the_dequantized_state(self):
         import generate

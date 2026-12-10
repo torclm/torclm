@@ -416,6 +416,24 @@ def load_model(torch, model_path, overrides, attention, dequantize_fp8):
     }
 
 
+def base_snapshot(model_dir, ref_manifest):
+    """The snapshot folder of the model a reference was made for, in the same Hugging Face
+    cache as `model_dir` (`<cache>/models--<owner>--<name>/snapshots/<revision>`)."""
+    cache = Path(model_dir).parent.parent.parent
+    repo = "models--" + ref_manifest["model"].replace("/", "--")
+    return cache / repo / "snapshots" / ref_manifest["revision"]
+
+
+def config_differences(fp8_config, base_config):
+    """The fields in which two loaded transformers configurations differ, apart from the
+    quantization, the path and the library version: empty when the FP8 checkpoint is a
+    quantization of that BF16 model."""
+    skip = {"_name_or_path", "transformers_version", "quantization_config"}
+    a = {k: v for k, v in fp8_config.to_dict().items() if k not in skip}
+    b = {k: v for k, v in base_config.to_dict().items() if k not in skip}
+    return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+
+
 def nudge_rope(torch, model):
     """Raises RoPE's `inv_freq[0]` (FP32) to the next FP32 value, in place: the sensitivity run's
     one-step nudge. Returns the manifest's fields (`nudge` and the two values, hex)."""
@@ -459,6 +477,12 @@ def main():
                        and ref_manifest.get("weights", WEIGHTS_BF16) == WEIGHTS_BF16)
         if ref_manifest["revision"] != revision and not quality_run:
             sys.exit("--teacher-forced-from is a reference for another revision")
+        if ref_manifest["revision"] != revision:
+            base_dir = base_snapshot(model_dir, ref_manifest)
+            if not (base_dir / "config.json").is_file():
+                sys.exit(f"the quality run's reference was made for {ref_manifest['model']} at "
+                         f"{ref_manifest['revision']}: its snapshot ({base_dir}) must be in the "
+                         "same cache, to check it is this checkpoint's BF16 model")
         if args.nudge_rope_freq and ref_manifest["attention_implementation"] != args.attention:
             sys.exit("--nudge-rope-freq nudges its reference: the same --attention")
         if ref_manifest.get("hf_overrides") != args.hf_overrides:
@@ -508,6 +532,12 @@ def main():
         sys.exit(str(e))
     model, weight_fields = load_model(torch, Path(args.model), args.hf_overrides, args.attention,
                                       args.dequantize_fp8)
+    if ref_manifest is not None and ref_manifest["revision"] != revision:
+        base = load_config(base_snapshot(model_dir, ref_manifest), args.hf_overrides)
+        differ = config_differences(model.config, base)
+        if differ:
+            sys.exit(f"the quality run's reference model {ref_manifest['model']} is not this "
+                     f"checkpoint's BF16 model: their configurations differ in {differ}")
     model = model.to("cuda").eval()
     if args.attention in THIRD_REFERENCES:
         routed = gemm_route.route_linears(model)
@@ -567,7 +597,9 @@ def main():
             "reruns": args.reruns, "reruns_identical": True if args.reruns > 1 else None,
             "matmul_reductions": "FP32: BF16 and FP16 reduced-precision reductions disallowed, TF32 off",
         }
-        # Only with the new options, so the manifests made without them keep their shape.
+        # The options below are recorded only when given, so those manifests keep their shape.
+        # `weight_fields` is always recorded (`weights`: "bf16" for a BF16 checkpoint), so a BF16
+        # rerun's manifest gains that field; its per-prompt files are unchanged.
         if args.hf_overrides is not None:
             manifest["hf_overrides"] = args.hf_overrides
         if args.hf_overrides is not None or args.long_prompts:

@@ -88,6 +88,8 @@ fn write_folder(dir: &Path, file: &OracleFile, nudge: Option<&str>) {
         "attention_implementation": "torclm_bf16p"});
     if let Some(n) = nudge {
         manifest["nudge"] = json!(n);
+        manifest["nudge_inv_freq0"] =
+            json!({"from": "0x1.0000000000000p+0", "to": "0x1.0000020000000p+0"});
     }
     std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
     let mut doc = json!({"id": file.id, "input_ids": file.input_ids, "greedy_ids": file.greedy_ids,
@@ -191,4 +193,23 @@ fn arguments() {
     assert_eq!(o.nudged, Path::new("n"));
     assert!(parse_args(&a(&["--reference", "r"])).is_err());
     assert!(parse_args(&a(&["--bogus", "x"])).is_err());
+}
+
+#[test]
+fn a_nudge_that_changed_nothing_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let options = setup(tmp.path(), Some(NUDGE));
+    // The nudged run's scores bit for bit the reference's.
+    write_folder(&options.nudged, &nudged(0.0), Some(NUDGE));
+    let err = derive(&options, "2026-12-10").unwrap_err();
+    assert!(err.contains("changed nothing"), "{err}");
+    // A manifest whose two values are equal.
+    write_folder(&options.nudged, &nudged(0.008), Some(NUDGE));
+    let path = options.nudged.join("manifest.json");
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    m["nudge_inv_freq0"]["to"] = m["nudge_inv_freq0"]["from"].clone();
+    std::fs::write(&path, m.to_string()).unwrap();
+    let err = derive(&options, "2026-12-10").unwrap_err();
+    assert!(err.contains("changed no value"), "{err}");
+    assert!(!options.out.exists());
 }

@@ -139,8 +139,9 @@ fn main() -> ExitCode {
         match (&model_dir, &oracle_dir, &tolerances, missing) {
             (Some(model), Some(oracles), Some(tol), None) => {
                 let (model, oracles, tol) = (Path::new(model), Path::new(oracles), Path::new(tol));
-                let result = oracle_match::check(&gpu, model, oracles, tol);
-                let (line, fails) = judged(ORACLE_MATCH, &result);
+                let outcome = oracle_match::check(&gpu, model, oracles, tol);
+                let (line, fails) =
+                    oracle_match::judged_line(ORACLE_MATCH, outcome, |r| plain(ORACLE_MATCH, r));
                 failed |= fails;
                 println!("{line}");
             }
@@ -207,7 +208,8 @@ fn main() -> ExitCode {
             set.long,
             rope_reference.as_deref().map(Path::new),
         );
-        let (line, fails) = set.outcome(precision().is_exact(), cross_checkpoint_info(), &result);
+        let (line, fails) =
+            oracle_match::judged_line(set.name, result, |r| set.outcome(precision().is_exact(), r));
         failed |= fails;
         println!("{line}");
     }
@@ -242,7 +244,7 @@ fn main() -> ExitCode {
                 Path::new(tol),
                 &selected,
                 &mut |name, result| {
-                    let (line, fails) = judged(name, &result);
+                    let (line, fails) = plain(name, &result);
                     failed |= fails;
                     println!("{line}");
                 },
@@ -360,21 +362,18 @@ fn scratch_dir() -> std::path::PathBuf {
     arg_value("--scratch-dir").map_or_else(std::env::temp_dir, Into::into)
 }
 
-/// True with `--cross-checkpoint-info`: the verdicts judged against references (the oracle
-/// match, its sets, E1 to E11) may use references of another checkpoint than the model folder's,
-/// and each becomes an `INFO` line that fails nothing.
+/// True with `--cross-checkpoint-info`: the verdicts that compare with the references (the oracle
+/// match, its sets, E1) may use references of another checkpoint than the model folder's, and
+/// each becomes an `INFO` line that fails nothing. Refused with the checkpoint's own references;
+/// refusals and the other checks block as always.
 pub(crate) fn cross_checkpoint_info() -> bool {
     std::env::args()
         .skip(1)
         .any(|a| a == oracle_match::CROSS_CHECKPOINT_INFO)
 }
 
-/// The line of a verdict judged against references and whether it fails the run: `PASS` or
-/// `FAIL`, or in a cross-checkpoint run an `INFO` line that never fails.
-fn judged(name: &str, result: &Result<(), String>) -> (String, bool) {
-    if cross_checkpoint_info() {
-        return oracle_match::cross_checkpoint_line(name, result);
-    }
+/// `PASS name` or `FAIL name: detail`, and whether it fails the run.
+fn plain(name: &str, result: &Result<(), String>) -> (String, bool) {
     match result {
         Ok(()) => (format!("PASS {name}"), false),
         Err(detail) => (format!("FAIL {name}: {detail}"), true),

@@ -159,6 +159,12 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     }
     let (manifest, first) = read_dir(&options.reference).map_err(|e| e.to_string())?;
     let (second_manifest, second) = read_dir(&options.second).map_err(|e| e.to_string())?;
+    if manifest.nudge.is_some() {
+        return Err(format!(
+            "{} is a sensitivity run (nudged), not a reference",
+            options.reference.display()
+        ));
+    }
     same_checkpoint(&manifest, &second_manifest, &options.second)?;
     let measured = spread(&first, &second).map_err(|e| e.to_string())?;
     let (mut tol, delta_from) = match &options.delta_from {
@@ -425,6 +431,25 @@ fn same_checkpoint(
         return Err(format!(
             "{} is a sensitivity run (nudged), not a reference",
             dir.display()
+        ));
+    }
+    // A run teacher-forced from another checkpoint's reference (an FP8 checkpoint's quality
+    // run) records that model and revision: not a second reference of this one.
+    let path = dir.join("manifest.json");
+    let raw: Value = std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(from) = raw
+        .pointer("/teacher_forced_from/revision")
+        .and_then(Value::as_str)
+        .filter(|r| *r != first.revision)
+    {
+        return Err(format!(
+            "{} was teacher-forced from a reference of revision {from}, not from the first \
+             reference's {}",
+            dir.display(),
+            first.revision
         ));
     }
     if (&first.model, &first.revision, first.weights())

@@ -38,15 +38,23 @@ pub fn snapshot_of(model_dir: &Path) -> Option<(String, String)> {
 /// `model` and `revision` must be the snapshot's (`models--<owner>--<name>/snapshots/<revision>`),
 /// or the comparison would pass or fail for the wrong reason (an FP8 checkpoint against the BF16
 /// model's references, one maker's FP8 checkpoint against another's). The refusal names both.
+/// A sensitivity run (a manifest with `nudge`) is refused as references.
 /// With `cross` (`--cross-checkpoint-info`) it is lifted: `Ok(Some(line))` says what is compared
-/// with what, and the caller reports every verdict as information. `Ok(None)`: the same
-/// checkpoint.
+/// with what, and the caller reports the verdicts that compare against these references as
+/// information ([`Judged`]). `Ok(None)`: the same checkpoint. The flag with the checkpoint's own
+/// references is refused: it would turn blocking verdicts into information for nothing.
 pub fn references_match_checkpoint(
     manifest: &Manifest,
     oracle_dir: &Path,
     model_dir: &Path,
     cross: bool,
 ) -> Result<Option<String>, String> {
+    if let Some(nudge) = &manifest.nudge {
+        return Err(format!(
+            "{} holds a sensitivity run ({nudge}), not references",
+            oracle_dir.display()
+        ));
+    }
     let (model, revision) = snapshot_of(model_dir).ok_or_else(|| {
         format!(
             "{} is not a Hugging Face cache snapshot (…/models--<owner>--<name>/snapshots/\
@@ -58,6 +66,13 @@ pub fn references_match_checkpoint(
         )
     })?;
     if manifest.model == model && manifest.revision == revision {
+        if cross {
+            return Err(format!(
+                "{CROSS_CHECKPOINT_INFO} given, but the references in {} are {model} at revision \
+                 {revision}'s own: their verdicts block; drop the flag",
+                oracle_dir.display()
+            ));
+        }
         return Ok(None);
     }
     let what = format!(
@@ -168,6 +183,52 @@ pub fn judge_prompt(
         ))
     }
 }
+
+/// A verdict against references: `result` (the failed clauses, or `Ok`) and, for a
+/// cross-checkpoint comparison, the line that says what was compared with what. A check that
+/// could not judge (a precision, tolerances or I/O refusal, an engine error) is not a `Judged`
+/// but an `Err` beside it, and always fails.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Judged {
+    /// `Some` when the references are another checkpoint's (`--cross-checkpoint-info`).
+    pub cross: Option<String>,
+    /// The verdict.
+    pub result: Result<(), String>,
+}
+
+impl Judged {
+    /// The line to print and whether it fails the run: a cross-checkpoint verdict is information
+    /// ([`cross_checkpoint_line`]); any other goes to `normal` (`PASS`/`FAIL`, or a set's own
+    /// rule).
+    pub fn line(
+        &self,
+        name: &str,
+        normal: impl FnOnce(&Result<(), String>) -> (String, bool),
+    ) -> (String, bool) {
+        match self.cross {
+            Some(_) => cross_checkpoint_line(name, &self.result),
+            None => normal(&self.result),
+        }
+    }
+}
+
+/// The line of a check that judged (`Ok`) or could not (`Err`, a refusal: always `normal`'s
+/// verdict on it, so a refusal never becomes information).
+pub fn judged_line(
+    name: &str,
+    outcome: Result<Judged, String>,
+    normal: impl FnOnce(&Result<(), String>) -> (String, bool),
+) -> (String, bool) {
+    match outcome {
+        Ok(judged) => judged.line(name, normal),
+        Err(refused) => normal(&Err(refused)),
+    }
+}
+
+/// The E checks whose verdict compares the engine with the references (E1): in a
+/// cross-checkpoint run only these become information; the others (judged against the engine's
+/// own runs, bit for bit, or the pool's accounting) block as always.
+pub const AGAINST_REFERENCES: [&str; 1] = ["e1_oracle_under_batching"];
 
 /// The line a verdict prints in a cross-checkpoint run, and whether it fails the run (never):
 /// `INFO <name> (cross-checkpoint, informative): PASS` or `OVER LIMIT: …`.
@@ -302,6 +363,11 @@ mod tests {
         assert!(references_match_checkpoint(&block, oracles, &other_rev, false).is_err());
         let other_name = snapshot("o--m", BLOCK_REV);
         assert!(references_match_checkpoint(&block, oracles, &other_name, false).is_err());
+        // A sensitivity run given as the references: refused.
+        let mut nudged = manifest("o/m-fp8", BLOCK_REV);
+        nudged.nudge = Some(torclm_oracle::sensitivity::NUDGE.into());
+        let err = references_match_checkpoint(&nudged, oracles, &fp8, false).unwrap_err();
+        assert!(err.contains("sensitivity run"), "{err}");
         // Its own checkpoint: accepted, nothing to say.
         assert_eq!(
             references_match_checkpoint(&block, oracles, &fp8, false),
@@ -330,6 +396,35 @@ mod tests {
             said.contains(BF16_REV) && said.contains(BLOCK_REV),
             "{said}"
         );
+        // The flag with the checkpoint's own references: refused, nothing is demoted.
+        let own = manifest("o/m-fp8", BLOCK_REV);
+        let err = references_match_checkpoint(&own, oracles, &fp8, true).unwrap_err();
+        assert!(err.contains("drop the flag"), "{err}");
+        // Only a cross-checkpoint verdict is information; a refusal, or a verdict on the
+        // checkpoint's own references, fails as always.
+        let plain = |r: &Result<(), String>| match r {
+            Ok(()) => ("PASS x".to_string(), false),
+            Err(e) => (format!("FAIL x: {e}"), true),
+        };
+        let failed: Result<(), String> = Err("clause (e)".to_string());
+        let cross = Judged {
+            cross: Some(said.clone()),
+            result: failed.clone(),
+        };
+        assert!(!judged_line("x", Ok(cross), plain).1);
+        let own_verdict = Judged {
+            cross: None,
+            result: failed.clone(),
+        };
+        assert!(judged_line("x", Ok(own_verdict), plain).1);
+        let refused = judged_line(
+            "x",
+            Err("tolerances derived for another folder".into()),
+            plain,
+        );
+        assert!(refused.1 && refused.0.starts_with("FAIL"), "{refused:?}");
+        // Of the E checks, only E1 compares with the references.
+        assert_eq!(AGAINST_REFERENCES, ["e1_oracle_under_batching"]);
         let over = Err("01-one-line: teacher-forced: clause (e)".to_string());
         let (line, fails) = cross_checkpoint_line("oracle_match", &over);
         assert!(!fails);

@@ -170,8 +170,10 @@ modelopt`, `quant_algo: FP8`) stores one FP32 `weight_scale` per matrix; the pro
 to FP32 and then to BF16, as the kernels compute. Its `input_scale`, `k_scale` and `v_scale`
 (static activation scales and KV cache scales) are dropped. Refused, naming the tensor: a NaN
 byte (`0x7f`, `0xff`), a weight without its scale or a scale without its weight, a scale of the
-other layout, a grid of the wrong shape, a scale that is not finite and positive, another
-quantization. `test_fp8_dequantize.py` checks the rule on all 256 codes, the rounding cases the
+other layout, a grid of the wrong shape, a scale that is not finite and positive, a projection
+left in BF16, an FP8 tensor that is not one of the seven projections (`lm_head` included), and a
+`quantization_config` the engine's loader refuses (the same fields and values, `ignore` exactly
+`["lm_head"]` for modelopt). `test_fp8_dequantize.py` checks the rule on all 256 codes, the rounding cases the
 engine's tests pin, both layouts on a tiny synthetic checkpoint, and each refusal.
 
 **Against transformers.** `python fp8_dequantize.py --model <snapshot> --cross-check-transformers`

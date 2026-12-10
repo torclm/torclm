@@ -38,8 +38,8 @@ mod verdict;
 
 pub use sets::SETS;
 pub use verdict::{
-    CROSS_CHECKPOINT_INFO, PromptVerdict, cross_checkpoint_line, judge_prompt,
-    references_match_checkpoint, sensitivity_for,
+    AGAINST_REFERENCES, CROSS_CHECKPOINT_INFO, Judged, PromptVerdict, cross_checkpoint_line,
+    judge_prompt, judged_line, references_match_checkpoint, sensitivity_for,
 };
 use verdict::{describe_free_run, measured};
 
@@ -125,14 +125,15 @@ fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Runs the comparison of the standard set (`oracle_match`, M2's geometry); `Err` lists every
-/// prompt and clause that failed.
+/// Runs the comparison of the standard set (`oracle_match`, M2's geometry): the verdict
+/// ([`Judged`], its `result` listing every prompt and clause that failed), or `Err` when it could
+/// not judge (a refusal, an engine error).
 pub fn check(
     gpu: &Gpu,
     model_dir: &Path,
     oracle_dir: &Path,
     tolerances: &Path,
-) -> Result<(), String> {
+) -> Result<Judged, String> {
     check_set(
         gpu,
         "oracle_match",
@@ -155,15 +156,16 @@ pub fn check_set(
     tolerances: &Path,
     long: bool,
     rope_reference: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<Judged, String> {
     let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
     references_match_precision(&manifest, oracle_dir)?;
-    if let Some(line) = references_match_checkpoint(
+    let cross = references_match_checkpoint(
         &manifest,
         oracle_dir,
         model_dir,
         crate::cross_checkpoint_info(),
-    )? {
+    )?;
+    if let Some(line) = &cross {
         println!("INFO {name}: {line}");
     }
     let tol = read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
@@ -331,11 +333,12 @@ pub fn check_set(
             sensitivity.as_ref(),
         )?,
     };
-    if failures.is_empty() {
+    let result = if failures.is_empty() {
         Ok(())
     } else {
         Err(failures.join("; "))
-    }
+    };
+    Ok(Judged { cross, result })
 }
 
 /// How long a load waits for the memory of a session just dropped to come back (cuda-core frees

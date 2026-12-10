@@ -126,21 +126,38 @@ pub fn run(
     let loaded = (|| {
         let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
         crate::oracle_match::references_match_precision(&manifest, oracle_dir)?;
-        if let Some(line) = crate::oracle_match::references_match_checkpoint(
+        let cross = crate::oracle_match::references_match_checkpoint(
             &manifest,
             oracle_dir,
             model_dir,
             crate::cross_checkpoint_info(),
-        )? {
+        )?;
+        if let Some(line) = &cross {
             println!("INFO engine_equality: {line}");
         }
         let tol =
             read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
+        // E1 judges each prompt as `oracle_match` does: in the default mode, a sensitive prompt
+        // over its limit is information, over twice it a failure; `--exact` ignores the file.
+        let sensitivity = crate::oracle_match::sensitivity_for(
+            oracle_dir,
+            tolerances,
+            &references,
+            crate::precision().is_exact(),
+        )?;
         let checkpoint = checkpoint_name(model_dir).map_err(text)?;
         let session = open_session(gpu, model_dir)?;
-        Ok::<_, String>((manifest, references, tol, checkpoint, session))
+        Ok::<_, String>((
+            manifest,
+            references,
+            tol,
+            checkpoint,
+            session,
+            cross,
+            sensitivity,
+        ))
     })();
-    let (manifest, references, tol, checkpoint, mut session) = match loaded {
+    let (manifest, references, tol, checkpoint, mut session, cross, sensitivity) = match loaded {
         Ok(loaded) => loaded,
         Err(e) => {
             for (name, _) in wanted {
@@ -161,10 +178,21 @@ pub fn run(
         references,
         tol,
         checkpoint,
+        sensitivity,
         solo_default: None,
     };
     for (name, check) in wanted {
-        report(name, check(&mut bench));
+        let result = check(&mut bench);
+        // A cross-checkpoint run: only the checks that compare with the references are
+        // information; the others block as always.
+        if cross.is_some() && crate::oracle_match::AGAINST_REFERENCES.contains(&name) {
+            println!(
+                "{}",
+                crate::oracle_match::cross_checkpoint_line(name, &result).0
+            );
+        } else {
+            report(name, result);
+        }
     }
 }
 
@@ -230,6 +258,8 @@ pub(crate) struct Bench<'s, 'g> {
     tol: Tolerances,
     /// What names the checkpoint in the prefix cache's root ([`checkpoint_name`]).
     checkpoint: String,
+    /// The references' sensitivity file in the default mode (none under `--exact`).
+    sensitivity: Option<torclm_oracle::Sensitivity>,
     solo_default: Option<Vec<Reply>>,
 }
 
