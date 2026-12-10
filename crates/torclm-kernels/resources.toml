@@ -126,16 +126,16 @@ local_bytes = 0
 shared_bytes = 0
 
 [fp8_dequantize]
-registers = 0
+registers = 16
 local_bytes = 0
 shared_bytes = 0
 
 [gemv_fp8_reference]
-registers = 0
+registers = 38
 local_bytes = 0
 shared_bytes = 0
 
 [gemv_fp8_rows]
-registers = 0
+registers = 72
 local_bytes = 0
 shared_bytes = 16384
