@@ -3,21 +3,37 @@
 
 use std::sync::Arc;
 
-use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
-use torclm_gpu::{GpuError, KernelResources};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
+use super::{DEEP_SHARED_BYTES, INFO, LARGE_SHARED_BYTES, kernels};
 use crate::Bf16;
 use crate::fp8;
-use crate::gemm_mma::tiling::{Config, config, grid};
+use crate::gemm_mma::tiling::{Config, LARGE_THREADS, SMALL_THREADS, config, grid};
 use crate::gemv::{ALIGNMENT, misaligned};
 
+/// A launch error of `kernel` from anything printable.
+fn text<E: ToString>(kernel: &'static str) -> impl Fn(E) -> GpuError {
+    move |e| GpuError::KernelLaunch {
+        kernel,
+        detail: e.to_string(),
+    }
+}
+
 /// The FP8 tensor-core GEMM kernels, loaded on a device.
-pub struct GemmMmaFp8Kernels {}
+pub struct GemmMmaFp8Kernels {
+    module: kernels::LoadedModule,
+}
 
 impl GemmMmaFp8Kernels {
     /// Loads the kernels compiled into this program (`cargo oxide build`, never JIT).
-    pub fn load(_ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
-        Ok(Self {})
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
+        // SAFETY: the module is this crate's own `#[cuda_module]`, and the artifact that
+        // `cargo oxide build` embeds is compiled from exactly this source.
+        let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
+            detail: e.to_string(),
+        })?;
+        Ok(Self { module })
     }
 
     /// `y = x . w^T`: `x` is `m x k` BF16, `w` the `[n][k]` FP8 matrix with its grid `scales`,
@@ -44,25 +60,53 @@ impl GemmMmaFp8Kernels {
         k: usize,
         y: &mut DeviceBuffer<Bf16>,
     ) -> Result<(), GpuError> {
-        let kernel = match config(m, n, k) {
+        let config = config(m, n, k);
+        let kernel = match config {
             Config::Small => "gemm_mma_fp8_small",
             Config::Large => "gemm_mma_fp8_large",
             Config::Deep => "gemm_mma_fp8_deep",
         };
-        let Some(_blocks) = checks(kernel, x, w, scales, (m, n, k), y)? else {
+        let Some(blocks) = checks(kernel, x, w, scales, (m, n, k), y)? else {
             return Ok(());
         };
-        let _ = stream;
-        Err(GpuError::KernelLaunch {
-            kernel,
-            detail: "the kernel is not written yet (M4b F4: checks first)".to_string(),
-        })
+        let (m, n, k) = (m as u64, n as u64, k as u64);
+        let (s, module) = (stream, &self.module);
+        match config {
+            Config::Small => {
+                let launch = LaunchConfig1D::new(blocks, SMALL_THREADS, 0);
+                let prepared = module
+                    .prepare_gemm_mma_fp8_small(launch)
+                    .map_err(text(kernel))?;
+                crate::launches::record();
+                module.gemm_mma_fp8_small(s, &prepared, x, w, scales, m, n, k, y)
+            }
+            Config::Large => {
+                let launch = LaunchConfig1D::new(blocks, LARGE_THREADS, LARGE_SHARED_BYTES as u32);
+                let prepared = module
+                    .prepare_gemm_mma_fp8_large(launch)
+                    .map_err(text(kernel))?;
+                crate::launches::record();
+                module.gemm_mma_fp8_large(s, &prepared, x, w, scales, m, n, k, y)
+            }
+            Config::Deep => {
+                let launch = LaunchConfig1D::new(blocks, LARGE_THREADS, DEEP_SHARED_BYTES as u32);
+                let prepared = module
+                    .prepare_gemm_mma_fp8_deep(launch)
+                    .map_err(text(kernel))?;
+                crate::launches::record();
+                module.gemm_mma_fp8_deep(s, &prepared, x, w, scales, m, n, k, y)
+            }
+        }
+        .map_err(text(kernel))
     }
 
-    /// The registers, local memory and shared memory of each kernel, as
-    /// [`INFO`](super::INFO).
+    /// The registers, local memory and shared memory of each kernel, as [`INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
-        Ok(Vec::new())
+        INFO.kernels
+            .iter()
+            .copied()
+            .map(|name| Ok((name, kernel_resources(self.module.as_cuda_module(), name)?)))
+            .collect()
     }
 }
 

@@ -49,7 +49,7 @@ pub const MAX_ROWS: usize = 65_535 * TILE as usize;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "gemm",
-    kernels: &["gemm_reference"],
+    kernels: &["gemm_reference", "gemm_fp8_reference"],
 };
 
 /// The longest chain of rounded FP32 operations from a product to an output, for the bound
@@ -137,6 +137,95 @@ mod kernels {
         }
 
         // `Some` only for a column below the row width, which the host bound to `n`.
+        if let Some(idx) = thread::index_2d_runtime(&y)
+            && idx.row() < m
+            && let Some(cell) = y.get_mut(idx)
+        {
+            *cell = Bf16::from_f32(acc);
+        }
+    }
+    /// `gemm_reference` on FP8 weights: `w` is `[n][k]` e4m3 bytes with its grid `scales`
+    /// (`[n / 128][k / 128]` FP32). Each thread loads its value of `w`'s tile and dequantizes it
+    /// by the rule of [`fp8`] (`fp8::dequant`: widened to FP32, times the scale of its 128 x 128
+    /// block in FP32, rounded once to BF16), so the tile holds what `gemm_reference` loads from
+    /// the dequantized matrix; the rest is `gemm_reference`. The host checks that `n` and `k` are
+    /// multiples of 128 and that the grid has one scale per block.
+    #[kernel]
+    #[launch_contract(
+        domain = 2,
+        block = (16, 16, 1),
+        requires = (
+            x.len() >= m * k,
+            w.len() >= n * k,
+            scales.len() * 16384 >= n * k,
+            y.len() >= m * n
+        )
+    )]
+    pub fn gemm_fp8_reference(
+        x: &[Bf16],
+        w: &[u8],
+        scales: &[f32],
+        m: u64,
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16, Runtime2DIndex>,
+    ) {
+        static mut X_TILE: SharedArray<f32, TILE_VALUES> = SharedArray::UNINIT;
+        static mut W_TILE: SharedArray<f32, TILE_VALUES> = SharedArray::UNINIT;
+
+        let (tx, ty) = (
+            thread::threadIdx_x() as usize,
+            thread::threadIdx_y() as usize,
+        );
+        let tile = TILE as usize;
+        let (m, n, k) = (m as usize, n as usize, k as usize);
+        let x_row = thread::blockIdx_y() as usize * tile + ty;
+        let w_row = thread::blockIdx_x() as usize * tile + ty;
+
+        let mut acc = 0.0f32;
+        let mut k0 = 0usize;
+        while k0 < k {
+            let (mut xv, mut wv) = (0.0f32, 0.0f32);
+            let j = k0 + tx;
+            if j < k {
+                if x_row < m {
+                    // SAFETY: x_row < m and j < k, so the index is below m * k <= x.len()
+                    // (launch contract).
+                    xv = unsafe { x.get_unchecked(x_row * k + j) }.to_f32();
+                }
+                if w_row < n {
+                    // SAFETY: w_row < n and j < k: the byte is below n * k <= w.len(), and its
+                    // cell (w_row / 128) (k / 128) + j / 128 below (n / 128) (k / 128) <=
+                    // scales.len() (launch contract; the host checks n and k are multiples of
+                    // 128).
+                    let (byte, scale) = unsafe {
+                        (
+                            *w.get_unchecked(w_row * k + j),
+                            *scales.get_unchecked((w_row / 128) * (k / 128) + j / 128),
+                        )
+                    };
+                    wv = fp8::dequant(u16::from(byte), scale).0;
+                }
+            }
+            // SAFETY: ty, tx < 16, so ty * 17 + tx < TILE_VALUES; each thread writes its own
+            // slot, and the barrier below orders the writes before any read.
+            unsafe {
+                X_TILE[ty * TILE_STRIDE + tx] = xv;
+                W_TILE[ty * TILE_STRIDE + tx] = wv;
+            }
+            thread::sync_threads();
+
+            let mut i = 0usize;
+            while i < tile {
+                // SAFETY: ty, tx, i < 16, so both indices are below TILE_VALUES; every slot was
+                // written before the barrier above, and none is written before the next one.
+                acc += unsafe { X_TILE[ty * TILE_STRIDE + i] * W_TILE[tx * TILE_STRIDE + i] };
+                i += 1;
+            }
+            thread::sync_threads();
+            k0 += tile;
+        }
+
         if let Some(idx) = thread::index_2d_runtime(&y)
             && idx.row() < m
             && let Some(cell) = y.get_mut(idx)
@@ -287,10 +376,26 @@ impl GemmKernels {
         if m == 0 {
             return Ok(());
         }
-        let _ = (stream, columns);
-        Err(launch_error(
-            "the kernel is not written yet (M4b F4: checks first)".to_string(),
-        ))
+        let grid = (columns.div_ceil(TILE), (m as u32).div_ceil(TILE));
+        let config = LaunchConfig2D::new(grid, (TILE, TILE), 0);
+        let prepared = self
+            .module
+            .prepare_gemm_fp8_reference(config)
+            .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
+        self.module
+            .gemm_fp8_reference(
+                stream,
+                &prepared,
+                x,
+                w,
+                scales,
+                m as u64,
+                n as u64,
+                k as u64,
+                RowWidth::new(y, columns),
+            )
+            .map_err(|e| launch_error(e.to_string()))
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].

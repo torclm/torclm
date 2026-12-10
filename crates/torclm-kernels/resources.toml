@@ -66,6 +66,11 @@ registers = 35
 local_bytes = 0
 shared_bytes = 2176
 
+[gemm_fp8_reference]
+registers = 0
+local_bytes = 0
+shared_bytes = 2176
+
 [gemv_reference]
 registers = 36
 local_bytes = 0
@@ -139,3 +144,18 @@ shared_bytes = 0
 registers = 72
 local_bytes = 0
 shared_bytes = 16384
+
+[gemm_mma_fp8_small]
+registers = 0
+local_bytes = 0
+shared_bytes = 8192
+
+[gemm_mma_fp8_large]
+registers = 0
+local_bytes = 0
+shared_bytes = 0
+
+[gemm_mma_fp8_deep]
+registers = 0
+local_bytes = 0
+shared_bytes = 0

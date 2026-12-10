@@ -20,6 +20,7 @@ use crate::embed::{self, EmbedKernels};
 use crate::fp8::{self, Fp8Kernels};
 use crate::gemm::{self, GemmKernels};
 use crate::gemm_mma::{self, GemmMmaKernels};
+use crate::gemm_mma_fp8::{self, GemmMmaFp8Kernels};
 use crate::gemv::{self, GemvKernels};
 use crate::gemv_fp8::{self, GemvFp8Kernels};
 use crate::mma_probe::{self, MmaProbeKernels};
@@ -60,6 +61,7 @@ pub const MODULES: &[ModuleInfo] = &[
     gemm_mma::INFO,
     fp8::INFO,
     gemv_fp8::INFO,
+    gemm_mma_fp8::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -93,7 +95,7 @@ pub struct Kernels {
     pub attention_prefill_mma: AttentionPrefillMmaKernels,
     /// The split-K decode attention: every decode row.
     pub attention_decode: AttentionDecodeKernels,
-    /// The reference GEMM (readable, checked; not on the serving path).
+    /// The reference GEMM, BF16 and FP8 weights (readable, checked; not on the serving path).
     pub gemm: GemmKernels,
     /// The decode GEMV: one row, and decode batches of up to 16 rows.
     pub gemv: GemvKernels,
@@ -105,6 +107,9 @@ pub struct Kernels {
     pub fp8: Fp8Kernels,
     /// The decode GEMV on FP8 weights: one row, and decode batches of up to 16 rows.
     pub gemv_fp8: GemvFp8Kernels,
+    /// The tensor-core GEMM on FP8 weights: `gemm_mma`'s configurations, the same bits as
+    /// `gemm_mma` on the dequantized weights.
+    pub gemm_mma_fp8: GemmMmaFp8Kernels,
     /// Which kernel a projection of up to 16 rows runs on (`blocks::linear`).
     pub linear_route: LinearRoute,
     /// The precision of prompt attention's weights, which picks its kernel
@@ -179,6 +184,7 @@ impl Kernels {
             gemm_mma: GemmMmaKernels::load(ctx)?,
             fp8: Fp8Kernels::load(ctx)?,
             gemv_fp8: GemvFp8Kernels::load(ctx)?,
+            gemm_mma_fp8: GemmMmaFp8Kernels::load(ctx)?,
             linear_route: LinearRoute::GemvForSmallBatches,
             attention_p: AttentionP::Bf16,
         })
@@ -205,6 +211,7 @@ impl Kernels {
         all.extend(self.gemm_mma.resources()?);
         all.extend(self.fp8.resources()?);
         all.extend(self.gemv_fp8.resources()?);
+        all.extend(self.gemm_mma_fp8.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }
