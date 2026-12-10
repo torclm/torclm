@@ -60,6 +60,9 @@ pub struct RunInfo {
     /// The precision configuration (`attention_p=bf16`, or `attention_p=f32` with `--exact`):
     /// a late column, so the columns before it keep their places in older files.
     pub precision: String,
+    /// How the checkpoint stores its projections (`WeightFormat::name`: `bf16`,
+    /// `fp8-e4m3-block128`, `fp8-e4m3-per-tensor`): the last column.
+    pub weights: String,
 }
 
 /// The GPU's temperature and SM clock when a workload started, recorded beside its figures (a
@@ -102,7 +105,7 @@ impl GpuState {
 /// the end, so the columns before them keep their places in older files.
 pub const CSV_HEADER: &str = "date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,\
 batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,\
-yardstick_unit,share_pct,precision,launches_per_step,gpu_temperature_c,sm_clock_mhz";
+yardstick_unit,share_pct,precision,launches_per_step,gpu_temperature_c,sm_clock_mhz,weights";
 
 /// A count of launches a step: a whole number as one (`365`), a mean that is not one with a
 /// decimal (`365.5`).
@@ -230,7 +233,7 @@ impl Line {
             };
         format!(
             "{},{},{},{},{},{},{},{},{},{cached},{},{unit},{:.4},{:.4},{:.4},{step},{work:.0},\
-             {work_unit},{stick:.1},{stick_unit},{:.1},{},{launched},{},{}",
+             {work_unit},{stick:.1},{stick_unit},{:.1},{},{launched},{},{},{}",
             csv_field(&run.date),
             csv_field(&run.commit),
             csv_field(&run.revision),
@@ -248,7 +251,8 @@ impl Line {
             csv_field(&run.precision),
             gpu.temperature_c
                 .map_or_else(String::new, |v| v.to_string()),
-            gpu.sm_clock_mhz.map_or_else(String::new, |v| v.to_string())
+            gpu.sm_clock_mhz.map_or_else(String::new, |v| v.to_string()),
+            csv_field(&run.weights)
         )
     }
 }
@@ -274,6 +278,7 @@ mod tests {
             yarn: "none".to_string(),
             max_model_len: 40_960,
             precision: "attention_p=bf16".to_string(),
+            weights: "bf16".to_string(),
         }
     }
 
@@ -342,17 +347,20 @@ mod tests {
             line.csv_row(&run("default"), &DAY, GpuState::default()),
             "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
              ttft-4k-warm,1,4012,4000,5,s,1.5000,1.4900,1.6000,,58100000000000,FLOP,116.2,\
-             TFLOP/s,33.3,attention_p=bf16,,,"
+             TFLOP/s,33.3,attention_p=bf16,,,,bf16"
         );
     }
 
     #[test]
     fn the_csv_header_and_a_decode_row() {
         let columns: Vec<&str> = CSV_HEADER.split(',').collect();
-        assert_eq!(columns.len(), 25);
+        assert_eq!(columns.len(), 26);
         assert_eq!(columns[21], "precision");
         assert_eq!(columns[22], "launches_per_step");
-        assert_eq!(columns[23..], ["gpu_temperature_c", "sm_clock_mhz"]);
+        assert_eq!(
+            columns[23..],
+            ["gpu_temperature_c", "sm_clock_mhz", "weights"]
+        );
         assert_eq!(
             columns[..6],
             [
@@ -369,9 +377,9 @@ mod tests {
             row,
             "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
              decode-b1-short,1,19,0,5,tokens/s,14.1400,14.1000,14.2000,70.70,15140000000,bytes,\
-             251.8,GB/s,85.0,attention_p=bf16,365,64,2405"
+             251.8,GB/s,85.0,attention_p=bf16,365,64,2405,bf16"
         );
-        assert_eq!(row.split(',').count(), 25);
+        assert_eq!(row.split(',').count(), 26);
         assert_eq!(csv_field("a,\"b\""), "\"a,\"\"b\"\"\"");
     }
 
@@ -410,6 +418,24 @@ mod tests {
     }
 
     #[test]
+    fn an_fp8_row_differs_in_the_weights_column_only() {
+        let bf16 = decode().csv_row(&run("default"), &DAY, WARM_GPU);
+        let fp8_run = RunInfo {
+            weights: "fp8-e4m3-block128".to_string(),
+            ..run("default")
+        };
+        let fp8 = decode().csv_row(&fp8_run, &DAY, WARM_GPU);
+        let differ: Vec<usize> = bf16
+            .split(',')
+            .zip(fp8.split(','))
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(differ, [25], "only the weights column differs");
+    }
+
+    #[test]
     fn the_gpu_state_is_read_from_nvidia_smi_and_may_be_missing() {
         assert_eq!(GpuState::from_nvidia_smi("64, 2405\n"), WARM_GPU);
         assert_eq!(WARM_GPU.text(), "GPU at start 64 C, 2405 MHz");
@@ -419,6 +445,6 @@ mod tests {
         assert_eq!(GpuState::from_nvidia_smi(""), GpuState::default());
         assert_eq!(GpuState::default().text(), "GPU at start n/a, n/a");
         let row = decode().csv_row(&run("default"), &DAY, partial);
-        assert!(row.ends_with(",365,71,"), "{row}");
+        assert!(row.ends_with(",365,71,,bf16"), "{row}");
     }
 }

@@ -101,6 +101,7 @@ mod tests {
         WeightMap {
             entries,
             fused: BTreeMap::new(),
+            host: BTreeMap::new(),
         }
     }
 

@@ -243,7 +243,8 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     let spec = family.state_spec();
     let pool = pool_bytes(options.kv_cache_memory_bytes, None, 0, 0)?;
     let kv_tokens = kv_pool_tokens(pool.bytes, spec.bytes_per_token(), context, pool.source)?;
-    let costs = Costs::of(family.shape(), spec.bytes_per_token());
+    let weights = family.weight_format();
+    let costs = Costs::of(family.shape(), spec.bytes_per_token(), weights);
     let engine = EngineConfig::default();
     let session_options = SessionOptions {
         context,
@@ -281,6 +282,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
             .map_or_else(|| "none".to_string(), |y| format!("factor {}", y.factor)),
         max_model_len: context,
         precision: options.precision.to_string(),
+        weights: weights.name().to_string(),
     };
     let prompts = prompts(dir, &workloads)?;
 
@@ -293,6 +295,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
 
     println!("torclm bench {}", version());
     println!("date: {}", run.date);
+    println!("{}", weights.line());
     println!("{}", options.precision.line());
     println!("{checkpoint}");
     println!("command: {}", command_line());

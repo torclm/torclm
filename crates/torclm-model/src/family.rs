@@ -15,7 +15,7 @@ use torclm_kernels::registry::Kernels;
 
 use crate::{
     Checkpoint, FusedWeight, HfOverrides, KvCache, LoadError, ModelError, StateSpec, StepBatch,
-    WeightMap, Workspace, Yarn,
+    WeightFormat, WeightMap, Workspace, Yarn,
 };
 
 /// The numbers a family reads from its configuration.
@@ -163,14 +163,41 @@ pub trait Family {
         Vec::new()
     }
 
+    /// How the checkpoint stores its projections (`quantization_config`): BF16 unless the
+    /// family reads another format.
+    fn weight_format(&self) -> WeightFormat {
+        WeightFormat::Bf16
+    }
+
+    /// Lines for `serve`, `chat` and `inspect` about what the checkpoint `ckpt` ships and this
+    /// engine does not use (KV cache scales with a BF16 KV cache); none by default.
+    fn weight_notes(&self, _ckpt: &Checkpoint) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Tensors read on the host when the family binds (FP8 scales, from which it builds what it
+    /// uploads itself) or not read at all, never placed in the arena; none by default. Checked
+    /// by [`Family::check_weights`] like every other tensor.
+    fn host_tensors(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Device bytes the family allocates when it binds, besides the arena (the FP8 scale grids):
+    /// counted with the weights in the memory plan. 0 by default.
+    fn bound_bytes(&self) -> u64 {
+        0
+    }
+
     /// The checkpoint as it is loaded: checked by [`Family::check_weights`], without the
-    /// [`Family::skipped_tensors`], with the [`Family::fused_weights`]. Every caller that sizes or
-    /// loads weights goes through this.
+    /// [`Family::skipped_tensors`], with the [`Family::fused_weights`] and the
+    /// [`Family::host_tensors`]. Every caller that sizes or loads weights goes through this, and
+    /// plans `device_bytes() + bound_bytes()` as the weights.
     fn loadable(&self, ckpt: &Checkpoint) -> Result<Checkpoint, ModelError> {
         self.check_weights(ckpt)?;
         Ok(ckpt
             .without(&self.skipped_tensors())
-            .with_fused(self.fused_weights())?)
+            .with_fused(self.fused_weights())?
+            .with_host(self.host_tensors())?)
     }
 
     /// Binds the loaded weights into a forward pass. It keeps the weights' regions, never a

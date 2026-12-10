@@ -68,7 +68,18 @@ impl Qwen3Forward {
     /// uploads the RoPE table (with
     /// YaRN when the configuration has it) for all `positions()` positions: 10 MiB at 40,960,
     /// 32 MiB at 131,072.
+    ///
+    /// FP8 weights are refused first thing: their kernels come in a later change of release
+    /// 0.3.0, and nothing runs an FP8 checkpoint half-built.
     pub fn bind(c: &Qwen3Config, gpu: &Gpu, weights: &WeightMap) -> Result<Self, ModelError> {
+        if c.weight_format.is_fp8() {
+            return Err(ModelError::Config {
+                field: "quantization_config".to_string(),
+                detail: "FP8 weights are served from release 0.3.0; this build has no FP8 \
+                         kernels yet"
+                    .to_string(),
+            });
+        }
         let region = |name: &String| {
             weights
                 .entries

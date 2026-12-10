@@ -19,7 +19,9 @@ use torclm_engine::{
 use torclm_gpu::{Gpu, MemoryPlan, mem_total_bytes};
 use torclm_model::generation::{GenerationOverride, SamplingDefaults, eos_ids, sampling_defaults};
 use torclm_model::plan::serve_request;
-use torclm_model::{Checkpoint, HfOverrides, LoadStats, ModelShape, PrecisionConfig, Yarn};
+use torclm_model::{
+    Checkpoint, HfOverrides, LoadStats, ModelShape, PrecisionConfig, WeightFormat, Yarn,
+};
 use torclm_server::{AppState, ServerConfig, TextSide, served_name};
 use tracing::{info, warn};
 
@@ -90,6 +92,10 @@ pub struct Started {
     pub position_note: Option<String>,
     /// `(kv_tokens, step_rows)`.
     pub geometry: (usize, usize),
+    /// How the checkpoint stores its projections.
+    pub weights: WeightFormat,
+    /// Lines about what the checkpoint ships and the engine does not use (KV cache scales).
+    pub weight_notes: Vec<String>,
     /// The precision configuration the model is served with.
     pub precision: PrecisionConfig,
     /// Seconds from the call to ready.
@@ -108,6 +114,8 @@ pub fn start_engine(
 ) -> Result<Started, CliError> {
     let family = torclm_families::open_with(dir, overrides)?;
     let position_note = family.position_note();
+    let weights = family.weight_format();
+    let weight_notes = family.weight_notes(&Checkpoint::open(dir)?);
     check_model_len(&*family, session.context)?;
     session
         .check()
@@ -147,6 +155,8 @@ pub fn start_engine(
         shape,
         position_note,
         geometry,
+        weights,
+        weight_notes,
         precision,
         seconds,
     })
@@ -183,6 +193,10 @@ pub fn print_started(started: &Started, context: usize) {
         None => println!("device probe: none"),
     }
     println!("usable: {}", size(started.plan.usable));
+    println!("{}", started.weights.line());
+    for note in &started.weight_notes {
+        println!("{note}");
+    }
     println!("{}", started.precision.line());
     println!("ready in {:.1} s", started.seconds);
 }
@@ -277,7 +291,8 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     ) {
         (None, Some(fraction)) => {
             // Weights and workspace are counted as the memory plan counts them, with no pool.
-            let weights = family.loadable(&Checkpoint::open(dir)?)?.device_bytes();
+            let weights =
+                family.loadable(&Checkpoint::open(dir)?)?.device_bytes() + family.bound_bytes();
             let fixed = serve_request(
                 weights,
                 &spec,

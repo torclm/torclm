@@ -1,0 +1,286 @@
+//! How a checkpoint stores its weights: `config.json`'s `quantization_config`, read into a
+//! [`WeightFormat`], every layout this engine does not implement refused naming its field.
+//!
+//! Two FP8 layouts are read (design §5 of M4b), both e4m3 projections with the embedding, the
+//! norms and `lm_head` left in BF16:
+//!
+//! - `quant_method: "fp8"` (transformers' `FineGrainedFP8Config`): `fmt` `e4m3`,
+//!   `weight_block_size` `[128, 128]`, one BF16 `weight_scale_inv` per 128 × 128 block.
+//!   `activation_scheme` only matters to a runtime that quantizes the activations too, which
+//!   this one does not: any is accepted.
+//! - `quant_method: "modelopt"` (NVIDIA's ModelOpt checkpoints): `quant_algo` `FP8`, one
+//!   config group whose weights and input activations are 8-bit floats with static scales
+//!   (`dynamic: false`), `ignore` exactly `["lm_head"]`, and a `kv_cache_scheme`, if any, of
+//!   8-bit floats with static scales. One FP32 `weight_scale` per matrix.
+//!
+//! The weight format belongs to the checkpoint, not to the precision configuration: the engine
+//! computes with BF16 activations either way (W8A16), so `--exact` changes nothing here.
+
+use serde_json::{Map, Value};
+
+use crate::ModelError;
+
+/// How a checkpoint stores the projections of its layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WeightFormat {
+    /// Every weight in BF16 (no `quantization_config`).
+    #[default]
+    Bf16,
+    /// e4m3 projections, one BF16 scale per 128 × 128 block (`weight_scale_inv`).
+    Fp8Block128,
+    /// e4m3 projections, one FP32 scale per matrix (`weight_scale`).
+    Fp8PerTensor,
+}
+
+impl WeightFormat {
+    /// The start-up line naming the format (`weights bf16`, `weights fp8 e4m3, 128x128 block
+    /// scales`, `weights fp8 e4m3, per-tensor scales`), printed beside the precision line.
+    pub fn line(&self) -> String {
+        match self {
+            WeightFormat::Bf16 => "weights bf16",
+            WeightFormat::Fp8Block128 => "weights fp8 e4m3, 128x128 block scales",
+            WeightFormat::Fp8PerTensor => "weights fp8 e4m3, per-tensor scales",
+        }
+        .to_string()
+    }
+
+    /// A short name for a CSV column: `bf16`, `fp8-e4m3-block128`, `fp8-e4m3-per-tensor`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            WeightFormat::Bf16 => "bf16",
+            WeightFormat::Fp8Block128 => "fp8-e4m3-block128",
+            WeightFormat::Fp8PerTensor => "fp8-e4m3-per-tensor",
+        }
+    }
+
+    /// Bytes of one projection weight as stored: 2 (BF16) or 1 (FP8).
+    pub fn projection_bytes(&self) -> u64 {
+        match self {
+            WeightFormat::Bf16 => 2,
+            WeightFormat::Fp8Block128 | WeightFormat::Fp8PerTensor => 1,
+        }
+    }
+
+    /// What a projection's scale tensor is called after the projection's `…weight` name:
+    /// `weight_scale_inv` (block scales; the value is multiplied despite the name), `weight_scale`
+    /// (per-tensor), or `None` for BF16.
+    pub fn scale_suffix(&self) -> Option<&'static str> {
+        match self {
+            WeightFormat::Bf16 => None,
+            WeightFormat::Fp8Block128 => Some("weight_scale_inv"),
+            WeightFormat::Fp8PerTensor => Some("weight_scale"),
+        }
+    }
+
+    /// True for the FP8 formats.
+    pub fn is_fp8(&self) -> bool {
+        *self != WeightFormat::Bf16
+    }
+}
+
+/// The key of `config.json` read here.
+const FIELD: &str = "quantization_config";
+
+fn refuse(path: &str, detail: impl Into<String>) -> ModelError {
+    ModelError::Config {
+        field: path.to_string(),
+        detail: detail.into(),
+    }
+}
+
+/// The object at `path` (`value` itself), refused when it is not one.
+fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, ModelError> {
+    value
+        .as_object()
+        .ok_or_else(|| refuse(path, format!("{value}, not an object")))
+}
+
+/// Refuses a key of `map` outside `known` whose value is not `null`, naming it: a key this
+/// engine does not read may change what the others mean.
+fn only(map: &Map<String, Value>, path: &str, known: &[&str]) -> Result<(), ModelError> {
+    match map
+        .iter()
+        .find(|(key, value)| !value.is_null() && !known.contains(&key.as_str()))
+    {
+        Some((key, value)) => Err(refuse(
+            &format!("{path}.{key}"),
+            format!("{value}; this engine does not read this key"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `map[key]` must be `want`, naming `path.key` otherwise.
+fn equals(map: &Map<String, Value>, path: &str, key: &str, want: &Value) -> Result<(), ModelError> {
+    match map.get(key) {
+        Some(found) if found == want => Ok(()),
+        found => Err(refuse(
+            &format!("{path}.{key}"),
+            format!(
+                "{}; this engine reads only {want}",
+                found.map_or_else(|| "missing".to_string(), Value::to_string)
+            ),
+        )),
+    }
+}
+
+/// The format of the checkpoint whose `config.json` is `config`: [`WeightFormat::Bf16`] when it
+/// has no `quantization_config` (or `null`), an FP8 format for the two layouts of the module
+/// documentation, and a [`ModelError::Config`] naming the field (as a JSON path, such as
+/// `quantization_config.weight_block_size`) for anything else.
+pub fn parse_quantization_config(config: &Map<String, Value>) -> Result<WeightFormat, ModelError> {
+    let Some(value) = config.get(FIELD).filter(|v| !v.is_null()) else {
+        return Ok(WeightFormat::Bf16);
+    };
+    let q = object(value, FIELD)?;
+    match q.get("quant_method").and_then(Value::as_str) {
+        Some("fp8") => fine_grained_fp8(q),
+        Some("modelopt") => modelopt_fp8(q),
+        _ => Err(refuse(
+            &format!("{FIELD}.quant_method"),
+            format!(
+                "{}; this engine reads \"fp8\" (128 x 128 block scales) and \"modelopt\" \
+                 (FP8, per-tensor scales)",
+                q.get("quant_method")
+                    .map_or_else(|| "missing".to_string(), Value::to_string)
+            ),
+        )),
+    }
+}
+
+/// The block-scale layout: `fmt` e4m3 (or absent), `weight_block_size` `[128, 128]`.
+fn fine_grained_fp8(q: &Map<String, Value>) -> Result<WeightFormat, ModelError> {
+    only(
+        q,
+        FIELD,
+        &[
+            "quant_method",
+            "fmt",
+            "weight_block_size",
+            "activation_scheme",
+        ],
+    )?;
+    // Absent is accepted (transformers' `FineGrainedFP8Config` has no such key); the tensors'
+    // dtype is checked against the headers in any case.
+    if q.get("fmt").is_some_and(|v| !v.is_null()) {
+        equals(q, FIELD, "fmt", &Value::from("e4m3"))?;
+    }
+    equals(
+        q,
+        FIELD,
+        "weight_block_size",
+        &serde_json::json!([128, 128]),
+    )?;
+    Ok(WeightFormat::Fp8Block128)
+}
+
+/// The ModelOpt layout: FP8, static scales, only `lm_head` left out.
+fn modelopt_fp8(q: &Map<String, Value>) -> Result<WeightFormat, ModelError> {
+    only(
+        q,
+        FIELD,
+        &[
+            "quant_method",
+            "quant_algo",
+            "config_groups",
+            "ignore",
+            "kv_cache_scheme",
+            "producer",
+        ],
+    )?;
+    equals(q, FIELD, "quant_algo", &Value::from("FP8"))?;
+    let groups_path = format!("{FIELD}.config_groups");
+    let groups = object(
+        q.get("config_groups")
+            .ok_or_else(|| refuse(&groups_path, "missing"))?,
+        &groups_path,
+    )?;
+    if groups.len() != 1 {
+        return Err(refuse(
+            &groups_path,
+            format!("{} groups; this engine reads exactly one", groups.len()),
+        ));
+    }
+    for (name, group) in groups {
+        let path = format!("{groups_path}.{name}");
+        let group = object(group, &path)?;
+        only(group, &path, &["weights", "input_activations", "targets"])?;
+        for part in ["weights", "input_activations"] {
+            let part_path = format!("{path}.{part}");
+            let scheme = object(
+                group
+                    .get(part)
+                    .ok_or_else(|| refuse(&part_path, "missing"))?,
+                &part_path,
+            )?;
+            static_fp8(scheme, &part_path)?;
+        }
+        equals(group, &path, "targets", &serde_json::json!(["Linear"]))?;
+    }
+    equals(q, FIELD, "ignore", &serde_json::json!(["lm_head"]))?;
+    if let Some(kv) = q.get("kv_cache_scheme").filter(|v| !v.is_null()) {
+        let path = format!("{FIELD}.kv_cache_scheme");
+        static_fp8(object(kv, &path)?, &path)?;
+    }
+    Ok(WeightFormat::Fp8PerTensor)
+}
+
+/// A ModelOpt scheme of 8-bit floats with static scales: `num_bits` 8, `type` `float`,
+/// `dynamic` false.
+fn static_fp8(scheme: &Map<String, Value>, path: &str) -> Result<(), ModelError> {
+    only(scheme, path, &["num_bits", "type", "dynamic"])?;
+    equals(scheme, path, "num_bits", &Value::from(8))?;
+    equals(scheme, path, "type", &Value::from("float"))?;
+    equals(scheme, path, "dynamic", &Value::from(false))
+}
+
+/// True when `config.json` declares KV cache scales (a ModelOpt `kv_cache_scheme`): the
+/// checkpoint then ships a `k_scale` and a `v_scale` per layer. Read after
+/// [`parse_quantization_config`] accepted the configuration.
+pub fn declares_kv_cache_scales(config: &Map<String, Value>) -> bool {
+    config
+        .get(FIELD)
+        .and_then(|q| q.get("kv_cache_scheme"))
+        .is_some_and(|kv| !kv.is_null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(value: Value) -> Result<WeightFormat, ModelError> {
+        parse_quantization_config(value.as_object().unwrap())
+    }
+
+    #[test]
+    fn the_lines_and_sizes_of_each_format() {
+        assert_eq!(WeightFormat::default(), WeightFormat::Bf16);
+        assert_eq!(WeightFormat::Bf16.line(), "weights bf16");
+        assert_eq!(
+            WeightFormat::Fp8Block128.line(),
+            "weights fp8 e4m3, 128x128 block scales"
+        );
+        assert_eq!(
+            WeightFormat::Fp8PerTensor.line(),
+            "weights fp8 e4m3, per-tensor scales"
+        );
+        assert_eq!(WeightFormat::Bf16.projection_bytes(), 2);
+        assert_eq!(WeightFormat::Fp8Block128.projection_bytes(), 1);
+        assert_eq!(
+            WeightFormat::Fp8PerTensor.scale_suffix(),
+            Some("weight_scale")
+        );
+        assert_eq!(WeightFormat::Bf16.scale_suffix(), None);
+    }
+
+    #[test]
+    fn absent_or_null_is_bf16_and_a_non_object_is_refused() {
+        assert_eq!(parse(serde_json::json!({})).unwrap(), WeightFormat::Bf16);
+        assert_eq!(
+            parse(serde_json::json!({ "quantization_config": null })).unwrap(),
+            WeightFormat::Bf16
+        );
+        let refused = parse(serde_json::json!({ "quantization_config": 3 })).unwrap_err();
+        assert!(refused.to_string().contains("quantization_config"));
+    }
+}

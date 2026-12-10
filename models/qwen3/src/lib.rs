@@ -25,7 +25,7 @@ use std::path::Path;
 use torclm_gpu::Gpu;
 use torclm_model::{
     Checkpoint, Dtype, Family, FamilyEntry, Forward, FusedWeight, HfOverrides, LayerState,
-    ModelError, ModelShape, StateSpec, WeightMap, Yarn, read_config,
+    ModelError, ModelShape, StateSpec, WeightFormat, WeightMap, Yarn, read_config,
 };
 
 pub use config::Qwen3Config;
@@ -127,6 +127,24 @@ impl Family for Qwen3 {
     /// q, k and v as one matrix, gate and up as one, per layer ([`fused_weights`]).
     fn fused_weights(&self) -> Vec<FusedWeight> {
         fused_weights(&self.config)
+    }
+
+    fn weight_format(&self) -> WeightFormat {
+        self.config.weight_format
+    }
+
+    fn weight_notes(&self, ckpt: &Checkpoint) -> Vec<String> {
+        weights::weight_notes(ckpt)
+    }
+
+    /// Every scale tensor of an FP8 checkpoint ([`weights::host_tensors`]).
+    fn host_tensors(&self) -> Vec<String> {
+        weights::host_tensors(&self.config)
+    }
+
+    /// The FP8 scale grids ([`weights::scale_grid_bytes`]).
+    fn bound_bytes(&self) -> u64 {
+        weights::scale_grid_bytes(&self.config)
     }
 
     fn bind(&self, gpu: &Gpu, weights: &WeightMap) -> Result<Box<dyn Forward>, ModelError> {

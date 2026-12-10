@@ -151,8 +151,9 @@ impl<'g> Session<'g> {
         let ckpt = Checkpoint::open(dir).map_err(torclm_model::ModelError::from)?;
         let ckpt = family.loadable(&ckpt)?;
         let spec = family.state_spec();
+        // The weights: the arena, and what the family allocates at bind (FP8 scale grids).
         let request = serve_request(
-            ckpt.device_bytes(),
+            ckpt.device_bytes() + family.bound_bytes(),
             &spec,
             family.shape(),
             options.kv_tokens,

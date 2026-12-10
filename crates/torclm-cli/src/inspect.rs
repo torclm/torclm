@@ -37,7 +37,7 @@ impl RunSizing {
         check_model_len(family, context)?;
         let ckpt = &family.loadable(ckpt)?;
         RunSizing::new(
-            ckpt.device_bytes(),
+            ckpt.device_bytes() + family.bound_bytes(),
             &family.state_spec(),
             family.shape(),
             context,
@@ -191,6 +191,10 @@ pub fn run(
             if let Some(note) = family.position_note() {
                 println!("{note}");
             }
+            println!("{}", family.weight_format().line());
+            for note in family.weight_notes(&ckpt) {
+                println!("{note}");
+            }
             if family.tied_embeddings() {
                 println!("head: tied to the embedding table, loaded once");
                 for name in family.skipped_tensors() {
@@ -246,6 +250,7 @@ mod tests {
             ]
             .into(),
             fused: Vec::new(),
+            host: Default::default(),
         }
     }
 

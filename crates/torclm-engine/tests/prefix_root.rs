@@ -97,3 +97,25 @@ fn the_precision_configuration_changes_the_root_and_every_block_name() {
         );
     }
 }
+
+#[test]
+fn fp8_and_bf16_configs_have_different_roots() {
+    // The `config.json` of Qwen/Qwen3-8B and of Qwen/Qwen3-8B-FP8 (the same model; the second
+    // adds `quantization_config`): in the same folder, the same mode and precision, their blocks
+    // never mix.
+    let bf16 = include_str!("../../../models/qwen3/tests/fixtures/config.json");
+    let fp8 = include_str!("../../../models/qwen3/tests/fixtures/config-fp8-qwen.json");
+    let dir = tempfile::tempdir().unwrap();
+    let root = |config: &str| {
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+        let name = checkpoint_name(dir.path()).unwrap();
+        prefix_root(&name, ROPE_AS_CONFIGURED, D, false)
+    };
+    let (bf16_root, fp8_root) = (root(bf16), root(fp8));
+    assert_ne!(bf16_root, fp8_root);
+    assert_eq!(
+        fp8_root,
+        root(fp8),
+        "the same configuration names the same root"
+    );
+}

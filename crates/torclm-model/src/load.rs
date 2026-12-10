@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use torclm_gpu::{Arena, ArenaError, Gpu, Region, Segment, Stager};
 
-use crate::checkpoint::open_regular;
+use crate::checkpoint::{check_host, open_regular};
 use crate::fused::check_fused;
 use crate::{Checkpoint, LoadError, TensorInfo};
 
@@ -32,6 +32,9 @@ pub struct WeightMap {
     /// Every fused weight by name: one region holding its members back to back, starting at a
     /// multiple of 256 bytes.
     pub fused: BTreeMap<String, Region>,
+    /// The host tensors ([`Checkpoint::host`]) by name: not on the device; the family reads them
+    /// when it binds ([`TensorInfo::read_bytes`]).
+    pub host: BTreeMap<String, TensorInfo>,
 }
 
 /// What a load moved and how long it took.
@@ -58,18 +61,21 @@ struct FileJob {
 struct Placement {
     entries: BTreeMap<String, (Region, TensorInfo)>,
     fused: BTreeMap<String, Region>,
+    host: BTreeMap<String, TensorInfo>,
     jobs: Vec<FileJob>,
 }
 
 /// Gives every tensor a region through `alloc` (files in path order, tensors in file order) and
 /// returns the placements and, per file, the segments to copy. A fused weight's region is
 /// allocated when its first member in file order is reached, sized for all its members; each
-/// member is placed at the sum of the sizes of the members named before it. Touches no GPU.
+/// member is placed at the sum of the sizes of the members named before it. Host tensors get no
+/// region and nothing is copied for them. Touches no GPU.
 fn place(
     ckpt: &Checkpoint,
     mut alloc: impl FnMut(&str, u64) -> Result<Region, ArenaError>,
 ) -> Result<Placement, LoadError> {
     check_fused(ckpt, &ckpt.fused)?;
+    check_host(ckpt)?;
     // Each member's fused weight and byte offset inside it, and each fused weight's size.
     let mut member_of: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
     let mut sizes = Vec::with_capacity(ckpt.fused.len());
@@ -89,7 +95,7 @@ fn place(
         sizes.push(at);
     }
     let mut regions: Vec<Option<Region>> = vec![None; ckpt.fused.len()];
-    let mut all: Vec<&TensorInfo> = ckpt.tensors.values().collect();
+    let mut all: Vec<&TensorInfo> = ckpt.loaded().collect();
     all.sort_by(|a, b| (&a.file, a.offset).cmp(&(&b.file, b.offset)));
     let mut entries = BTreeMap::new();
     let mut jobs: Vec<FileJob> = Vec::new();
@@ -127,9 +133,15 @@ fn place(
         .zip(regions)
         .filter_map(|(weight, region)| Some((weight.name.clone(), region?)))
         .collect();
+    let host = ckpt
+        .host
+        .iter()
+        .filter_map(|name| Some((name.clone(), ckpt.tensors.get(name)?.clone())))
+        .collect();
     Ok(Placement {
         entries,
         fused,
+        host,
         jobs,
     })
 }
@@ -157,6 +169,7 @@ pub fn load_with_progress(
     let Placement {
         entries,
         fused,
+        host,
         jobs,
     } = place(ckpt, |name, bytes| arena.alloc(name, bytes))?;
     let mut stats = LoadStats {
@@ -167,7 +180,9 @@ pub fn load_with_progress(
     };
     if !jobs.is_empty() {
         // One staging buffer for the whole load, as large as the largest chunk it will need.
-        let total = ckpt.total_bytes();
+        let total = ckpt
+            .loaded()
+            .fold(0u64, |sum, t| sum.saturating_add(t.bytes));
         let mut stager = Stager::new(gpu, total)?;
         let mut done = 0u64;
         for job in &jobs {
@@ -187,7 +202,14 @@ pub fn load_with_progress(
         }
     }
     stats.seconds = started.elapsed().as_secs_f64();
-    Ok((WeightMap { entries, fused }, stats))
+    Ok((
+        WeightMap {
+            entries,
+            fused,
+            host,
+        },
+        stats,
+    ))
 }
 
 #[cfg(test)]
@@ -212,6 +234,7 @@ mod tests {
             dir: PathBuf::from("."),
             tensors: tensors.into_iter().map(|t| (t.name.clone(), t)).collect(),
             fused: Vec::new(),
+            host: Default::default(),
         }
     }
 
@@ -297,6 +320,7 @@ mod tests {
             entries,
             fused,
             jobs,
+            ..
         } = place(&ckpt, |n, b| layout.alloc(n, b)).unwrap();
         let qkv = fused["qkv"];
         assert_eq!(qkv.offset % 256, 0);
@@ -341,6 +365,30 @@ mod tests {
                 .unwrap()
                 < 1792
         );
+    }
+
+    #[test]
+    fn host_tensors_get_no_region_and_are_listed_apart() {
+        let ckpt = odd_checkpoint()
+            .with_host(vec!["m".to_string(), "q".to_string()])
+            .unwrap();
+        assert_eq!(ckpt.device_bytes(), 2 * 256);
+        let mut layout = ArenaLayout::new(ckpt.device_bytes());
+        let Placement {
+            entries,
+            host,
+            jobs,
+            ..
+        } = place(&ckpt, |n, b| layout.alloc(n, b)).unwrap();
+        assert_eq!(entries.keys().collect::<Vec<_>>(), ["a", "z"]);
+        assert_eq!(host.keys().collect::<Vec<_>>(), ["m", "q"]);
+        assert_eq!(host["m"], ckpt.tensors["m"]);
+        // Nothing is copied for them: the second file holds only a host tensor.
+        assert_eq!(jobs.len(), 1);
+        let offsets: Vec<u64> = jobs[0].segments.iter().map(|s| s.file_offset).collect();
+        assert_eq!(offsets, [100, 103]);
+        let names: Vec<&str> = layout.regions().iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["z", "a"]);
     }
 
     #[test]

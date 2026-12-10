@@ -93,7 +93,12 @@ impl Loaded {
         let ckpt = Checkpoint::open(dir).map_err(text)?;
         let ckpt = family.loadable(&ckpt).map_err(text)?;
         let spec = family.state_spec();
-        let request = run_request(ckpt.device_bytes(), &spec, family.shape(), context);
+        let request = run_request(
+            ckpt.device_bytes() + family.bound_bytes(),
+            &spec,
+            family.shape(),
+            context,
+        );
         let available = mem_available_bytes().map_err(text)?;
         plan(available, DEFAULT_HOST_RESERVE_BYTES, request).map_err(text)?;
 
