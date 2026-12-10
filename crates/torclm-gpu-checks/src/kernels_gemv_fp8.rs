@@ -121,8 +121,8 @@ pub(crate) fn random_fp8(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// `cells` random scales made from `seed`, BF16 values as a block-scale checkpoint's are: a
-/// magnitude between `2^-12` and `2^-5` with every mantissa (so a weight of 448 dequantizes to at
-/// most 14).
+/// magnitude from `2^-12` to just below `2^-4`, with every mantissa (so a weight of 448
+/// dequantizes to just under 28).
 pub(crate) fn random_grid(seed: u64, cells: usize) -> Vec<f32> {
     let mut state = seed;
     (0..cells)
@@ -380,11 +380,52 @@ fn gemv_fp8_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 
 /// The FP8 kernels give the BF16 kernels' bits on the matrix `fp8_dequantize` makes (by the route
 /// the kernels do not take), and that matrix is the CPU rule's, bit for bit.
+///
+/// Besides the random BF16 grids of the six shapes, the fused q/k/v shape once more with the
+/// scales of a ModelOpt checkpoint: three FP32 scalars that are not BF16 values (0.0123, 0.0071,
+/// 0.0042, one per band), so the FP32 product rounds before the BF16 rounding.
 fn gemv_fp8_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = load(gpu)?;
+    let mut cases = EQUAL_SHAPES
+        .into_iter()
+        .enumerate()
+        .map(|(case, shape)| Fp8Matrix::random(gpu, 1500 + case as u64, shape))
+        .collect::<Vec<_>>();
+    cases.push(per_tensor_bands(gpu));
+    for (case, w) in cases.into_iter().enumerate() {
+        equal_on_dequantized(gpu, &kernels, case as u64, &w?)?;
+    }
+    Ok(())
+}
+
+/// The fused q/k/v weight `[6144][4096]` with random codes and the three FP32 per-tensor scales
+/// [`PER_TENSOR`] as three bands of its grid.
+fn per_tensor_bands(gpu: &Gpu) -> Result<Fp8Matrix, String> {
+    let (n, k) = (6144usize, 4096usize);
+    let width = k / 128;
+    let grid = (0..grid_cells(n, k))
+        .map(|c| match (c / width) * 128 {
+            r if r < 4096 => PER_TENSOR[0],
+            r if r < 5120 => PER_TENSOR[1],
+            _ => PER_TENSOR[2],
+        })
+        .collect();
+    Fp8Matrix::new(gpu, (n, k), random_fp8(1590, n * k), grid)
+}
+
+/// ModelOpt-style scales: FP32 values with low mantissa bits set, not BF16 values.
+const PER_TENSOR: [f32; 3] = [0.0123, 0.0071, 0.0042];
+
+/// One case of `gemv_fp8_equals_bf16_on_dequantized`.
+fn equal_on_dequantized(
+    gpu: &Gpu,
+    kernels: &Loaded,
+    case: u64,
+    w: &Fp8Matrix,
+) -> Result<(), String> {
     let route = check_route();
-    for (case, (n, k)) in EQUAL_SHAPES.into_iter().enumerate() {
-        let w = Fp8Matrix::random(gpu, 1500 + case as u64, (n, k))?;
+    let (n, k) = (w.n, w.k);
+    {
         let mut dequantized = zeroed(gpu, n * k)?;
         kernels
             .fp8
@@ -395,7 +436,7 @@ fn gemv_fp8_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result<(),
             &bits(gpu, &dequantized)?,
             &dequantize(&w.bytes, &w.grid, n, k)?,
         )?;
-        let x = upload_bf16(gpu, &scattered_bf16(1600 + case as u64, MAX_ROWS * k))?;
+        let x = upload_bf16(gpu, &scattered_bf16(1600 + case, MAX_ROWS * k))?;
         let mut y = zeroed(gpu, n)?;
         kernels
             .gemv
@@ -403,7 +444,7 @@ fn gemv_fp8_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result<(),
             .map_err(text)?;
         same_bits(
             &format!("gemv_fp8_reference against gemv_reference n {n} k {k}"),
-            &bits(gpu, &kernels.reference(gpu, &x, &w)?)?,
+            &bits(gpu, &kernels.reference(gpu, &x, w)?)?,
             &bits(gpu, &y)?,
         )?;
         for m in 1..=MAX_ROWS {
@@ -414,7 +455,7 @@ fn gemv_fp8_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result<(),
                 .map_err(text)?;
             same_bits(
                 &format!("gemv_fp8_rows against gemv_rows m {m} n {n} k {k}"),
-                &bits(gpu, &kernels.rows(gpu, &x, &w, m)?)?,
+                &bits(gpu, &kernels.rows(gpu, &x, w, m)?)?,
                 &bits(gpu, &y)?,
             )?;
         }
@@ -504,6 +545,29 @@ mod tests {
             assert!(n % 128 == 0 && k % 128 == 0, "{n} x {k}");
         }
         assert_eq!(4224 / 8, 528);
+    }
+
+    /// The kernels' grid (`torclm_kernels::fp8`) and the loader's (`torclm_model::fp8`) are two
+    /// copies of one definition (the kernels crate cannot depend on the model crate): they must
+    /// agree, or a bound projection would be refused at its first launch.
+    #[test]
+    fn the_kernels_grid_is_the_loaders() {
+        use torclm_kernels::fp8::BLOCK;
+        use torclm_model::fp8::{FP8_BLOCK, grid_cells as loader_cells};
+        assert_eq!(BLOCK, FP8_BLOCK);
+        for (n, k) in PROJECTIONS
+            .into_iter()
+            .chain(EDGES)
+            .chain(EQUAL_SHAPES)
+            .chain([(136, 4096), (4096, 136), (1024, 4096), (127, 128)])
+        {
+            assert_eq!(grid_cells(n, k), loader_cells(n, k), "{n} x {k}");
+        }
+    }
+
+    #[test]
+    fn the_per_tensor_scales_are_not_bf16() {
+        assert!(PER_TENSOR.iter().all(|s| s.to_bits() & 0xffff != 0));
     }
 
     #[test]

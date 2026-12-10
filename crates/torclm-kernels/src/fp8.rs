@@ -17,7 +17,7 @@
 //!   `2^-120` (exponent bias 127 against 7; an e4m3 subnormal lands on an FP32 subnormal with the
 //!   same scaling), so the product with `scale · 2^120` is the product with the scale, rounded
 //!   once, as long as `scale · 2^120` is an FP32 value (`scale < 2^8`; an FP8 checkpoint's scale is
-//!   its block's largest magnitude over 448, far below). The trick Marlin-style kernels use.
+//!   its block's largest magnitude over 448, far below).
 //!
 //! Both end in `cvt.rn.bf16x2.f32` (cuda-oxide's `cvt_bf16x2_f32`, round to nearest even), and
 //! the BF16 pair widens back to FP32 by a shift. The e4m3 NaN codes (`0x7f`, `0xff`) are not
