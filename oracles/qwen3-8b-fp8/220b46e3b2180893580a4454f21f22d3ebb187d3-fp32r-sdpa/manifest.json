@@ -1,0 +1,39 @@
+{
+ "model": "Qwen/Qwen3-8B-FP8",
+ "revision": "220b46e3b2180893580a4454f21f22d3ebb187d3",
+ "dtype": "bfloat16",
+ "attention_implementation": "sdpa",
+ "decoding": "greedy (do_sample=False), batch 1",
+ "new_tokens": 64,
+ "top_logprobs": 20,
+ "eos_token_ids": [
+  151643,
+  151645
+ ],
+ "weight_blobs": {
+  "model-00001-of-00002.safetensors": "83bb444edc7d4a1ed91ab67ad19620e2ed74724cdd62ede330fcaa7748c64404",
+  "model-00002-of-00002.safetensors": "c59d27856ca358b24770802ea52f1785258830f61ff3ac72a4b3896fad648f9b"
+ },
+ "transformers": "5.23.0",
+ "torch": "2.13.0a0+9186a08b2c.nv26.07",
+ "cuda_runtime": "13.3",
+ "driver": "580.173.02",
+ "gpu": "NVIDIA GB10",
+ "deterministic_algorithms": true,
+ "cublas_workspace_config": ":4096:8",
+ "image_base": "nvcr.io/nvidia/pytorch@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
+ "date": "2026-12-10",
+ "generate_py_sha256": "8ce0ee32177b42f4473eead8b6f638246360ae160fd56667ae69a56bfaccea5a",
+ "prompts_json_sha256": "7af99afeb8d3cb3fadf9500254ff6c1a08fd213365c25cfa7407abd38b978d01",
+ "reruns": 2,
+ "reruns_identical": true,
+ "matmul_reductions": "FP32: BF16 and FP16 reduced-precision reductions disallowed, TF32 off",
+ "weights": "fp8 e4m3 dequantized to bf16",
+ "fp8_dequantize_py_sha256": "099c561339f83075a63d496979554b7a543fda39dc1ceb8a1c0a204b08a33c9c",
+ "dequantized_sha256": "897afa447f6aac59076d1013add02cdc9d06c28253b0e2e702d5917f1c341ac8",
+ "teacher_forced_from": {
+  "folder": "220b46e3b2180893580a4454f21f22d3ebb187d3-fp32r",
+  "attention_implementation": "eager",
+  "generate_py_sha256": "8ce0ee32177b42f4473eead8b6f638246360ae160fd56667ae69a56bfaccea5a"
+ }
+}

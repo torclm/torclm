@@ -1,4 +1,4 @@
-//! `cargo xtask oracle-tolerances --reference <dir> --second <dir> [--third <dir>] --out <file> [--delta-from <file>]`
+//! `cargo xtask oracle-tolerances --reference <dir> --second <dir> [--third <dir> [--widest-pair]] --out <file> [--delta-from <file>]`
 //!
 //! Derives the oracle tolerances from two references and writes them down: twice the largest
 //! difference between the second reference's teacher-forced scores and the first reference's
@@ -36,21 +36,36 @@
 //! `oracle/gemm_route.py`; the owner's decision of 8 December 2026). It must pass the rule
 //! against the first as the second does. ε_nll_corpus is then twice the widest of the three
 //! pairwise standard errors (first and second, first and third, second and third); every other
-//! tolerance is twice the first pair's spread, as without it.
+//! tolerance is twice the first pair's spread, as without it. That is the `--exact` method (the
+//! owner's decision of 8 December 2026 changed the corpus limit only).
+//!
+//! `--widest-pair` (with `--third` only; not with `--delta-from`): the lossy modes' method, the
+//! owner's rule of 7 December 2026 ("the limit comes from the widest gap among them, by the
+//! existing method otherwise"; ruling M4b-4 of 10 December 2026). Every limit is twice the
+//! widest of the three pairs, measure by measure (`tolerances/widest.rs`); the second and third
+//! pair is measured on the first reference's positions and ids
+//! (`torclm_oracle::spread_between`). The second and third must still each pass the rule against
+//! the first under these limits, or nothing is written. The file records `limits_method`,
+//! `method`, the second and third pair's spread and, per measure, the widest value and its pair.
+//! Without the flag the output is what it was.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::json;
 use torclm_oracle::{
     FreeRun, PLAUSIBLE_LOGPROB, PositionScores, UNCERTAIN_GAP, corpus_nll,
     corpus_nll_standard_error_between, free_run, read_dir, spread, teacher_forced, tolerances,
 };
 
-const USAGE: &str = "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> [--third <dir>] --out <file> [--delta-from <tolerances file>] [--supersedes <tolerances file> --reason <text>]";
+mod inputs;
+mod widest;
+
+use inputs::{lender, replaced, same_checkpoint, uncertain_positions};
+
+const USAGE: &str = "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> [--third <dir> [--widest-pair]] --out <file> [--delta-from <tolerances file>] [--supersedes <tolerances file> --reason <text>]";
 
 /// A near-tie width above this makes position 0 of the three-turn oracle (gap 0.125) a near-tie,
 /// which ends its free run before it starts. The owner lifted the stop at this value (decision
@@ -67,6 +82,8 @@ pub struct Options {
     /// A third reference's folder, teacher-forced from the first: ε_nll_corpus from the widest
     /// pairwise standard error of the three.
     pub third: Option<PathBuf>,
+    /// Every limit from the widest of the three pairs (a lossy mode's method; needs `third`).
+    pub widest_pair: bool,
     /// The file to write; it must not exist.
     pub out: PathBuf,
     /// A tolerances file to take δ from, only when this pair has no uncertain position.
@@ -80,8 +97,13 @@ pub struct Options {
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let (mut reference, mut second, mut out, mut delta_from) = (None, None, None, None);
     let (mut supersedes, mut reason, mut third) = (None, None, None);
+    let mut widest_pair = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
+        if flag == "--widest-pair" {
+            widest_pair = true;
+            continue;
+        }
         let value = it
             .next()
             .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
@@ -105,11 +127,17 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             ));
         }
     };
+    if widest_pair && (third.is_none() || delta_from.is_some()) {
+        return Err(format!(
+            "--widest-pair takes every limit from three references: it needs --third and is not for --delta-from\n{USAGE}"
+        ));
+    }
     match (reference, second, out) {
         (Some(reference), Some(second), Some(out)) => Ok(Options {
             reference,
             second,
             third,
+            widest_pair,
             out,
             delta_from,
             supersedes,
@@ -168,6 +196,17 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     same_checkpoint(&manifest, &second_manifest, &options.second)?;
     let measured = spread(&first, &second).map_err(|e| e.to_string())?;
     let (mut tol, delta_from) = match &options.delta_from {
+        // With --widest-pair the limits are set from the three pairs below.
+        None if options.widest_pair => (
+            torclm_oracle::Tolerances {
+                delta: 0.0,
+                epsilon: 0.0,
+                epsilon_mean: 0.0,
+                epsilon_nll: 0.0,
+                epsilon_nll_corpus: 0.0,
+            },
+            None,
+        ),
         None => (tolerances(&measured).map_err(|e| e.to_string())?, None),
         Some(file) => {
             let uncertain = uncertain_positions(&first);
@@ -221,6 +260,18 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             Some((folder_name(dir), files, against_first, pairs))
         }
     };
+    let widest = match (&third, options.widest_pair) {
+        (Some((_, files, against_first, _)), true) => {
+            // Each pair with the first must still have a spread on every measure, as without
+            // the flag: a second or third reference identical to the first sets no limit.
+            tolerances(&measured).map_err(|e| format!("the second reference: {e}"))?;
+            tolerances(against_first).map_err(|e| format!("the third reference: {e}"))?;
+            let w = widest::measure(&first, &second, files, &measured, against_first)?;
+            tol = tolerances(&w.spread).map_err(|e| e.to_string())?;
+            Some(w)
+        }
+        _ => None,
+    };
     let replaced = match &options.supersedes {
         Some((file, reason)) => Some(replaced(file, reason, &folder_name(&options.reference))?),
         None => None,
@@ -242,7 +293,9 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             tol.epsilon_mean,
             tol.epsilon_nll,
             tol.epsilon_nll_corpus,
-            if third.is_some() {
+            if widest.is_some() {
+                " (each twice the widest of the three pairs)"
+            } else if third.is_some() {
                 " (the widest pairwise standard error of three references, twice)"
             } else {
                 ""
@@ -386,6 +439,10 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             "epsilon_nll_corpus is twice the widest of the three pairwise standard errors of the corpus NLL difference among the three references (first and second, first and third, second and third): for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts; the other tolerances are twice the first pair's spread; the engine's numbers play no part"
         );
     }
+    if let Some(w) = &widest {
+        lines.extend(w.lines());
+        w.record(&mut doc);
+    }
     if let Some(old) = replaced {
         lines.push(format!(
             "supersedes {} (sha256 {}): epsilon_nll_corpus {} -> {}",
@@ -418,170 +475,6 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     lines.push(format!("wrote {}", options.out.display()));
     Ok(lines.join("\n"))
-}
-
-/// Refuses a reference of another checkpoint than the first's (model, revision or weights), or a
-/// sensitivity run (a nudged one), naming both: the spread of two checkpoints is no tolerance.
-fn same_checkpoint(
-    first: &torclm_oracle::Manifest,
-    other: &torclm_oracle::Manifest,
-    dir: &Path,
-) -> Result<(), String> {
-    if other.nudge.is_some() {
-        return Err(format!(
-            "{} is a sensitivity run (nudged), not a reference",
-            dir.display()
-        ));
-    }
-    // A run teacher-forced from another checkpoint's reference (an FP8 checkpoint's quality
-    // run) records that model and revision: not a second reference of this one.
-    let path = dir.join("manifest.json");
-    let raw: Value = std::fs::read(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Some(from) = raw
-        .pointer("/teacher_forced_from/revision")
-        .and_then(Value::as_str)
-        .filter(|r| *r != first.revision)
-    {
-        return Err(format!(
-            "{} was teacher-forced from a reference of revision {from}, not from the first \
-             reference's {}",
-            dir.display(),
-            first.revision
-        ));
-    }
-    if (&first.model, &first.revision, first.weights())
-        != (&other.model, &other.revision, other.weights())
-    {
-        return Err(format!(
-            "{} holds references of {} at {} ({} weights), the first reference is {} at {} ({} \
-             weights): references of two checkpoints set no tolerance",
-            dir.display(),
-            other.model,
-            other.revision,
-            other.weights(),
-            first.model,
-            first.revision,
-            first.weights()
-        ));
-    }
-    Ok(())
-}
-
-/// The tolerances file a new one replaces, checked.
-struct Replaced {
-    file: String,
-    sha256: String,
-    epsilon_nll_corpus: f64,
-    reason: String,
-}
-
-/// Reads the `--supersedes` file: one derived for the reference folder `reference`, or for the
-/// folder it regenerates (`reference` is that folder's name and `-fp32r`).
-fn replaced(file: &Path, reason: &str, reference: &str) -> Result<Replaced, String> {
-    let at = |m: String| format!("--supersedes {}: {m}", file.display());
-    let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
-    let doc: Value = serde_json::from_slice(&bytes).map_err(|e| at(e.to_string()))?;
-    // The same reference folder, or the folder that replaced it when the references were
-    // regenerated with FP32 reductions only (`<folder>-fp32r` for `<folder>`, the owner's decision
-    // of 9 December 2026).
-    let old = doc.get("reference").and_then(Value::as_str).unwrap_or("");
-    let regenerated = !old.is_empty() && reference == format!("{old}-fp32r");
-    if old != reference && !regenerated {
-        return Err(at(format!("not derived for the reference {reference}")));
-    }
-    let epsilon_nll_corpus = doc
-        .get("epsilon_nll_corpus")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| at("no epsilon_nll_corpus".into()))?;
-    Ok(Replaced {
-        file: file
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
-        epsilon_nll_corpus,
-        reason: reason.to_string(),
-    })
-}
-
-/// The positions of the first reference whose top-1/top-2 gap is below [`UNCERTAIN_GAP`].
-fn uncertain_positions(first: &[torclm_oracle::OracleFile]) -> usize {
-    first
-        .iter()
-        .flat_map(|f| &f.top_logprobs)
-        .filter(|top| top[0].1 - top[1].1 < UNCERTAIN_GAP)
-        .count()
-}
-
-/// A tolerances file that lends its δ, checked.
-struct Lender {
-    delta: f64,
-    file: String,
-    sha256: String,
-    reference: String,
-}
-
-/// Reads and checks the `--delta-from` file: a positive δ it measured itself (no `delta_from`),
-/// the code's `uncertain_gap` and `plausible_logprob`, and a reference folder next to it whose
-/// manifest names `model` and `revision`.
-fn lender(file: &Path, model: &str, revision: &str) -> Result<Lender, String> {
-    let at = |m: String| format!("--delta-from {}: {m}", file.display());
-    let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
-    let doc: Value = serde_json::from_slice(&bytes).map_err(|e| at(e.to_string()))?;
-    let delta = match doc.get("delta").and_then(Value::as_f64) {
-        Some(d) if d > 0.0 && d.is_finite() => d,
-        _ => return Err(at("no positive delta".into())),
-    };
-    if doc.get("delta_from").is_some() {
-        return Err(at(
-            "its delta was itself lent; lend only a measured delta".into()
-        ));
-    }
-    let threshold = |key: &str| doc.get(key).and_then(Value::as_f64);
-    if threshold("uncertain_gap") != Some(UNCERTAIN_GAP)
-        || threshold("plausible_logprob") != Some(PLAUSIBLE_LOGPROB)
-    {
-        return Err(at(format!(
-            "derived with other thresholds than the code's (uncertain_gap {UNCERTAIN_GAP}, plausible_logprob {PLAUSIBLE_LOGPROB})"
-        )));
-    }
-    let reference = doc
-        .get("reference")
-        .and_then(Value::as_str)
-        .filter(|r| !r.is_empty() && !r.contains(['/', '\\']) && *r != "..")
-        .ok_or_else(|| at("no reference folder name".into()))?;
-    let manifest_path = file
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(reference)
-        .join("manifest.json");
-    let manifest: Value = std::fs::read(&manifest_path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-        .map_err(|e| at(format!("its reference {}: {e}", manifest_path.display())))?;
-    let (lent_model, lent_revision) = (
-        manifest.get("model").and_then(Value::as_str),
-        manifest.get("revision").and_then(Value::as_str),
-    );
-    if lent_model != Some(model) || lent_revision != Some(revision) {
-        return Err(at(format!(
-            "derived for {} at {}, not {model} at {revision}",
-            lent_model.unwrap_or("?"),
-            lent_revision.unwrap_or("?")
-        )));
-    }
-    Ok(Lender {
-        delta,
-        file: file
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
-        reference: reference.to_string(),
-    })
 }
 
 /// The UTC date `YYYY-MM-DD` of a Unix time (days since 1970 to a civil date, after Howard
