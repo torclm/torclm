@@ -1,0 +1,95 @@
+//! Loading the `gemm_mma_fp8` kernels and launching them: the configuration by shape
+//! (`gemm_mma::config`), the host checks, the launch sizes.
+
+use std::sync::Arc;
+
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
+use torclm_gpu::{GpuError, KernelResources};
+
+use crate::Bf16;
+use crate::fp8;
+use crate::gemm_mma::tiling::{Config, config, grid};
+use crate::gemv::{ALIGNMENT, misaligned};
+
+/// The FP8 tensor-core GEMM kernels, loaded on a device.
+pub struct GemmMmaFp8Kernels {}
+
+impl GemmMmaFp8Kernels {
+    /// Loads the kernels compiled into this program (`cargo oxide build`, never JIT).
+    pub fn load(_ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
+        Ok(Self {})
+    }
+
+    /// `y = x . w^T`: `x` is `m x k` BF16, `w` the `[n][k]` FP8 matrix with its grid `scales`,
+    /// `y` is `m x n` BF16, row-major. Each output has the bits `gemm_mma` gives on the matrix
+    /// `fp8_dequantize` makes of `w`, from the configuration `gemm_mma::config` picks for the
+    /// shape (a row gets the same bits from all three). Asynchronous: ordered on `stream`.
+    ///
+    /// Refused ([`GpuError::KernelLaunch`]), with nothing launched, as `fp8::check_matrix`
+    /// refuses the matrix and its grid (`n` or `k` zero or not a multiple of 128, `n · k`
+    /// overflowing, a grid of another shape, a short `w`), when `m` is above
+    /// [`MAX_ROWS`](crate::gemm_mma::MAX_ROWS), `x` holds fewer than `m · k` values or `y`
+    /// fewer than `m · n`, `x` or `w` does not start on a 16-byte boundary (the kernels copy
+    /// 16-byte chunks of both), or the grid does not fit 32 bits. With `m` zero there is nothing
+    /// to compute and nothing is launched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_t(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        w: &DeviceBuffer<u8>,
+        scales: &DeviceBuffer<f32>,
+        m: usize,
+        n: usize,
+        k: usize,
+        y: &mut DeviceBuffer<Bf16>,
+    ) -> Result<(), GpuError> {
+        let kernel = match config(m, n, k) {
+            Config::Small => "gemm_mma_fp8_small",
+            Config::Large => "gemm_mma_fp8_large",
+            Config::Deep => "gemm_mma_fp8_deep",
+        };
+        let Some(_blocks) = checks(kernel, x, w, scales, (m, n, k), y)? else {
+            return Ok(());
+        };
+        let _ = stream;
+        Err(GpuError::KernelLaunch {
+            kernel,
+            detail: "the kernel is not written yet (M4b F4: checks first)".to_string(),
+        })
+    }
+
+    /// The registers, local memory and shared memory of each kernel, as
+    /// [`INFO`](super::INFO).
+    pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
+        Ok(Vec::new())
+    }
+}
+
+/// The host checks of a launch, in order: the matrix and its grid (`fp8::check_matrix`), then
+/// `m`, the lengths of `x` and `y` and the grid (`gemm_mma`'s `grid`), then the alignment of `x`
+/// and `w`. Returns the number of blocks, `None` when `m` is zero.
+fn checks(
+    kernel: &'static str,
+    x: &DeviceBuffer<Bf16>,
+    w: &DeviceBuffer<u8>,
+    scales: &DeviceBuffer<f32>,
+    (m, n, k): (usize, usize, usize),
+    y: &DeviceBuffer<Bf16>,
+) -> Result<Option<u32>, GpuError> {
+    let fail = |detail: String| GpuError::KernelLaunch { kernel, detail };
+    fp8::check_matrix(kernel, w, scales, n, k)?;
+    // `w` holds one byte a value, so its length in bytes is its length in values.
+    let blocks = grid(m, n, k, (x.len(), w.len(), y.len())).map_err(fail)?;
+    if blocks.is_none() {
+        return Ok(None);
+    }
+    for (name, address) in [("x", x.cu_deviceptr()), ("w", w.cu_deviceptr())] {
+        if misaligned(address) {
+            return Err(fail(format!(
+                "{name} starts at an address that is not a multiple of {ALIGNMENT}"
+            )));
+        }
+    }
+    Ok(blocks)
+}

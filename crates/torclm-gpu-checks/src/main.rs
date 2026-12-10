@@ -13,6 +13,7 @@ mod kernels_fused;
 mod kernels_fused_rows;
 mod kernels_gemm;
 mod kernels_gemm_mma;
+mod kernels_gemm_mma_fp8;
 mod kernels_gemv;
 mod kernels_gemv_fp8;
 mod kernels_gemv_rows;

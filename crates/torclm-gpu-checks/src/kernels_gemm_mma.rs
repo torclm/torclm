@@ -19,7 +19,7 @@
 //! - Refusals: `k` not a multiple of 32, `x` or `w` off a 16-byte boundary.
 //! - `gemm_mma_bench` (in `bench`): TFLOP/s for prompts, GB/s for decode batches.
 
-mod bench;
+pub(crate) mod bench;
 
 use std::path::Path;
 
@@ -273,21 +273,21 @@ fn gemm_mma_exact_small_integers(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
 
 /// Batch sizes the invariance is checked at: around both configurations' tiles, prompt sizes,
 /// and the step budget's 2,048 and twice it.
-const INVARIANT_ROWS: [usize; 10] = [1, 2, 7, 16, 17, 128, 1023, 1024, 2048, 4096];
+pub(crate) const INVARIANT_ROWS: [usize; 10] = [1, 2, 7, 16, 17, 128, 1023, 1024, 2048, 4096];
 /// The fixed rows placed in every batch.
-const FIXED_ROWS: usize = 7;
+pub(crate) const FIXED_ROWS: usize = 7;
 /// Where else the fixed rows are placed, inside one batch of [`OFFSET_BATCH`] rows: at row 9
 /// (rows 9 to 15: the second half of a 16-row MMA tile, fragment registers a1 and a3) and at
 /// row 133 (the second 128-row tile, another block).
-const OFFSETS: [usize; 2] = [9, 133];
-const OFFSET_BATCH: usize = 300;
+pub(crate) const OFFSETS: [usize; 2] = [9, 133];
+pub(crate) const OFFSET_BATCH: usize = 300;
 /// And at row 300 of a batch of 2,048 (the second 256-row tile of `gemm_mma_deep`, for the
 /// deep product; `gemm_mma_large`'s third 128-row tile otherwise).
-const DEEP_OFFSET: (usize, usize) = (2048, 300);
+pub(crate) const DEEP_OFFSET: (usize, usize) = (2048, 300);
 
 /// `m x k` BF16 values on the device: random rows from `seed`, generated a chunk at a time (no
 /// float64 copy of a big batch), with the `fixed` rows written from row `at` (as many as fit).
-fn batch(
+pub(crate) fn batch(
     gpu: &Gpu,
     fixed: &[Bf16],
     m: usize,

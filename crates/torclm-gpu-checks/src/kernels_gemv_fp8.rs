@@ -32,7 +32,7 @@
 
 mod bench;
 mod codes;
-mod faults;
+pub(crate) mod faults;
 mod refusals;
 
 use std::path::Path;
@@ -84,7 +84,7 @@ const EDGES: [(usize, usize); 3] = [(128, 128), (256, 384), (1152, 4224)];
 
 /// The shapes of the bit-identity check, as the task gives them: the smallest, the key and value
 /// rows beside the hidden size, and the served projections.
-const EQUAL_SHAPES: [(usize, usize); 6] = [
+pub(crate) const EQUAL_SHAPES: [(usize, usize); 6] = [
     (128, 128),
     (384, 4096),
     (4096, 4096),
@@ -322,7 +322,7 @@ fn gemv_fp8_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 }
 
 /// The e4m3 byte of each integer from -16 to 16 (all of them are e4m3 values).
-fn integer_codes() -> Result<Vec<u8>, String> {
+pub(crate) fn integer_codes() -> Result<Vec<u8>, String> {
     (-16..=16)
         .map(|v: i32| {
             (0..=255u8)
@@ -400,7 +400,7 @@ fn gemv_fp8_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result<(),
 
 /// The fused q/k/v weight `[6144][4096]` with random codes and the three FP32 per-tensor scales
 /// [`PER_TENSOR`] as three bands of its grid.
-fn per_tensor_bands(gpu: &Gpu) -> Result<Fp8Matrix, String> {
+pub(crate) fn per_tensor_bands(gpu: &Gpu) -> Result<Fp8Matrix, String> {
     let (n, k) = (6144usize, 4096usize);
     let width = k / 128;
     let grid = (0..grid_cells(n, k))
@@ -414,7 +414,7 @@ fn per_tensor_bands(gpu: &Gpu) -> Result<Fp8Matrix, String> {
 }
 
 /// ModelOpt-style scales: FP32 values with low mantissa bits set, not BF16 values.
-const PER_TENSOR: [f32; 3] = [0.0123, 0.0071, 0.0042];
+pub(crate) const PER_TENSOR: [f32; 3] = [0.0123, 0.0071, 0.0042];
 
 /// One case of `gemv_fp8_equals_bf16_on_dequantized`.
 fn equal_on_dequantized(

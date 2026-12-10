@@ -28,6 +28,7 @@ use cuda_host::RowWidth;
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
+use crate::fp8;
 use crate::registry::ModuleInfo;
 
 /// Side of the output tile, of the `k` step, and of the thread block (16 x 16 = 256 threads): the
@@ -234,6 +235,62 @@ impl GemmKernels {
                 RowWidth::new(y, columns),
             )
             .map_err(|e| launch_error(e.to_string()))
+    }
+
+    /// `y = x . w^T` on FP8 weights, the readable reference of `gemm_mma_fp8`: `x` is `m x k`
+    /// BF16, `w` the `[n][k]` FP8 matrix with its grid `scales` (`[n / 128][k / 128]` FP32), `y`
+    /// is `m x n` BF16. Each weight is dequantized by the rule of [`fp8`] as the tile is loaded,
+    /// then the arithmetic of [`matmul_t`](Self::matmul_t), so an output has the bits
+    /// `gemm_reference` gives on the dequantized matrix. Asynchronous: ordered on `stream`.
+    ///
+    /// Refused ([`GpuError::KernelLaunch`]), with nothing launched, as `fp8::check_matrix`
+    /// refuses the matrix and its grid (`n` or `k` zero or not a multiple of 128, a grid of
+    /// another shape, a short or misaligned `w`), when `m` is above [`MAX_ROWS`], `n` does not
+    /// fit 32 bits, or `x` holds fewer than `m * k` values or `y` fewer than `m * n`. With `m`
+    /// zero there is nothing to compute and nothing is launched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_t_fp8(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        w: &DeviceBuffer<u8>,
+        scales: &DeviceBuffer<f32>,
+        m: usize,
+        n: usize,
+        k: usize,
+        y: &mut DeviceBuffer<Bf16>,
+    ) -> Result<(), GpuError> {
+        const KERNEL: &str = "gemm_fp8_reference";
+        let launch_error = |detail: String| GpuError::KernelLaunch {
+            kernel: KERNEL,
+            detail,
+        };
+        fp8::check_matrix(KERNEL, w, scales, n, k)?;
+        if m > MAX_ROWS {
+            return Err(launch_error(format!(
+                "{m} rows; a launch computes at most {MAX_ROWS}"
+            )));
+        }
+        let columns = u32::try_from(n)
+            .map_err(|_| launch_error(format!("{n} columns do not fit 32 bits")))?;
+        let size = |a: usize, b: usize| {
+            a.checked_mul(b)
+                .ok_or_else(|| launch_error(format!("{a} x {b} values overflow")))
+        };
+        for (name, have, need) in [("x", x.len(), size(m, k)?), ("y", y.len(), size(m, n)?)] {
+            if have < need {
+                return Err(launch_error(format!(
+                    "{name} holds {have} values; it needs {need}"
+                )));
+            }
+        }
+        if m == 0 {
+            return Ok(());
+        }
+        let _ = (stream, columns);
+        Err(launch_error(
+            "the kernel is not written yet (M4b F4: checks first)".to_string(),
+        ))
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
