@@ -3,11 +3,14 @@
 //! and a lane's `B` fragment built from the stage. No kernel here (like `gemm_mma`'s `ring`).
 
 use cuda_device::async_copy::{cp_async_cg_zfill_16, cp_async_commit_group};
+use cuda_device::vector::U32x4;
 
 use crate::Bf16;
 use crate::fp8;
 use crate::gemm_mma::ring::copy_chunk;
-use crate::gemm_mma::tiling::{CHUNK_WORDS, K_TILE, LARGE_THREADS, ROW_CHUNKS, ROW_WORDS};
+use crate::gemm_mma::tiling::{
+    CHUNK_WORDS, K_TILE, LARGE_THREADS, ROW_CHUNKS, ROW_WORDS, chunk_word,
+};
 
 /// Words in an FP8 stage row (32 values, 32 bytes), and 16-byte chunks in one.
 pub(crate) const B_ROW_WORDS: usize = K_TILE / 4;
@@ -126,6 +129,53 @@ pub(crate) unsafe fn issue_fp8<const ROWS_A: usize, const ROWS_B: usize, const S
 fn packed(pair: u16, scale: f32) -> u32 {
     let (lo, hi) = fp8::dequant(pair, scale);
     (lo.to_bits() >> 16) | (hi.to_bits() & 0xffff_0000)
+}
+
+/// Thread `tid`'s share of an FP8 stage of `ROWS` rows dequantized into a BF16 stage laid out as
+/// `gemm_mma`'s (rows of 32 values, its XOR swizzle), so `gemm_mma`'s `ldmatrix` reads give the
+/// `B` fragments: chunk `tid % 2` of rows `tid / 2 + 128 c` (16 FP8 values, values `16 (tid % 2)
+/// ..`), each pair by `fp8::dequant` with `scale`, written as BF16 chunks `2 (tid % 2)` and
+/// `2 (tid % 2) + 1` of the row.
+///
+/// # Safety
+/// `tid < 256`; `fp8` is an FP8 stage of `ROWS` rows in shared memory, copied, waited for and
+/// followed by a barrier; `bf16` a BF16 stage of `ROWS` rows (16-byte aligned) that no thread
+/// reads until a barrier follows these writes.
+#[inline(always)]
+pub(crate) unsafe fn dequantize_stage<const ROWS: usize>(
+    fp8: *const u32,
+    bf16: *mut u32,
+    tid: usize,
+    scale: f32,
+) {
+    let threads = LARGE_THREADS as usize;
+    let mut c = 0usize;
+    while c < ROWS / 128 {
+        let (row, q) = (
+            tid / B_ROW_CHUNKS + c * (threads / B_ROW_CHUNKS),
+            tid % B_ROW_CHUNKS,
+        );
+        // SAFETY: row < ROWS, a row of both stages; chunk q of the FP8 row and chunks 2 q and
+        // 2 q + 1 of the BF16 row are 16-byte aligned (the stages are, the chunk words are
+        // multiples of 4) and written by this thread alone (a bijection of tid and c onto rows
+        // and chunks).
+        unsafe {
+            let w = (*fp8.add(b_chunk_word(row, q)).cast::<U32x4>()).to_array();
+            *bf16.add(chunk_word(row, 2 * q)).cast::<U32x4>() = U32x4::new([
+                packed(w[0] as u16, scale),
+                packed((w[0] >> 16) as u16, scale),
+                packed(w[1] as u16, scale),
+                packed((w[1] >> 16) as u16, scale),
+            ]);
+            *bf16.add(chunk_word(row, 2 * q + 1)).cast::<U32x4>() = U32x4::new([
+                packed(w[2] as u16, scale),
+                packed((w[2] >> 16) as u16, scale),
+                packed(w[3] as u16, scale),
+                packed((w[3] >> 16) as u16, scale),
+            ]);
+        }
+        c += 1;
+    }
 }
 
 /// The lane's `B` fragment for step `sub` (values `16 sub .. 16 sub + 16` of the stage) of

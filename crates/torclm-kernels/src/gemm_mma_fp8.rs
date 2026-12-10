@@ -11,10 +11,18 @@
 //!   chunks, the chunks of rows 4 to 7 of every 8 swapped so a fragment read has no bank
 //!   conflict), copied by `cp.async` as `gemm_mma` copies BF16: half its bytes, so the large
 //!   configuration's rings take 36 KiB instead of 48 and the deep one's 80 KiB instead of 96.
-//! - **The `B` fragments are built from shared memory** (no `ldmatrix` on FP8): each lane reads
-//!   the two byte pairs its fragment holds (`mma_tile`'s layout) and dequantizes each pair with
-//!   `fp8::dequant`, the rule of [`fp8`](crate::fp8) (widened to FP32, times the block's scale in
-//!   FP32, rounded once to BF16), then packs the two BF16 values as `ldmatrix` would have.
+//! - **`small` and `large` build the `B` fragments from the FP8 stage** (no `ldmatrix` on FP8):
+//!   each lane reads the two byte pairs its fragment holds (`mma_tile`'s layout) and
+//!   dequantizes each pair with `fp8::dequant`, the rule of [`fp8`](crate::fp8) (widened to
+//!   FP32, times the block's scale in FP32, rounded once to BF16), then packs the two BF16
+//!   values as `ldmatrix` would have.
+//! - **`deep` dequantizes each stage once** (design §10): after the stage lands, each thread
+//!   turns one 16-byte chunk of it into BF16 by the same `fp8::dequant`, into one BF16 tile laid
+//!   out as `gemm_mma`'s stage (8 KiB more, 88 KiB in all); a second barrier, then `gemm_mma`'s
+//!   own `ldmatrix` reads. Its four warp rows would otherwise convert every value four times
+//!   with only 8 warps a multiprocessor to hide it: measured 16 to 20 % slower than BF16 on
+//!   `down`, 8 to 10 % this way. In `large` the staging measured 1 to 2 % slower than the
+//!   fragments, so `large` keeps them.
 //! - **One scale a stage.** A block's tile of `y` covers 128 columns (`large`, `deep`) or 32
 //!   (`small`) starting on a multiple of their width, so all its weight rows lie in one 128-row
 //!   block of the grid, and a 32-deep stage lies in one 128-wide block: every thread reads the
@@ -27,9 +35,8 @@
 //! tile or the configuration. Error bound: `bounds::dot_mma_output(want, k, sum_abs)` over the
 //! dequantized weights, `gemm_mma`'s.
 //!
-//! The cost against `gemm_mma`: each lane converts its own fragments, and the warps that share a
-//! column of the tile convert the same values (2 in `large`, 4 in `deep`). `docs/kernels.md`
-//! has the measurements.
+//! Both ways give the MMAs the same values in the same places. `docs/kernels.md` has the
+//! measurements.
 
 use cuda_device::async_copy::{cp_async_commit_group, cp_async_wait_group};
 use cuda_device::wmma::ldmatrix_x4_shared_u32;
@@ -60,7 +67,9 @@ pub use gemm_mma::{Config, config};
 
 mod ring;
 
-use ring::{B_ROW_CHUNKS, B_ROW_WORDS, Fp8Operands, b_fragment, copy_b_chunk, issue_fp8};
+use ring::{
+    B_ROW_CHUNKS, B_ROW_WORDS, Fp8Operands, b_fragment, copy_b_chunk, dequantize_stage, issue_fp8,
+};
 
 /// Words of one FP8 `B` stage, and of each configuration's rings.
 const SMALL_FP8_B_STAGE: usize = SMALL_TILE_N * B_ROW_WORDS;
@@ -76,8 +85,10 @@ pub const SMALL_SHARED_BYTES: usize = 4 * (SMALL_A_RING + SMALL_FP8_B_RING);
 /// kernel's `dynamic_shared`, kept equal by a test.
 pub const LARGE_SHARED_BYTES: usize = 4 * (LARGE_A_RING + LARGE_STAGES * LARGE_FP8_B_STAGE);
 /// Bytes of dynamic shared memory a block of `gemm_mma_fp8_deep` takes: `gemm_mma_deep`'s `A`
-/// ring (64 KiB), then the FP8 `B` ring (4 stages of 128 rows, 16 KiB); the launch opts in.
-pub const DEEP_SHARED_BYTES: usize = 4 * (DEEP_A_RING + DEEP_STAGES * DEEP_FP8_B_STAGE);
+/// ring (64 KiB), the FP8 `B` ring (4 stages of 128 rows, 16 KiB), then the BF16 tile the stage
+/// is dequantized into (128 rows, 8 KiB); the launch opts in.
+pub const DEEP_SHARED_BYTES: usize =
+    4 * (DEEP_A_RING + DEEP_STAGES * DEEP_FP8_B_STAGE + DEEP_B_STAGE);
 const _: () = assert!(DEEP_SHARED_BYTES <= 101_376);
 
 // One scale a stage: every block's columns lie in one 128-row block of the grid, and every
@@ -405,14 +416,15 @@ mod kernels {
 
     /// `gemm_mma_fp8_deep`: `gemm_mma_deep` on FP8 weights. A 256 x 128 tile ([`deep_tile`]),
     /// warp `v` the 64 x 64 piece at rows `64 (v / 2)`, columns `64 (v % 2)`, and
-    /// [`DEEP_SHARED_BYTES`] of dynamic shared memory: the `A` ring (4 stages of 256 rows), then
-    /// the FP8 `B` ring (4 stages of 128 rows). The same arithmetic per output; the same host
-    /// checks.
+    /// [`DEEP_SHARED_BYTES`] of dynamic shared memory: the `A` ring (4 stages of 256 rows), the
+    /// FP8 `B` ring (4 stages of 128 rows), then the BF16 tile each stage is dequantized into
+    /// once, which `gemm_mma_deep`'s `ldmatrix` reads. The same arithmetic per output; the same
+    /// host checks.
     #[kernel]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
-        dynamic_shared = 81920,
+        dynamic_shared = 90112,
         requires = (
             x.len() >= m * k,
             w.len() >= n * k,
@@ -440,6 +452,7 @@ mod kernels {
         );
         let a_ring = DynamicSharedArray::<u32, 16>::get();
         let b_ring = a_ring.wrapping_add(DEEP_A_RING);
+        let b_tile = b_ring.wrapping_add(DEEP_STAGES * DEEP_FP8_B_STAGE);
         let tiles = k / K_TILE;
         let ops = Fp8Operands { x, w, m, n, k };
         // SAFETY: as gemm_mma_fp8_large's (deep_tile maps blocks onto tiles of y).
@@ -480,46 +493,64 @@ mod kernels {
                 )
             };
             let stage = t % DEEP_STAGES;
-            let (a_stage, b_stage) = (
+            let (a_stage, fp8_stage) = (
                 a_ring.wrapping_add(stage * DEEP_A_STAGE) as *const u32,
                 b_ring.wrapping_add(stage * DEEP_FP8_B_STAGE) as *const u32,
             );
+            // SAFETY: tid < 256; the FP8 stage of tile t was copied and waited for before the
+            // barrier above, which also ended every read of b_tile (tile t - 1's); the barrier
+            // below orders these writes before the reads.
+            unsafe { dequantize_stage::<DEEP_TILE_N>(fp8_stage, b_tile, tid, scale) };
+            thread::sync_threads();
+            let b_stage = b_tile as *const u32;
             let mut sub = 0usize;
             #[unroll]
             while sub < K_TILE / MMA_K {
-                let mut a = [[0u32; 4]; WARP_TILES_M];
-                let mut i = 0usize;
-                #[unroll]
-                while i < WARP_TILES_M {
-                    // SAFETY: the whole warp, converged (tiles is one value for all threads);
-                    // rows piece.0 + 16 i + 15 are inside the A stage, copied and waited for
-                    // before the barrier above.
-                    a[i] = unsafe {
-                        ldmatrix_x4_shared_u32(x4_address(a_stage, piece.0 + i * MMA_M, sub, lane))
-                    };
-                    i += 1;
-                }
-                let mut b = [[0u32; 2]; DEEP_WARP_TILES_N];
-                let mut j = 0usize;
-                #[unroll]
-                while j < DEEP_WARP_TILES_N {
-                    // SAFETY: row piece.1 + 8 j + lane / 4 is inside the B stage, copied and
-                    // waited for before the barrier above; sub < 2.
-                    b[j] = unsafe {
-                        b_fragment(b_stage, piece.1 + j * MMA_N + lane / 4, sub, lane, scale)
-                    };
-                    j += 1;
-                }
+                // SAFETY: the whole warp, converged (tiles is one value for all threads); rows
+                // piece.0 + 16 i + 15 of the A stage and piece.1 + 16 p + 15 of the BF16 B tile
+                // are inside them, written and followed by a barrier.
+                let (a, b) = unsafe {
+                    let mut a = [[0u32; 4]; WARP_TILES_M];
+                    let mut i = 0usize;
+                    #[unroll]
+                    while i < WARP_TILES_M {
+                        a[i] = ldmatrix_x4_shared_u32(x4_address(
+                            a_stage,
+                            piece.0 + i * MMA_M,
+                            sub,
+                            lane,
+                        ));
+                        i += 1;
+                    }
+                    let mut b = [[0u32; 4]; DEEP_WARP_TILES_N / 2];
+                    let mut p = 0usize;
+                    #[unroll]
+                    while p < DEEP_WARP_TILES_N / 2 {
+                        b[p] = ldmatrix_x4_shared_u32(x4_address(
+                            b_stage,
+                            piece.1 + p * 2 * MMA_N,
+                            sub,
+                            lane,
+                        ));
+                        p += 1;
+                    }
+                    (a, b)
+                };
                 let mut i = 0usize;
                 #[unroll]
                 while i < WARP_TILES_M {
                     let mut j = 0usize;
                     #[unroll]
                     while j < DEEP_WARP_TILES_N {
+                        let pair = b[j / 2];
+                        let frag = if j.is_multiple_of(2) {
+                            [pair[0], pair[2]]
+                        } else {
+                            [pair[1], pair[3]]
+                        };
                         let at = i * DEEP_WARP_TILES_N + j;
-                        // SAFETY: the whole warp, converged, fragments in the instruction's
-                        // layout.
-                        acc[at] = unsafe { mma_tile::mma(acc[at], a[i], b[j]) };
+                        // SAFETY: the whole warp, converged, fragments in ldmatrix's layout.
+                        acc[at] = unsafe { mma_tile::mma(acc[at], a[i], frag) };
                         j += 1;
                     }
                     i += 1;
@@ -561,22 +592,3 @@ mod kernels {
 
 mod launch;
 pub use launch::GemmMmaFp8Kernels;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_shared_memory_is_pinned() {
-        // gemm_mma_fp8_small: 4 stages of 16 rows of x (64 bytes) and of 32 FP8 rows (32 bytes).
-        assert_eq!(SMALL_SHARED_BYTES, 4 * (16 * 64 + 32 * 32));
-        assert_eq!(SMALL_SHARED_BYTES, 8192);
-        // gemm_mma_fp8_large's launch contract says `dynamic_shared = 36864`: 3 stages of 128
-        // rows of x and 128 FP8 rows.
-        assert_eq!(LARGE_SHARED_BYTES, 3 * (128 * 64 + 128 * 32));
-        assert_eq!(LARGE_SHARED_BYTES, 36_864);
-        // gemm_mma_fp8_deep's says `dynamic_shared = 81920`: 4 stages of 256 + 128 FP8 rows.
-        assert_eq!(DEEP_SHARED_BYTES, 4 * (256 * 64 + 128 * 32));
-        assert_eq!(DEEP_SHARED_BYTES, 81_920);
-    }
-}

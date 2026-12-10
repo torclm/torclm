@@ -137,3 +137,23 @@ fn checks(
     }
     Ok(blocks)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{DEEP_SHARED_BYTES, LARGE_SHARED_BYTES, SMALL_SHARED_BYTES};
+
+    #[test]
+    fn the_shared_memory_is_pinned() {
+        // gemm_mma_fp8_small: 4 stages of 16 rows of x (64 bytes) and of 32 FP8 rows (32 bytes).
+        assert_eq!(SMALL_SHARED_BYTES, 4 * (16 * 64 + 32 * 32));
+        assert_eq!(SMALL_SHARED_BYTES, 8192);
+        // gemm_mma_fp8_large's launch contract says `dynamic_shared = 36864`: 3 stages of 128
+        // rows of x and 128 FP8 rows.
+        assert_eq!(LARGE_SHARED_BYTES, 3 * (128 * 64 + 128 * 32));
+        assert_eq!(LARGE_SHARED_BYTES, 36_864);
+        // gemm_mma_fp8_deep's says `dynamic_shared = 90112`: 4 stages of 256 + 128 FP8 rows, and
+        // one BF16 tile of 128 rows.
+        assert_eq!(DEEP_SHARED_BYTES, 4 * (256 * 64 + 128 * 32) + 128 * 64);
+        assert_eq!(DEEP_SHARED_BYTES, 90_112);
+    }
+}
