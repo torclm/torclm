@@ -30,10 +30,11 @@
 
 use std::sync::Arc;
 
-use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::convert::{cvt_bf16x2_f32, cvt_f32x2_f16x2, cvt_rn_f16x2_e4m3x2};
 use cuda_device::vector::U32x2;
-use torclm_gpu::{GpuError, KernelResources};
+use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread};
+use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
 use crate::registry::ModuleInfo;
@@ -155,13 +156,85 @@ pub fn dequant_group(group: U32x2, scale: f32) -> [f32; GROUP_VALUES] {
     [v0, v1, v2, v3, v4, v5, v6, v7]
 }
 
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    /// `out[r][c]`, the BF16 value of FP8 weight `(r, c)`: each thread dequantizes one group of 8
+    /// values (group `g` of the matrix: bytes `8 g .. 8 g + 8`) with its block's scale, by the
+    /// route `route` selects (0: `cvt`, 1: integer; one value for the grid, so no warp diverges
+    /// on it), and writes the eight BF16 values.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (w.len() >= n * k, scales.len() * 16384 >= n * k, out.len() >= n * k)
+    )]
+    pub fn fp8_dequantize(
+        w: &[u8],
+        scales: &[f32],
+        n: u64,
+        k: u64,
+        route: u32,
+        mut out: DisjointSlice<Bf16>,
+    ) {
+        let g =
+            thread::blockIdx_x() as usize * BLOCK_THREADS as usize + thread::threadIdx_x() as usize;
+        let (n, k) = (n as usize, k as usize);
+        let groups_per_row = k / GROUP_VALUES;
+        if g >= n * groups_per_row {
+            return;
+        }
+        let (row, c) = (g / groups_per_row, g % groups_per_row);
+        // SAFETY: the host launcher refuses a `w` off an 8-byte boundary and `n`, `k` that are
+        // not multiples of 128, so group `g` starts on an 8-byte boundary; g < n k / 8 keeps its
+        // 8 bytes inside `w` (n k <= w.len(), launch contract). The cell index is below
+        // (n / 128) (k / 128) <= scales.len() (launch contract, with n and k multiples of 128).
+        let (group, scale) = unsafe {
+            (
+                *w.as_ptr().cast::<U32x2>().add(g),
+                *scales
+                    .as_ptr()
+                    .add((row / BLOCK) * (k / BLOCK) + c / GROUPS_PER_BLOCK),
+            )
+        };
+        let [a, b] = group.to_array();
+        let pairs = [a as u16, (a >> 16) as u16, b as u16, (b >> 16) as u16];
+        let mut j = 0usize;
+        while j < 4 {
+            let (lo, hi) = if route == 0 {
+                dequant_cvt(pairs[j], scale)
+            } else {
+                dequant_integer(pairs[j], scale)
+            };
+            // SAFETY: 8 g + 2 j + 1 < 8 g + 8 <= n k <= out.len() (launch contract); each value
+            // is written by the one thread of its group. The values are BF16 already, so the
+            // top half of each is its bits.
+            unsafe {
+                *out.get_unchecked_mut(GROUP_VALUES * g + 2 * j) =
+                    Bf16::from_bits((lo.to_bits() >> 16) as u16);
+                *out.get_unchecked_mut(GROUP_VALUES * g + 2 * j + 1) =
+                    Bf16::from_bits((hi.to_bits() >> 16) as u16);
+            }
+            j += 1;
+        }
+    }
+}
+
 /// The FP8 dequantization kernel, loaded on a device.
-pub struct Fp8Kernels {}
+pub struct Fp8Kernels {
+    module: kernels::LoadedModule,
+}
 
 impl Fp8Kernels {
     /// Loads the kernels compiled into this program (`cargo oxide build`, never JIT).
-    pub fn load(_ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
-        Ok(Self {})
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
+        // SAFETY: the module is this crate's own `#[cuda_module]`, and the artifact that
+        // `cargo oxide build` embeds is compiled from exactly this source.
+        let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
+            detail: e.to_string(),
+        })?;
+        Ok(Self { module })
     }
 
     /// `out`, the `[n][k]` FP8 matrix `w` (row-major, one byte a value) dequantized to BF16 with
@@ -193,15 +266,34 @@ impl Fp8Kernels {
                 out.len()
             )));
         }
-        let _ = (stream, route.code());
-        Err(launch_error(
-            "the kernel is not written yet (M4b F3: checks first)".to_string(),
-        ))
+        let blocks = u32::try_from((values / GROUP_VALUES).div_ceil(BLOCK_THREADS as usize))
+            .map_err(|_| launch_error(format!("{values} values do not fit one grid")))?;
+        let prepared = self
+            .module
+            .prepare_fp8_dequantize(LaunchConfig1D::new(blocks, BLOCK_THREADS, 0))
+            .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
+        self.module
+            .fp8_dequantize(
+                stream,
+                &prepared,
+                w,
+                scales,
+                n as u64,
+                k as u64,
+                route.code(),
+                out,
+            )
+            .map_err(|e| launch_error(e.to_string()))
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
-        Ok(Vec::new())
+        INFO.kernels
+            .iter()
+            .copied()
+            .map(|name| Ok((name, kernel_resources(self.module.as_cuda_module(), name)?)))
+            .collect()
     }
 }
 
