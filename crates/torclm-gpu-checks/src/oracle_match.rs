@@ -13,24 +13,35 @@
 //! sit beside it under fixed suffixes, each a check of its own: the standard prompts with YaRN,
 //! and the long prompts (with YaRN to 118,473 tokens, and one of 29,888 without), whose
 //! geometry is sized from their prompts ([`Geometry::long`]).
+//!
+//! References are checked to be the model folder's own (`verdict::references_match_checkpoint`:
+//! the manifest's model and revision against the cache snapshot's), unless the run is the
+//! informative cross-checkpoint one (`--cross-checkpoint-info`). In the default mode, a
+//! sensitivity file beside the tolerances (`<stem>.sensitivity.json`) classes prompts: a
+//! sensitive prompt over its limit is reported, over twice its limit it fails
+//! (`verdict::judge_prompt`); the corpus clause always blocks; `--exact` never reads the file.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use torclm_engine::{
-    EngineError, GenerateOptions, Generated, Session, SessionOptions, generate, score,
-};
+use torclm_engine::{EngineError, GenerateOptions, Session, SessionOptions, generate, score};
 use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu};
 use torclm_model::{Family, HfOverrides};
 use torclm_oracle::{
-    FreeRun, Manifest, OracleFile, PositionScores, RopeDump, Tolerances, corpus_nll, free_run,
-    read_dir, read_tolerances_for, teacher_forced,
+    FreeRun, Manifest, OracleFile, PositionScores, RopeDump, Sensitivity, Tolerances, corpus_nll,
+    free_run, read_dir, read_tolerances_for, teacher_forced,
 };
 use torclm_reference::rope_match::{OtherTable, reference_pos_freqs};
 
 mod sets;
+mod verdict;
 
 pub use sets::SETS;
+pub use verdict::{
+    AGAINST_REFERENCES, CROSS_CHECKPOINT_INFO, Judged, PromptVerdict, cross_checkpoint_line,
+    judge_prompt, judged_line, references_match_checkpoint, sensitivity_for,
+};
+use verdict::{describe_free_run, measured};
 
 /// The context cap of a request (the engine's M2 default).
 const CONTEXT: usize = 4096;
@@ -114,14 +125,15 @@ fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Runs the comparison of the standard set (`oracle_match`, M2's geometry); `Err` lists every
-/// prompt and clause that failed.
+/// Runs the comparison of the standard set (`oracle_match`, M2's geometry): the verdict
+/// ([`Judged`], its `result` listing every prompt and clause that failed), or `Err` when it could
+/// not judge (a refusal, an engine error).
 pub fn check(
     gpu: &Gpu,
     model_dir: &Path,
     oracle_dir: &Path,
     tolerances: &Path,
-) -> Result<(), String> {
+) -> Result<Judged, String> {
     check_set(
         gpu,
         "oracle_match",
@@ -144,10 +156,38 @@ pub fn check_set(
     tolerances: &Path,
     long: bool,
     rope_reference: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<Judged, String> {
     let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
     references_match_precision(&manifest, oracle_dir)?;
+    let cross = references_match_checkpoint(
+        &manifest,
+        oracle_dir,
+        model_dir,
+        crate::cross_checkpoint_info(),
+    )?;
+    if let Some(line) = &cross {
+        println!("INFO {name}: {line}");
+    }
     let tol = read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
+    let sensitivity = sensitivity_for(
+        oracle_dir,
+        tolerances,
+        &references,
+        crate::precision().is_exact(),
+    )?;
+    if let Some(s) = &sensitivity {
+        let sensitive: Vec<&str> = s
+            .prompts
+            .iter()
+            .filter(|p| p.sensitive)
+            .map(|p| p.prompt.as_str())
+            .collect();
+        println!(
+            "INFO {name}: sensitive prompts {sensitive:?} (a nudge of one FP32 step moved a \
+             measure by more than half its limit): over their limit they are reported, over \
+             twice it they fail; the corpus clause always blocks"
+        );
+    }
     let overrides = overrides_of(&manifest)?;
     let geometry = if long {
         Geometry::long(&manifest, &references)
@@ -258,6 +298,7 @@ pub fn check_set(
                 &manifest,
                 &references,
                 &tol,
+                sensitivity.as_ref(),
             )?;
             println!("INFO {name}: for information, the same with the engine's own RoPE table");
             let own = compare(
@@ -269,6 +310,7 @@ pub fn check_set(
                 &manifest,
                 &references,
                 &tol,
+                sensitivity.as_ref(),
             );
             // Information only: it cannot change the verdict, even when it cannot run.
             let said = match own {
@@ -288,13 +330,15 @@ pub fn check_set(
             &manifest,
             &references,
             &tol,
+            sensitivity.as_ref(),
         )?,
     };
-    if failures.is_empty() {
+    let result = if failures.is_empty() {
         Ok(())
     } else {
         Err(failures.join("; "))
-    }
+    };
+    Ok(Judged { cross, result })
 }
 
 /// How long a load waits for the memory of a session just dropped to come back (cuda-core frees
@@ -336,6 +380,7 @@ fn compare(
     manifest: &Manifest,
     references: &[OracleFile],
     tol: &Tolerances,
+    sensitivity: Option<&Sensitivity>,
 ) -> Result<Vec<String>, String> {
     // Standard: one step holds a whole prompt (step rows = the context cap), as in M2, so the
     // steps have the references' shape; the pool is the checks' 32,768 slots, each request at
@@ -396,9 +441,6 @@ fn compare(
         .map_err(|e| format!("{}: free run: {e}", reference.id))?;
         let free_verdict = free_run(reference, &free.ids, tol.delta);
         let free_line = describe_free_run(reference, &free, &free_verdict);
-        if !matches!(free_verdict, FreeRun::Pass { .. }) {
-            failures.push(format!("{}: free run: {free_line}", reference.id));
-        }
 
         let reference_top: Vec<Vec<u32>> = reference
             .top_logprobs
@@ -412,7 +454,8 @@ fn compare(
             &reference_top,
         )
         .map_err(|e| format!("{}: teacher-forced run: {e}", reference.id))?;
-        let forced_line = match teacher_forced(reference, &scores, tol) {
+        let forced = teacher_forced(reference, &scores, tol);
+        let forced_line = match &forced {
             Ok(r) => format!(
                 "max |Δtop1| {:.4} (ε {:.4}), mean {:.4} (ε̄_mean {:.4}), NLL diff {:.5} \
                  (ε̄_nll {:.5}), near ties at {:?}",
@@ -424,11 +467,28 @@ fn compare(
                 tol.epsilon_nll,
                 r.near_ties
             ),
-            Err(e) => {
-                failures.push(format!("{}: teacher-forced: {e}", reference.id));
-                format!("FAILED {e}; {}", measured(reference, &scores))
-            }
+            Err(e) => format!("FAILED {e}; {}", measured(reference, &scores)),
         };
+        let sensitive = sensitivity.is_some_and(|s| s.is_sensitive(&reference.id));
+        match judge_prompt(reference, &free.ids, &scores, tol, sensitive) {
+            PromptVerdict::Pass => {}
+            PromptVerdict::SensitiveOverLimit(detail) => println!(
+                "INFO oracle {} sensitive: OVER LIMIT, within twice its limit: {detail}",
+                reference.id
+            ),
+            PromptVerdict::Fail(detail) if sensitive => {
+                failures.push(format!("{}: {detail}", reference.id))
+            }
+            PromptVerdict::Fail(_) => {
+                // As before sensitivity files: each broken run in its own words.
+                if !matches!(free_verdict, FreeRun::Pass { .. }) {
+                    failures.push(format!("{}: free run: {free_line}", reference.id));
+                }
+                if let Err(e) = &forced {
+                    failures.push(format!("{}: teacher-forced: {e}", reference.id));
+                }
+            }
+        }
         all_scores.push(scores);
 
         let decode_steps = free.ids.len().saturating_sub(1);
@@ -444,10 +504,11 @@ fn compare(
             "no decode step".to_string()
         };
         println!(
-            "INFO oracle {} ({} prompt tokens): free run {free_line}; teacher-forced {forced_line}; \
-             prefill {:.2} s, {speed}",
+            "INFO oracle {} ({} prompt tokens{}): free run {free_line}; teacher-forced \
+             {forced_line}; prefill {:.2} s, {speed}",
             reference.id,
             reference.input_ids.len(),
+            if sensitive { ", sensitive" } else { "" },
             free.prefill_seconds,
         );
     }
@@ -464,66 +525,6 @@ fn compare(
         }
     }
     Ok(failures)
-}
-
-/// The free run in words: what was compared and where it stopped.
-fn describe_free_run(reference: &OracleFile, free: &Generated, verdict: &FreeRun) -> String {
-    let n = reference.greedy_ids.len();
-    match *verdict {
-        FreeRun::Pass {
-            compared,
-            near_tie_at: None,
-        } => format!("{compared} of {n} ids equal ({:?})", free.stop),
-        FreeRun::Pass {
-            compared,
-            near_tie_at: Some(i),
-        } => format!(
-            "{compared} of {n} ids equal, then a near tie at {i}: engine {}, reference {} \
-             (gap {:.4}), comparison stopped",
-            free.ids[i],
-            reference.greedy_ids[i],
-            torclm_oracle::gap(reference, i)
-        ),
-        FreeRun::Fail {
-            position,
-            expected,
-            got,
-        } => format!(
-            "FAILED at {position} of {n}: engine {got}, reference {expected} (reference gap {:.4})",
-            torclm_oracle::gap(reference, position)
-        ),
-        FreeRun::LengthMismatch { expected, got } => format!(
-            "FAILED: {got} ids ({:?}), the reference has {expected}, all compared ids equal",
-            free.stop
-        ),
-    }
-}
-
-/// The teacher-forced measurements when a clause failed, for localising it: the largest top-1
-/// difference and where, computed the way clause (c) does.
-fn measured(reference: &OracleFile, scores: &[PositionScores]) -> String {
-    let worst = reference
-        .top_logprobs
-        .iter()
-        .zip(scores)
-        .enumerate()
-        .filter_map(|(i, (top, s))| {
-            s.of_reference_top.first().map(|lp| {
-                (
-                    i,
-                    (top[0].1 - lp).abs(),
-                    top[0].0,
-                    s.top.first().map(|t| t.0),
-                )
-            })
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1));
-    match worst {
-        Some((i, diff, ref_id, own)) => format!(
-            "largest |Δtop1| {diff:.4} at position {i} (reference top-1 {ref_id}, engine top-1 {own:?})"
-        ),
-        None => "no position scored".to_string(),
-    }
 }
 
 /// Why the check is skipped: the flags it needs that were not given (`None`: it runs).

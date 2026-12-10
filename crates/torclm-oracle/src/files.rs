@@ -56,6 +56,24 @@ pub struct Manifest {
     /// configured: the engine must run with the same to be compared with them.
     #[serde(default)]
     pub hf_overrides: Option<serde_json::Value>,
+    /// The weights the references were computed with: `bf16`, or `fp8 e4m3 dequantized to bf16`
+    /// (an FP8 checkpoint dequantized by `oracle/fp8_dequantize.py`); absent in the manifests
+    /// made before FP8 checkpoints, which are all BF16.
+    #[serde(default)]
+    pub weights: Option<String>,
+    /// The sensitivity run's nudge (`rope inv_freq[0] + 1 FP32 ulp`), absent for a reference.
+    #[serde(default)]
+    pub nudge: Option<String>,
+}
+
+/// The `weights` of references computed from an FP8 checkpoint's dequantized BF16 copy.
+pub const WEIGHTS_FP8_DEQUANTIZED: &str = "fp8 e4m3 dequantized to bf16";
+
+impl Manifest {
+    /// The weights the references were computed with; a manifest without the field is BF16.
+    pub fn weights(&self) -> &str {
+        self.weights.as_deref().unwrap_or("bf16")
+    }
 }
 
 /// What a candidate gives at one generated position of a teacher-forced run.

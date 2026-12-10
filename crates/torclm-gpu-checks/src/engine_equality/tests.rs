@@ -284,3 +284,55 @@ fn a_warm_run_that_hits_nothing_fails_its_requirements() {
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(failures[0].contains("run 1 hit nothing"));
 }
+
+/// E1 judges a prompt as `oracle_match` does: in the default mode a sensitive prompt over its
+/// limit is information, over twice it a failure; a prompt that is not sensitive keeps E1's own
+/// messages. (Whether the file is read at all, default mode only, is `sensitivity_for`'s.)
+#[test]
+fn e1_reads_sensitivity_as_oracle_match_does() {
+    use torclm_oracle::{OracleFile, PositionScores, Tolerances};
+
+    use super::oracle::judge_e1_prompt;
+
+    let mut top = vec![(10, -0.5), (11, -4.5)];
+    top.extend((0..18).map(|i| (1000 + i, -30.0 - f64::from(i))));
+    let r = OracleFile {
+        id: "p".into(),
+        input_ids: vec![1],
+        greedy_ids: vec![10],
+        top_logprobs: vec![top.clone()],
+        teacher_forced: None,
+    };
+    let scores = |shift: f64| {
+        vec![PositionScores {
+            top: top.clone(),
+            of_reference_top: top.iter().map(|e| e.1 - shift).collect(),
+        }]
+    };
+    let tol = Tolerances {
+        delta: 1.0,
+        epsilon: 10.0,
+        epsilon_mean: 10.0,
+        epsilon_nll: 0.01,
+        epsilon_nll_corpus: 0.01,
+    };
+    let ids: &[u32] = &[10];
+    assert_eq!(
+        judge_e1_prompt(&r, Some(ids), &scores(0.005), &tol, true),
+        (vec![], None)
+    );
+    // Over its limit, within twice it.
+    let (broken, info) = judge_e1_prompt(&r, Some(ids), &scores(0.015), &tol, true);
+    assert!(broken.is_empty());
+    assert!(info.is_some_and(|i| i.contains("p sensitive: OVER LIMIT")));
+    let (broken, info) = judge_e1_prompt(&r, Some(ids), &scores(0.015), &tol, false);
+    assert_eq!(broken.len(), 1);
+    assert!(broken[0].starts_with("p teacher-forced: "), "{broken:?}");
+    assert!(info.is_none());
+    // Over twice it: a failure, sensitive or not.
+    let (broken, _) = judge_e1_prompt(&r, Some(ids), &scores(0.025), &tol, true);
+    assert!(broken[0].contains("over twice its limit"), "{broken:?}");
+    // A free run outside the tied set, with no forced scores: E1's own free-run message.
+    let (broken, _) = judge_e1_prompt(&r, Some(&[11]), &[], &tol, true);
+    assert!(broken[0].starts_with("p free run: Fail"), "{broken:?}");
+}

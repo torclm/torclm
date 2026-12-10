@@ -88,7 +88,10 @@ oracle-tolerances`, see `docs/checks.md`).
   so `--model` must be a Hugging Face cache snapshot. The Qwen3-8B manifests predate this and
   name their `generate.py` by its earlier hashes; the Qwen3-4B ones were made with this version.
 - `python3 -m unittest discover -s oracle` checks the argument rules (and `long_prompts.py`'s
-  selection) without a GPU.
+  selection) without a GPU. With torch installed (the oracle image, or a local virtual
+  environment with `torch`, `safetensors` and `numpy`) it also checks `bf16p_attention.py` and
+  `fp8_dequantize.py` on the CPU, and with `transformers` the FP8 cross-check and the loading of
+  a dequantized checkpoint on a tiny synthetic one; without them those tests are skipped.
 
 ## The default mode's references: `torclm_bf16p`
 
@@ -150,6 +153,101 @@ Folders `<revision>-gemm`, with their manifest's `gemm_route_py_sha256`, `triton
 `cargo xtask oracle-tolerances --third <folder>` derives tolerances from the three references
 (`docs/checks.md`). Made first next to the earlier references (`<revision>-gemm`, files `-v3`), then
 again under the precision rule above (`<revision>-fp32r-gemm`, files `-v4`).
+
+## FP8 checkpoints (M4b)
+
+TorcLM serves an FP8 checkpoint's weights as stored and converts each one to BF16 inside its
+kernels, so its references are those of the checkpoint's **dequantized BF16 copy**, made by
+`fp8_dequantize.py` and the tooling above, unchanged otherwise. No reference runs
+transformers' own FP8 path, which also quantizes the activations (W8A8).
+
+**The rule** (`fp8_dequantize.py`, the same as the engine's `torclm_reference::fp8::dequantize`):
+each e4m3 value widened to FP32 (exact), multiplied by its scale in FP32, rounded once to BF16 (to
+nearest, ties to even). The block checkpoint (`quant_method: fp8`) stores one BF16
+`weight_scale_inv` per 128 × 128 block, which multiplies despite its name; the FP32 product is
+exact, so this is one rounding of the true value. The per-tensor checkpoint (`quant_method:
+modelopt`, `quant_algo: FP8`) stores one FP32 `weight_scale` per matrix; the product is rounded
+to FP32 and then to BF16, as the kernels compute. Its `input_scale`, `k_scale` and `v_scale`
+(static activation scales and KV cache scales) are dropped. Refused, naming the tensor: a NaN
+byte (`0x7f`, `0xff`), a weight without its scale or a scale without its weight, a scale of the
+other layout, a grid of the wrong shape, a scale that is not finite and positive, a projection
+left in BF16, an FP8 tensor that is not one of the seven projections (`lm_head` included), and a
+`quantization_config` the engine's loader refuses (the same fields and values, `ignore` exactly
+`["lm_head"]` for modelopt). `test_fp8_dequantize.py` checks the rule on all 256 codes, the rounding cases the
+engine's tests pin, both layouts on a tiny synthetic checkpoint, and each refusal.
+
+**Against transformers.** `python fp8_dequantize.py --model <snapshot> --cross-check-transformers`
+compares every projection of the block checkpoint with transformers' `dequantize=True`, bit for
+bit. transformers 5.23.0 (the image's) has the option: `FineGrainedFP8Config(dequantize=True)`
+makes the loader apply `Fp8Dequantize`, whose `_dequantize_one` computes `(weight.to(float32) *
+scale.to(float32)).to(<the parameter's dtype>)`, the rule above. That loader requires
+`accelerate`, which the image does not have; there the script calls `Fp8Dequantize.convert` on
+each stored weight and its scale, the conversion the loader would apply, and says so (with
+`accelerate` installed it loads the checkpoint instead; the tests run both routes when they can).
+The design's fallback for a transformers without the option (the script then exits with status
+2) is a reading of the code, recorded here: at transformers `61a74f023997861252da227d113bb57c18e03067`
+(`src/transformers/integrations/finegrained_fp8.py`, the same text as in 5.23.0),
+`Fp8Dequantize._dequantize_one` is the FP32 product above; `_dequantize_fp8_weight`, used for
+the backward pass, converts the weight and the scale to the model's dtype and multiplies there,
+which for BF16 scales gives the same bits (BF16 × BF16 is computed in FP32 and rounded once) and
+for FP32 scales would round the scale first: the per-tensor checkpoint follows the FP32 rule. No
+`modelopt` quantizer exists in transformers, so the per-tensor checkpoint has no such
+cross-check; its rule is the same code path with a scalar scale.
+
+**References.** `generate.py --dequantize-fp8` (required for a `config.json` with a
+`quantization_config`, refused without one) dequantizes in memory and builds the model with
+`from_pretrained` from that state dict, with the snapshot's `generation_config.json`; nothing is
+written. It checks that every key loaded and that the loaded projections have the dequantized
+bits (their hashes). The manifest records `weights` (`"fp8 e4m3 dequantized to bf16"`; `"bf16"`
+for a BF16 checkpoint), `fp8_dequantize_py_sha256` and `dequantized_sha256`, the SHA-256 of the
+text `fp8_dequantize.py --hashes-out <file>` writes (`{projection: SHA-256 of its BF16
+little-endian bytes}`), so that file, committed beside the references, ties them to the bits.
+Host memory: the dequantized state and the model it builds, about twice the BF16 size at the
+peak (an estimate for Qwen3-8B: about 33 GB; plan from `MemAvailable`).
+
+**The three references of each mode** (the owner's rule of 7 December 2026 for lossy modes: at
+least three references, one computing as the GPU does):
+
+- `--exact`: eager (`<revision>-fp32r`), sdpa (`-fp32r-sdpa`) and `torclm_gemm` (`-fp32r-gemm`),
+  as above.
+- default: `torclm_bf16p` (`<revision>-bf16p`), sdpa (`-bf16p-sdpa`), and `--attention
+  torclm_gemm_bf16p` (`-bf16p-gemm`): every projection as `torclm_gemm` computes it
+  (`gemm_route.py`'s `gemm_route_linear`) and attention as `torclm_bf16p` (`bf16p_attention.py`),
+  teacher-forced from the first. Its manifest records both files' SHA-256, `triton` and
+  `fp32_matmul`.
+
+**Sensitivity** (the same rule: measured when the references are made). `--nudge-rope-freq`
+runs the default mode's first reference again with RoPE's `inv_freq[0]` raised to the next FP32
+value (for Qwen3 1.0 becomes 1 + 2⁻²³), teacher-forced from it, the same attention
+(`-bf16p-nudge`); the manifest records `nudge` (`"rope inv_freq[0] + 1 FP32 ulp"`) and both
+values. `cargo xtask oracle-sensitivity` then classes each prompt (`docs/checks.md`).
+
+**Quality** (informative). `--dequantize-fp8` with eager attention may be teacher-forced from
+the BF16 model's reference (another revision; only that combination is accepted), its manifest's
+`teacher_forced_from` then naming that model and revision; `cargo xtask oracle-quality` gives the
+top-1 agreement and KL(BF16 ‖ FP8).
+
+The commands, for one checkpoint (in the container as above, with this folder mounted
+read-only over the image's copy, `-v "$PWD/oracle:/oracle:ro"`, since the image copies only
+`generate.py` and the prompt scripts and these runs import `fp8_dequantize.py`,
+`bf16p_attention.py` and `gemm_route.py` beside it; `<snapshot>` its snapshot folder,
+`<rev>` its revision, `<YARN>` the override string of the next section; the YaRN sets add
+`--hf-overrides '<YARN>'` and take the `-yarn4` names):
+
+```
+python fp8_dequantize.py --model <snapshot> --hashes-out <rev>-dequantized-sha256.json [--cross-check-transformers]
+python generate.py --model <snapshot> --dequantize-fp8 --out <rev>-fp32r
+python generate.py --model <snapshot> --dequantize-fp8 --attention sdpa --teacher-forced-from <rev>-fp32r --out <rev>-fp32r-sdpa
+python generate.py --model <snapshot> --dequantize-fp8 --attention torclm_gemm --teacher-forced-from <rev>-fp32r --out <rev>-fp32r-gemm
+python generate.py --model <snapshot> --dequantize-fp8 --attention torclm_bf16p --out <rev>-bf16p
+python generate.py --model <snapshot> --dequantize-fp8 --attention sdpa --teacher-forced-from <rev>-bf16p --out <rev>-bf16p-sdpa
+python generate.py --model <snapshot> --dequantize-fp8 --attention torclm_gemm_bf16p --teacher-forced-from <rev>-bf16p --out <rev>-bf16p-gemm
+python generate.py --model <snapshot> --dequantize-fp8 --attention torclm_bf16p --nudge-rope-freq --teacher-forced-from <rev>-bf16p --out <rev>-bf16p-nudge
+python generate.py --model <snapshot> --dequantize-fp8 --teacher-forced-from <bf16 model's -fp32r folder> --out <rev>-quality
+cargo xtask oracle-tolerances --reference <rev>-bf16p --second <rev>-bf16p-sdpa --third <rev>-bf16p-gemm --out tolerances-<rev8>-bf16p.json
+cargo xtask oracle-sensitivity --reference <rev>-bf16p --nudged <rev>-bf16p-nudge --tolerances tolerances-<rev8>-bf16p.json --out tolerances-<rev8>-bf16p.sensitivity.json
+cargo xtask oracle-quality --reference <bf16 model's -fp32r folder> --candidate <rev>-quality --out quality-<rev8>.json
+```
 
 ## Long contexts: YaRN
 

@@ -10,7 +10,11 @@
 //!   each concurrent run passes the free-run clause against its solo run.
 
 use torclm_engine::{RequestOptions, position_scores};
-use torclm_oracle::{FreeRun, PositionScores, corpus_nll, free_run, teacher_forced};
+use torclm_oracle::{
+    FreeRun, OracleFile, PositionScores, Tolerances, corpus_nll, free_run, teacher_forced,
+};
+
+use crate::oracle_match::{PromptVerdict, judge_prompt};
 
 use super::{Bench, Submission, against_solo, finished, no_cancel, verdict};
 
@@ -82,19 +86,23 @@ fn e1_one(b: &mut Bench<'_, '_>, reproducible: bool, order: Arrival) -> Result<(
         .collect();
     let free = b.run_engine(reproducible, b.config(), &submissions, &mut no_cancel)?;
     let mut near_ties = Vec::new();
+    let mut free_ids: Vec<Option<Vec<u32>>> = vec![None; references.len()];
+    let mut free_passed = 0;
     for (&(k, _), reply) in arrivals.iter().zip(&free.replies) {
         let r = &references[k];
-        let judged = finished(reply).and_then(|_| match free_run(r, &reply.ids, b.tol.delta) {
-            FreeRun::Pass { near_tie_at, .. } => Ok(near_tie_at),
-            other => Err(format!("{other:?}")),
-        });
-        match judged {
-            Ok(Some(i)) => near_ties.push(format!("{}@{i}", r.id)),
-            Ok(None) => {}
+        match finished(reply) {
+            Ok(_) => {
+                if let FreeRun::Pass { near_tie_at, .. } = free_run(r, &reply.ids, b.tol.delta) {
+                    free_passed += 1;
+                    if let Some(i) = near_tie_at {
+                        near_ties.push(format!("{}@{i}", r.id));
+                    }
+                }
+                free_ids[k] = Some(reply.ids.clone());
+            }
             Err(e) => failures.push(format!("{} free run: {e}", r.id)),
         }
     }
-    let free_passed = references.len() - failures.len();
 
     // The forced decodes, scored position by position from the captured rows.
     let submissions: Vec<Submission> = arrivals
@@ -120,17 +128,27 @@ fn e1_one(b: &mut Bench<'_, '_>, reproducible: bool, order: Arrival) -> Result<(
         }
     }
     let (mut max_top1, mut max_mean, mut max_nll) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for (r, s) in references.iter().zip(&scores) {
-        if s.is_empty() {
-            continue; // already a failure
+    for ((r, s), ids) in references.iter().zip(&scores).zip(&free_ids) {
+        if !s.is_empty()
+            && let Ok(report) = teacher_forced(r, s, &b.tol)
+        {
+            max_top1 = max_top1.max(report.max_top1);
+            max_mean = max_mean.max(report.mean_abs);
+            max_nll = max_nll.max(report.nll_diff);
         }
-        match teacher_forced(r, s, &b.tol) {
-            Ok(report) => {
-                max_top1 = max_top1.max(report.max_top1);
-                max_mean = max_mean.max(report.mean_abs);
-                max_nll = max_nll.max(report.nll_diff);
-            }
-            Err(e) => failures.push(format!("{} teacher-forced: {e}", r.id)),
+        // A run that did not finish is already a failure; the rest is judged per prompt.
+        let sensitive = b
+            .sensitivity
+            .as_ref()
+            .is_some_and(|x| x.is_sensitive(&r.id));
+        let (broken, info) = judge_e1_prompt(r, ids.as_deref(), s, &b.tol, sensitive);
+        failures.extend(broken);
+        if let Some(info) = info {
+            println!(
+                "INFO e1_oracle_under_batching: {}, {}: {info}",
+                mode(reproducible),
+                order.name()
+            );
         }
     }
     let corpus = if scores.iter().all(|s| !s.is_empty()) {
@@ -165,6 +183,49 @@ fn e1_one(b: &mut Bench<'_, '_>, reproducible: bool, order: Arrival) -> Result<(
         forced.preemptions,
     );
     verdict(failures)
+}
+
+/// One prompt of E1: its free-run ids (`None`: the run did not finish, already a failure) and
+/// its forced scores (empty: likewise), judged as `oracle_match` judges them. Returns the
+/// failures and, for a sensitive prompt over its limit but within twice it, the information
+/// line. A prompt that is not sensitive keeps the messages E1 always gave.
+pub(super) fn judge_e1_prompt(
+    r: &OracleFile,
+    free_ids: Option<&[u32]>,
+    scores: &[PositionScores],
+    tol: &Tolerances,
+    sensitive: bool,
+) -> (Vec<String>, Option<String>) {
+    let old = || {
+        let mut out = Vec::new();
+        if let Some(ids) = free_ids {
+            let free = free_run(r, ids, tol.delta);
+            if !matches!(free, FreeRun::Pass { .. }) {
+                out.push(format!("{} free run: {free:?}", r.id));
+            }
+        }
+        if !scores.is_empty()
+            && let Err(e) = teacher_forced(r, scores, tol)
+        {
+            out.push(format!("{} teacher-forced: {e}", r.id));
+        }
+        out
+    };
+    let (Some(ids), false) = (free_ids, scores.is_empty()) else {
+        return (old(), None); // one of the two runs is missing: the other judged alone
+    };
+    match judge_prompt(r, ids, scores, tol, sensitive) {
+        PromptVerdict::Pass => (Vec::new(), None),
+        PromptVerdict::SensitiveOverLimit(detail) => (
+            Vec::new(),
+            Some(format!(
+                "{} sensitive: OVER LIMIT, within twice its limit: {detail}",
+                r.id
+            )),
+        ),
+        PromptVerdict::Fail(detail) if sensitive => (vec![format!("{}: {detail}", r.id)], None),
+        PromptVerdict::Fail(_) => (old(), None),
+    }
 }
 
 /// A forced decode's scores: each captured row scored against the reference's top ids at its

@@ -516,3 +516,67 @@ fn a_third_reference_outside_the_rule_writes_nothing() {
     assert!(err.contains("third reference does not pass"), "{err}");
     assert!(!out.exists());
 }
+
+#[test]
+fn a_second_reference_of_another_checkpoint_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, out) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("tol.json"),
+    );
+    write(&a, "eager", None);
+    write(&b, "sdpa", Some((0.0625, 0.0)));
+    let manifest = json!({"model": "m-fp8", "revision": "r2", "eos_token_ids": [2], "new_tokens": 1,
+        "attention_implementation": "sdpa", "weights": "fp8 e4m3 dequantized to bf16"});
+    std::fs::write(b.join("manifest.json"), manifest.to_string()).unwrap();
+    let options = Options {
+        reference: a,
+        second: b,
+        third: None,
+        out: out.clone(),
+        delta_from: None,
+        supersedes: None,
+    };
+    let err = derive(&options, "2026-12-10").unwrap_err();
+    assert!(
+        err.contains("m-fp8 at r2") && err.contains("m at r"),
+        "{err}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_nudged_first_or_a_run_forced_from_another_revision_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, out) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("tol.json"),
+    );
+    write(&a, "eager", None);
+    write(&b, "sdpa", Some((0.0625, 0.0)));
+    let options = Options {
+        reference: a.clone(),
+        second: b.clone(),
+        third: None,
+        out: out.clone(),
+        delta_from: None,
+        supersedes: None,
+    };
+    // A second reference teacher-forced from another revision's reference (a quality run).
+    let forced = json!({"model": "m", "revision": "r", "eos_token_ids": [2], "new_tokens": 1,
+        "attention_implementation": "sdpa",
+        "teacher_forced_from": {"folder": "x", "model": "m-bf16", "revision": "r0"}});
+    std::fs::write(b.join("manifest.json"), forced.to_string()).unwrap();
+    let err = derive(&options, "2026-12-10").unwrap_err();
+    assert!(err.contains("revision r0"), "{err}");
+    // A nudged first reference.
+    write(&b, "sdpa", Some((0.0625, 0.0)));
+    let nudged = json!({"model": "m", "revision": "r", "eos_token_ids": [2], "new_tokens": 1,
+        "attention_implementation": "eager", "nudge": "rope inv_freq[0] + 1 FP32 ulp"});
+    std::fs::write(a.join("manifest.json"), nudged.to_string()).unwrap();
+    let err = derive(&options, "2026-12-10").unwrap_err();
+    assert!(err.contains("sensitivity run"), "{err}");
+    assert!(!out.exists());
+}

@@ -139,13 +139,11 @@ fn main() -> ExitCode {
         match (&model_dir, &oracle_dir, &tolerances, missing) {
             (Some(model), Some(oracles), Some(tol), None) => {
                 let (model, oracles, tol) = (Path::new(model), Path::new(oracles), Path::new(tol));
-                match oracle_match::check(&gpu, model, oracles, tol) {
-                    Ok(()) => println!("PASS {ORACLE_MATCH}"),
-                    Err(detail) => {
-                        failed = true;
-                        println!("FAIL {ORACLE_MATCH}: {detail}");
-                    }
-                }
+                let outcome = oracle_match::check(&gpu, model, oracles, tol);
+                let (line, fails) =
+                    oracle_match::judged_line(ORACLE_MATCH, outcome, |r| plain(ORACLE_MATCH, r));
+                failed |= fails;
+                println!("{line}");
             }
             (.., why) => println!("INFO {ORACLE_MATCH} skipped: {}", why.unwrap_or_default()),
         }
@@ -210,7 +208,8 @@ fn main() -> ExitCode {
             set.long,
             rope_reference.as_deref().map(Path::new),
         );
-        let (line, fails) = set.outcome(precision().is_exact(), &result);
+        let (line, fails) =
+            oracle_match::judged_line(set.name, result, |r| set.outcome(precision().is_exact(), r));
         failed |= fails;
         println!("{line}");
     }
@@ -244,12 +243,10 @@ fn main() -> ExitCode {
                 Path::new(oracles),
                 Path::new(tol),
                 &selected,
-                &mut |name, result| match result {
-                    Ok(()) => println!("PASS {name}"),
-                    Err(detail) => {
-                        failed = true;
-                        println!("FAIL {name}: {detail}");
-                    }
+                &mut |name, result| {
+                    let (line, fails) = plain(name, &result);
+                    failed |= fails;
+                    println!("{line}");
                 },
             ),
             (.., why) => {
@@ -363,6 +360,24 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
 /// Where checks put temporary files: `--scratch-dir <dir>`, else the system temporary directory.
 fn scratch_dir() -> std::path::PathBuf {
     arg_value("--scratch-dir").map_or_else(std::env::temp_dir, Into::into)
+}
+
+/// True with `--cross-checkpoint-info`: the verdicts that compare with the references (the oracle
+/// match, its sets, E1) may use references of another checkpoint than the model folder's, and
+/// each becomes an `INFO` line that fails nothing. Refused with the checkpoint's own references;
+/// refusals and the other checks block as always.
+pub(crate) fn cross_checkpoint_info() -> bool {
+    std::env::args()
+        .skip(1)
+        .any(|a| a == oracle_match::CROSS_CHECKPOINT_INFO)
+}
+
+/// `PASS name` or `FAIL name: detail`, and whether it fails the run.
+fn plain(name: &str, result: &Result<(), String>) -> (String, bool) {
+    match result {
+        Ok(()) => (format!("PASS {name}"), false),
+        Err(detail) => (format!("FAIL {name}: {detail}"), true),
+    }
 }
 
 /// The precision configuration of the checks that open the model (the oracle verdict, the

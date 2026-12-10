@@ -149,11 +149,13 @@ pub struct Options {
     /// Open the model with every precision field at its exact value (`--exact`): the checks that
     /// load it (the oracle verdict, the equality checks) run the exact path.
     pub exact: bool,
+    /// `--cross-checkpoint-info`: verdicts against another checkpoint's references, as `INFO`.
+    pub cross_checkpoint_info: bool,
 }
 
 const USAGE: &str = "usage: cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--remote-dir <dir>] \
      [--mount-ro <dir>]... [--model-dir <dir>] [--oracle-dir <repository folder>] [--tolerances <repository file>] \
-     [--hidden-reference <file inside a mount>] [--rope-reference <folder inside a mount>] [--only <prefix>] [--exact]";
+     [--hidden-reference <file inside a mount>] [--rope-reference <folder inside a mount>] [--only <prefix>] [--exact] [--cross-checkpoint-info]";
 
 /// Parses the arguments after `gpu-checks`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -168,6 +170,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut hidden_reference = None;
     let mut rope_reference = None;
     let mut exact = false;
+    let mut cross_checkpoint_info = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || {
@@ -187,6 +190,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--hidden-reference" => hidden_reference = Some(value()?),
             "--rope-reference" => rope_reference = Some(value()?),
             "--exact" => exact = true,
+            "--cross-checkpoint-info" => cross_checkpoint_info = true,
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -237,6 +241,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         hidden_reference,
         rope_reference,
         exact,
+        cross_checkpoint_info,
     })
 }
 
@@ -420,6 +425,9 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
     };
     if options.exact {
         model += " --exact";
+    }
+    if options.cross_checkpoint_info {
+        model += " --cross-checkpoint-info";
     }
     script += "echo '== in the toolchain image, no network =='\n";
     script += &format!(

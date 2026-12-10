@@ -1,7 +1,9 @@
 """Writes the reference outputs ("oracles") for one model, with Hugging Face transformers.
 
-    python generate.py --model <snapshot folder> --out <new folder> [--attention eager|sdpa|torclm_bf16p|torclm_gemm]
+    python generate.py --model <snapshot folder> --out <new folder>
+                       [--attention eager|sdpa|torclm_bf16p|torclm_gemm|torclm_gemm_bf16p]
                        [--teacher-forced-from <oracle folder>] [--reruns 2]
+                       [--dequantize-fp8] [--nudge-rope-freq]
                        [--dump-hidden <prompt id> --dump-dir <folder>]
                        [--hf-overrides <json>]
                        [--long-prompts <file> --sdpa-backend flash|efficient]
@@ -44,6 +46,24 @@ inputs, FP32 accumulation over k ascending in steps of 16, one rounding to BF16 
 attention as the `--exact` path does (FP32 weights), `gemm_route.py`, which says each rounding
 point. It runs teacher-forced from the eager reference (`--teacher-forced-from`), with TF32 off.
 
+`--attention torclm_gemm_bf16p` is the third reference of the default mode's sets: every
+projection as `torclm_gemm` computes it (`gemm_route.py`'s `gemm_route_linear`) and attention as
+`torclm_bf16p` (`bf16p_attention.py`), teacher-forced from the `torclm_bf16p` reference.
+
+`--dequantize-fp8` is required for a checkpoint whose `config.json` has a `quantization_config`
+(an FP8 checkpoint), and refused for one without: no reference ever runs transformers' own FP8
+path (FP8 activations). The weights are dequantized to BF16 by `fp8_dequantize.py`, in memory,
+and the model is built by `from_pretrained` from that state dict (nothing written), with the
+snapshot's generation config; every loaded projection is checked against the dequantized hashes.
+The manifest records `weights` ("fp8 e4m3 dequantized to bf16"), `fp8_dequantize_py_sha256` and
+`dequantized_sha256` (the SHA-256 of `fp8_dequantize.py --hashes-out`'s text). Such a run may be
+teacher-forced from the BF16 model's reference (another revision), with eager attention: the
+checkpoint's quality run (`cargo xtask oracle-quality`).
+
+`--nudge-rope-freq` is the sensitivity run of the lossy-mode rule: RoPE's `inv_freq[0]` raised to
+the next FP32 value, nothing else changed, teacher-forced from the reference it nudges (same
+attention); the manifest records `nudge` and the two values (`cargo xtask oracle-sensitivity`).
+
 `--dump-hidden <prompt id> --dump-dir <folder>` writes `hidden-<id>.safetensors` with the
 embeddings and the output of each decoder layer over the prompt's tokens (BF16,
 `[tokens, hidden size]`), for finding the layer where an implementation departs. The dump is a
@@ -62,6 +82,11 @@ OVERRIDE_KEYS = ("rope_parameters", "rope_scaling", "max_position_embeddings")
 ROPE_KEYS = ("rope_type", "factor", "original_max_position_embeddings", "rope_theta")
 MAX_YARN_FACTOR = 4.0
 SDPA_BACKENDS = {"flash": "FLASH_ATTENTION", "efficient": "EFFICIENT_ATTENTION"}
+ATTENTIONS = ["eager", "sdpa", "torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p"]
+# Third references: teacher-forced from their set's first, standard prompts only.
+THIRD_REFERENCES = ("torclm_gemm", "torclm_gemm_bf16p")
+WEIGHTS_BF16, WEIGHTS_FP8 = "bf16", "fp8 e4m3 dequantized to bf16"
+NUDGE = "rope inv_freq[0] + 1 FP32 ulp"
 
 
 def sha256(path):
@@ -139,10 +164,29 @@ def parse_overrides(text):
     return out
 
 
-def load_config(model_path, overrides):
-    """The model's configuration with `overrides` (from `parse_overrides`) applied, or as it is."""
+def weights_of(config, dequantize_fp8):
+    """The references' `weights` for a checkpoint's `config.json` (a dict): `--dequantize-fp8` is
+    required for an FP8 checkpoint (a `quantization_config`) and refused for a BF16 one. Raises
+    ValueError with the reason."""
+    quantized = "quantization_config" in config
+    if quantized and not dequantize_fp8:
+        raise ValueError("the checkpoint is quantized (config.json has quantization_config): "
+                         "give --dequantize-fp8 (no reference runs transformers' own FP8 path)")
+    if dequantize_fp8 and not quantized:
+        raise ValueError("--dequantize-fp8 is for an FP8 checkpoint; config.json has no "
+                         "quantization_config")
+    return WEIGHTS_FP8 if quantized else WEIGHTS_BF16
+
+
+def load_config(model_path, overrides, config_dict=None):
+    """The model's configuration (from `config_dict` when given, else the snapshot's file) with
+    `overrides` (from `parse_overrides`) applied, or as it is."""
     from transformers import AutoConfig
-    config = AutoConfig.from_pretrained(model_path)
+    if config_dict is None:
+        config = AutoConfig.from_pretrained(model_path)
+    else:
+        rest = dict(config_dict)
+        config = AutoConfig.for_model(rest.pop("model_type"), **rest)
     if overrides is None:
         return config
     rope = dict(overrides["rope_parameters"])
@@ -174,11 +218,11 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True, help="snapshot folder: .../snapshots/<revision>")
     ap.add_argument("--out", required=True, help="new folder for the results")
-    ap.add_argument("--attention", choices=["eager", "sdpa", "torclm_bf16p", "torclm_gemm"],
-                    default="eager",
+    ap.add_argument("--attention", choices=ATTENTIONS, default="eager",
                     help="attention implementation (eager: the plain maths, no fused kernel; "
                          "torclm_bf16p: the engine's default-mode rounding, bf16p_attention.py; "
-                         "torclm_gemm: the --exact engine's projections and attention, gemm_route.py)")
+                         "torclm_gemm: the --exact engine's projections and attention, gemm_route.py; "
+                         "torclm_gemm_bf16p: the engine's projections with torclm_bf16p attention)")
     ap.add_argument("--teacher-forced-from", metavar="DIR",
                     help="oracle folder whose greedy ids are fed back after the prefilled prompt, one at a time with the KV cache")
     ap.add_argument("--reruns", type=int, default=2,
@@ -191,6 +235,10 @@ def parse_args(argv=None):
                     help="prompts file made by long_prompts.py, instead of prompts.json")
     ap.add_argument("--sdpa-backend", choices=sorted(SDPA_BACKENDS),
                     help="the only SDPA backend allowed (long-prompt mode)")
+    ap.add_argument("--dequantize-fp8", action="store_true",
+                    help="an FP8 checkpoint: its weights dequantized to BF16 by fp8_dequantize.py")
+    ap.add_argument("--nudge-rope-freq", action="store_true",
+                    help="the sensitivity run: RoPE inv_freq[0] raised by one FP32 step")
     args = ap.parse_args(argv)
     if args.reruns < 1:
         ap.error("--reruns must be at least 1")
@@ -207,9 +255,18 @@ def parse_args(argv=None):
         ap.error("--long-prompts needs --sdpa-backend (or --attention torclm_bf16p)")
     if args.sdpa_backend and args.attention != "sdpa":
         ap.error("--sdpa-backend needs --attention sdpa")
-    if args.attention == "torclm_gemm" and (args.long_prompts or not args.teacher_forced_from):
-        ap.error("--attention torclm_gemm is a third reference: it needs --teacher-forced-from "
-                 "and runs the standard prompts only")
+    if args.attention in THIRD_REFERENCES and (args.long_prompts or not args.teacher_forced_from):
+        ap.error(f"--attention {args.attention} is a third reference: it needs "
+                 "--teacher-forced-from and runs the standard prompts only")
+    if args.nudge_rope_freq and not args.teacher_forced_from:
+        ap.error("--nudge-rope-freq is a sensitivity run: it needs --teacher-forced-from "
+                 "(the reference it nudges)")
+    config_file = Path(args.model) / "config.json"
+    if config_file.is_file():
+        try:
+            weights_of(json.loads(config_file.read_text(encoding="utf-8")), args.dequantize_fp8)
+        except ValueError as e:
+            ap.error(str(e))
     if args.long_prompts and args.dump_hidden:
         ap.error("--dump-hidden reads prompts.json, not --long-prompts")
     return args
@@ -323,6 +380,71 @@ def dump_hidden(torch, model, tok, prompt, dump_dir):
     print("hidden states of", prompt["id"], "->", target.name, flush=True)
 
 
+def load_model(torch, model_path, overrides, attention, dequantize_fp8):
+    """The model on the CPU, BF16, and its manifest fields (`weights`, and for an FP8 checkpoint
+    `fp8_dequantize_py_sha256` and `dequantized_sha256`). An FP8 checkpoint is dequantized by
+    `fp8_dequantize.py` in memory and built by `from_pretrained` from that state dict, with the
+    snapshot's generation config; every loaded projection must have the dequantized bits."""
+    from transformers import MODEL_FOR_CAUSAL_LM_MAPPING, AutoModelForCausalLM, GenerationConfig
+    here = Path(__file__).resolve().parent
+    if not dequantize_fp8:
+        config = load_config(model_path, overrides)
+        model = AutoModelForCausalLM.from_pretrained(
+            model_path, config=config, dtype=torch.bfloat16, attn_implementation=attention)
+        return model, {"weights": WEIGHTS_BF16}
+    sys.path.insert(0, str(here))
+    import fp8_dequantize
+    config_dict, state, projections = fp8_dequantize.dequantize_with_names(model_path)
+    hashes = fp8_dequantize.hashes_json(state, projections)
+    config = load_config(model_path, overrides, config_dict)
+    # The class AutoModelForCausalLM would pick; from_pretrained with no folder and a state dict
+    # builds it from that state, nothing read from the snapshot's weight files.
+    model, info = MODEL_FOR_CAUSAL_LM_MAPPING[type(config)].from_pretrained(
+        None, config=config, state_dict=state, dtype=torch.bfloat16,
+        attn_implementation=attention, output_loading_info=True)
+    del state
+    left = {k: v for k, v in info.items() if v}
+    if left:
+        sys.exit(f"--dequantize-fp8: the dequantized state did not load exactly: {left}")
+    if fp8_dequantize.hashes_json(model.state_dict(), projections) != hashes:
+        sys.exit("--dequantize-fp8: a loaded projection differs from its dequantized bits")
+    model.generation_config = GenerationConfig.from_pretrained(model_path)
+    return model, {
+        "weights": WEIGHTS_FP8,
+        "fp8_dequantize_py_sha256": sha256(here / "fp8_dequantize.py"),
+        "dequantized_sha256": hashlib.sha256(hashes).hexdigest(),
+    }
+
+
+def base_snapshot(model_dir, ref_manifest):
+    """The snapshot folder of the model a reference was made for, in the same Hugging Face
+    cache as `model_dir` (`<cache>/models--<owner>--<name>/snapshots/<revision>`)."""
+    cache = Path(model_dir).parent.parent.parent
+    repo = "models--" + ref_manifest["model"].replace("/", "--")
+    return cache / repo / "snapshots" / ref_manifest["revision"]
+
+
+def config_differences(fp8_config, base_config):
+    """The fields in which two loaded transformers configurations differ, apart from the
+    quantization, the path and the library version: empty when the FP8 checkpoint is a
+    quantization of that BF16 model."""
+    skip = {"_name_or_path", "transformers_version", "quantization_config"}
+    a = {k: v for k, v in fp8_config.to_dict().items() if k not in skip}
+    b = {k: v for k, v in base_config.to_dict().items() if k not in skip}
+    return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+
+
+def nudge_rope(torch, model):
+    """Raises RoPE's `inv_freq[0]` (FP32) to the next FP32 value, in place: the sensitivity run's
+    one-step nudge. Returns the manifest's fields (`nudge` and the two values, hex)."""
+    inv = model.model.rotary_emb.inv_freq
+    if inv.dtype != torch.float32:
+        sys.exit(f"--nudge-rope-freq: inv_freq is {inv.dtype}, not float32")
+    before = inv[0].item()
+    inv[0] = torch.nextafter(inv[0], torch.tensor(float("inf"), device=inv.device))
+    return {"nudge": NUDGE, "nudge_inv_freq0": {"from": before.hex(), "to": inv[0].item().hex()}}
+
+
 def main():
     args = parse_args()
     model_dir = Path(args.model).resolve()
@@ -347,8 +469,22 @@ def main():
     if args.teacher_forced_from:
         ref_dir = Path(args.teacher_forced_from)
         ref_manifest = json.loads((ref_dir / "manifest.json").read_text(encoding="utf-8"))
-        if ref_manifest["revision"] != revision:
+        if "nudge" in ref_manifest:
+            sys.exit("--teacher-forced-from is a sensitivity run, not a reference")
+        # Another revision only for an FP8 checkpoint's quality run: eager, from a BF16 reference.
+        quality_run = (args.dequantize_fp8 and args.attention == "eager"
+                       and not args.nudge_rope_freq
+                       and ref_manifest.get("weights", WEIGHTS_BF16) == WEIGHTS_BF16)
+        if ref_manifest["revision"] != revision and not quality_run:
             sys.exit("--teacher-forced-from is a reference for another revision")
+        if ref_manifest["revision"] != revision:
+            base_dir = base_snapshot(model_dir, ref_manifest)
+            if not (base_dir / "config.json").is_file():
+                sys.exit(f"the quality run's reference was made for {ref_manifest['model']} at "
+                         f"{ref_manifest['revision']}: its snapshot ({base_dir}) must be in the "
+                         "same cache, to check it is this checkpoint's BF16 model")
+        if args.nudge_rope_freq and ref_manifest["attention_implementation"] != args.attention:
+            sys.exit("--nudge-rope-freq nudges its reference: the same --attention")
         if ref_manifest.get("hf_overrides") != args.hf_overrides:
             sys.exit("--teacher-forced-from was made with other --hf-overrides")
         if ref_manifest["prompts_json_sha256"] != sha256(prompts_path):
@@ -361,7 +497,7 @@ def main():
                 for p in prompts}
 
     import torch, transformers
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
     torch.use_deterministic_algorithms(True)
     torch.backends.cudnn.benchmark = False
     # The references' precision rule (the owner's decision of 9 December 2026): every BF16
@@ -376,7 +512,7 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
-    if args.attention in ("torclm_bf16p", "torclm_gemm"):
+    if args.attention in ("torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p"):
         sys.path.insert(0, str(here))
     if args.attention == "torclm_bf16p":
         import bf16p_attention
@@ -384,16 +520,31 @@ def main():
     if args.attention == "torclm_gemm":
         import gemm_route
         gemm_route.register()
+    if args.attention == "torclm_gemm_bf16p":
+        import bf16p_attention, gemm_route
+        from transformers import AttentionInterface
+        AttentionInterface.register("torclm_gemm_bf16p", bf16p_attention.bf16p_attention)
     tok = AutoTokenizer.from_pretrained(Path(args.model))
-    config = load_config(Path(args.model), args.hf_overrides)
-    model = AutoModelForCausalLM.from_pretrained(
-        Path(args.model), config=config, dtype=torch.bfloat16,
-        attn_implementation=args.attention).to("cuda").eval()
-    if args.attention == "torclm_gemm":
+    try:
+        weights_of(json.loads((model_dir / "config.json").read_text(encoding="utf-8")),
+                   args.dequantize_fp8)
+    except ValueError as e:
+        sys.exit(str(e))
+    model, weight_fields = load_model(torch, Path(args.model), args.hf_overrides, args.attention,
+                                      args.dequantize_fp8)
+    if ref_manifest is not None and ref_manifest["revision"] != revision:
+        base = load_config(base_snapshot(model_dir, ref_manifest), args.hf_overrides)
+        differ = config_differences(model.config, base)
+        if differ:
+            sys.exit(f"the quality run's reference model {ref_manifest['model']} is not this "
+                     f"checkpoint's BF16 model: their configurations differ in {differ}")
+    model = model.to("cuda").eval()
+    if args.attention in THIRD_REFERENCES:
         routed = gemm_route.route_linears(model)
         expected = 7 * model.config.num_hidden_layers + 1  # q, k, v, o, gate, up, down; lm_head
         if routed != expected:
-            sys.exit(f"torclm_gemm routed {routed} projections, expected {expected}")
+            sys.exit(f"{args.attention} routed {routed} projections, expected {expected}")
+    nudge = nudge_rope(torch, model) if args.nudge_rope_freq else {}
     rope = rope_facts(model, args.hf_overrides)
     attention = contextlib.nullcontext  # a new context for each run: sdpa_kernel's is single-use
     if args.sdpa_backend:
@@ -446,15 +597,19 @@ def main():
             "reruns": args.reruns, "reruns_identical": True if args.reruns > 1 else None,
             "matmul_reductions": "FP32: BF16 and FP16 reduced-precision reductions disallowed, TF32 off",
         }
-        # Only with the new options, so the manifests made without them keep their shape.
+        # The options below are recorded only when given, so those manifests keep their shape.
+        # `weight_fields` is always recorded (`weights`: "bf16" for a BF16 checkpoint), so a BF16
+        # rerun's manifest gains that field; its per-prompt files are unchanged.
         if args.hf_overrides is not None:
             manifest["hf_overrides"] = args.hf_overrides
         if args.hf_overrides is not None or args.long_prompts:
             manifest["rope"] = rope
-        if args.attention == "torclm_bf16p":
+        manifest.update(weight_fields)
+        manifest.update(nudge)
+        if args.attention in ("torclm_bf16p", "torclm_gemm_bf16p"):
             manifest["bf16p_attention_py_sha256"] = sha256(here / "bf16p_attention.py")
             manifest["fp32_matmul"] = "TF32 off"
-        if args.attention == "torclm_gemm":
+        if args.attention in THIRD_REFERENCES:
             import triton
             manifest["gemm_route_py_sha256"] = sha256(here / "gemm_route.py")
             manifest["fp32_matmul"] = "TF32 off"
@@ -472,6 +627,9 @@ def main():
             }
             if "sdpa_backend" in ref_manifest:
                 manifest["teacher_forced_from"]["sdpa_backend"] = ref_manifest["sdpa_backend"]
+            if ref_manifest["revision"] != revision:  # the quality run: say which model it was
+                manifest["teacher_forced_from"]["model"] = ref_manifest["model"]
+                manifest["teacher_forced_from"]["revision"] = ref_manifest["revision"]
         (tmp / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         os.rename(tmp, out)  # the only moment the result appears
     except BaseException:

@@ -1,5 +1,7 @@
 //! Repository automation for TorcLM, run as `cargo xtask <task>`.
 
 pub mod gpu;
+pub mod quality;
 pub mod rules;
+pub mod sensitivity;
 pub mod tolerances;
