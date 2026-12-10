@@ -686,3 +686,105 @@ fn widest_pair_needs_a_third_reference() {
     assert!(parse_args(&args(&ok)).unwrap().widest_pair);
     assert!(!parse_args(&args(&base[..6])).unwrap().widest_pair);
 }
+
+/// A folder of one prompt with one position per entry of `tops` (each a head of three ids, the
+/// first the greedy id); `shifts`, one per position, moves a teacher-forced run's scores of them.
+fn write_positions(dir: &Path, tops: &[[(u32, f64); 3]], shifts: Option<&[[f64; 3]]>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let manifest = json!({"model": "m", "revision": "r", "eos_token_ids": [2], "new_tokens": tops.len(), "attention_implementation": "torclm_bf16p"});
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    let tops: Vec<Vec<(u32, f64)>> = tops.iter().map(|h| top20(h)).collect();
+    let greedy: Vec<u32> = tops.iter().map(|t| t[0].0).collect();
+    let mut file = json!({"id": "p", "input_ids": [1], "greedy_ids": greedy, "top_logprobs": tops});
+    if let Some(shifts) = shifts {
+        let moved: Vec<Vec<(u32, f64)>> = tops
+            .iter()
+            .zip(shifts)
+            .map(|(top, d)| {
+                top.iter()
+                    .enumerate()
+                    .map(|(i, &(id, lp))| (id, lp + if i < 3 { d[i] } else { 0.0 }))
+                    .collect()
+            })
+            .collect();
+        file["teacher_forced"] =
+            json!({"ids": greedy, "top_logprobs": tops, "reference_top_logprobs": moved});
+    }
+    std::fs::write(dir.join("p.json"), file.to_string()).unwrap();
+}
+
+fn widest(a: &Path, b: &Path, c: &Path, out: &Path) -> Result<String, String> {
+    let s = |p: &Path| p.to_str().unwrap().to_string();
+    let o = parse_args(&[
+        "--reference".into(),
+        s(a),
+        "--second".into(),
+        s(b),
+        "--third".into(),
+        s(c),
+        "--widest-pair".into(),
+        "--out".into(),
+        s(out),
+    ])
+    .unwrap();
+    derive(&o, "2026-12-10")
+}
+
+#[test]
+fn widest_pair_still_refuses_a_zero_first_pair_spread() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, out) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-copy"),
+        tmp.path().join("ref-gemm"),
+        tmp.path().join("tol.json"),
+    );
+    let head = [[(10, -0.5), (11, -1.0), (12, -3.0)]];
+    write_positions(&a, &head, None);
+    // The second is the first again: no spread on any measure.
+    write_positions(&b, &head, Some(&[[0.0, 0.0, 0.0]]));
+    write_positions(&c, &head, Some(&[[-0.03125, -0.25, 0.5]]));
+    let err = widest(&a, &b, &c, &out).unwrap_err();
+    assert!(
+        err.contains("the second reference") && err.contains("gap_shift"),
+        "{err}"
+    );
+    assert!(!out.exists());
+    // The same with the third identical to the first.
+    let (d, e) = (
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("ref-gemm-copy"),
+    );
+    write_positions(&d, &head, Some(&[[0.0625, 0.0, 0.75]]));
+    write_positions(&e, &head, Some(&[[0.0, 0.0, 0.0]]));
+    let err = widest(&a, &d, &e, &out).unwrap_err();
+    assert!(err.contains("the third reference"), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn the_second_third_pair_is_measured_on_the_first_references_positions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, out) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("ref-gemm"),
+        tmp.path().join("tol.json"),
+    );
+    // Position 0: the first reference is uncertain (gap 0.5). Position 1: it is confident (gap
+    // 2), while the second (gap 0.2) and the third (gap 0.6) are both uncertain there.
+    let heads = [
+        [(10, -0.5), (11, -1.0), (12, -3.0)],
+        [(20, -0.1), (21, -2.1), (22, -5.0)],
+    ];
+    write_positions(&a, &heads, None);
+    write_positions(&b, &heads, Some(&[[0.0625, 0.0, 0.75], [0.0, 1.8, 0.0]]));
+    write_positions(&c, &heads, Some(&[[-0.03125, -0.25, 0.5], [0.0, 1.4, 0.0]]));
+    widest(&a, &b, &c, &out).unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    // Only position 0 counts: |0.5625 - 0.71875|, not position 1's |0.2 - 0.6|.
+    let gap = v["spread_second_third"]["gap_shift"].as_f64().unwrap();
+    assert!((gap - 0.15625).abs() < 1e-12, "{gap}");
+    // Same for the pairs with the first: position 1 is not uncertain for them either.
+    assert!((v["spread_widest"]["gap_shift"]["value"].as_f64().unwrap() - 0.21875).abs() < 1e-12);
+}

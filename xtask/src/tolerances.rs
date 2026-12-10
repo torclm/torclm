@@ -262,6 +262,10 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     };
     let widest = match (&third, options.widest_pair) {
         (Some((_, files, against_first, _)), true) => {
+            // Each pair with the first must still have a spread on every measure, as without
+            // the flag: a second or third reference identical to the first sets no limit.
+            tolerances(&measured).map_err(|e| format!("the second reference: {e}"))?;
+            tolerances(against_first).map_err(|e| format!("the third reference: {e}"))?;
             let w = widest::measure(&first, &second, files, &measured, against_first)?;
             tol = tolerances(&w.spread).map_err(|e| e.to_string())?;
             Some(w)
