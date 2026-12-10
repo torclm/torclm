@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Repository automation: `cargo xtask rules`, `gpu-checks` and `oracle-tolerances`."
+description = "Repository automation: `cargo xtask rules`, `gpu-checks` and the oracle tasks (`oracle-tolerances`, `oracle-sensitivity`, `oracle-quality`)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

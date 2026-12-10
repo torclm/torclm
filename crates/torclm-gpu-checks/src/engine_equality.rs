@@ -126,6 +126,14 @@ pub fn run(
     let loaded = (|| {
         let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
         crate::oracle_match::references_match_precision(&manifest, oracle_dir)?;
+        if let Some(line) = crate::oracle_match::references_match_checkpoint(
+            &manifest,
+            oracle_dir,
+            model_dir,
+            crate::cross_checkpoint_info(),
+        )? {
+            println!("INFO engine_equality: {line}");
+        }
         let tol =
             read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
         let checkpoint = checkpoint_name(model_dir).map_err(text)?;

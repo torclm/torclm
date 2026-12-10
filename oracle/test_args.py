@@ -1,7 +1,9 @@
-"""Argument rules of generate.py (stdlib only, no GPU): `python3 -m unittest discover -s oracle`."""
-import unittest
+"""Argument rules of generate.py (stdlib only, no GPU; the nudge itself is checked when torch is
+installed): `python3 -m unittest discover -s oracle`."""
+import json, tempfile, unittest
 from contextlib import redirect_stderr
 from io import StringIO
+from pathlib import Path
 
 import generate
 
@@ -142,6 +144,68 @@ class RopeTable(unittest.TestCase):
                       ["--positions", "0"]):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 rope_table.parse_args(["--model", "m", "--out", "o"] + extra)
+
+
+class Fp8AndSensitivity(unittest.TestCase):
+    """The FP8 checkpoints' flag, the default mode's third reference and the sensitivity run."""
+
+    def snapshot(self, config):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        (Path(tmp.name) / "config.json").write_text(json.dumps(config))
+        return tmp.name
+
+    def rejected(self, argv, says):
+        err = StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit):
+            generate.parse_args(argv)
+        self.assertIn(says, err.getvalue())
+
+    def test_dequantize_fp8_required_for_fp8_and_refused_for_bf16(self):
+        fp8 = self.snapshot({"model_type": "qwen3", "quantization_config": {"quant_method": "fp8"}})
+        bf16 = self.snapshot({"model_type": "qwen3"})
+        a = generate.parse_args(["--model", fp8, "--out", "o", "--dequantize-fp8"])
+        self.assertTrue(a.dequantize_fp8)
+        self.rejected(["--model", fp8, "--out", "o"], "give --dequantize-fp8")
+        self.rejected(["--model", bf16, "--out", "o", "--dequantize-fp8"], "no quantization_config")
+        self.assertFalse(generate.parse_args(["--model", bf16, "--out", "o"]).dequantize_fp8)
+        self.assertEqual(generate.weights_of({"quantization_config": {}}, True),
+                         "fp8 e4m3 dequantized to bf16")
+        self.assertEqual(generate.weights_of({}, False), "bf16")
+
+    def test_gemm_bf16p_third_reference(self):
+        base = ["--model", "m", "--out", "o", "--attention", "torclm_gemm_bf16p"]
+        a = generate.parse_args(base + ["--teacher-forced-from", "r"])
+        self.assertEqual((a.attention, a.teacher_forced_from), ("torclm_gemm_bf16p", "r"))
+        self.rejected(base, "third reference")
+        self.rejected(base + ["--teacher-forced-from", "r", "--long-prompts", "p.json"],
+                      "error:")  # refused (the long-prompt rule speaks first)
+
+    def test_nudge_recorded(self):
+        a = generate.parse_args(["--model", "m", "--out", "o", "--attention", "torclm_bf16p",
+                                 "--teacher-forced-from", "r", "--nudge-rope-freq"])
+        self.assertTrue(a.nudge_rope_freq)
+        self.rejected(["--model", "m", "--out", "o", "--nudge-rope-freq"], "sensitivity run")
+        self.assertEqual(generate.NUDGE, "rope inv_freq[0] + 1 FP32 ulp")
+        try:
+            import torch
+        except ImportError:
+            return  # the nudge itself needs torch
+
+        class Rotary:
+            inv_freq = torch.tensor([1.0, 0.5], dtype=torch.float32)
+
+        class Model:
+            pass
+
+        model = Model()
+        model.model = Model()
+        model.model.rotary_emb = Rotary()
+        fields = generate.nudge_rope(torch, model)
+        self.assertEqual(fields["nudge"], generate.NUDGE)
+        self.assertEqual(fields["nudge_inv_freq0"], {"from": (1.0).hex(),
+                                                     "to": (1.0 + 2.0 ** -23).hex()})
+        self.assertEqual(Rotary.inv_freq.tolist(), [1.0 + 2.0 ** -23, 0.5])
 
 
 class HubId(unittest.TestCase):

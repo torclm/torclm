@@ -53,6 +53,7 @@ fn options_are_read() {
             hidden_reference: None,
             rope_reference: None,
             exact: false,
+            cross_checkpoint_info: false,
         }
     );
 }
@@ -394,6 +395,7 @@ fn quoting_survives_a_single_quote() {
         hidden_reference: None,
         rope_reference: None,
         exact: false,
+        cross_checkpoint_info: false,
     };
     assert!(lock_script(&o).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
@@ -524,6 +526,7 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         hidden_reference: None,
         rope_reference: None,
         exact: false,
+        cross_checkpoint_info: false,
     };
     let script = remote_script(&o, &manifest());
     assert_eq!(
@@ -678,6 +681,7 @@ fn options() -> Options {
         hidden_reference: None,
         rope_reference: None,
         exact: false,
+        cross_checkpoint_info: false,
     }
 }
 
@@ -1273,4 +1277,27 @@ fn exact_is_passed_to_both_passes() {
     let plain = parse_args(&args(&["--host", "h"])).unwrap();
     assert!(!plain.exact);
     assert!(!remote_script(&plain, &manifest()).contains("--exact"));
+}
+
+#[test]
+fn cross_checkpoint_info_is_passed_to_both_passes() {
+    let o = parse_args(&args(&[
+        "--host",
+        "h",
+        "--cross-checkpoint-info",
+        "--only",
+        "long_oracle_30k",
+    ]))
+    .unwrap();
+    assert!(o.cross_checkpoint_info);
+    let script = remote_script(&o, &manifest());
+    assert_eq!(
+        script
+            .matches("--only 'long_oracle_30k' --cross-checkpoint-info")
+            .count(),
+        2,
+        "{script}"
+    );
+    let plain = parse_args(&args(&["--host", "h"])).unwrap();
+    assert!(!remote_script(&plain, &manifest()).contains("--cross-checkpoint-info"));
 }

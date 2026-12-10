@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::files::{OracleError, OracleFile, PositionScores};
+use crate::files::{OracleError, OracleFile, PositionScores, TeacherForced};
 use crate::rule::{PLAUSIBLE_LOGPROB, UNCERTAIN_GAP, corpus_nll_diff, corpus_nll_standard_error};
 
 /// The measured spread between two references (the unit is natural-log probability).
@@ -50,12 +50,116 @@ pub struct Tolerances {
     pub epsilon_nll_corpus: f64,
 }
 
-/// Measures the second reference (its teacher-forced fields) against the first, prompt by prompt.
-/// The two slices must hold the same prompts in the same order.
+/// One prompt's spread: the per-prompt measures of a run teacher-forced from the reference, each
+/// the value [`spread`] takes the largest of over the prompts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PromptSpread {
+    /// Largest |gap_ref − gap_run| over the prompt's uncertain positions (0 when it has none).
+    pub gap_shift: f64,
+    /// Largest clause (c) difference over the prompt's positions.
+    pub top1: f64,
+    /// Clause (d)'s value (plausible reference ids only; 0 when there is none).
+    pub mean_abs: f64,
+    /// Clause (e)'s value.
+    pub nll: f64,
+}
+
+/// `run`'s teacher-forced field, checked against `reference`: the same prompt, fed the
+/// reference's greedy ids, scoring the reference's top-k ids at every position. `what` names the
+/// run in the messages (`the second reference`, `the nudged run`).
+pub(crate) fn forced_from<'a>(
+    reference: &OracleFile,
+    run: &'a OracleFile,
+    what: &str,
+) -> Result<&'a TeacherForced, OracleError> {
+    let bad = |m: String| Err(OracleError::Inconsistent(m));
+    if reference.id != run.id || reference.input_ids != run.input_ids {
+        return bad(format!(
+            "{}: {what} and the reference differ in prompt",
+            reference.id
+        ));
+    }
+    let Some(tf) = &run.teacher_forced else {
+        return bad(format!("{}: {what} has no teacher_forced field", run.id));
+    };
+    if tf.ids != reference.greedy_ids {
+        return bad(format!(
+            "{}: {what} was not fed the reference's greedy ids",
+            run.id
+        ));
+    }
+    let same_ids = tf.reference_top_ids.len() == reference.top_logprobs.len()
+        && tf
+            .reference_top_ids
+            .iter()
+            .zip(&reference.top_logprobs)
+            .all(|(ids, top)| {
+                ids.len() == top.len() && ids.iter().zip(top).all(|(a, b)| *a == b.0)
+            })
+        && tf.scores.len() == reference.top_logprobs.len()
+        && tf
+            .scores
+            .iter()
+            .zip(&reference.top_logprobs)
+            .all(|(s, top)| s.of_reference_top.len() == top.len());
+    if !same_ids {
+        return bad(format!(
+            "{}: {what} scored other ids than the reference's top-20",
+            run.id
+        ));
+    }
+    Ok(tf)
+}
+
+/// Measures one prompt of `run` (its teacher-forced fields) against `reference`; `what` names the
+/// run in the messages.
+pub fn prompt_spread(
+    reference: &OracleFile,
+    run: &OracleFile,
+    what: &str,
+) -> Result<PromptSpread, OracleError> {
+    let tf = forced_from(reference, run, what)?;
+    let mut out = PromptSpread {
+        gap_shift: 0.0,
+        top1: 0.0,
+        mean_abs: 0.0,
+        nll: 0.0,
+    };
+    let (mut sum, mut count, mut nll_r, mut nll_s) = (0.0, 0_usize, 0.0, 0.0);
+    for (i, (top, sc)) in reference.top_logprobs.iter().zip(&tf.scores).enumerate() {
+        let own = &sc.of_reference_top;
+        let gap_ref = top[0].1 - top[1].1;
+        if gap_ref < UNCERTAIN_GAP {
+            out.gap_shift = out.gap_shift.max((gap_ref - (own[0] - own[1])).abs());
+        }
+        out.top1 = out.top1.max((top[0].1 - own[0]).abs());
+        for (&(_, a), &b) in top.iter().zip(own) {
+            if a > PLAUSIBLE_LOGPROB {
+                sum += (a - b).abs();
+                count += 1;
+            }
+        }
+        let at = top
+            .iter()
+            .position(|&(id, _)| id == reference.greedy_ids[i])
+            .unwrap_or(0);
+        nll_r -= top[at].1;
+        nll_s -= own[at];
+    }
+    let n = reference.greedy_ids.len() as f64;
+    if count > 0 {
+        out.mean_abs = sum / count as f64;
+    }
+    out.nll = ((nll_r - nll_s) / n).abs();
+    Ok(out)
+}
+
+/// Measures the second reference (its teacher-forced fields) against the first, prompt by prompt
+/// ([`prompt_spread`]), and over the corpus. The two slices must hold the same prompts in the
+/// same order.
 pub fn spread(reference: &[OracleFile], second: &[OracleFile]) -> Result<Spread, OracleError> {
-    let bad = |m: String| OracleError::Inconsistent(m);
     if reference.len() != second.len() {
-        return Err(bad(format!(
+        return Err(OracleError::Inconsistent(format!(
             "{} reference files, {} second files",
             reference.len(),
             second.len()
@@ -70,65 +174,11 @@ pub fn spread(reference: &[OracleFile], second: &[OracleFile]) -> Result<Spread,
         nll_corpus_standard_error: 0.0,
     };
     for (r, s) in reference.iter().zip(second) {
-        if r.id != s.id || r.input_ids != s.input_ids {
-            return Err(bad(format!(
-                "{}: the two references differ in prompt",
-                r.id
-            )));
-        }
-        let Some(tf) = &s.teacher_forced else {
-            return Err(bad(format!(
-                "{}: the second reference has no teacher_forced field",
-                s.id
-            )));
-        };
-        if tf.ids != r.greedy_ids {
-            return Err(bad(format!(
-                "{}: the second reference was not fed the first's greedy ids",
-                s.id
-            )));
-        }
-        let same_ids = tf.reference_top_ids.len() == r.top_logprobs.len()
-            && tf
-                .reference_top_ids
-                .iter()
-                .zip(&r.top_logprobs)
-                .all(|(ids, top)| {
-                    ids.len() == top.len() && ids.iter().zip(top).all(|(a, b)| *a == b.0)
-                })
-            && tf.scores.len() == r.top_logprobs.len();
-        if !same_ids {
-            return Err(bad(format!(
-                "{}: the second reference scored other ids than the first's top-20",
-                s.id
-            )));
-        }
-        let (mut sum, mut count, mut nll_r, mut nll_s) = (0.0, 0_usize, 0.0, 0.0);
-        for (i, (top, sc)) in r.top_logprobs.iter().zip(&tf.scores).enumerate() {
-            let own = &sc.of_reference_top;
-            let gap_ref = top[0].1 - top[1].1;
-            if gap_ref < UNCERTAIN_GAP {
-                out.gap_shift = out.gap_shift.max((gap_ref - (own[0] - own[1])).abs());
-            }
-            out.top1 = out.top1.max((top[0].1 - own[0]).abs());
-            for (&(_, a), &b) in top.iter().zip(own) {
-                if a > PLAUSIBLE_LOGPROB {
-                    sum += (a - b).abs();
-                    count += 1;
-                }
-            }
-            let at = top
-                .iter()
-                .position(|&(id, _)| id == r.greedy_ids[i])
-                .unwrap_or(0);
-            nll_r -= top[at].1;
-            nll_s -= own[at];
-        }
-        let n = r.greedy_ids.len() as f64;
-        if count > 0 {
-            out.mean_abs = out.mean_abs.max(sum / count as f64);
-        }
-        out.nll = out.nll.max(((nll_r - nll_s) / n).abs());
+        let p = prompt_spread(r, s, "the second reference")?;
+        out.gap_shift = out.gap_shift.max(p.gap_shift);
+        out.top1 = out.top1.max(p.top1);
+        out.mean_abs = out.mean_abs.max(p.mean_abs);
+        out.nll = out.nll.max(p.nll);
     }
     let scores: Vec<&[PositionScores]> = second
         .iter()
@@ -329,6 +379,8 @@ mod tests {
             new_tokens: 1,
             attention: "eager".into(),
             hf_overrides: None,
+            weights: None,
+            nudge: None,
         };
         let dir = Path::new("x/abd-yarn4");
         assert!(check_derived_for("abd-yarn4", &[], dir, &manifest, &[]).is_err());

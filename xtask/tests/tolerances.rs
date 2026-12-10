@@ -516,3 +516,32 @@ fn a_third_reference_outside_the_rule_writes_nothing() {
     assert!(err.contains("third reference does not pass"), "{err}");
     assert!(!out.exists());
 }
+
+#[test]
+fn a_second_reference_of_another_checkpoint_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, out) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("tol.json"),
+    );
+    write(&a, "eager", None);
+    write(&b, "sdpa", Some((0.0625, 0.0)));
+    let manifest = json!({"model": "m-fp8", "revision": "r2", "eos_token_ids": [2], "new_tokens": 1,
+        "attention_implementation": "sdpa", "weights": "fp8 e4m3 dequantized to bf16"});
+    std::fs::write(b.join("manifest.json"), manifest.to_string()).unwrap();
+    let options = Options {
+        reference: a,
+        second: b,
+        third: None,
+        out: out.clone(),
+        delta_from: None,
+        supersedes: None,
+    };
+    let err = derive(&options, "2026-12-10").unwrap_err();
+    assert!(
+        err.contains("m-fp8 at r2") && err.contains("m at r"),
+        "{err}"
+    );
+    assert!(!out.exists());
+}

@@ -34,3 +34,6 @@ workspace = true
 # The paged fake model, for the CPU tests of the equality checks' machinery.
 torclm-engine = { path = "../torclm-engine", features = ["testing"] }
 xtask = { path = "../../xtask" }
+# The CPU tests of the verdict's sensitivity file.
+sha2.workspace = true
+tempfile.workspace = true

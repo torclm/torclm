@@ -62,7 +62,11 @@ impl OracleSet {
     /// The line the run prints for the set's `result`, and whether it fails the run: `PASS` or
     /// `FAIL` when the set is blocking; in the default mode, for an informative set, an `INFO`
     /// line with the would-be verdict (`PASS`, or `OVER LIMIT` and the clauses), never a failure.
-    pub fn outcome(&self, exact: bool, result: &Result<(), String>) -> (String, bool) {
+    /// In a cross-checkpoint run (`cross`, `--cross-checkpoint-info`) every set is informative.
+    pub fn outcome(&self, exact: bool, cross: bool, result: &Result<(), String>) -> (String, bool) {
+        if cross {
+            return super::cross_checkpoint_line(self.name, result);
+        }
         if self.informative_by_default && !exact {
             let verdict = match result {
                 Ok(()) => "PASS".to_string(),
@@ -212,7 +216,7 @@ mod tests {
         let (long, yarn) = (&SETS[1], &SETS[0]);
         assert_eq!(long.name, "long_oracle_yarn4");
         let over: Result<(), String> = Err("long-1-40k: clause (e)".to_string());
-        let (line, fails) = long.outcome(false, &over);
+        let (line, fails) = long.outcome(false, false, &over);
         assert!(!fails);
         assert!(line.starts_with("INFO long_oracle_yarn4 (informative in the default mode"));
         assert!(
@@ -220,12 +224,12 @@ mod tests {
             "{line}"
         );
         assert_eq!(
-            long.outcome(false, &Ok(())).0.split(": ").last(),
+            long.outcome(false, false, &Ok(())).0.split(": ").last(),
             Some("PASS")
         );
         // Under --exact it blocks, as every other set does in both modes.
         assert_eq!(
-            long.outcome(true, &over),
+            long.outcome(true, false, &over),
             (
                 "FAIL long_oracle_yarn4: long-1-40k: clause (e)".to_string(),
                 true
@@ -233,11 +237,14 @@ mod tests {
         );
         for set in [yarn, &SETS[2]] {
             for exact in [false, true] {
-                assert!(set.outcome(exact, &over).1, "{} blocks", set.name);
+                assert!(set.outcome(exact, false, &over).1, "{} blocks", set.name);
                 assert_eq!(
-                    set.outcome(exact, &Ok(())),
+                    set.outcome(exact, false, &Ok(())),
                     (format!("PASS {}", set.name), false)
                 );
+                // A cross-checkpoint run: information, whatever the set and the mode.
+                let (line, fails) = set.outcome(exact, true, &over);
+                assert!(!fails && line.starts_with("INFO "), "{line}");
             }
         }
     }

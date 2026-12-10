@@ -158,7 +158,8 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         ));
     }
     let (manifest, first) = read_dir(&options.reference).map_err(|e| e.to_string())?;
-    let (_, second) = read_dir(&options.second).map_err(|e| e.to_string())?;
+    let (second_manifest, second) = read_dir(&options.second).map_err(|e| e.to_string())?;
+    same_checkpoint(&manifest, &second_manifest, &options.second)?;
     let measured = spread(&first, &second).map_err(|e| e.to_string())?;
     let (mut tol, delta_from) = match &options.delta_from {
         None => (tolerances(&measured).map_err(|e| e.to_string())?, None),
@@ -185,7 +186,8 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     let third = match &options.third {
         None => None,
         Some(dir) => {
-            let (_, files) = read_dir(dir).map_err(|e| e.to_string())?;
+            let (third_manifest, files) = read_dir(dir).map_err(|e| e.to_string())?;
+            same_checkpoint(&manifest, &third_manifest, dir)?;
             let against_first = spread(&first, &files).map_err(|e| e.to_string())?;
             let scores = |set: &[torclm_oracle::OracleFile]| -> Vec<Vec<PositionScores>> {
                 set.iter()
@@ -410,6 +412,37 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     lines.push(format!("wrote {}", options.out.display()));
     Ok(lines.join("\n"))
+}
+
+/// Refuses a reference of another checkpoint than the first's (model, revision or weights), or a
+/// sensitivity run (a nudged one), naming both: the spread of two checkpoints is no tolerance.
+fn same_checkpoint(
+    first: &torclm_oracle::Manifest,
+    other: &torclm_oracle::Manifest,
+    dir: &Path,
+) -> Result<(), String> {
+    if other.nudge.is_some() {
+        return Err(format!(
+            "{} is a sensitivity run (nudged), not a reference",
+            dir.display()
+        ));
+    }
+    if (&first.model, &first.revision, first.weights())
+        != (&other.model, &other.revision, other.weights())
+    {
+        return Err(format!(
+            "{} holds references of {} at {} ({} weights), the first reference is {} at {} ({} \
+             weights): references of two checkpoints set no tolerance",
+            dir.display(),
+            other.model,
+            other.revision,
+            other.weights(),
+            first.model,
+            first.revision,
+            first.weights()
+        ));
+    }
+    Ok(())
 }
 
 /// The tolerances file a new one replaces, checked.
