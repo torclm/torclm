@@ -6,7 +6,8 @@
 //! biases) gives plausible but wrong text, the worst kind of failure.
 
 use serde_json::{Map, Value};
-use torclm_model::{HfOverrides, ModelError, ModelShape, Yarn};
+use torclm_model::quant::{declares_kv_cache_scales, parse_quantization_config};
+use torclm_model::{HfOverrides, ModelError, ModelShape, WeightFormat, Yarn};
 
 /// The values of `config.json` the forward pass uses.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +35,12 @@ pub struct Qwen3Config {
     /// The output head is the embedding table (`tie_word_embeddings`; Qwen3-0.6B, 1.7B and 4B):
     /// the checkpoint has no `lm_head.weight` and the head reads `model.embed_tokens.weight`.
     pub tie_word_embeddings: bool,
+    /// How the projections are stored (`quantization_config`): BF16, or FP8 with block or
+    /// per-tensor scales.
+    pub weight_format: WeightFormat,
+    /// The checkpoint ships a `k_scale` and a `v_scale` per layer (a ModelOpt
+    /// `kv_cache_scheme`): checked and not used (the KV cache is BF16).
+    pub kv_cache_scales: bool,
     /// `--hf-overrides` (YaRN), checked against this configuration; empty unless given.
     pub hf_overrides: HfOverrides,
     /// For checks only, never from the command line: the RoPE `pos_freq` of each pair
@@ -138,7 +145,9 @@ impl Qwen3Config {
     /// exactly: a RoPE scaling (YaRN comes from `--hf-overrides` only, [`Qwen3Config::parse_with`]),
     /// a sliding window, a layer that is not full attention,
     /// attention biases, a dtype other than BF16, an activation other than SiLU,
-    /// query heads that do not divide into the key/value heads, a head size other than 128.
+    /// query heads that do not divide into the key/value heads, a head size other than 128, a
+    /// `quantization_config` other than the two FP8 layouts read
+    /// ([`torclm_model::quant::parse_quantization_config`]).
     pub fn parse(json: &str) -> Result<Qwen3Config, ModelError> {
         let value: Value = serde_json::from_str(json)
             .map_err(|e| refuse("config.json", format!("not valid JSON: {e}")))?;
@@ -159,6 +168,10 @@ impl Qwen3Config {
             rope_theta: rope_theta(&c)?,
             max_position_embeddings: c.count("max_position_embeddings")?,
             tie_word_embeddings: c.flag("tie_word_embeddings")?,
+            // FP8 checkpoints declare `torch_dtype` bfloat16 too (the dtype of what is not
+            // quantized), so the check below holds for both.
+            weight_format: parse_quantization_config(fields)?,
+            kv_cache_scales: declares_kv_cache_scales(fields),
             hf_overrides: HfOverrides::default(),
             rope_pos_freqs: None,
         };
@@ -292,7 +305,8 @@ impl Qwen3Config {
     }
 
     /// The sizes the kernels need: heads in whole groups, a head of 128, every matrix width a
-    /// multiple of 8 (the kernels read 16-byte words).
+    /// multiple of 8 (the kernels read 16-byte words); with FP8 weights, a multiple of 128 (every
+    /// projection made of whole 128 x 128 scale blocks; the head size already is).
     fn check_dimensions(&self) -> Result<(), ModelError> {
         if !self
             .num_attention_heads
@@ -315,12 +329,20 @@ impl Qwen3Config {
                 ),
             ));
         }
+        let multiple = if self.weight_format.is_fp8() {
+            torclm_model::fp8::FP8_BLOCK
+        } else {
+            8
+        };
         for (field, width) in [
             ("hidden_size", self.hidden_size),
             ("intermediate_size", self.intermediate_size),
         ] {
-            if !width.is_multiple_of(8) {
-                return Err(refuse(field, format!("{width} is not a multiple of 8")));
+            if !width.is_multiple_of(multiple) {
+                return Err(refuse(
+                    field,
+                    format!("{width} is not a multiple of {multiple}"),
+                ));
             }
         }
         Ok(())

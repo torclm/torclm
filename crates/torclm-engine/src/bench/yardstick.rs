@@ -3,12 +3,14 @@
 //!
 //! - **Decode: the share of the memory ceiling.** A decode step must read every weight of the
 //!   projections and of the head once, and the keys and values of every position each row
-//!   attends to. `bytes read = weight bytes + KV bytes`, with `weight bytes = 2 · (layer
-//!   projection parameters + head parameters)` (BF16; the norms' few thousand values and the
-//!   `batch` embedding rows are left out, under 0.01 %) and `KV bytes = batch · KV bytes per
-//!   token · mean positions attended` over the window, from the tokens each request held when
-//!   the window started. The share is `bytes read / step time`
-//!   against the day's ceiling (`bandwidth::ceiling` by `CEILING_METHOD`, 256 MiB a run).
+//!   attends to. `bytes read = weight bytes + KV bytes`. The weights are counted as stored:
+//!   `weight bytes = b · layer projection parameters + 4 · scale cells + 2 · head parameters`,
+//!   with `b` 2 for BF16 projections and 1 for FP8 ones, whose FP32 scale grids (one cell per
+//!   128 × 128 block, none for BF16) are read alongside them; the head stays BF16; the norms'
+//!   few thousand values and the `batch` embedding rows are left out, under 0.01 %. `KV bytes =
+//!   batch · KV bytes per token · mean positions attended` over the window, from the tokens each
+//!   request held when the window started. The share is `bytes read / step time` against the
+//!   day's ceiling (`bandwidth::ceiling` by `CEILING_METHOD`, 256 MiB a run).
 //! - **Prompt processing: the share of the tensor cores' peak.** `FLOP = 2 · layer projection
 //!   parameters · rows computed + 2 · head parameters` (one logit row) `+ causal attention FLOP`,
 //!   with `causal attention FLOP = layers · heads · 4 · head_dim · Σ positions seen`: each query
@@ -19,10 +21,12 @@
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::bandwidth::{CEILING_METHOD, LARGE_BUFFER_METHOD, ceiling, measure_streaming};
 use torclm_kernels::mma_probe::measure_peak;
-use torclm_model::ModelShape;
+use torclm_model::fp8::projection_grid_cells;
+use torclm_model::{ModelShape, WeightFormat};
 
-/// Bytes of one weight value: BF16.
-pub const WEIGHT_BYTES: u64 = 2;
+/// Bytes of one value of the head (BF16, whatever the projections' format) and of a scale.
+const HEAD_BYTES: u64 = 2;
+const SCALE_BYTES: u64 = 4;
 
 /// What a model's steps cost, from its shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,12 +44,17 @@ pub struct Costs {
     pub heads: u64,
     /// Values per head.
     pub head_dim: u64,
+    /// How the projections are stored.
+    pub format: WeightFormat,
+    /// Cells of the FP32 scale grids of every projection (one per 128 × 128 block); counted
+    /// only for FP8 weights.
+    pub scale_cells: u64,
 }
 
 impl Costs {
     /// The costs of a model of `shape` whose KV pool holds `kv_bytes_per_token` bytes a token
-    /// (the family's state spec).
-    pub fn of(shape: &ModelShape, kv_bytes_per_token: u64) -> Costs {
+    /// (the family's state spec), with its projections stored in `format`.
+    pub fn of(shape: &ModelShape, kv_bytes_per_token: u64, format: WeightFormat) -> Costs {
         let [hidden, heads, kv_heads, head_dim, inter] = [
             shape.hidden,
             shape.heads,
@@ -63,12 +72,22 @@ impl Costs {
             layers: shape.layers as u64,
             heads,
             head_dim,
+            format,
+            scale_cells: projection_grid_cells(shape),
         }
     }
 
-    /// Weight bytes a step reads, whatever its rows: every projection and the head, once.
+    /// Weight bytes a step reads, whatever its rows, counted as stored: every projection (and
+    /// its scale grid, with FP8 weights) and the head, once.
     pub fn weight_bytes(&self) -> f64 {
-        (WEIGHT_BYTES * (self.layer_projection_params + self.head_params)) as f64
+        let scales = if self.format.is_fp8() {
+            SCALE_BYTES * self.scale_cells
+        } else {
+            0
+        };
+        (self.format.projection_bytes() * self.layer_projection_params
+            + scales
+            + HEAD_BYTES * self.head_params) as f64
     }
 
     /// Bytes one step of a decode window reads, on average: the weights, and the keys and
@@ -144,6 +163,10 @@ mod tests {
     /// The 8B checkpoint the engine is measured on: 36 layers, 32 query and 8 key/value heads of
     /// 128, a feed-forward of 12,288, a vocabulary of 151,936.
     fn eight_b() -> Costs {
+        eight_b_in(WeightFormat::Bf16)
+    }
+
+    fn eight_b_in(format: WeightFormat) -> Costs {
         let shape = ModelShape {
             hidden: 4096,
             layers: 36,
@@ -154,7 +177,28 @@ mod tests {
             vocab: 151_936,
             max_positions: 40_960,
         };
-        Costs::of(&shape, 36 * 2 * 8 * 128 * 2)
+        Costs::of(&shape, 36 * 2 * 8 * 128 * 2, format)
+    }
+
+    #[test]
+    fn weight_bytes_count_bytes_as_stored() {
+        assert_eq!(
+            eight_b_in(WeightFormat::Bf16).weight_bytes(),
+            15_136_194_560.0
+        );
+        for format in [WeightFormat::Fp8Block128, WeightFormat::Fp8PerTensor] {
+            let c = eight_b_in(format);
+            assert_eq!(c.scale_cells, 423_936);
+            // 6,945,767,424 FP8 projections + 1,695,744 bytes of grids + 1,244,659,712 head.
+            assert_eq!(c.weight_bytes(), 8_192_122_880.0, "{format:?}");
+            assert_eq!(
+                c.weight_bytes(),
+                (6_945_767_424u64 + 1_695_744 + 1_244_659_712) as f64
+            );
+        }
+        // The CSV names the format in its last column.
+        assert!(super::super::report::CSV_HEADER.ends_with(",weights"));
+        assert!(super::super::report::CSV_HEADER.contains(",precision,"));
     }
 
     #[test]

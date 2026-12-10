@@ -3,11 +3,20 @@
 //!
 //! [`check_weights`] reads headers only, so a checkpoint that disagrees with its `config.json`
 //! (a missing, extra or misshaped tensor, a vocabulary that does not match the embedding, a
-//! dtype other than BF16) is refused before any GPU allocation, naming the tensor.
+//! dtype other than the format's) is refused before any GPU allocation, naming the tensor.
+//!
+//! With FP8 weights (`quantization_config`), the seven projections of each layer are e4m3, each
+//! with its scale tensor ([`scale_name`]): a BF16 `weight_scale_inv` of `[n / 128, k / 128]`
+//! (Qwen's), or an FP32 scalar `weight_scale` (NVIDIA's), which also ships an FP32 scalar
+//! `input_scale` per projection and, with a `kv_cache_scheme`, a `k_scale` and a `v_scale` per
+//! layer. The embedding, the norms and `lm_head` stay BF16. Every scale is a host tensor
+//! ([`host_tensors`]): read at bind time (the weight scales) or never (the others: activations
+//! stay BF16, and so does the KV cache), and never placed in the arena.
 
 use std::collections::BTreeSet;
 
-use torclm_model::{Checkpoint, Dtype, FusedWeight, ModelError};
+use torclm_model::fp8::projection_grid_cells;
+use torclm_model::{Checkpoint, Dtype, FusedWeight, ModelError, WeightFormat};
 
 use crate::Qwen3Config;
 
@@ -196,41 +205,158 @@ pub fn expected_tensors(c: &Qwen3Config) -> Vec<(String, Vec<u64>)> {
     all
 }
 
+/// The seven projections of layer `layer`, in the order q, k, v, o, gate, up, down: the matrices
+/// an FP8 checkpoint stores in e4m3.
+pub fn projection_names(layer: usize) -> [String; 7] {
+    let n = LayerTensors::names(layer);
+    [
+        n.q_proj,
+        n.k_proj,
+        n.v_proj,
+        n.o_proj,
+        n.gate_proj,
+        n.up_proj,
+        n.down_proj,
+    ]
+}
+
+/// The name of the scale tensor of the projection `weight` (`….weight`) in a checkpoint of
+/// `format`: `….weight_scale_inv` or `….weight_scale`; `None` for BF16 (or a name that does not
+/// end in `weight`).
+pub fn scale_name(weight: &str, format: WeightFormat) -> Option<String> {
+    let suffix = format.scale_suffix()?;
+    let base = weight.strip_suffix("weight")?;
+    Some(format!("{base}{suffix}"))
+}
+
+/// One tensor the configuration expects: its name, shape and dtype, and whether it is a host
+/// tensor (a scale).
+struct Expected {
+    name: String,
+    shape: Vec<u64>,
+    dtype: Dtype,
+    host: bool,
+}
+
+/// Every tensor the configuration expects with its dtype, in model order: [`expected_tensors`]
+/// in BF16, or with FP8 weights each projection in e4m3 followed by its scale tensors.
+fn layout(c: &Qwen3Config) -> Vec<Expected> {
+    let format = c.weight_format;
+    let tensor = |name: String, shape: Vec<u64>, dtype: Dtype, host: bool| Expected {
+        name,
+        shape,
+        dtype,
+        host,
+    };
+    let scalar = |name: String| tensor(name, Vec::new(), Dtype::F32, true);
+    let projections: BTreeSet<String> = (0..c.num_hidden_layers)
+        .flat_map(projection_names)
+        .collect();
+    let mut all = Vec::new();
+    for (name, shape) in expected_tensors(c) {
+        let Some(scale) = scale_name(&name, format).filter(|_| projections.contains(&name)) else {
+            all.push(tensor(name, shape, Dtype::BF16, false));
+            continue;
+        };
+        let base = name.trim_end_matches("weight").to_string();
+        let scale_shape = match format {
+            WeightFormat::Fp8Block128 => vec![shape[0] / 128, shape[1] / 128],
+            _ => Vec::new(),
+        };
+        let scale_dtype = match format {
+            WeightFormat::Fp8Block128 => Dtype::BF16,
+            _ => Dtype::F32,
+        };
+        all.push(tensor(name.clone(), shape, Dtype::F8E4M3, false));
+        all.push(tensor(scale, scale_shape, scale_dtype, true));
+        if format == WeightFormat::Fp8PerTensor {
+            all.push(scalar(format!("{base}input_scale")));
+        }
+        if c.kv_cache_scales {
+            if base.ends_with("self_attn.k_proj.") {
+                all.push(scalar(format!("{base}k_scale")));
+            } else if base.ends_with("self_attn.v_proj.") {
+                all.push(scalar(format!("{base}v_scale")));
+            }
+        }
+    }
+    all
+}
+
+/// The scale tensors of an FP8 checkpoint (every weight scale; NVIDIA's input and KV cache
+/// scales too), in model order: read on the host or not at all, never loaded. Empty for BF16.
+pub fn host_tensors(c: &Qwen3Config) -> Vec<String> {
+    layout(c)
+        .into_iter()
+        .filter(|t| t.host)
+        .map(|t| t.name)
+        .collect()
+}
+
+/// Device bytes of the FP8 scale grids the forward pass uploads at bind: one FP32 per 128 x 128
+/// block of every projection (1,695,744 for Qwen3-8B), 0 for BF16.
+pub fn scale_grid_bytes(c: &Qwen3Config) -> u64 {
+    if !c.weight_format.is_fp8() {
+        return 0;
+    }
+    4u64.saturating_mul(projection_grid_cells(&c.shape()))
+}
+
+/// The note `serve`, `chat` and `inspect` print when the checkpoint ships KV cache scales
+/// (`k_scale`, `v_scale`), which this engine checks and does not use; none otherwise.
+pub fn weight_notes(ckpt: &Checkpoint) -> Vec<String> {
+    let ships = ckpt
+        .tensors
+        .keys()
+        .any(|n| n.ends_with(".k_scale") || n.ends_with(".v_scale"));
+    if ships {
+        vec![
+            "the checkpoint ships KV cache scales (k_scale, v_scale per layer); not used: the KV \
+             cache is BF16"
+                .to_string(),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Refuses a checkpoint that is not exactly the expected tensors: the first missing one (in
 /// model order), then one of the wrong shape or dtype, then the first extra one (in name order).
-/// An untied checkpoint without `lm_head.weight` is refused as missing it. With tied embeddings
-/// a stray `lm_head.weight` is accepted if it is `[vocab, hidden]` BF16 (refused naming it
-/// otherwise): it is not loaded.
+/// The dtypes are the format's: all BF16, or the projections e4m3 with their scales (module
+/// documentation). An untied checkpoint without `lm_head.weight` is refused as missing it.
+/// With tied embeddings a stray `lm_head.weight` is accepted if it is `[vocab, hidden]` BF16
+/// (refused naming it otherwise): it is not loaded.
 /// Headers only: nothing is read from the weights and nothing is allocated.
 pub fn check_weights(c: &Qwen3Config, ckpt: &Checkpoint) -> Result<(), ModelError> {
-    let expected = expected_tensors(c);
+    let expected = layout(c);
     // A stray head of a tied checkpoint is not loaded, but it must be what it says it is.
-    let stray = (c.tie_word_embeddings && ckpt.tensors.contains_key(LM_HEAD)).then(|| {
-        (
-            LM_HEAD.to_string(),
-            vec![c.vocab_size as u64, c.hidden_size as u64],
-        )
+    let stray = (c.tie_word_embeddings && ckpt.tensors.contains_key(LM_HEAD)).then(|| Expected {
+        name: LM_HEAD.to_string(),
+        shape: vec![c.vocab_size as u64, c.hidden_size as u64],
+        dtype: Dtype::BF16,
+        host: false,
     });
-    for (name, shape) in expected.iter().chain(&stray) {
+    for want in expected.iter().chain(&stray) {
+        let name = &want.name;
         let Some(found) = ckpt.tensors.get(name) else {
             return Err(ModelError::MissingTensor { name: name.clone() });
         };
-        if &found.shape != shape {
+        if found.shape != want.shape {
             return Err(ModelError::TensorShape {
                 name: name.clone(),
-                expected: shape.clone(),
+                expected: want.shape.clone(),
                 found: found.shape.clone(),
             });
         }
-        if found.dtype != Dtype::BF16 {
+        if found.dtype != want.dtype {
             return Err(ModelError::TensorDtype {
                 name: name.clone(),
-                expected: Dtype::BF16,
+                expected: want.dtype,
                 found: found.dtype,
             });
         }
     }
-    let mut known: BTreeSet<&str> = expected.iter().map(|(n, _)| n.as_str()).collect();
+    let mut known: BTreeSet<&str> = expected.iter().map(|t| t.name.as_str()).collect();
     if c.tie_word_embeddings {
         known.insert(LM_HEAD);
     }

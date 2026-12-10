@@ -9,5 +9,6 @@
 
 pub mod bf16;
 pub mod compare;
+pub mod fp8;
 pub mod ops;
 pub mod rope_match;

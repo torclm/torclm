@@ -391,3 +391,178 @@ fn yarn_outside_what_the_checks_cover_is_refused() {
         None
     );
 }
+
+/// `fixtures/config-fp8-qwen.json` is the `config.json` of `Qwen/Qwen3-8B-FP8` at revision
+/// `220b46e3b2180893580a4454f21f22d3ebb187d3`, and `fixtures/config-fp8-nvidia.json` that of
+/// `nvidia/Qwen3-8B-FP8` at revision `2cebc4c89e25abc17668c81b01dceaf3d8b914d5`, both copied
+/// unchanged (Apache License 2.0).
+const FP8_QWEN: &str = include_str!("fixtures/config-fp8-qwen.json");
+const FP8_NVIDIA: &str = include_str!("fixtures/config-fp8-nvidia.json");
+
+/// `config` with the JSON pointer `pointer` (inside `quantization_config`) set to `value`.
+fn quant_with(config: &str, pointer: &str, value: Value) -> String {
+    let mut config: Value = serde_json::from_str(config).unwrap();
+    *config
+        .pointer_mut(&format!("/quantization_config{pointer}"))
+        .unwrap() = value;
+    config.to_string()
+}
+
+#[test]
+fn fp8_block_config_is_read() {
+    use torclm_model::{Family, WeightFormat};
+    let config = Qwen3Config::parse(FP8_QWEN).unwrap();
+    assert_eq!(config.weight_format, WeightFormat::Fp8Block128);
+    assert!(!config.kv_cache_scales);
+    // The same model otherwise.
+    let bf16 = Qwen3Config::parse(FIXTURE).unwrap();
+    assert_eq!(config.shape(), bf16.shape());
+    let family = torclm_qwen3::Qwen3::new(config);
+    assert_eq!(family.weight_format(), WeightFormat::Fp8Block128);
+    // The scale grids the family uploads at bind: 11,776 FP32 cells a layer.
+    assert_eq!(family.bound_bytes(), 1_695_744);
+    assert_eq!(36 * 11_776 * 4, 1_695_744);
+}
+
+#[test]
+fn modelopt_fp8_config_is_read() {
+    use torclm_model::{Family, WeightFormat};
+    let config = Qwen3Config::parse(FP8_NVIDIA).unwrap();
+    assert_eq!(config.weight_format, WeightFormat::Fp8PerTensor);
+    assert!(config.kv_cache_scales);
+    assert_eq!(
+        torclm_qwen3::Qwen3::new(config).bound_bytes(),
+        1_695_744,
+        "the same grids, each scalar repeated"
+    );
+}
+
+#[test]
+fn bf16_config_has_no_quantization() {
+    use torclm_model::{Family, WeightFormat};
+    let config = Qwen3Config::parse(FIXTURE).unwrap();
+    assert_eq!(config.weight_format, WeightFormat::Bf16);
+    assert!(!config.kv_cache_scales);
+    assert_eq!(torclm_qwen3::Qwen3::new(config).bound_bytes(), 0);
+    assert!(Qwen3Config::parse(&with("quantization_config", Value::Null)).is_ok());
+}
+
+#[test]
+fn unsupported_quantization_is_refused_by_field() {
+    let cases = [
+        (
+            quant_with(FP8_QWEN, "/quant_method", json!("compressed-tensors")),
+            "quantization_config.quant_method",
+            "compressed-tensors",
+        ),
+        (
+            quant_with(FP8_QWEN, "/fmt", json!("e5m2")),
+            "quantization_config.fmt",
+            "e5m2",
+        ),
+        (
+            quant_with(FP8_QWEN, "/weight_block_size", json!([64, 64])),
+            "quantization_config.weight_block_size",
+            "[64,64]",
+        ),
+        (
+            quant_with(FP8_QWEN, "/weight_block_size", json!([1, 128])),
+            "quantization_config.weight_block_size",
+            "[1,128]",
+        ),
+        (
+            quant_with(FP8_NVIDIA, "/quant_algo", json!("NVFP4")),
+            "quantization_config.quant_algo",
+            "NVFP4",
+        ),
+        (
+            quant_with(
+                FP8_NVIDIA,
+                "/config_groups/group_0/weights/num_bits",
+                json!(4),
+            ),
+            "quantization_config.config_groups.group_0.weights.num_bits",
+            "4",
+        ),
+        (
+            quant_with(
+                FP8_NVIDIA,
+                "/config_groups/group_0/weights/type",
+                json!("int"),
+            ),
+            "quantization_config.config_groups.group_0.weights.type",
+            "int",
+        ),
+        (
+            quant_with(
+                FP8_NVIDIA,
+                "/config_groups/group_0/weights/dynamic",
+                json!(true),
+            ),
+            "quantization_config.config_groups.group_0.weights.dynamic",
+            "true",
+        ),
+        (
+            quant_with(
+                FP8_NVIDIA,
+                "/config_groups/group_0/input_activations/dynamic",
+                json!(true),
+            ),
+            "quantization_config.config_groups.group_0.input_activations.dynamic",
+            "true",
+        ),
+        (
+            quant_with(
+                FP8_NVIDIA,
+                "/ignore",
+                json!(["lm_head", "model.layers.0.mlp.down_proj"]),
+            ),
+            "quantization_config.ignore",
+            "model.layers.0.mlp.down_proj",
+        ),
+        (
+            quant_with(FP8_NVIDIA, "/kv_cache_scheme/num_bits", json!(4)),
+            "quantization_config.kv_cache_scheme.num_bits",
+            "4",
+        ),
+    ];
+    for (json, field, value) in cases {
+        let error = Qwen3Config::parse(&json).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            matches!(&error, ModelError::Config { field: f, .. } if f == field),
+            "{field}: {text}"
+        );
+        assert!(text.contains(field) && text.contains(value), "{text}");
+    }
+    // A key this engine does not read is refused by name; a null one changes nothing.
+    let extra = quant_with(FP8_QWEN, "", {
+        let mut q: Value =
+            serde_json::from_str::<Value>(FP8_QWEN).unwrap()["quantization_config"].clone();
+        q["modules_to_not_convert"] = json!(["model.layers.0.mlp.down_proj"]);
+        q
+    });
+    assert_eq!(
+        refused_field(&extra),
+        "quantization_config.modules_to_not_convert"
+    );
+    // Any activation scheme is accepted: it only matters to a runtime that quantizes the
+    // activations, which this one does not.
+    for scheme in ["dynamic", "static"] {
+        let config = quant_with(FP8_QWEN, "/activation_scheme", json!(scheme));
+        assert!(Qwen3Config::parse(&config).is_ok(), "{scheme}");
+    }
+    // No KV cache scheme: no KV cache scales expected.
+    let no_kv = quant_with(FP8_NVIDIA, "/kv_cache_scheme", Value::Null);
+    assert!(!Qwen3Config::parse(&no_kv).unwrap().kv_cache_scales);
+}
+
+#[test]
+fn fp8_needs_whole_blocks() {
+    // Every projection is made of 128 x 128 blocks: a width that is not refuses the format.
+    let mut odd: Value = serde_json::from_str(FP8_QWEN).unwrap();
+    odd["intermediate_size"] = json!(12_352);
+    assert_eq!(refused_field(&odd.to_string()), "intermediate_size");
+    // The same width is served in BF16.
+    assert!(Qwen3Config::parse(&with("intermediate_size", json!(12_352))).is_ok());
+}

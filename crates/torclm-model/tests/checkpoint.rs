@@ -506,3 +506,56 @@ fn device_bytes_pads_each_tensor_to_256() {
     assert_eq!(ckpt.total_bytes(), 304);
     assert_eq!(ckpt.device_bytes(), 256 + 256 + 512);
 }
+
+#[test]
+fn host_tensors_are_not_loaded_and_not_counted() {
+    // An FP8 projection, its BF16 block scale and a scalar the engine never reads: the two
+    // scales are host tensors (read at bind time, or not at all), outside the arena.
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        &dir.path().join("model.safetensors"),
+        &[
+            T("w.weight", "F8_E4M3", vec![2, 128], vec![0x38; 256]),
+            T("w.weight_scale_inv", "BF16", vec![1, 1], vec![0x80, 0x3f]),
+            T("w.input_scale", "F32", vec![], 1f32.to_le_bytes().to_vec()),
+        ],
+    );
+    let ckpt = Checkpoint::open(dir.path()).unwrap();
+    assert_eq!(ckpt.device_bytes(), 3 * 256);
+    let host = ckpt
+        .with_host(vec![
+            "w.weight_scale_inv".to_string(),
+            "w.input_scale".to_string(),
+        ])
+        .unwrap();
+    assert_eq!(host.device_bytes(), 256, "only the weight is placed");
+    assert_eq!(host.memory_request().weights, 256);
+    // Every tensor is still described (the weight check and the bind read them by name).
+    assert_eq!(host.tensors.len(), 3);
+    assert_eq!(host.total_bytes(), ckpt.total_bytes());
+    // Their bytes are read on the host.
+    let scale = &host.tensors["w.weight_scale_inv"];
+    assert_eq!(scale.read_bytes().unwrap(), [0x80, 0x3f]);
+    assert_eq!(
+        host.tensors["w.input_scale"].read_bytes().unwrap(),
+        1f32.to_le_bytes()
+    );
+    // `without` keeps them; an unknown name or a fused member is refused.
+    assert_eq!(host.without(&[]).host, host.host);
+    assert!(matches!(
+        ckpt.with_host(vec!["w.k_scale".to_string()]),
+        Err(LoadError::UnknownTensor { tensor }) if tensor == "w.k_scale"
+    ));
+    let fused = ckpt
+        .with_fused(vec![torclm_model::FusedWeight {
+            name: "f".to_string(),
+            members: vec!["w.weight".to_string()],
+        }])
+        .unwrap();
+    let refused = fused.with_host(vec!["w.weight".to_string()]).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("`w.weight` is read on the host")
+    );
+}

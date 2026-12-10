@@ -100,6 +100,7 @@ mod tests {
                 })
                 .collect(),
             fused: Vec::new(),
+            host: Default::default(),
         }
     }
 

@@ -242,6 +242,16 @@ pub enum ModelError {
         found: crate::Dtype,
     },
 
+    /// An FP8 scale tensor cannot be used: a value that is not finite and positive, or bytes
+    /// that do not match its shape.
+    #[error("tensor `{name}`: {detail}")]
+    Scale {
+        /// The scale tensor.
+        name: String,
+        /// What is wrong, with the value found.
+        detail: String,
+    },
+
     /// A generation setting could not be read (the stop tokens).
     #[error("{path}: {detail}")]
     Generation {

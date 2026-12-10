@@ -108,6 +108,22 @@ pub struct Checkpoint {
     /// Tensors loaded back to back into one region each (none when the checkpoint is opened;
     /// [`Checkpoint::with_fused`] sets them, through `Family::loadable`).
     pub fused: Vec<FusedWeight>,
+    /// Tensors read on the host when the family binds (FP8 scales), never placed in the arena
+    /// nor counted in [`Checkpoint::device_bytes`] (none when the checkpoint is opened;
+    /// [`Checkpoint::with_host`] sets them, through `Family::loadable`).
+    pub host: BTreeSet<String>,
+}
+
+impl TensorInfo {
+    /// The tensor's bytes, read from its file on the CPU (scales at bind time, references and
+    /// checks; the engine loads weights with [`load`](crate::load)).
+    pub fn read_bytes(&self) -> Result<Vec<u8>, LoadError> {
+        let file = open_regular(&self.file)?;
+        let mut bytes = vec![0u8; usize_of(self.bytes, &self.file)?];
+        file.read_exact_at(&mut bytes, self.offset)
+            .map_err(|e| io(&self.file, e))?;
+        Ok(bytes)
+    }
 }
 
 impl Checkpoint {
@@ -132,15 +148,17 @@ impl Checkpoint {
             dir: dir.to_path_buf(),
             tensors,
             fused: Vec::new(),
+            host: BTreeSet::new(),
         })
     }
 
     /// This checkpoint without the tensors in `names` (those absent are ignored): what a family
-    /// loads when the checkpoint carries tensors it does not use. Its fused weights are kept
-    /// as they are (the loader refuses one whose member was removed).
+    /// loads when the checkpoint carries tensors it does not use. Its fused weights and host
+    /// tensors are kept as they are (the loader refuses one whose member was removed).
     pub fn without(&self, names: &[String]) -> Checkpoint {
         Checkpoint {
             fused: self.fused.clone(),
+            host: self.host.clone(),
             dir: self.dir.clone(),
             tensors: self
                 .tensors
@@ -151,10 +169,29 @@ impl Checkpoint {
         }
     }
 
+    /// This checkpoint with `names` as its host tensors (replacing any it had): read on the host
+    /// when the family binds, not loaded into the arena. Refused ([`LoadError::UnknownTensor`])
+    /// when a name is not in the checkpoint, and ([`LoadError::FusedWeight`]) when it is a member
+    /// of a fused weight.
+    pub fn with_host(&self, names: Vec<String>) -> Result<Checkpoint, LoadError> {
+        let mut ckpt = self.clone();
+        ckpt.host = names.into_iter().collect();
+        check_host(&ckpt)?;
+        Ok(ckpt)
+    }
+
     /// Arena space the weights need once loaded: each tensor's size rounded up to the arena's
     /// 256-byte alignment, summed (`u64::MAX` if that overflows, which no arena can satisfy).
+    /// Host tensors are not loaded and not counted.
     pub fn device_bytes(&self) -> u64 {
-        padded_size(self.tensors.values().map(|t| t.bytes)).unwrap_or(u64::MAX)
+        padded_size(self.loaded().map(|t| t.bytes)).unwrap_or(u64::MAX)
+    }
+
+    /// The tensors the arena holds once loaded: every tensor but the host ones.
+    pub(crate) fn loaded(&self) -> impl Iterator<Item = &TensorInfo> {
+        self.tensors
+            .values()
+            .filter(|t| !self.host.contains(&t.name))
     }
 
     /// What loading the weights asks of memory: the padded weights ([`Checkpoint::device_bytes`]),
@@ -179,18 +216,32 @@ impl Checkpoint {
     /// The bytes of tensor `name`, read from its file on the CPU (for references and checks;
     /// the engine itself loads with [`load`](crate::load)).
     pub fn read_tensor_bytes(&self, name: &str) -> Result<Vec<u8>, LoadError> {
-        let info = self
-            .tensors
+        self.tensors
             .get(name)
             .ok_or_else(|| LoadError::UnknownTensor {
                 tensor: name.to_string(),
-            })?;
-        let file = open_regular(&info.file)?;
-        let mut bytes = vec![0u8; usize_of(info.bytes, &info.file)?];
-        file.read_exact_at(&mut bytes, info.offset)
-            .map_err(|e| io(&info.file, e))?;
-        Ok(bytes)
+            })?
+            .read_bytes()
     }
+}
+
+/// The checks of [`Checkpoint::with_host`], also run by the loader before it places anything:
+/// every host tensor is in the checkpoint and in no fused weight.
+pub(crate) fn check_host(ckpt: &Checkpoint) -> Result<(), LoadError> {
+    for name in &ckpt.host {
+        if !ckpt.tensors.contains_key(name) {
+            return Err(LoadError::UnknownTensor {
+                tensor: name.clone(),
+            });
+        }
+        if let Some(weight) = ckpt.fused.iter().find(|w| w.members.contains(name)) {
+            return Err(LoadError::FusedWeight {
+                name: weight.name.clone(),
+                detail: format!("tensor `{name}` is read on the host, not loaded"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn exists(path: &Path) -> Result<bool, LoadError> {

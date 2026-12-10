@@ -18,12 +18,14 @@ mod checkpoint;
 mod device_batch;
 mod error;
 mod family;
+pub mod fp8;
 mod fused;
 pub mod generation;
 mod load;
 mod overrides;
 pub mod plan;
 mod precision;
+pub mod quant;
 pub mod rope;
 mod state;
 mod verify;
@@ -35,6 +37,7 @@ pub use batch::{
 pub use device_batch::{BatchLayout, DeviceBatch, PromptRun};
 pub use family::{Family, FamilyEntry, Forward, ModelShape, OpenFamily, Run, forward, read_config};
 pub use precision::{AttentionP, PrecisionConfig};
+pub use quant::WeightFormat;
 pub use state::{KvCache, LayerKv, LayerKvMut, LayerState, StateSpec};
 pub use workspace::{INDEX_WORDS_PER_ROW, Workspace};
 
