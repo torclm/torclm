@@ -1,0 +1,73 @@
+{
+  "reference": {
+    "folder": "b968826d9c46dd6066d109eabc6255188de91218-fp32r",
+    "model": "Qwen/Qwen3-8B",
+    "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "weights": "bf16"
+  },
+  "candidate": {
+    "folder": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-quality",
+    "model": "nvidia/Qwen3-8B-FP8",
+    "revision": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5",
+    "weights": "fp8 e4m3 dequantized to bf16"
+  },
+  "method": "the candidate teacher-forced from the reference; top1_agreement: the share of positions where the candidate's top-1 id is the reference's; kl: the mean over positions of KL(reference || candidate) over the reference's top-20 ids plus one bucket for the rest of the mass (1 - sum of the twenty probabilities, each side floored at rest_floor)",
+  "rest_floor": 1e-6,
+  "corpus": {
+    "positions": 408,
+    "top1_agreement": 0.9901960784313726,
+    "kl": 0.004766013526149978
+  },
+  "prompts": [
+    {
+      "prompt": "01-one-line",
+      "positions": 11,
+      "top1_agreement": 1.0,
+      "kl": 0.0011383189284369097
+    },
+    {
+      "prompt": "02-long-text",
+      "positions": 64,
+      "top1_agreement": 0.984375,
+      "kl": 0.009617503378812363
+    },
+    {
+      "prompt": "03-three-turns",
+      "positions": 16,
+      "top1_agreement": 0.875,
+      "kl": 0.013256555801884756
+    },
+    {
+      "prompt": "04-tools",
+      "positions": 62,
+      "top1_agreement": 1.0,
+      "kl": 1.0117843367336831e-7
+    },
+    {
+      "prompt": "05-thinking-on",
+      "positions": 64,
+      "top1_agreement": 0.984375,
+      "kl": 0.0032146256536156183
+    },
+    {
+      "prompt": "06-thinking-off",
+      "positions": 64,
+      "top1_agreement": 1.0,
+      "kl": 0.0012563242755191887
+    },
+    {
+      "prompt": "07-french-chinese",
+      "positions": 63,
+      "top1_agreement": 1.0,
+      "kl": 0.011012973549752053
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "positions": 64,
+      "top1_agreement": 1.0,
+      "kl": 0.001944101550317861
+    }
+  ],
+  "date": "2026-12-10",
+  "rule": "informative: the checkpoint's quantization against the original BF16 model, never a gate"
+}

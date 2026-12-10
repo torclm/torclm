@@ -1,0 +1,106 @@
+{
+  "reference": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-fp32r-yarn4",
+  "second_reference": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-fp32r-yarn4-sdpa",
+  "multiplier": 2,
+  "spread": {
+    "gap_shift": 0.5000000596046448,
+    "top1": 0.2872124910354614,
+    "mean_abs": 0.15680391391155504,
+    "nll": 0.011940164348642646,
+    "nll_corpus": 0.0012762388029137846,
+    "nll_corpus_standard_error": 0.002044531105013205
+  },
+  "corpus_limit": "epsilon_nll_corpus is twice the widest of the three pairwise standard errors of the corpus NLL difference among the three references (first and second, first and third, second and third): for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts; the other tolerances are twice the first pair's spread; the engine's numbers play no part",
+  "delta": 1.0000001192092896,
+  "epsilon": 0.5744249820709229,
+  "epsilon_mean": 0.3136078278231101,
+  "epsilon_nll": 0.02388032869728529,
+  "epsilon_nll_corpus": 0.007028083341210198,
+  "uncertain_gap": 1.0,
+  "plausible_logprob": -10.0,
+  "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
+  "free_run_consequences": [
+    {
+      "prompt": "01-one-line",
+      "positions": 8,
+      "compared_exactly": 8,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "02-long-text",
+      "positions": 64,
+      "compared_exactly": 0,
+      "stopped_at_near_tie": 0
+    },
+    {
+      "prompt": "03-three-turns",
+      "positions": 18,
+      "compared_exactly": 18,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "04-tools",
+      "positions": 62,
+      "compared_exactly": 62,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "05-thinking-on",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "06-thinking-off",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "07-french-chinese",
+      "positions": 58,
+      "compared_exactly": 58,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    }
+  ],
+  "date": "2026-12-10",
+  "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
+  "third_reference": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-fp32r-yarn4-gemm",
+  "spread_third": {
+    "gap_shift": 0.5,
+    "top1": 0.2791905403137207,
+    "mean_abs": 0.15926845666063702,
+    "nll": 0.020556650868886805,
+    "nll_corpus": 0.002245539875460203,
+    "nll_corpus_standard_error": 0.003514041670605099
+  },
+  "corpus_standard_errors": [
+    {
+      "pair": [
+        "first",
+        "second"
+      ],
+      "nll_corpus_standard_error": 0.002044531105013205
+    },
+    {
+      "pair": [
+        "first",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.003514041670605099
+    },
+    {
+      "pair": [
+        "second",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.001557112206492988
+    }
+  ]
+}

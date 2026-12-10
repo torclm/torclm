@@ -1,0 +1,59 @@
+{
+ "model": "nvidia/Qwen3-8B-FP8",
+ "revision": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5",
+ "dtype": "bfloat16",
+ "attention_implementation": "torclm_bf16p",
+ "decoding": "greedy (do_sample=False), batch 1",
+ "new_tokens": 64,
+ "top_logprobs": 20,
+ "eos_token_ids": [
+  151643,
+  151645
+ ],
+ "weight_blobs": {
+  "model-00001-of-00002.safetensors": "03c026459da42bd970a6c4de97a14eb11f1d43919385d3e6fed4f184d4fc01af",
+  "model-00002-of-00002.safetensors": "ced8702ab6910fbef00ace38d8aa756b7511e5863cf48d5aa3e23213c34fe04b"
+ },
+ "transformers": "5.23.0",
+ "torch": "2.13.0a0+9186a08b2c.nv26.07",
+ "cuda_runtime": "13.3",
+ "driver": "580.173.02",
+ "gpu": "NVIDIA GB10",
+ "deterministic_algorithms": true,
+ "cublas_workspace_config": ":4096:8",
+ "image_base": "nvcr.io/nvidia/pytorch@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
+ "date": "2026-12-10",
+ "generate_py_sha256": "8ce0ee32177b42f4473eead8b6f638246360ae160fd56667ae69a56bfaccea5a",
+ "prompts_json_sha256": "7af99afeb8d3cb3fadf9500254ff6c1a08fd213365c25cfa7407abd38b978d01",
+ "reruns": 2,
+ "reruns_identical": true,
+ "matmul_reductions": "FP32: BF16 and FP16 reduced-precision reductions disallowed, TF32 off",
+ "hf_overrides": {
+  "rope_parameters": {
+   "rope_type": "yarn",
+   "factor": 4.0,
+   "original_max_position_embeddings": 32768
+  },
+  "max_position_embeddings": 131072
+ },
+ "rope": {
+  "rope_type": "yarn",
+  "attention_scaling": 1.138629436111989,
+  "inv_freq_dtype": "float32"
+ },
+ "weights": "fp8 e4m3 dequantized to bf16",
+ "fp8_dequantize_py_sha256": "099c561339f83075a63d496979554b7a543fda39dc1ceb8a1c0a204b08a33c9c",
+ "dequantized_sha256": "4af4e09571b36b55c255ff346441ed05512c489b987e99e07d673a5b78868e2e",
+ "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+ "nudge_inv_freq0": {
+  "from": "0x1.0000000000000p+0",
+  "to": "0x1.0000020000000p+0"
+ },
+ "bf16p_attention_py_sha256": "e5f20b08bb03611a9c53116811aaf2f74bfd535fcc9094f00bc401f499291fec",
+ "fp32_matmul": "TF32 off",
+ "teacher_forced_from": {
+  "folder": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-bf16p-yarn4",
+  "attention_implementation": "torclm_bf16p",
+  "generate_py_sha256": "8ce0ee32177b42f4473eead8b6f638246360ae160fd56667ae69a56bfaccea5a"
+ }
+}
