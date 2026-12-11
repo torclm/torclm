@@ -74,8 +74,14 @@ impl Floor {
     }
 
     /// Writes the terms and the method into the tolerances document.
-    pub(super) fn record(&self, doc: &mut Value) {
-        doc["corpus_limit"] = json!(CORPUS_LIMIT);
+    /// `first_pair_others`: the other tolerances are twice the first pair's spread (`--third`
+    /// without `--widest-pair`, the `--exact` method), which the corpus text then says.
+    pub(super) fn record(&self, doc: &mut Value, first_pair_others: bool) {
+        doc["corpus_limit"] = json!(if first_pair_others {
+            format!("{CORPUS_LIMIT}; the other tolerances are twice the first pair's spread")
+        } else {
+            CORPUS_LIMIT.to_string()
+        });
         if let Some(method) = doc.get("method").and_then(Value::as_str) {
             doc["method"] = json!(format!(
                 "{method}; with --corpus-gap-floor, epsilon_nll_corpus is the larger of that and twice the widest pairwise corpus NLL difference (see corpus_limit)"

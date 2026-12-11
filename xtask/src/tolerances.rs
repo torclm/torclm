@@ -494,7 +494,7 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     }
     if let Some(f) = &floor {
         lines.push(f.line());
-        f.record(&mut doc);
+        f.record(&mut doc, third.is_some() && widest.is_none());
     }
     if let Some(old) = replaced {
         lines.push(format!(

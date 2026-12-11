@@ -915,3 +915,111 @@ fn corpus_gap_floor_with_three_references_twice_the_standard_error_wins() {
     assert_eq!(p["epsilon_nll_corpus"], v["epsilon_nll_corpus"]);
     assert!(p.get("epsilon_nll_corpus_terms").is_none());
 }
+
+/// Writes the three-reference synthetic set of the byte-identity test into `dir` and derives it
+/// (`--third`, and with `widest` `--widest-pair`) without `--corpus-gap-floor`.
+fn no_flag_file(dir: &Path, widest: bool) -> String {
+    let d = 0.0625;
+    let second: Vec<f64> = (0..9).map(|i| if i < 5 { d } else { -d }).collect();
+    let (a, b, c) = (dir.join("ref"), dir.join("ref-sdpa"), dir.join("ref-gemm"));
+    write_prompts(&a, 9, None);
+    write_prompts(&b, 9, Some(&second));
+    write_prompts(&c, 9, Some(&[d / 8.0; 9]));
+    let out = dir.join(if widest { "widest.json" } else { "third.json" });
+    let mut options = floor_args(&a, &b, Some(&c), &out, false);
+    options.widest_pair = widest;
+    derive(&options, "2026-12-11").unwrap();
+    std::fs::read_to_string(&out).unwrap()
+}
+
+#[test]
+fn without_the_floor_the_files_are_byte_identical_to_the_earlier_method() {
+    // The expected files were written by the code before --corpus-gap-floor existed (base
+    // 60b8175) from this same set, and must stay byte for byte what it wrote: earlier files keep
+    // reproducing.
+    for (widest, expected) in [
+        (
+            false,
+            include_str!("fixtures/tolerances-no-floor-third.json"),
+        ),
+        (
+            true,
+            include_str!("fixtures/tolerances-no-floor-widest.json"),
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            no_flag_file(tmp.path(), widest),
+            expected,
+            "widest {widest}"
+        );
+    }
+}
+
+#[test]
+fn corpus_gap_floor_with_the_widest_pair_the_second_and_third_gap_wins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("ref-gemm"),
+    );
+    // The second is biased by +d on every prompt, the third by -d: each is d from the first
+    // (standard error d/3), and 2d from each other (standard error 2d/3). The widest gap is the
+    // second and third's, and twice it (4d) is above twice the widest standard error (4d/3).
+    let d = 0.0625;
+    write_prompts(&a, 9, None);
+    write_prompts(&b, 9, Some(&[d; 9]));
+    write_prompts(&c, 9, Some(&[-d; 9]));
+    let out = tmp.path().join("tol.json");
+    let mut options = floor_args(&a, &b, Some(&c), &out, true);
+    options.widest_pair = true;
+    derive(&options, "2026-12-11").unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let close = |x: &Value, y: f64| (x.as_f64().unwrap() - y).abs() < 1e-12;
+    assert_eq!(v["limits_method"], "widest_pair");
+    assert!(v["method"].as_str().unwrap().contains("--corpus-gap-floor"));
+    let terms = &v["epsilon_nll_corpus_terms"];
+    assert_eq!(terms["set_by"], "twice_corpus_difference");
+    assert_eq!(terms["twice_corpus_difference"]["pair"], "second and third");
+    assert!(close(&terms["twice_corpus_difference"]["value"], 4.0 * d));
+    assert_eq!(terms["twice_standard_error"]["pair"], "second and third");
+    assert!(close(
+        &terms["twice_standard_error"]["value"],
+        4.0 * d / 3.0
+    ));
+    assert!(close(&v["epsilon_nll_corpus"], 4.0 * d));
+    // The per-prompt limits are the widest pair's too: top-1 2d apart, twice that.
+    assert!(close(&v["epsilon"], 4.0 * d));
+    // The widest-pair file keeps the general corpus text; an --exact file adds the first-pair
+    // clause (below).
+    assert!(
+        !v["corpus_limit"]
+            .as_str()
+            .unwrap()
+            .contains("twice the first pair's spread")
+    );
+}
+
+#[test]
+fn an_exact_file_with_the_floor_says_its_other_limits_are_the_first_pairs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = 0.0625;
+    let (a, b, c) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("ref-gemm"),
+    );
+    write_prompts(&a, 9, None);
+    write_prompts(&b, 9, Some(&[d; 9]));
+    write_prompts(&c, 9, Some(&[d / 2.0; 9]));
+    let out = tmp.path().join("tol.json");
+    derive(&floor_args(&a, &b, Some(&c), &out, true), "2026-12-11").unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let text = v["corpus_limit"].as_str().unwrap();
+    assert!(text.contains("10 and 11 December 2026"), "{text}");
+    assert!(
+        text.ends_with("the other tolerances are twice the first pair's spread"),
+        "{text}"
+    );
+}
