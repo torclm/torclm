@@ -4,8 +4,10 @@
 //! The forward pass runs four products a layer: the fused q/k/v weight, `o_proj`, the fused
 //! gate/up weight and `down_proj`. Each FP8 product reads its weight's grid, one FP32 scale per
 //! 128 × 128 block (`torclm_model::fp8`): `o_proj` and `down_proj` their own, the fused weights
-//! their members' grids stacked in the order their rows are (q, k, v; gate, up). Every scale
-//! tensor is a host tensor (`WeightMap::host`), read here and never placed in the arena.
+//! their members' grids stacked in the order their rows are (q, k, v; gate, up). A per-tensor
+//! checkpoint's FP32 scalar fills its matrix's grid, so a fused grid is made of bands, one per
+//! member (three different scalars for q, k and v in NVIDIA's checkpoint). Every scale tensor is
+//! a host tensor (`WeightMap::host`), read here and never placed in the arena.
 //!
 //! A grid that does not have exactly one cell per block of its matrix is refused before
 //! anything is uploaded: the kernels would refuse it at launch, but a forward pass is never
@@ -167,7 +169,30 @@ mod tests {
     /// A tiny block-scaled configuration: hidden 256, 2 query heads and 1 key/value head of 128,
     /// intermediate 384.
     fn config() -> Qwen3Config {
-        let json = serde_json::json!({
+        let c = Qwen3Config::parse(&config_json().to_string()).unwrap();
+        assert_eq!(c.weight_format, WeightFormat::Fp8Block128);
+        c
+    }
+
+    /// [`config`] with ModelOpt's per-tensor scales.
+    fn per_tensor_config() -> Qwen3Config {
+        let mut json = config_json();
+        let fp8 = serde_json::json!({ "dynamic": false, "num_bits": 8, "type": "float" });
+        json["quantization_config"] = serde_json::json!({
+            "quant_method": "modelopt",
+            "quant_algo": "FP8",
+            "config_groups": { "group_0": {
+                "input_activations": fp8, "weights": fp8, "targets": ["Linear"]
+            }},
+            "ignore": ["lm_head"]
+        });
+        let c = Qwen3Config::parse(&json.to_string()).unwrap();
+        assert_eq!(c.weight_format, WeightFormat::Fp8PerTensor);
+        c
+    }
+
+    fn config_json() -> serde_json::Value {
+        serde_json::json!({
             "architectures": ["Qwen3ForCausalLM"],
             "attention_bias": false,
             "head_dim": 128,
@@ -191,10 +216,48 @@ mod tests {
                 "weight_block_size": [128, 128],
                 "activation_scheme": "dynamic"
             }
-        });
-        let c = Qwen3Config::parse(&json.to_string()).unwrap();
-        assert_eq!(c.weight_format, WeightFormat::Fp8Block128);
-        c
+        })
+    }
+
+    #[test]
+    fn per_tensor_scalars_make_one_band_per_member() {
+        let c = per_tensor_config();
+        // Each projection's scalar is distinct: q 1, k 2, v 3, o 4, gate 5, up 6, down 7.
+        let names = LayerTensors::names(0);
+        let order = [
+            &names.q_proj,
+            &names.k_proj,
+            &names.v_proj,
+            &names.o_proj,
+            &names.gate_proj,
+            &names.up_proj,
+            &names.down_proj,
+        ];
+        let g = host_grids(&c, 0, |name: &str| {
+            let i = order
+                .iter()
+                .position(|w| scale_name(w, WeightFormat::Fp8PerTensor).as_deref() == Some(name))
+                .ok_or_else(|| ModelError::MissingTensor {
+                    name: name.to_string(),
+                })?;
+            let value = (i + 1) as f32;
+            let info = TensorInfo {
+                name: name.to_string(),
+                dtype: Dtype::F32,
+                shape: Vec::new(),
+                file: PathBuf::from("model.safetensors"),
+                offset: 0,
+                bytes: 4,
+            };
+            Ok((info, value.to_le_bytes().to_vec()))
+        })
+        .unwrap();
+        // q [256][256]: 4 cells; k, v [128][256]: 2 each.
+        assert_eq!(g.qkv, [1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+        assert_eq!(g.o, [4.0; 4]);
+        // gate, up [384][256]: 6 cells each; down [256][384]: 6 cells.
+        assert_eq!(g.gate_up, [[5.0; 6], [6.0; 6]].concat());
+        assert_eq!(g.down, [7.0; 6]);
     }
 
     /// The scale tensor `name` of an `[n][k]` projection: a BF16 grid whose cell `i` is `i + 1`

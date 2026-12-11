@@ -29,9 +29,11 @@
 //! value is the one the separate product gave (the same row of the input, the same row of the
 //! weight, the same kernel arithmetic: only the width of the product changes).
 //!
-//! **FP8 weights** (`quantization_config`, a 128 × 128 block-scale checkpoint): the four
-//! products of a layer read e4m3 weights with their scale grids ([`LayerGrids`], uploaded at
-//! bind), through `blocks::linear`'s FP8 kernels; the embedding, the norms and `lm_head` stay
+//! **FP8 weights** (`quantization_config`: 128 × 128 block scales, or ModelOpt's per-tensor
+//! scalars, each repeated over its matrix's grid): the four products of a layer read e4m3
+//! weights with their scale grids ([`LayerGrids`], uploaded at bind; a fused weight's grid is its
+//! members' stacked, so q, k and v scalars make three bands), through `blocks::linear`'s FP8
+//! kernels; the embedding, the norms and `lm_head` stay
 //! BF16. Each FP8 kernel gives the bits its BF16 kernel gives on the dequantized weights, so the
 //! listing above, and every bit of the result, is that of the checkpoint's dequantized BF16 copy
 //! (the `fp8_model_equals_dequantized_copy` check).
@@ -47,9 +49,7 @@ use torclm_model::blocks::{
     qk_norm_rope_and_store, rms_norm, swiglu,
 };
 use torclm_model::rope::{upload_rope_table, upload_rope_table_from_pos_freqs};
-use torclm_model::{
-    Dtype, Forward, ModelError, ModelShape, Run, StepBatch, WeightFormat, WeightMap,
-};
+use torclm_model::{Dtype, Forward, ModelError, ModelShape, Run, StepBatch, WeightMap};
 
 use crate::fp8::{LayerGrids, upload_grids};
 use crate::weights::projection_names;
@@ -103,18 +103,9 @@ impl Qwen3Forward {
     /// 32 MiB at 131,072.
     ///
     /// With FP8 weights, the scale grids are built from the checkpoint's scale tensors and
-    /// uploaded (`fp8::upload_grids`); each projection must be the format's dtype (e4m3, or BF16
-    /// without FP8), refused naming it otherwise. Per-tensor FP8 scales are refused: they are
-    /// served by a later change of release 0.3.0.
+    /// uploaded (`fp8::upload_grids`), block scales or per-tensor scalars alike; each projection
+    /// must be the format's dtype (e4m3, or BF16 without FP8), refused naming it otherwise.
     pub fn bind(c: &Qwen3Config, gpu: &Gpu, weights: &WeightMap) -> Result<Self, ModelError> {
-        if c.weight_format == WeightFormat::Fp8PerTensor {
-            return Err(ModelError::Config {
-                field: "quantization_config".to_string(),
-                detail: "FP8 weights with per-tensor scales (ModelOpt) are not served by this \
-                         build yet; 128x128 block scales are"
-                    .to_string(),
-            });
-        }
         let dtype = if c.weight_format.is_fp8() {
             Dtype::F8E4M3
         } else {
