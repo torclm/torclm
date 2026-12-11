@@ -77,10 +77,10 @@ pub fn fused_bands_match(gpu: &Gpu, model_dir: &Path) -> Result<Option<String>, 
     };
     for rows in ROWS {
         let route = linear_launch(rows, kernels.linear_route, true).kernel_name();
-        let edges = fused.equals_members(&c, rows, FusedProduct::Qkv)?;
-        fused.equals_members(&c, rows, FusedProduct::GateUp)?;
+        let qkv = fused.equals_members(&c, rows, FusedProduct::Qkv)?;
+        let gate_up = fused.equals_members(&c, rows, FusedProduct::GateUp)?;
         lines.push(format!(
-            "{rows} rows ({route}): equal; row 0 at the edges {edges}"
+            "{rows} rows ({route}): equal; row 0 at the band edges, q/k/v {qkv}; gate/up {gate_up}"
         ));
     }
     lines.push(fused.planted_one_band(&c)?);
