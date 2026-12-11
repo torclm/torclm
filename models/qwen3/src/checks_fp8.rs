@@ -449,7 +449,7 @@ mod tests {
             let fused = !(name.contains("o_proj") || name.contains("down_proj"));
             assert_eq!(stored != swapped, fused, "{name}");
         }
-        // The block layout is refused for a per-tensor writer, and the reverse.
+        // The block layout is refused for a per-tensor writer.
         let block = with_fp8(crate::checks::tiny_config(false), WeightFormat::Fp8Block128);
         assert!(write_tiny_fp8_model(dir.path(), &block, format).is_err());
     }

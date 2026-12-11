@@ -294,8 +294,7 @@ pub(crate) fn tiny_forward_with(
         (true, WeightFormat::Bf16) => "tiny model (tied)",
         (false, WeightFormat::Fp8Block128) => "tiny FP8 model",
         (true, WeightFormat::Fp8Block128) => "tiny FP8 model (tied)",
-        (false, WeightFormat::Fp8PerTensor) => "tiny per-tensor FP8 model",
-        (true, WeightFormat::Fp8PerTensor) => "tiny per-tensor FP8 model (tied)",
+        (_, WeightFormat::Fp8PerTensor) => "tiny per-tensor FP8 model",
     };
     let dir = tempfile::Builder::new()
         .prefix("tiny-model-")
