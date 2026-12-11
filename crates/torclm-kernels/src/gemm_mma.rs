@@ -56,8 +56,8 @@ pub const INFO: ModuleInfo = ModuleInfo {
     kernels: &["gemm_mma_small", "gemm_mma_large", "gemm_mma_deep"],
 };
 
-mod ring;
-mod tiling;
+pub(crate) mod ring;
+pub(crate) mod tiling;
 
 use ring::{Operands, copy_chunk, issue_ring, x4_address};
 

@@ -10,12 +10,12 @@ use torclm_reference::compare::bounds;
 
 use super::{Fp8Matrix, bits, load, random_fp8, same_bits, upload_bf16};
 use crate::kernels_gemv::scattered_bf16;
-use crate::kit::{download, expect_pass, expect_planted, random_bf16, upload};
+use crate::kit::{download, expect_pass, expect_planted_only, random_bf16, upload};
 
 /// Rows of the members of the fused q/k/v weight of the served model, and their scalar scales
 /// (a ModelOpt checkpoint's three per-tensor scales, as three bands of one grid).
-const BANDS: [(usize, f32); 3] = [(4096, 0.5), (1024, 0.25), (1024, 0.125)];
-const HIDDEN: usize = 4096;
+pub(crate) const BANDS: [(usize, f32); 3] = [(4096, 0.5), (1024, 0.25), (1024, 0.125)];
+pub(crate) const HIDDEN: usize = 4096;
 /// Rows of `x` the batched kernel runs.
 const FUSED_ROWS: usize = 4;
 
@@ -73,19 +73,19 @@ pub(super) fn gemv_fp8_fused_bands(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
 }
 
 /// The planted faults' matrix: `[1024][4096]`, so 8 block rows of 32 cells.
-const N: usize = 1024;
-const K: usize = 4096;
+pub(crate) const N: usize = 1024;
+pub(crate) const K: usize = 4096;
 /// Rows of `x` the batched kernel runs.
 const M: usize = 4;
 /// The block row the grid faults are planted in, and the cell inverted.
-const BLOCK_ROW: usize = 3;
-const CELL: usize = 5;
+pub(crate) const BLOCK_ROW: usize = 3;
+pub(crate) const CELL: usize = 5;
 /// The weight row whose byte is flipped.
-const BYTE_ROW: usize = 777;
+pub(crate) const BYTE_ROW: usize = 777;
 
 /// A grid whose neighbours, along `k` and along `n`, differ by a factor of 2 to 8: a scale read
 /// from the next block always changes the products of that block.
-fn planted_grid() -> Vec<f32> {
+pub(crate) fn planted_grid() -> Vec<f32> {
     let width = K / 128;
     (0..grid_cells(N, K))
         .map(|c| 2f32.powi(-6 - ((c / width + c % width) % 4) as i32))
@@ -152,14 +152,14 @@ pub(super) fn gemv_fp8_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
     for (what, faulty) in faults {
         w.set_grid(gpu, &faulty)?;
         let (one, batch) = run(&w)?;
-        expect_planted(
+        expect_planted_only(
             &format!("gemv_fp8_reference {what}"),
             &one,
             &want[..N],
             &bound,
             &in_block_row,
         )?;
-        expect_planted(
+        expect_planted_only(
             &format!("gemv_fp8_rows {what}"),
             &batch,
             &want,
@@ -173,14 +173,14 @@ pub(super) fn gemv_fp8_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
     w.set_bytes(gpu, &bytes)?;
     let (one, batch) = run(&w)?;
     let at_row = |i: usize| i % N == BYTE_ROW;
-    expect_planted(
+    expect_planted_only(
         "gemv_fp8_reference one byte flipped",
         &one,
         &want[..N],
         &bound,
         &at_row,
     )?;
-    expect_planted(
+    expect_planted_only(
         "gemv_fp8_rows one byte flipped",
         &batch,
         &want,

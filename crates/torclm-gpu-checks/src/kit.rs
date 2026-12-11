@@ -254,6 +254,31 @@ pub fn expect_planted(
     }
 }
 
+/// A planted fault whose effect is confined to its place: [`expect_planted`], and moreover every
+/// element outside its bound lies where `planted` is true (the comparator alone stops at the first
+/// one). Each element is judged as `compare` judges it.
+pub fn expect_planted_only(
+    what: &str,
+    got: &[f64],
+    want: &[f64],
+    bound: &dyn Fn(usize) -> f64,
+    planted: &dyn Fn(usize) -> bool,
+) -> Result<(), String> {
+    expect_planted(what, got, want, bound, planted)?;
+    let outside = (0..got.len())
+        .find(|&i| !planted(i) && compare(&got[i..=i], &want[i..=i], &|_| bound(i)).is_err());
+    match outside {
+        None => Ok(()),
+        Some(i) => Err(format!(
+            "{what}: element {i}, away from the planted place, is outside its bound too \
+             ({} against {}, bound {:e})",
+            got[i],
+            want[i],
+            bound(i)
+        )),
+    }
+}
+
 /// The median of the values (the upper middle for an even count).
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);

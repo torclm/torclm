@@ -28,6 +28,7 @@ use cuda_host::RowWidth;
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
+use crate::fp8;
 use crate::registry::ModuleInfo;
 
 /// Side of the output tile, of the `k` step, and of the thread block (16 x 16 = 256 threads): the
@@ -48,7 +49,7 @@ pub const MAX_ROWS: usize = 65_535 * TILE as usize;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "gemm",
-    kernels: &["gemm_reference"],
+    kernels: &["gemm_reference", "gemm_fp8_reference"],
 };
 
 /// The longest chain of rounded FP32 operations from a product to an output, for the bound
@@ -143,6 +144,95 @@ mod kernels {
             *cell = Bf16::from_f32(acc);
         }
     }
+    /// `gemm_reference` on FP8 weights: `w` is `[n][k]` e4m3 bytes with its grid `scales`
+    /// (`[n / 128][k / 128]` FP32). Each thread loads its value of `w`'s tile and dequantizes it
+    /// by the rule of [`fp8`] (`fp8::dequant`: widened to FP32, times the scale of its 128 x 128
+    /// block in FP32, rounded once to BF16), so the tile holds what `gemm_reference` loads from
+    /// the dequantized matrix; the rest is `gemm_reference`. The host checks that `n` and `k` are
+    /// multiples of 128 and that the grid has one scale per block.
+    #[kernel]
+    #[launch_contract(
+        domain = 2,
+        block = (16, 16, 1),
+        requires = (
+            x.len() >= m * k,
+            w.len() >= n * k,
+            scales.len() * 16384 >= n * k,
+            y.len() >= m * n
+        )
+    )]
+    pub fn gemm_fp8_reference(
+        x: &[Bf16],
+        w: &[u8],
+        scales: &[f32],
+        m: u64,
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16, Runtime2DIndex>,
+    ) {
+        static mut X_TILE: SharedArray<f32, TILE_VALUES> = SharedArray::UNINIT;
+        static mut W_TILE: SharedArray<f32, TILE_VALUES> = SharedArray::UNINIT;
+
+        let (tx, ty) = (
+            thread::threadIdx_x() as usize,
+            thread::threadIdx_y() as usize,
+        );
+        let tile = TILE as usize;
+        let (m, n, k) = (m as usize, n as usize, k as usize);
+        let x_row = thread::blockIdx_y() as usize * tile + ty;
+        let w_row = thread::blockIdx_x() as usize * tile + ty;
+
+        let mut acc = 0.0f32;
+        let mut k0 = 0usize;
+        while k0 < k {
+            let (mut xv, mut wv) = (0.0f32, 0.0f32);
+            let j = k0 + tx;
+            if j < k {
+                if x_row < m {
+                    // SAFETY: x_row < m and j < k, so the index is below m * k <= x.len()
+                    // (launch contract).
+                    xv = unsafe { x.get_unchecked(x_row * k + j) }.to_f32();
+                }
+                if w_row < n {
+                    // SAFETY: w_row < n and j < k: the byte is below n * k <= w.len(), and its
+                    // cell (w_row / 128) (k / 128) + j / 128 below (n / 128) (k / 128) <=
+                    // scales.len() (launch contract; the host checks n and k are multiples of
+                    // 128).
+                    let (byte, scale) = unsafe {
+                        (
+                            *w.get_unchecked(w_row * k + j),
+                            *scales.get_unchecked((w_row / 128) * (k / 128) + j / 128),
+                        )
+                    };
+                    wv = fp8::dequant(u16::from(byte), scale).0;
+                }
+            }
+            // SAFETY: ty, tx < 16, so ty * 17 + tx < TILE_VALUES; each thread writes its own
+            // slot, and the barrier below orders the writes before any read.
+            unsafe {
+                X_TILE[ty * TILE_STRIDE + tx] = xv;
+                W_TILE[ty * TILE_STRIDE + tx] = wv;
+            }
+            thread::sync_threads();
+
+            let mut i = 0usize;
+            while i < tile {
+                // SAFETY: ty, tx, i < 16, so both indices are below TILE_VALUES; every slot was
+                // written before the barrier above, and none is written before the next one.
+                acc += unsafe { X_TILE[ty * TILE_STRIDE + i] * W_TILE[tx * TILE_STRIDE + i] };
+                i += 1;
+            }
+            thread::sync_threads();
+            k0 += tile;
+        }
+
+        if let Some(idx) = thread::index_2d_runtime(&y)
+            && idx.row() < m
+            && let Some(cell) = y.get_mut(idx)
+        {
+            *cell = Bf16::from_f32(acc);
+        }
+    }
 }
 
 /// The GEMM kernel, loaded on a device.
@@ -228,6 +318,78 @@ impl GemmKernels {
                 &prepared,
                 x,
                 w,
+                m as u64,
+                n as u64,
+                k as u64,
+                RowWidth::new(y, columns),
+            )
+            .map_err(|e| launch_error(e.to_string()))
+    }
+
+    /// `y = x . w^T` on FP8 weights, the readable reference of `gemm_mma_fp8`: `x` is `m x k`
+    /// BF16, `w` the `[n][k]` FP8 matrix with its grid `scales` (`[n / 128][k / 128]` FP32), `y`
+    /// is `m x n` BF16. Each weight is dequantized by the rule of [`fp8`] as the tile is loaded,
+    /// then the arithmetic of [`matmul_t`](Self::matmul_t), so an output has the bits
+    /// `gemm_reference` gives on the dequantized matrix. Asynchronous: ordered on `stream`.
+    ///
+    /// Refused ([`GpuError::KernelLaunch`]), with nothing launched, as `fp8::check_matrix`
+    /// refuses the matrix and its grid (`n` or `k` zero or not a multiple of 128, a grid of
+    /// another shape, a short or misaligned `w`), when `m` is above [`MAX_ROWS`], `n` does not
+    /// fit 32 bits, or `x` holds fewer than `m * k` values or `y` fewer than `m * n`. With `m`
+    /// zero there is nothing to compute and nothing is launched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_t_fp8(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        w: &DeviceBuffer<u8>,
+        scales: &DeviceBuffer<f32>,
+        m: usize,
+        n: usize,
+        k: usize,
+        y: &mut DeviceBuffer<Bf16>,
+    ) -> Result<(), GpuError> {
+        const KERNEL: &str = "gemm_fp8_reference";
+        let launch_error = |detail: String| GpuError::KernelLaunch {
+            kernel: KERNEL,
+            detail,
+        };
+        fp8::check_matrix(KERNEL, w, scales, n, k)?;
+        if m > MAX_ROWS {
+            return Err(launch_error(format!(
+                "{m} rows; a launch computes at most {MAX_ROWS}"
+            )));
+        }
+        let columns = u32::try_from(n)
+            .map_err(|_| launch_error(format!("{n} columns do not fit 32 bits")))?;
+        let size = |a: usize, b: usize| {
+            a.checked_mul(b)
+                .ok_or_else(|| launch_error(format!("{a} x {b} values overflow")))
+        };
+        for (name, have, need) in [("x", x.len(), size(m, k)?), ("y", y.len(), size(m, n)?)] {
+            if have < need {
+                return Err(launch_error(format!(
+                    "{name} holds {have} values; it needs {need}"
+                )));
+            }
+        }
+        if m == 0 {
+            return Ok(());
+        }
+        let grid = (columns.div_ceil(TILE), (m as u32).div_ceil(TILE));
+        let config = LaunchConfig2D::new(grid, (TILE, TILE), 0);
+        let prepared = self
+            .module
+            .prepare_gemm_fp8_reference(config)
+            .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
+        self.module
+            .gemm_fp8_reference(
+                stream,
+                &prepared,
+                x,
+                w,
+                scales,
                 m as u64,
                 n as u64,
                 k as u64,

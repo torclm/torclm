@@ -22,6 +22,7 @@ pub mod embed;
 pub mod fp8;
 pub mod gemm;
 pub mod gemm_mma;
+pub mod gemm_mma_fp8;
 pub mod gemv;
 pub mod gemv_fp8;
 pub mod launches;

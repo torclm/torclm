@@ -30,19 +30,19 @@ pub const LARGE_STAGES: usize = 3;
 pub const GROUP_M: usize = 8;
 
 /// Words in a stage row (32 BF16 values), and 16-byte chunks in one.
-pub(super) const ROW_WORDS: usize = K_TILE / 2;
-pub(super) const ROW_CHUNKS: usize = 4;
-pub(super) const CHUNK_WORDS: usize = 4;
+pub(crate) const ROW_WORDS: usize = K_TILE / 2;
+pub(crate) const ROW_CHUNKS: usize = 4;
+pub(crate) const CHUNK_WORDS: usize = 4;
 
 /// Words of one stage of each operand, and of each ring.
-pub(super) const SMALL_A_STAGE: usize = SMALL_MAX_ROWS * ROW_WORDS;
-pub(super) const SMALL_B_STAGE: usize = SMALL_TILE_N * ROW_WORDS;
-pub(super) const SMALL_A_RING: usize = SMALL_STAGES * SMALL_A_STAGE;
-pub(super) const SMALL_B_RING: usize = SMALL_STAGES * SMALL_B_STAGE;
-pub(super) const LARGE_A_STAGE: usize = LARGE_TILE_M * ROW_WORDS;
-pub(super) const LARGE_B_STAGE: usize = LARGE_TILE_N * ROW_WORDS;
-pub(super) const LARGE_A_RING: usize = LARGE_STAGES * LARGE_A_STAGE;
-pub(super) const LARGE_B_RING: usize = LARGE_STAGES * LARGE_B_STAGE;
+pub(crate) const SMALL_A_STAGE: usize = SMALL_MAX_ROWS * ROW_WORDS;
+pub(crate) const SMALL_B_STAGE: usize = SMALL_TILE_N * ROW_WORDS;
+pub(crate) const SMALL_A_RING: usize = SMALL_STAGES * SMALL_A_STAGE;
+pub(crate) const SMALL_B_RING: usize = SMALL_STAGES * SMALL_B_STAGE;
+pub(crate) const LARGE_A_STAGE: usize = LARGE_TILE_M * ROW_WORDS;
+pub(crate) const LARGE_B_STAGE: usize = LARGE_TILE_N * ROW_WORDS;
+pub(crate) const LARGE_A_RING: usize = LARGE_STAGES * LARGE_A_STAGE;
+pub(crate) const LARGE_B_RING: usize = LARGE_STAGES * LARGE_B_STAGE;
 
 /// Bytes of dynamic shared memory a block of `gemm_mma_large` takes: its two rings (the
 /// kernel's `dynamic_shared`, a literal there, kept equal by a test). Within the 99 KiB the
@@ -64,20 +64,20 @@ const _: () = assert!(
 
 /// Groups of copies `cp.async.wait_group` may leave pending when the oldest stage must have
 /// landed: the stages in flight ahead of it.
-pub(super) const SMALL_PENDING: u32 = SMALL_STAGES as u32 - 2;
-pub(super) const LARGE_PENDING: u32 = LARGE_STAGES as u32 - 2;
+pub(crate) const SMALL_PENDING: u32 = SMALL_STAGES as u32 - 2;
+pub(crate) const LARGE_PENDING: u32 = LARGE_STAGES as u32 - 2;
 
 /// Warps of `gemm_mma_large` along columns (2 x 4), and the piece of the tile each computes.
-pub(super) const LARGE_WARPS_N: usize = 4;
-pub(super) const WARP_M: usize = 64;
-pub(super) const WARP_N: usize = 32;
+pub(crate) const LARGE_WARPS_N: usize = 4;
+pub(crate) const WARP_M: usize = 64;
+pub(crate) const WARP_N: usize = 32;
 const _: () = assert!(
     (LARGE_TILE_M / WARP_M) * (LARGE_TILE_N / WARP_N) * 32 == LARGE_THREADS as usize
         && LARGE_TILE_N / WARP_N == LARGE_WARPS_N
 );
 /// MMA tiles of a warp's piece: 4 of 16 rows, 4 of 8 columns.
-pub(super) const WARP_TILES_M: usize = WARP_M / MMA_M;
-pub(super) const WARP_TILES_N: usize = WARP_N / MMA_N;
+pub(crate) const WARP_TILES_M: usize = WARP_M / MMA_M;
+pub(crate) const WARP_TILES_N: usize = WARP_N / MMA_N;
 
 /// `gemm_mma_deep`, the configuration of a deep product (`k` more than [`DEEP_K_OVER_N_ABOVE`]
 /// times `n`, a projection back from the feed-forward width) of at least [`DEEP_MIN_ROWS`]
@@ -97,19 +97,19 @@ pub const DEEP_MIN_ROWS: usize = 1024;
 /// checkpoint's attention output projection, whose `k` is exactly twice `n` (2,048 x 1,024),
 /// stays on `gemm_mma_large`, where it was never measured against the deep tile.
 pub const DEEP_K_OVER_N_ABOVE: usize = 2;
-pub(super) const DEEP_A_STAGE: usize = DEEP_TILE_M * ROW_WORDS;
-pub(super) const DEEP_B_STAGE: usize = DEEP_TILE_N * ROW_WORDS;
-pub(super) const DEEP_A_RING: usize = DEEP_STAGES * DEEP_A_STAGE;
+pub(crate) const DEEP_A_STAGE: usize = DEEP_TILE_M * ROW_WORDS;
+pub(crate) const DEEP_B_STAGE: usize = DEEP_TILE_N * ROW_WORDS;
+pub(crate) const DEEP_A_RING: usize = DEEP_STAGES * DEEP_A_STAGE;
 /// Bytes of dynamic shared memory a block of `gemm_mma_deep` takes (its `dynamic_shared`,
 /// kept equal by a test): the opt-in the launch contract makes is needed here.
 pub const DEEP_SHARED_BYTES: usize = 4 * (DEEP_A_RING + DEEP_STAGES * DEEP_B_STAGE);
 const _: () = assert!(DEEP_SHARED_BYTES <= 101_376);
 const _: () = assert!(DEEP_TILE_M.is_multiple_of(64) && DEEP_TILE_N.is_multiple_of(64));
-pub(super) const DEEP_PENDING: u32 = DEEP_STAGES as u32 - 2;
+pub(crate) const DEEP_PENDING: u32 = DEEP_STAGES as u32 - 2;
 /// Warps of `gemm_mma_deep` along columns (4 x 2), and the piece of the tile each computes.
-pub(super) const DEEP_WARPS_N: usize = 2;
-pub(super) const DEEP_WARP_N: usize = 64;
-pub(super) const DEEP_WARP_TILES_N: usize = DEEP_WARP_N / MMA_N;
+pub(crate) const DEEP_WARPS_N: usize = 2;
+pub(crate) const DEEP_WARP_N: usize = 64;
+pub(crate) const DEEP_WARP_TILES_N: usize = DEEP_WARP_N / MMA_N;
 const _: () = assert!(
     (DEEP_TILE_M / WARP_M) * (DEEP_TILE_N / DEEP_WARP_N) * 32 == LARGE_THREADS as usize
         && DEEP_TILE_N / DEEP_WARP_N == DEEP_WARPS_N
@@ -168,13 +168,13 @@ const fn tile_in_groups(block: usize, tiles_m: usize, tiles_n: usize) -> (usize,
 
 /// The word of a stage where chunk `q` (`0..4`) of row `row` starts: the XOR swizzle.
 #[inline(always)]
-pub(super) const fn chunk_word(row: usize, q: usize) -> usize {
+pub(crate) const fn chunk_word(row: usize, q: usize) -> usize {
     row * ROW_WORDS + (q ^ ((row >> 1) & 3)) * CHUNK_WORDS
 }
 
 /// Checks the sizes of a launch (`lens` are `x`, `w` and `y`'s lengths) and returns its number
 /// of blocks: `None` when `m` or `n` is zero (nothing to compute).
-pub(super) fn grid(
+pub(crate) fn grid(
     m: usize,
     n: usize,
     k: usize,

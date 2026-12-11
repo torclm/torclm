@@ -19,7 +19,7 @@ use crate::Bf16;
 /// a barrier follows.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn copy_chunk(
+pub(crate) unsafe fn copy_chunk(
     stage: *mut u32,
     row: usize,
     q: usize,
@@ -59,7 +59,7 @@ pub(super) unsafe fn copy_chunk(
 /// # Safety
 /// `stage` points into a shared array holding rows `row0 .. row0 + 16` of the stage.
 #[inline(always)]
-pub(super) unsafe fn x4_address(stage: *const u32, row0: usize, sub: usize, lane: usize) -> u32 {
+pub(crate) unsafe fn x4_address(stage: *const u32, row0: usize, sub: usize, lane: usize) -> u32 {
     let row = row0 + lane % 16;
     // SAFETY: the caller's contract: the row is inside the shared array.
     unsafe {
@@ -68,12 +68,12 @@ pub(super) unsafe fn x4_address(stage: *const u32, row0: usize, sub: usize, lane
 }
 
 /// A launch's operands: `x` (`m x k`) and `w` (`n x k`).
-pub(super) struct Operands<'a> {
-    pub(super) x: &'a [Bf16],
-    pub(super) w: &'a [Bf16],
-    pub(super) m: usize,
-    pub(super) n: usize,
-    pub(super) k: usize,
+pub(crate) struct Operands<'a> {
+    pub(crate) x: &'a [Bf16],
+    pub(crate) w: &'a [Bf16],
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
 }
 
 /// The copies of tile `t` into its stage of a prompt configuration's rings (`ROWS_A` rows of
@@ -86,7 +86,7 @@ pub(super) struct Operands<'a> {
 /// the kernel's, issued in the iteration of tile `t - (STAGES - 1)`, after its barrier,
 /// which follows every read of the stage (tile `t - STAGES`'s).
 #[inline(always)]
-pub(super) unsafe fn issue_ring<const ROWS_A: usize, const ROWS_B: usize, const STAGES: usize>(
+pub(crate) unsafe fn issue_ring<const ROWS_A: usize, const ROWS_B: usize, const STAGES: usize>(
     t: usize,
     tiles: usize,
     tid: usize,
