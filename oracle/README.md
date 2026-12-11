@@ -222,6 +222,8 @@ value (for Qwen3 1.0 becomes 1 + 2⁻²³), teacher-forced from it, the same att
 (`-bf16p-nudge`); the manifest records `nudge` (`"rope inv_freq[0] + 1 FP32 ulp"`) and both
 values. `cargo xtask oracle-sensitivity` then classes each prompt (`docs/checks.md`).
 
+**Limits.** Every tolerance file derived since 10 December 2026 adds `--corpus-gap-floor`: the corpus limit is never smaller than twice the widest corpus NLL difference among the references (the decisions of 10 and 11 December 2026, `docs/checks.md`). The FP8 files in use are listed there (`-v2` for the `--exact` sets of both checkpoints and NVIDIA's default mode, the first files for Qwen's default mode).
+
 **Quality** (informative). `--dequantize-fp8` with eager attention may be teacher-forced from
 the BF16 model's reference (another revision; only that combination is accepted), its manifest's
 `teacher_forced_from` then naming that model and revision; `cargo xtask oracle-quality` gives the
@@ -244,7 +246,8 @@ python generate.py --model <snapshot> --dequantize-fp8 --attention sdpa --teache
 python generate.py --model <snapshot> --dequantize-fp8 --attention torclm_gemm_bf16p --teacher-forced-from <rev>-bf16p --out <rev>-bf16p-gemm
 python generate.py --model <snapshot> --dequantize-fp8 --attention torclm_bf16p --nudge-rope-freq --teacher-forced-from <rev>-bf16p --out <rev>-bf16p-nudge
 python generate.py --model <snapshot> --dequantize-fp8 --teacher-forced-from <bf16 model's -fp32r folder> --out <rev>-quality
-cargo xtask oracle-tolerances --reference <rev>-bf16p --second <rev>-bf16p-sdpa --third <rev>-bf16p-gemm --widest-pair --out tolerances-<rev8>-bf16p.json
+cargo xtask oracle-tolerances --reference <rev>-fp32r --second <rev>-fp32r-sdpa --third <rev>-fp32r-gemm --corpus-gap-floor --out tolerances-<rev8>.json
+cargo xtask oracle-tolerances --reference <rev>-bf16p --second <rev>-bf16p-sdpa --third <rev>-bf16p-gemm --widest-pair --corpus-gap-floor --out tolerances-<rev8>-bf16p.json
 cargo xtask oracle-sensitivity --reference <rev>-bf16p --nudged <rev>-bf16p-nudge --tolerances tolerances-<rev8>-bf16p.json --out tolerances-<rev8>-bf16p.sensitivity.json
 cargo xtask oracle-quality --reference <bf16 model's -fp32r folder> --candidate <rev>-quality --out quality-<rev8>.json
 ```

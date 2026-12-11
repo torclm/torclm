@@ -1,0 +1,112 @@
+{
+  "reference": "ref",
+  "second_reference": "ref-sdpa",
+  "multiplier": 2,
+  "spread": {
+    "gap_shift": 0.0625,
+    "top1": 0.0625,
+    "mean_abs": 0.03125,
+    "nll": 0.0625,
+    "nll_corpus": 0.006944444444444444,
+    "nll_corpus_standard_error": 0.020833333333333332
+  },
+  "corpus_limit": "epsilon_nll_corpus is twice the widest of the three pairwise standard errors of the corpus NLL difference among the three references (first and second, first and third, second and third): for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts; the other tolerances are twice the first pair's spread; the engine's numbers play no part",
+  "delta": 0.125,
+  "epsilon": 0.125,
+  "epsilon_mean": 0.0625,
+  "epsilon_nll": 0.125,
+  "epsilon_nll_corpus": 0.041666666666666664,
+  "uncertain_gap": 1.0,
+  "plausible_logprob": -10.0,
+  "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
+  "free_run_consequences": [
+    {
+      "prompt": "p0",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p1",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p2",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p3",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p4",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p5",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p6",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p7",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p8",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    }
+  ],
+  "date": "2026-12-11",
+  "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
+  "third_reference": "ref-gemm",
+  "spread_third": {
+    "gap_shift": 0.0078125,
+    "top1": 0.0078125,
+    "mean_abs": 0.00390625,
+    "nll": 0.0078125,
+    "nll_corpus": 0.0078125,
+    "nll_corpus_standard_error": 0.0026041666666666665
+  },
+  "corpus_standard_errors": [
+    {
+      "pair": [
+        "first",
+        "second"
+      ],
+      "nll_corpus_standard_error": 0.020833333333333332
+    },
+    {
+      "pair": [
+        "first",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.0026041666666666665
+    },
+    {
+      "pair": [
+        "second",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.020706354933813478
+    }
+  ]
+}

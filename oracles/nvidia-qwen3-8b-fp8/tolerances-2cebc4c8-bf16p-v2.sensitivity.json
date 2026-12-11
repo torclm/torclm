@@ -1,0 +1,83 @@
+{
+  "reference": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-bf16p",
+  "nudged": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-bf16p-nudge",
+  "tolerances": "tolerances-2cebc4c8-bf16p-v2.json",
+  "tolerances_sha256": "2017a2ed8c9dc68efa2aca74d2f29b025c26a11803d316ad7304a4e22d53bfed",
+  "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+  "date": "2026-12-11",
+  "share": 0.5,
+  "prompts": [
+    {
+      "prompt": "01-one-line",
+      "gap_shift": 0.0,
+      "top1": 0.0,
+      "mean_abs": 0.0,
+      "nll": 0.0,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "02-long-text",
+      "gap_shift": 0.2500000298023224,
+      "top1": 0.11209839582443237,
+      "mean_abs": 0.08650903895437288,
+      "nll": 0.007343884680046209,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "03-three-turns",
+      "gap_shift": 0.0,
+      "top1": 0.0,
+      "mean_abs": 0.0,
+      "nll": 0.0,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "04-tools",
+      "gap_shift": 0.0,
+      "top1": 3.6948476918041706e-6,
+      "mean_abs": 1.4947436428638102e-7,
+      "nll": 2.8830769341795765e-8,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "05-thinking-on",
+      "gap_shift": 0.0,
+      "top1": 0.0,
+      "mean_abs": 0.0,
+      "nll": 0.0,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "06-thinking-off",
+      "gap_shift": 0.0,
+      "top1": 0.0,
+      "mean_abs": 0.0,
+      "nll": 0.0,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "07-french-chinese",
+      "gap_shift": 0.0,
+      "top1": 0.0,
+      "mean_abs": 0.0,
+      "nll": 0.0,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "gap_shift": 0.0,
+      "top1": 0.0,
+      "mean_abs": 0.0,
+      "nll": 0.0,
+      "over_half": [],
+      "sensitive": false
+    }
+  ]
+}

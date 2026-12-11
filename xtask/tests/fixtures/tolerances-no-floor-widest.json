@@ -1,0 +1,144 @@
+{
+  "reference": "ref",
+  "second_reference": "ref-sdpa",
+  "multiplier": 2,
+  "spread": {
+    "gap_shift": 0.0625,
+    "top1": 0.0625,
+    "mean_abs": 0.03125,
+    "nll": 0.0625,
+    "nll_corpus": 0.006944444444444444,
+    "nll_corpus_standard_error": 0.020833333333333332
+  },
+  "corpus_limit": "epsilon_nll_corpus is twice the widest of the three pairwise standard errors of the corpus NLL difference among the three references (first and second, first and third, second and third): for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts; the other tolerances are twice the widest pair's spread too (see method); the engine's numbers play no part",
+  "delta": 0.140625,
+  "epsilon": 0.140625,
+  "epsilon_mean": 0.0703125,
+  "epsilon_nll": 0.140625,
+  "epsilon_nll_corpus": 0.041666666666666664,
+  "uncertain_gap": 1.0,
+  "plausible_logprob": -10.0,
+  "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
+  "free_run_consequences": [
+    {
+      "prompt": "p0",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p1",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p2",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p3",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p4",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p5",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p6",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p7",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "p8",
+      "positions": 1,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": null
+    }
+  ],
+  "date": "2026-12-11",
+  "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
+  "third_reference": "ref-gemm",
+  "spread_third": {
+    "gap_shift": 0.0078125,
+    "top1": 0.0078125,
+    "mean_abs": 0.00390625,
+    "nll": 0.0078125,
+    "nll_corpus": 0.0078125,
+    "nll_corpus_standard_error": 0.0026041666666666665
+  },
+  "corpus_standard_errors": [
+    {
+      "pair": [
+        "first",
+        "second"
+      ],
+      "nll_corpus_standard_error": 0.020833333333333332
+    },
+    {
+      "pair": [
+        "first",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.0026041666666666665
+    },
+    {
+      "pair": [
+        "second",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.020706354933813478
+    }
+  ],
+  "limits_method": "widest_pair",
+  "method": "every limit is twice the widest of the three pairs of references (first and second, first and third, second and third), measure by measure: delta from the largest gap shift, epsilon from the largest top-1 difference, epsilon_mean and epsilon_nll from the largest per-prompt mean and NLL differences, epsilon_nll_corpus from the largest pairwise standard error of the corpus NLL difference; the second and third pair is measured on the first reference's positions and ids (its uncertain positions, plausible ids and greedy ids), with the second's log-probabilities in place of the first's; the second and the third must each pass the rule against the first under these limits; the engine's numbers play no part (the owner's rule of 7 December 2026 for lossy modes)",
+  "spread_second_third": {
+    "gap_shift": 0.0703125,
+    "top1": 0.0703125,
+    "mean_abs": 0.03515625,
+    "nll": 0.0703125,
+    "nll_corpus": 0.0008680555555555555,
+    "nll_corpus_standard_error": 0.020706354933813478
+  },
+  "spread_widest": {
+    "gap_shift": {
+      "value": 0.0703125,
+      "pair": "second and third"
+    },
+    "top1": {
+      "value": 0.0703125,
+      "pair": "second and third"
+    },
+    "mean_abs": {
+      "value": 0.03515625,
+      "pair": "second and third"
+    },
+    "nll": {
+      "value": 0.0703125,
+      "pair": "second and third"
+    },
+    "nll_corpus_standard_error": {
+      "value": 0.020833333333333332,
+      "pair": "first and second"
+    }
+  }
+}
