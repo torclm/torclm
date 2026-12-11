@@ -1,4 +1,4 @@
-//! `cargo xtask oracle-tolerances --reference <dir> --second <dir> [--third <dir> [--widest-pair]] --out <file> [--delta-from <file>]`
+//! `cargo xtask oracle-tolerances --reference <dir> --second <dir> [--third <dir> [--widest-pair]] [--corpus-gap-floor] --out <file> [--delta-from <file>]`
 //!
 //! Derives the oracle tolerances from two references and writes them down: twice the largest
 //! difference between the second reference's teacher-forced scores and the first reference's
@@ -48,6 +48,14 @@
 //! the first under these limits, or nothing is written. The file records `limits_method`,
 //! `method`, the second and third pair's spread and, per measure, the widest value and its pair.
 //! Without the flag the output is what it was.
+//!
+//! `--corpus-gap-floor` (with two references or three, with or without `--widest-pair`): the
+//! owner's decision of 10 December 2026, for every derivation from then on. ε_nll_corpus is the
+//! larger of twice the widest pairwise standard error and the widest pairwise |corpus NLL
+//! difference| among the references given, so a consistent bias between two correct references
+//! is never outside the limit (`tolerances/corpus_floor.rs`). Every other limit keeps its method.
+//! The file records `epsilon_nll_corpus_terms` (both terms, their pairs, which set the limit).
+//! Without the flag the output is what it was, so earlier files reproduce.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -60,12 +68,13 @@ use torclm_oracle::{
     corpus_nll_standard_error_between, free_run, read_dir, spread, teacher_forced, tolerances,
 };
 
+mod corpus_floor;
 mod inputs;
 mod widest;
 
 use inputs::{lender, replaced, same_checkpoint, uncertain_positions};
 
-const USAGE: &str = "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> [--third <dir> [--widest-pair]] --out <file> [--delta-from <tolerances file>] [--supersedes <tolerances file> --reason <text>]";
+const USAGE: &str = "usage: cargo xtask oracle-tolerances --reference <dir> --second <dir> [--third <dir> [--widest-pair]] [--corpus-gap-floor] --out <file> [--delta-from <tolerances file>] [--supersedes <tolerances file> --reason <text>]";
 
 /// A near-tie width above this makes position 0 of the three-turn oracle (gap 0.125) a near-tie,
 /// which ends its free run before it starts. The owner lifted the stop at this value (decision
@@ -84,6 +93,9 @@ pub struct Options {
     pub third: Option<PathBuf>,
     /// Every limit from the widest of the three pairs (a lossy mode's method; needs `third`).
     pub widest_pair: bool,
+    /// ε_nll_corpus no smaller than the widest corpus difference among the references (the
+    /// owner's decision of 10 December 2026; every new derivation uses it).
+    pub corpus_gap_floor: bool,
     /// The file to write; it must not exist.
     pub out: PathBuf,
     /// A tolerances file to take δ from, only when this pair has no uncertain position.
@@ -97,11 +109,15 @@ pub struct Options {
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let (mut reference, mut second, mut out, mut delta_from) = (None, None, None, None);
     let (mut supersedes, mut reason, mut third) = (None, None, None);
-    let mut widest_pair = false;
+    let (mut widest_pair, mut corpus_gap_floor) = (false, false);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         if flag == "--widest-pair" {
             widest_pair = true;
+            continue;
+        }
+        if flag == "--corpus-gap-floor" {
+            corpus_gap_floor = true;
             continue;
         }
         let value = it
@@ -138,6 +154,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             second,
             third,
             widest_pair,
+            corpus_gap_floor,
             out,
             delta_from,
             supersedes,
@@ -271,6 +288,36 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             Some(w)
         }
         _ => None,
+    };
+    let floor = match options.corpus_gap_floor {
+        false => None,
+        true => {
+            let mut pairs = vec![(
+                widest::PAIRS[0],
+                measured.nll_corpus,
+                measured.nll_corpus_standard_error,
+            )];
+            if let Some((_, files, against_first, _)) = &third {
+                let between = match &widest {
+                    Some(w) => w.between,
+                    None => torclm_oracle::spread_between(&first, &second, files)
+                        .map_err(|e| e.to_string())?,
+                };
+                pairs.push((
+                    widest::PAIRS[1],
+                    against_first.nll_corpus,
+                    against_first.nll_corpus_standard_error,
+                ));
+                pairs.push((
+                    widest::PAIRS[2],
+                    between.nll_corpus,
+                    between.nll_corpus_standard_error,
+                ));
+            }
+            let f = corpus_floor::Floor::of(&pairs);
+            tol.epsilon_nll_corpus = f.limit();
+            Some(f)
+        }
     };
     let replaced = match &options.supersedes {
         Some((file, reason)) => Some(replaced(file, reason, &folder_name(&options.reference))?),
@@ -443,14 +490,20 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         lines.extend(w.lines());
         w.record(&mut doc);
     }
+    if let Some(f) = &floor {
+        lines.push(f.line());
+        f.record(&mut doc);
+    }
     if let Some(old) = replaced {
         lines.push(format!(
             "supersedes {} (sha256 {}): epsilon_nll_corpus {} -> {}",
             old.file, old.sha256, old.epsilon_nll_corpus, tol.epsilon_nll_corpus
         ));
-        doc["rule"] = json!(
+        doc["rule"] = json!(if floor.is_some() {
+            "replaces the file named in supersedes, for the reason given (which says whether TorcLM had been compared with these references); never loosened without a stated reason; a change is a new file saying why"
+        } else {
             "derived after TorcLM had been compared with these references, for the reason given; never loosened without a stated reason; a change is a new file saying why"
-        );
+        });
         doc["supersedes"] = json!({
             "file": old.file,
             "sha256": old.sha256,

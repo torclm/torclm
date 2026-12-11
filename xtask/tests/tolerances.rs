@@ -87,6 +87,7 @@ fn lend(a: &Path, b: &Path, out: &Path, from: &Path) -> Result<String, String> {
             second: b.to_path_buf(),
             third: None,
             widest_pair: false,
+            corpus_gap_floor: false,
             out: out.to_path_buf(),
             delta_from: Some(from.to_path_buf()),
             supersedes: None,
@@ -107,6 +108,7 @@ fn delta_from_lends_a_checked_delta_and_records_it() {
             second: b.clone(),
             third: None,
             widest_pair: false,
+            corpus_gap_floor: false,
             out: out.clone(),
             delta_from: None,
             supersedes: None,
@@ -293,6 +295,7 @@ fn derives_and_refuses_to_overwrite() {
         second: b.clone(),
         third: None,
         widest_pair: false,
+        corpus_gap_floor: false,
         out: out.clone(),
         delta_from: None,
         supersedes: None,
@@ -327,6 +330,7 @@ fn a_superseding_file_names_the_old_one_and_why() {
         second: b.clone(),
         third: None,
         widest_pair: false,
+        corpus_gap_floor: false,
         out: old.clone(),
         delta_from: None,
         supersedes: None,
@@ -388,6 +392,7 @@ fn a_regenerated_reference_may_supersede_the_file_of_the_one_it_replaces() {
         second: b,
         third: None,
         widest_pair: false,
+        corpus_gap_floor: false,
         out: old.clone(),
         delta_from: None,
         supersedes: None,
@@ -432,6 +437,7 @@ fn a_zero_spread_writes_nothing() {
             second: b,
             third: None,
             widest_pair: false,
+            corpus_gap_floor: false,
             out: out.clone(),
             delta_from: None,
             supersedes: None,
@@ -479,6 +485,7 @@ fn a_third_reference_sets_the_corpus_limit_from_the_widest_pair() {
         second: b,
         third: Some(c),
         widest_pair: false,
+        corpus_gap_floor: false,
         out: out.clone(),
         delta_from: None,
         supersedes: None,
@@ -514,6 +521,7 @@ fn a_third_reference_outside_the_rule_writes_nothing() {
             second: b,
             third: Some(c),
             widest_pair: false,
+            corpus_gap_floor: false,
             out: out.clone(),
             delta_from: None,
             supersedes: None,
@@ -543,6 +551,7 @@ fn a_second_reference_of_another_checkpoint_is_refused() {
         second: b,
         third: None,
         widest_pair: false,
+        corpus_gap_floor: false,
         out: out.clone(),
         delta_from: None,
         supersedes: None,
@@ -570,6 +579,7 @@ fn a_nudged_first_or_a_run_forced_from_another_revision_is_refused() {
         second: b.clone(),
         third: None,
         widest_pair: false,
+        corpus_gap_floor: false,
         out: out.clone(),
         delta_from: None,
         supersedes: None,
@@ -787,4 +797,117 @@ fn the_second_third_pair_is_measured_on_the_first_references_positions() {
     assert!((gap - 0.15625).abs() < 1e-12, "{gap}");
     // Same for the pairs with the first: position 1 is not uncertain for them either.
     assert!((v["spread_widest"]["gap_shift"]["value"].as_f64().unwrap() - 0.21875).abs() < 1e-12);
+}
+
+/// A folder of `shifts.len()` one-position prompts (gap 0.5 at each); for a teacher-forced run,
+/// `shifts[i]` moves prompt i's score of the greedy id.
+fn write_prompts(dir: &Path, k: usize, shifts: Option<&[f64]>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let manifest = json!({"model": "m", "revision": "r", "eos_token_ids": [2], "new_tokens": 1, "attention_implementation": "eager"});
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    let top = top20(&[(10, -0.5), (11, -1.0)]);
+    for i in 0..k {
+        let mut file = json!({"id": format!("p{i}"), "input_ids": [1, i], "greedy_ids": [10], "top_logprobs": [top]});
+        if let Some(d) = shifts {
+            let moved: Vec<(u32, f64)> = top
+                .iter()
+                .enumerate()
+                .map(|(j, &(id, lp))| (id, if j == 0 { lp + d[i] } else { lp }))
+                .collect();
+            file["teacher_forced"] =
+                json!({"ids": [10], "top_logprobs": [top], "reference_top_logprobs": [moved]});
+        }
+        std::fs::write(dir.join(format!("p{i}.json")), file.to_string()).unwrap();
+    }
+}
+
+fn floor_args(a: &Path, b: &Path, third: Option<&Path>, out: &Path, floor: bool) -> Options {
+    let mut v = vec![
+        "--reference".to_string(),
+        a.display().to_string(),
+        "--second".into(),
+        b.display().to_string(),
+        "--out".into(),
+        out.display().to_string(),
+    ];
+    if let Some(c) = third {
+        v.extend(["--third".to_string(), c.display().to_string()]);
+    }
+    if floor {
+        v.push("--corpus-gap-floor".into());
+    }
+    parse_args(&v).unwrap()
+}
+
+#[test]
+fn corpus_gap_floor_with_two_references_the_gap_wins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("ref"), tmp.path().join("ref-sdpa"));
+    // Nine prompts, all biased the same way by 0.0625: the corpus difference is 0.0625 and its
+    // standard error a third of it, so twice the standard error (0.041667) is below the gap.
+    write_prompts(&a, 9, None);
+    write_prompts(&b, 9, Some(&[0.0625; 9]));
+    let out = tmp.path().join("tol.json");
+    // Without the flag the gap is outside the limit: nothing written, as before.
+    let err = derive(&floor_args(&a, &b, None, &out, false), "2026-12-11").unwrap_err();
+    assert!(err.contains("corpus"), "{err}");
+    assert!(!out.exists());
+    let printed = derive(&floor_args(&a, &b, None, &out, true), "2026-12-11").unwrap();
+    assert!(
+        printed.contains("set by the corpus difference"),
+        "{printed}"
+    );
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let close = |x: &Value, y: f64| (x.as_f64().unwrap() - y).abs() < 1e-12;
+    assert!(close(&v["epsilon_nll_corpus"], 0.0625));
+    let terms = &v["epsilon_nll_corpus_terms"];
+    assert_eq!(terms["set_by"], "corpus_difference");
+    assert_eq!(terms["corpus_difference"]["pair"], "first and second");
+    assert!(close(
+        &terms["twice_standard_error"]["value"],
+        2.0 * 0.0625 / 3.0
+    ));
+    assert!(
+        v["corpus_limit"]
+            .as_str()
+            .unwrap()
+            .contains("10 December 2026")
+    );
+    // The other limits keep their method: twice the first pair's spread.
+    assert!(close(&v["epsilon"], 0.125));
+}
+
+#[test]
+fn corpus_gap_floor_with_three_references_twice_the_standard_error_wins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("ref-gemm"),
+    );
+    let d = 0.0625;
+    let second: Vec<f64> = (0..9).map(|i| if i < 5 { d } else { -d }).collect();
+    write_prompts(&a, 9, None);
+    write_prompts(&b, 9, Some(&second));
+    write_prompts(&c, 9, Some(&[d / 2.0; 9]));
+    let out = tmp.path().join("tol.json");
+    derive(&floor_args(&a, &b, Some(&c), &out, true), "2026-12-11").unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    // Second and third differ by d/2 on five prompts and by -3d/2 on four.
+    let se_23 = (5.0 * (d / 2.0_f64).powi(2) + 4.0 * (1.5 * d).powi(2)).sqrt() / 9.0;
+    let close = |x: &Value, y: f64| (x.as_f64().unwrap() - y).abs() < 1e-12;
+    let terms = &v["epsilon_nll_corpus_terms"];
+    assert_eq!(terms["set_by"], "twice_standard_error");
+    assert_eq!(terms["twice_standard_error"]["pair"], "second and third");
+    assert!(close(&terms["twice_standard_error"]["value"], 2.0 * se_23));
+    // The widest gap is the third's bias against the first, d/2.
+    assert_eq!(terms["corpus_difference"]["pair"], "first and third");
+    assert!(close(&terms["corpus_difference"]["value"], d / 2.0));
+    assert!(close(&v["epsilon_nll_corpus"], 2.0 * se_23));
+    // The same limit as without the flag, which takes twice the widest standard error too.
+    let plain = tmp.path().join("plain.json");
+    derive(&floor_args(&a, &b, Some(&c), &plain, false), "2026-12-11").unwrap();
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(&plain).unwrap()).unwrap();
+    assert_eq!(p["epsilon_nll_corpus"], v["epsilon_nll_corpus"]);
+    assert!(p.get("epsilon_nll_corpus_terms").is_none());
 }
