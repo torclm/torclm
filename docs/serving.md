@@ -248,6 +248,20 @@ torclm serve --model Qwen/Qwen3-8B --host 0.0.0.0 --port 8000
 - The rest of the engine reads the snapshot folder as any other. The served name is the hub id (`--served-model-name` overrides it), so clients ask for `"model": "Qwen/Qwen3-8B"`; a folder given by path that is a snapshot inside a Hugging Face cache (`.../models--Qwen--Qwen3-8B/snapshots/<commit>`) gets the same name, judged from the path alone, instead of the commit hash.
 - HTTPS uses rustls with the operating system's root certificates (on Linux, `SSL_CERT_FILE` and `SSL_CERT_DIR` point at other ones). **Proxies are not supported**: `HTTPS_PROXY` and the like are ignored, so a machine that reaches the internet only through a proxy downloads with `hf download` and runs TorcLM on the cache. `HF_ENDPOINT` must not hold a user name or password (refused), and a token sent to an `http://` endpoint is warned about.
 
+## FP8 checkpoints
+
+Two FP8 checkpoints of Qwen3-8B are served as they are published, with no conversion step: `Qwen/Qwen3-8B-FP8` (128 × 128 block scales) and `nvidia/Qwen3-8B-FP8` (ModelOpt, per-tensor scales). The revisions checked, the formats accepted and refused, and each checkpoint's quality against the BF16 model are in [checkpoints](checkpoints.md#fp8-checkpoints).
+
+```sh
+export TORCLM_API_KEY=<a long random key>
+torclm serve --model Qwen/Qwen3-8B-FP8 --port 8000
+```
+
+- **Offline, the revision.** `hf download Qwen/Qwen3-8B-FP8` (or a first run without `--offline`) records the `main` branch in the cache, and `--offline` then finds it. A snapshot fetched by commit (`hf download Qwen/Qwen3-8B-FP8 --revision <commit>`) has no `main` in the cache: with `--offline` it needs the same `--revision <commit>`, or the start is refused (`Qwen/Qwen3-8B-FP8 at revision main is not in the Hugging Face cache … and downloads are off`). The revisions the checks ran on are `220b46e3b2180893580a4454f21f22d3ebb187d3` (Qwen) and `2cebc4c89e25abc17668c81b01dceaf3d8b914d5` (NVIDIA).
+- **The start-up lines** name the format, beside the precision line: `weights fp8 e4m3, 128x128 block scales`, or `weights fp8 e4m3, per-tensor scales` followed by `the checkpoint ships KV cache scales (k_scale, v_scale per layer); not used: the KV cache is BF16` for NVIDIA's. The KV cache stays BF16 and `--kv-cache-dtype fp8` is refused (an FP8 KV cache is planned for 0.4.0, [roadmap](roadmap.md)). The activations stay BF16 too, whatever the checkpoint's `input_scale` or `activation_scheme` say.
+- **Memory.** The weights take 8.79 GiB (9.44 GB) instead of 15.26 GiB (16.38 GB). The KV pool is a fixed 18 GiB by default whatever the weights, so the memory freed shows only when the pool is sized from what is left: with `--gpu-memory-utilization 0.3` (36.49 GiB for the server on a 121.63 GiB machine), the pool holds 199,456 tokens with either FP8 checkpoint against 152,368 with the BF16 one, 47,088 tokens more (start-up lines of `torclm serve` on 11 December 2026).
+- **Everything else is the BF16 model's**: the same options, `--exact` and `--reproducible` included, the same prefix cache, YaRN with `--hf-overrides`, tool calls and reasoning. A run is, bit for bit, a run of the checkpoint's dequantized BF16 copy ([checks](checks.md)). Speed: [measuring speed](bench.md) and the [README](../README.md#status).
+
 ## The container image
 
 Each release is also an image, `ghcr.io/torclm/torclm`, built by `.github/workflows/image.yml` from the release's archive, never from source. The workflow checks the archive's SHA-256 against the release's `SHA256SUMS` first, and `docker/Dockerfile` checks it again. The image holds the `torclm` binary in `/usr/local/bin` and the archive's `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES.html` in `/usr/share/doc/torclm/`. It runs as uid 65532 and its entry point is `torclm`, with no default command or model. There is no CUDA toolkit in it: the binary loads `libcuda.so.1` from the host's driver (580 or newer), which the NVIDIA Container Toolkit (`--gpus all`) mounts in. DGX OS ships the driver and the Toolkit, set up.

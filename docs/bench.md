@@ -76,9 +76,32 @@ The first six columns name the run, so rows of several runs appended to one file
 
 Speed is a target, never a gate on its own: what blocks a change is being slower than the release before it on these workloads. A claim of a few percent is measured A-B-B-A (the old build, the new, the new, the old) with nothing else running on the GPU, and a run that overlapped other GPU work is redone. The GPU checks' speed receipts (`--only speed`, [checks](checks.md)) are built on the same code (`torclm_engine::bench`).
 
+## FP8 weights: receipts of 0.3.0's code
+
+`torclm bench` on `main` at `32444e2` (the code of 0.3.0), on a DGX Spark on 11 December 2026, no CI job running, nothing else on the GPU but an idle server holding memory, each round two fresh processes (`--workloads ttft`, then `--workloads decode`), two rounds a checkpoint, median of 5 runs (32K: 3; 120K: one run). The BF16 column is the mean of the same day's two runs of `main` in the A-B-B-A against 0.2.0 ([checks](checks.md)). Each decode line's share is of its own process's memory ceiling (246 to 249 GB/s that evening), with the weights counted as stored (8.19 GB a step for FP8, 15.14 for BF16, plus the KV cache read); each prompt's share is of the BF16 tensor-core peak (117 TFLOP/s), since the products still multiply BF16 values.
+
+| Workload | BF16 (`Qwen/Qwen3-8B`) | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` |
+| --- | --- | --- | --- |
+| First token, 4K prompt, cold / warm | 0.988 s / 0.082 s | 1.005, 1.005 s / 0.065 s | 1.006, 1.008 s / 0.065-0.066 s |
+| First token, 32K prompt, cold / warm | 13.50 s / 0.151 s | 13.61, 13.79 s / 0.134 s | 13.64, 13.64 s / 0.134 s |
+| First token, 120K prompt, cold (YaRN, one run) | 117.2 s | 118.0 s | 118.0 s |
+| Decode, one request, short / 1K / 4K | 14.55 / 14.32 / 14.02 tokens/s | 26.47 / 25.68 / 24.64 | 26.52 / 25.69 / 24.60 |
+| Share of the tensor-core peak, 4K / 32K / 120K prompt, cold | 52.2 / 47.2 / 43.1 % | 51.3 / 46.3-46.9 / 42.9 % | 51.1-51.2 / 46.8 / 42.9 % |
+| Share of the ceiling, one request, short | 88.8 % | 87.7-88.2 % | 87.7 % |
+| Decode, 4 requests, short / 1K / 4K | 57.6 / 55.0 / 49.2 | 100.5 / 95.3 / 77.0 | 100.3 / 95.3 / 77.0 |
+| Decode, 8 requests, short / 1K / 4K | 111.4 / 104.4 / 85.6 | 179.8 / 160.9 / 119.8 | 179.6 / 161.0 / 119.7 |
+| Share of the ceiling, 8 requests at 1K | 86.2 % | 76.7-77.2 % | 76.4-76.9 % |
+| Weights on the device | 16.38 GB | 9.44 GB | 9.44 GB |
+
+FP8 figures are the mean of the two runs where one number is given. Against the design's targets: one request at least 22 tokens/s, met (26.5); a 4K prompt within 10 % of 0.2.0's 0.962 s, that is at most 1.058 s, met (1.005 to 1.008 s). The design expected 23 to 26 tokens/s for one request and about 90 and 180 tokens/s for four at 1K and eight short requests. A prompt takes about 2 % longer than in BF16: the FP8 GEMM is slower than the BF16 one at most prompt sizes ([kernels](kernels.md#fp8-in-030-what-fell-short)). Batches of 8 read a smaller share of the ceiling than one request, because the batched FP8 GEMV is bound by its arithmetic at 8 rows (same section).
+
 ## vLLM on the same machine, for information
 
-vLLM was measured once on the same DGX Spark (GB10) on 8 December 2026, the day of M4a's receipts, with Qwen/Qwen3-8B in BF16 at the same revision. These figures are information, not a target.
+vLLM is measured once a milestone on the same DGX Spark (GB10), on the day of the milestone's receipts, with the same checkpoints and the workloads above. These figures are information, not a target.
+
+### BF16 (M4a, 8 December 2026)
+
+Qwen/Qwen3-8B in BF16, at the same revision.
 
 - Version: vLLM 0.34.0, official image `vllm/vllm-openai:v0.34.0` (arm64), digest `sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1`.
 - Settings: those of vLLM's DGX Spark article, `--gpu-memory-utilization 0.85`, with prefix caching and CUDA graphs on (both its defaults); `--max-model-len 40960`; everything else at its defaults (FlashAttention backend, chunked prefill, torch.compile).
@@ -91,3 +114,21 @@ vLLM was measured once on the same DGX Spark (GB10) on 8 December 2026, the day 
 | Decode, one request, short / 1K / 4K | 13.95 / 13.81 / 13.45 tokens/s |
 | Decode, 4 requests, short / 1K / 4K | 57.9 / 57.0 / 54.9 tokens/s |
 | Decode, 8 requests, short / 1K / 4K | 114.3 / 112.0 / 105.8 tokens/s |
+
+### FP8 weights (M4b, 11 December 2026)
+
+Both FP8 checkpoints at the pinned revisions, right after the receipts above.
+
+- Version: vLLM 0.35.0, the latest release that day, official image `vllm/vllm-openai:v0.35.0`, index digest `sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56` (arm64 `sha256:4f8ede6850009b356bbc25ef0844dbde8fe2583d2b754968ce9776eb4b16e55b`).
+- Settings: as in M4a, except `--gpu-memory-utilization 0.6` (another, idle server held part of the memory, so 0.85 did not fit); its KV cache still held over 400,000 tokens. Everything else at vLLM's defaults, which differ from TorcLM's computation: vLLM runs both checkpoints with FP8 activations on the FP8 tensor cores (W8A8: per token and 128-group for Qwen's, the checkpoint's static input scales for NVIDIA's), and for NVIDIA's checkpoint it also stores the KV cache in FP8, taken from the checkpoint's KV scheme. TorcLM keeps the activations and the KV cache in BF16.
+- Method: as in M4a, over HTTP for vLLM, on the engine core for TorcLM (its figures are the receipts above).
+
+| Workload | vLLM, `Qwen/Qwen3-8B-FP8` | TorcLM | vLLM, `nvidia/Qwen3-8B-FP8` | TorcLM |
+| --- | --- | --- | --- | --- |
+| First token, 4K prompt, cold / warm | 0.567 / 0.053 s | 1.005 / 0.065 s | 0.487 / 0.049 s | 1.007 / 0.066 s |
+| First token, 32K prompt, cold / warm | 8.10 / 0.093 s | 13.70 / 0.134 s | 7.17 / 0.072 s | 13.64 / 0.134 s |
+| Decode, one request, short / 1K / 4K | 22.6 / 22.3 / 21.3 tokens/s | 26.5 / 25.7 / 24.6 | 25.4 / 25.2 / 24.6 | 26.5 / 25.7 / 24.6 |
+| Decode, 4 requests, short / 1K / 4K | 92.9 / 90.4 / 84.9 | 100.5 / 95.3 / 77.0 | 104.9 / 102.1 / 100.6 | 100.3 / 95.3 / 77.0 |
+| Decode, 8 requests, short / 1K / 4K | 183.0 / 176.9 / 161.5 | 179.8 / 160.9 / 119.8 | 207.4 / 203.5 / 193.0 | 179.6 / 161.0 / 119.7 |
+
+vLLM's prompts reach the first token 1.77 (Qwen's) and 2.07 (NVIDIA's) times sooner at 4K, 1.69 and 1.90 times at 32K. It was already ahead in BF16 on this machine (1.14 times at 4K, 1.30 at 32K, above), and here it also computes the products with FP8 activations on tensor cores that multiply FP8 at about twice the BF16 rate ([kernels](kernels.md#tensor-cores-on-sm_121-what-was-proven)); this run does not separate the two. After a short prompt, one request decodes 17 % (Qwen's) and 4 % (NVIDIA's) faster in TorcLM; at 1K the gap is 15 % and 2 %, and at 4K 16 % on Qwen's while the two are level on NVIDIA's (24.6 tokens/s each). Differences of a few percent are within what separates the two methods (HTTP streaming for vLLM, the engine core for TorcLM). With batches, TorcLM is ahead only on Qwen's checkpoint, for 4 requests after a short prompt (100.5 against 92.9 tokens/s) and for 4 requests at 1K (95.3 against 90.4); on NVIDIA's, vLLM leads at 4 requests after a short prompt too (104.9 against 100.3); the two are within 2 % for 8 requests after a short prompt on Qwen's, and vLLM is ahead everywhere else, most at 4K and on NVIDIA's checkpoint, by up to 61 % (8 requests at 4K on NVIDIA's: 193.0 against 119.7 tokens/s). The setups differ there too: vLLM's FP8 activations on both checkpoints, and its FP8 KV cache on NVIDIA's, which halves the bytes attention reads; this run measured the speeds, not which difference causes them. The two engines do not compute the same numbers here, so the table compares speed only, not quality.
