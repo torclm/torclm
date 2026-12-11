@@ -57,7 +57,10 @@ use torclm_model::{
 use torclm_reference::bf16;
 use torclm_reference::compare::{Mismatch, compare};
 
-use crate::checks_fp8::{read_layer_f64, read_model_f64, with_block_fp8, write_tiny_fp8_model};
+use crate::checks_fp8::{
+    dequantized_tiny_copy, read_layer_f64, read_model_f64, same_bits, with_block_fp8,
+    write_tiny_fp8_model,
+};
 use crate::reference::{LayerParts, LayerWeightsF64, ModelWeightsF64, layer_f64_parts, logits_f64};
 use crate::{EMBED, LM_HEAD, Qwen3, Qwen3Config, expected_tensors};
 
@@ -69,7 +72,7 @@ fn text(e: impl std::fmt::Display) -> String {
 }
 
 /// A model loaded on the GPU with its KV cache and workspace, ready for steps.
-struct Loaded {
+pub(crate) struct Loaded {
     family: Qwen3,
     ckpt: Checkpoint,
     arena: Arena,
@@ -82,7 +85,7 @@ struct Loaded {
 impl Loaded {
     /// Opens the checkpoint in `dir`, checks it against its configuration and plans weights,
     /// KV cache and workspace for `context` tokens, all before allocating; then loads and binds.
-    fn open(
+    pub(crate) fn open(
         gpu: &Gpu,
         dir: &Path,
         context: usize,
@@ -329,6 +332,19 @@ fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
     tiny_forward_with(gpu, scratch, tied, false)
 }
 
+/// The tiny model's three steps over `tokens`: seven prompt rows, then two decode rows; the
+/// logits of each step's last row.
+pub(crate) fn tiny_steps(
+    loaded: &mut Loaded,
+    gpu: &Gpu,
+    tokens: &[u32],
+) -> Result<Vec<Vec<f64>>, String> {
+    let mut got = loaded.step(gpu, &batch(&tokens[..7], 0, vec![6])?)?;
+    got.extend(loaded.step(gpu, &batch(&tokens[7..8], 7, vec![0])?)?);
+    got.extend(loaded.step(gpu, &batch(&tokens[8..9], 8, vec![0])?)?);
+    Ok(got)
+}
+
 /// The tiny model check, its projections BF16 or (`fp8`) e4m3 with block scales
 /// (`checks_fp8`): the same prompt, steps, reference and bound; FP8 adds the planted fault of a
 /// grid shifted by one block.
@@ -367,9 +383,13 @@ pub(crate) fn tiny_forward_with(
     let tokens: Vec<u32> = (0..9)
         .map(|_| ((stream.next(1.0) + 1.0) / 2.0 * (c.vocab_size - 1) as f64) as u32)
         .collect();
-    let mut got = loaded.step(gpu, &batch(&tokens[..7], 0, vec![6])?)?;
-    got.extend(loaded.step(gpu, &batch(&tokens[7..8], 7, vec![0])?)?);
-    got.extend(loaded.step(gpu, &batch(&tokens[8..9], 8, vec![0])?)?);
+    let got = tiny_steps(&mut loaded, gpu, &tokens)?;
+    if fp8 {
+        // The FP8 kernels against the BF16 ones on the same weights, before the reference.
+        let copy = dequantized_tiny_copy(scratch, &loaded.ckpt, &c, tiny_config(tied))?;
+        let mut copy = Loaded::open(gpu, copy.path(), CONTEXT, &HfOverrides::default())?;
+        same_bits(&got, &tiny_steps(&mut copy, gpu, &tokens)?, label)?;
+    }
 
     let weights = read_model_f64(&c, &loaded.ckpt, 0)?;
     let table = c.rope_table(&(0..=10).collect::<Vec<_>>());

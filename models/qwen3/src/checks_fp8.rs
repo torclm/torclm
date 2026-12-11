@@ -10,6 +10,8 @@
 //!   rule the kernels follow), with the tiny BF16 check's bound. Planted, besides that check's
 //!   faults: the reference with every projection's grid shifted by one block along `k` (block
 //!   `(r, c)` scaled by block `(r, c + 1)`'s scale) must fail.
+//!   Before the reference, the same steps on the model's dequantized BF16 copy (written as a BF16
+//!   checkpoint) must give the same logits bit for bit: the FP8 kernels against the BF16 ones.
 //! - [`read_weight_f64`]: a tensor as float64, an FP8 projection dequantized first; the layer
 //!   check reads the real weights with it, so it runs on an FP8 checkpoint too.
 
@@ -102,8 +104,12 @@ pub(crate) fn write_tiny_fp8_model(dir: &Path, config: &serde_json::Value) -> Re
         let shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
         let len: usize = shape.iter().product();
         if !projections.contains(&name) {
+            // As the BF16 tiny model: norms near 1, `lm_head` scaled like a projection.
             let values: Vec<f64> = match shape[..] {
                 [_] => (0..len).map(|_| 1.0 + stream.next(0.25)).collect(),
+                [_, k] if name != EMBED => (0..len)
+                    .map(|_| stream.next((3.0 / k as f64).sqrt()))
+                    .collect(),
                 _ => (0..len).map(|_| stream.next(1.0)).collect(),
             };
             tensors.push((name, safetensors::Dtype::BF16, shape, bf16(&values)));
@@ -130,6 +136,64 @@ pub(crate) fn write_tiny_fp8_model(dir: &Path, config: &serde_json::Value) -> Re
         .collect::<Result<Vec<_>, _>>()
         .map_err(text)?;
     safetensors::serialize_to_file(views, None, &dir.join("model.safetensors")).map_err(text)
+}
+
+/// A BF16 checkpoint of the tiny FP8 model in `ckpt` (configuration `config`, without
+/// `quantization_config`) in a new folder under `scratch`: every projection dequantized on the
+/// CPU by the kernels' rule, every other tensor as it is.
+pub(crate) fn dequantized_tiny_copy(
+    scratch: &Path,
+    ckpt: &Checkpoint,
+    c: &Qwen3Config,
+    config: serde_json::Value,
+) -> Result<tempfile::TempDir, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("tiny-copy-")
+        .tempdir_in(scratch)
+        .map_err(text)?;
+    std::fs::write(dir.path().join("config.json"), config.to_string()).map_err(text)?;
+    let tensors = expected_tensors(c)
+        .into_iter()
+        .map(|(name, shape)| {
+            let values = read_weight_f64(ckpt, &name, c.weight_format, 0).map_err(text)?;
+            let bytes: Vec<u8> = values
+                .iter()
+                .flat_map(|&v| bf16_bits(v).to_le_bytes())
+                .collect();
+            Ok((name, shape.iter().map(|&d| d as usize).collect(), bytes))
+        })
+        .collect::<Result<Vec<(String, Vec<usize>, Vec<u8>)>, String>>()?;
+    let views = tensors
+        .iter()
+        .map(|(name, shape, bytes)| {
+            TensorView::new(safetensors::Dtype::BF16, shape.clone(), bytes)
+                .map(|view| (name.clone(), view))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(text)?;
+    safetensors::serialize_to_file(views, None, &dir.path().join("model.safetensors"))
+        .map_err(text)?;
+    Ok(dir)
+}
+
+/// Refuses two runs' logits (`fp8`, then `copy`'s) that differ in any bit; prints the count.
+pub(crate) fn same_bits(fp8: &[Vec<f64>], copy: &[Vec<f64>], label: &str) -> Result<(), String> {
+    for (step, (a, b)) in fp8.iter().zip(copy).enumerate() {
+        if let Some(j) = (0..a.len()).find(|&j| a[j].to_bits() != b[j].to_bits()) {
+            return Err(format!(
+                "{label}, step {step}, logit {j}: {} on FP8 weights, {} on the dequantized BF16 \
+                 copy",
+                a[j], b[j]
+            ));
+        }
+    }
+    println!(
+        "INFO {label}: the dequantized BF16 copy gives the same logits, bit for bit ({} steps of \
+         {} logits)",
+        fp8.len(),
+        fp8.first().map_or(0, Vec::len)
+    );
+    Ok(())
 }
 
 /// Tensor `name` of `ckpt` as float64: BF16 widened ([`read_f64`]), or an e4m3 projection
