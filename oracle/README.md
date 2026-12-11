@@ -222,7 +222,7 @@ value (for Qwen3 1.0 becomes 1 + 2⁻²³), teacher-forced from it, the same att
 (`-bf16p-nudge`); the manifest records `nudge` (`"rope inv_freq[0] + 1 FP32 ulp"`) and both
 values. `cargo xtask oracle-sensitivity` then classes each prompt (`docs/checks.md`).
 
-**Limits.** Every tolerance file derived since 10 December 2026 adds `--corpus-gap-floor`: the corpus limit is never smaller than the widest corpus NLL difference among the references (`docs/checks.md`). The FP8 files in use are listed there (`-v2` for the `--exact` sets of both checkpoints and NVIDIA's default mode, the first files for Qwen's default mode).
+**Limits.** Every tolerance file derived since 10 December 2026 adds `--corpus-gap-floor`: the corpus limit is never smaller than twice the widest corpus NLL difference among the references (the decisions of 10 and 11 December 2026, `docs/checks.md`). The FP8 files in use are listed there (`-v2` for the `--exact` sets of both checkpoints and NVIDIA's default mode, the first files for Qwen's default mode).
 
 **Quality** (informative). `--dequantize-fp8` with eager attention may be teacher-forced from
 the BF16 model's reference (another revision; only that combination is accepted), its manifest's

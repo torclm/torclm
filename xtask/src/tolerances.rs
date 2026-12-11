@@ -50,10 +50,12 @@
 //! Without the flag the output is what it was.
 //!
 //! `--corpus-gap-floor` (with two references or three, with or without `--widest-pair`): the
-//! owner's decision of 10 December 2026, for every derivation from then on. ε_nll_corpus is the
-//! larger of twice the widest pairwise standard error and the widest pairwise |corpus NLL
-//! difference| among the references given, so a consistent bias between two correct references
-//! is never outside the limit (`tolerances/corpus_floor.rs`). Every other limit keeps its method.
+//! owner's decisions of 10 December 2026 (the floor, for every derivation from then on) and
+//! 11 December 2026 (twice the gap). ε_nll_corpus is the larger of twice the widest pairwise
+//! standard error and twice the widest pairwise |corpus NLL difference| among the references
+//! given, so a consistent bias between two correct references is never outside the limit and a
+//! candidate computing as one of them has the same margin as on every other limit
+//! (`tolerances/corpus_floor.rs`). Every other limit keeps its method.
 //! The file records `epsilon_nll_corpus_terms` (both terms, their pairs, which set the limit).
 //! Without the flag the output is what it was, so earlier files reproduce.
 
@@ -93,8 +95,8 @@ pub struct Options {
     pub third: Option<PathBuf>,
     /// Every limit from the widest of the three pairs (a lossy mode's method; needs `third`).
     pub widest_pair: bool,
-    /// ε_nll_corpus no smaller than the widest corpus difference among the references (the
-    /// owner's decision of 10 December 2026; every new derivation uses it).
+    /// ε_nll_corpus no smaller than twice the widest corpus difference among the references (the
+    /// owner's decisions of 10 and 11 December 2026; every new derivation uses it).
     pub corpus_gap_floor: bool,
     /// The file to write; it must not exist.
     pub out: PathBuf,

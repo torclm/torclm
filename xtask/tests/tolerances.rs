@@ -844,7 +844,8 @@ fn corpus_gap_floor_with_two_references_the_gap_wins() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b) = (tmp.path().join("ref"), tmp.path().join("ref-sdpa"));
     // Nine prompts, all biased the same way by 0.0625: the corpus difference is 0.0625 and its
-    // standard error a third of it, so twice the standard error (0.041667) is below the gap.
+    // standard error a third of it, so twice the standard error (0.041667) is below the gap, and
+    // the limit is twice the gap (0.125).
     write_prompts(&a, 9, None);
     write_prompts(&b, 9, Some(&[0.0625; 9]));
     let out = tmp.path().join("tol.json");
@@ -859,10 +860,11 @@ fn corpus_gap_floor_with_two_references_the_gap_wins() {
     );
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     let close = |x: &Value, y: f64| (x.as_f64().unwrap() - y).abs() < 1e-12;
-    assert!(close(&v["epsilon_nll_corpus"], 0.0625));
+    assert!(close(&v["epsilon_nll_corpus"], 0.125));
     let terms = &v["epsilon_nll_corpus_terms"];
-    assert_eq!(terms["set_by"], "corpus_difference");
-    assert_eq!(terms["corpus_difference"]["pair"], "first and second");
+    assert_eq!(terms["set_by"], "twice_corpus_difference");
+    assert_eq!(terms["twice_corpus_difference"]["pair"], "first and second");
+    assert!(close(&terms["twice_corpus_difference"]["value"], 0.125));
     assert!(close(
         &terms["twice_standard_error"]["value"],
         2.0 * 0.0625 / 3.0
@@ -871,7 +873,7 @@ fn corpus_gap_floor_with_two_references_the_gap_wins() {
         v["corpus_limit"]
             .as_str()
             .unwrap()
-            .contains("10 December 2026")
+            .contains("10 and 11 December 2026")
     );
     // The other limits keep their method: twice the first pair's spread.
     assert!(close(&v["epsilon"], 0.125));
@@ -889,21 +891,23 @@ fn corpus_gap_floor_with_three_references_twice_the_standard_error_wins() {
     let second: Vec<f64> = (0..9).map(|i| if i < 5 { d } else { -d }).collect();
     write_prompts(&a, 9, None);
     write_prompts(&b, 9, Some(&second));
-    write_prompts(&c, 9, Some(&[d / 2.0; 9]));
+    write_prompts(&c, 9, Some(&[d / 8.0; 9]));
     let out = tmp.path().join("tol.json");
     derive(&floor_args(&a, &b, Some(&c), &out, true), "2026-12-11").unwrap();
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
-    // Second and third differ by d/2 on five prompts and by -3d/2 on four.
-    let se_23 = (5.0 * (d / 2.0_f64).powi(2) + 4.0 * (1.5 * d).powi(2)).sqrt() / 9.0;
+    // The second against the first: a gap of d/9 and a standard error of d/3; the third: a gap
+    // of d/8 (its bias) and a standard error of d/24; the second and third: 7d/8 on five
+    // prompts and -9d/8 on four, a gap of d/72 and a standard error of 0.3313 d.
+    let se_12 = d / 3.0;
     let close = |x: &Value, y: f64| (x.as_f64().unwrap() - y).abs() < 1e-12;
     let terms = &v["epsilon_nll_corpus_terms"];
     assert_eq!(terms["set_by"], "twice_standard_error");
-    assert_eq!(terms["twice_standard_error"]["pair"], "second and third");
-    assert!(close(&terms["twice_standard_error"]["value"], 2.0 * se_23));
-    // The widest gap is the third's bias against the first, d/2.
-    assert_eq!(terms["corpus_difference"]["pair"], "first and third");
-    assert!(close(&terms["corpus_difference"]["value"], d / 2.0));
-    assert!(close(&v["epsilon_nll_corpus"], 2.0 * se_23));
+    assert_eq!(terms["twice_standard_error"]["pair"], "first and second");
+    assert!(close(&terms["twice_standard_error"]["value"], 2.0 * se_12));
+    // The widest gap is the third's bias against the first, d/8: twice it is below 2d/3.
+    assert_eq!(terms["twice_corpus_difference"]["pair"], "first and third");
+    assert!(close(&terms["twice_corpus_difference"]["value"], d / 4.0));
+    assert!(close(&v["epsilon_nll_corpus"], 2.0 * se_12));
     // The same limit as without the flag, which takes twice the widest standard error too.
     let plain = tmp.path().join("plain.json");
     derive(&floor_args(&a, &b, Some(&c), &plain, false), "2026-12-11").unwrap();
