@@ -11,6 +11,9 @@
 //! - `mma_probe_peak`: every warp runs independent MMAs from registers, as many as the tensor
 //!   cores take, for the BF16 peak a GEMM is judged against. It writes a checksum per thread so
 //!   nothing is optimised away.
+//! - `mma_probe_fp8_fragment`, `mma_probe_peak_e4m3`, `mma_probe_peak_f8f6f4`,
+//!   `mma_probe_peak_mxf8f6f4`: the same for the three FP8 `m16n8k32` instructions, information
+//!   for a later decision on FP8 arithmetic ([`fp8`]; M4b F4b). No engine path uses them.
 
 use std::sync::Arc;
 
@@ -23,10 +26,23 @@ use crate::Bf16;
 use crate::mma_tile::{self, MMA_K, MMA_M, MMA_N, STEP_ROW_WORDS};
 use crate::registry::ModuleInfo;
 
+pub mod fp8;
+
+pub use fp8::ScaleSelectors;
+use fp8::{E4m3, F8f6f4, FORM_E4M3, FORM_F8F6F4, FORM_MXF8F6F4, Mxf8f6f4};
+pub use fp8::{FLOP_PER_MMA_K32, PeakKind};
+
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "mma_probe",
-    kernels: &["mma_probe_fragment", "mma_probe_peak"],
+    kernels: &[
+        "mma_probe_fragment",
+        "mma_probe_peak",
+        "mma_probe_fp8_fragment",
+        "mma_probe_peak_e4m3",
+        "mma_probe_peak_f8f6f4",
+        "mma_probe_peak_mxf8f6f4",
+    ],
 };
 
 /// Threads in a block of `mma_probe_fragment`: one warp. The kernel's `block = (32, 1, 1)` is this
@@ -229,6 +245,96 @@ mod kernels {
             *slot = sum;
         }
     }
+
+    /// One warp, one `m16n8k32` of the FP8 instruction `form` (a [`PeakKind`] code, not BF16)
+    /// from zero accumulators: `d[r * 8 + c] = sum over j < 32 of a[r][j] · b[c][j]`, FP32, `a`
+    /// a `16 x 32` e4m3 tile and `b` an `8 x 32` one (`[n][k]`), each row-major in words of four
+    /// bytes, read from global memory in [`fp8`]'s layout. Scales and selectors: as
+    /// [`MmaProbeKernels::fp8_fragment`] takes them. One block of one warp.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (32, 1, 1),
+        requires = (a.len() >= 128, b.len() >= 64, scales.len() >= 8, d.len() >= 128)
+    )]
+    pub fn mma_probe_fp8_fragment(
+        a: &[u32],
+        b: &[u32],
+        form: u32,
+        scales: &[u32],
+        selectors: u32,
+        mut d: DisjointSlice<f32>,
+    ) {
+        let lane = thread::threadIdx_x() as usize;
+        // SAFETY: one warp (the launch contract), lane < 32, all lanes converged: `form` is one
+        // value for the warp. a.len() >= 128 = FP8_A_WORDS, b.len() >= 64 = FP8_B_WORDS and
+        // scales.len() >= 8 by the launch contract; the host checked the selectors' ranges.
+        let acc = unsafe {
+            if form == FORM_E4M3 {
+                fp8::fragment::<E4m3>(a, b, lane)
+            } else if form == FORM_F8F6F4 {
+                fp8::fragment::<F8f6f4>(a, b, lane)
+            } else if form == FORM_MXF8F6F4 {
+                fp8::fragment_scaled(a, b, lane, scales, selectors)
+            } else {
+                [f32::NAN; 4]
+            }
+        };
+        let mut j = 0usize;
+        while j < 4 {
+            let (row, col) = fp8::acc_coords(lane, j);
+            // SAFETY: row < 16 and col < 8, so the index is below 128 <= d.len() (launch
+            // contract); the (lane, j) to (row, col) map is a bijection, so no two writes share
+            // a slot.
+            unsafe {
+                *d.get_unchecked_mut(row * MMA_N + col) = acc[j];
+            }
+            j += 1;
+        }
+    }
+
+    /// `mma_probe_peak` with `mma.sync … m16n8k32 … f32.e4m3.e4m3.f32`.
+    #[kernel]
+    #[launch_contract(domain = 1, block = (128, 1, 1), requires = (out.len() >= threads))]
+    pub fn mma_probe_peak_e4m3(iterations: u32, threads: u32, mut out: DisjointSlice<f32>) {
+        let idx = thread::index_1d();
+        // SAFETY: every thread of the block runs the loop with the same `iterations`.
+        let sum = unsafe { fp8::peak_loop::<E4m3>(iterations, thread::threadIdx_x() % 32) };
+        if idx.get() < threads as usize
+            && let Some(slot) = out.get_mut(idx)
+        {
+            *slot = sum;
+        }
+    }
+
+    /// `mma_probe_peak` with `mma.sync … m16n8k32 … kind::f8f6f4.f32.e4m3.e4m3.f32`.
+    #[kernel]
+    #[launch_contract(domain = 1, block = (128, 1, 1), requires = (out.len() >= threads))]
+    pub fn mma_probe_peak_f8f6f4(iterations: u32, threads: u32, mut out: DisjointSlice<f32>) {
+        let idx = thread::index_1d();
+        // SAFETY: every thread of the block runs the loop with the same `iterations`.
+        let sum = unsafe { fp8::peak_loop::<F8f6f4>(iterations, thread::threadIdx_x() % 32) };
+        if idx.get() < threads as usize
+            && let Some(slot) = out.get_mut(idx)
+        {
+            *slot = sum;
+        }
+    }
+
+    /// `mma_probe_peak` with `mma.sync … m16n8k32 … kind::mxf8f6f4.block_scale … ue8m0`, every
+    /// scale 1.
+    #[kernel]
+    #[launch_contract(domain = 1, block = (128, 1, 1), requires = (out.len() >= threads))]
+    pub fn mma_probe_peak_mxf8f6f4(iterations: u32, threads: u32, mut out: DisjointSlice<f32>) {
+        let idx = thread::index_1d();
+        // SAFETY: every thread of the block runs the loop with the same `iterations`.
+        let sum = unsafe { fp8::peak_loop::<Mxf8f6f4>(iterations, thread::threadIdx_x() % 32) };
+        if idx.get() < threads as usize
+            && let Some(slot) = out.get_mut(idx)
+        {
+            *slot = sum;
+        }
+    }
 }
 
 /// The probe kernels, loaded on a device.
@@ -302,17 +408,29 @@ impl MmaProbeKernels {
             .map_err(|e| fail(e.to_string()))
     }
 
-    /// Runs the peak loop: one thread per value of `out`, whose length is a non-zero multiple of
-    /// [`PEAK_THREADS`] that fits 32 bits; each warp runs `iterations` rounds of [`PEAK_CHAINS`]
-    /// MMAs and each thread writes its checksum. Asynchronous: ordered on `stream`. A run
-    /// computes [`peak_flop`] floating-point operations.
+    /// Runs the BF16 peak loop: [`MmaProbeKernels::peak_of`] with [`PeakKind::Bf16`].
     pub fn peak(
         &self,
         stream: &CudaStream,
         iterations: u32,
         out: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let fail = |detail: String| launch_error("mma_probe_peak", &detail);
+        self.peak_of(stream, PeakKind::Bf16, iterations, out)
+    }
+
+    /// Runs the peak loop of `kind`: one thread per value of `out`, whose length is a non-zero
+    /// multiple of [`PEAK_THREADS`] that fits 32 bits; each warp runs `iterations` rounds of
+    /// [`PEAK_CHAINS`] MMAs and each thread writes its checksum. Asynchronous: ordered on
+    /// `stream`. A run computes [`peak_flop_of`] floating-point operations.
+    pub fn peak_of(
+        &self,
+        stream: &CudaStream,
+        kind: PeakKind,
+        iterations: u32,
+        out: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let name = kind.kernel();
+        let fail = |detail: String| launch_error(name, &detail);
         let threads = u32::try_from(out.len())
             .ok()
             .filter(|&t| t > 0 && t % PEAK_THREADS == 0)
@@ -324,14 +442,36 @@ impl MmaProbeKernels {
             })?;
         let blocks = threads / PEAK_THREADS;
         let config = LaunchConfig1D::new(blocks, PEAK_THREADS, 0);
-        let prepared = self
-            .module
-            .prepare_mma_probe_peak(config)
-            .map_err(|e| fail(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .mma_probe_peak(stream, &prepared, iterations, threads, out)
-            .map_err(|e| fail(e.to_string()))
+        let m = &self.module;
+        let e = |e: &dyn std::fmt::Display| launch_error(name, e);
+        match kind {
+            PeakKind::Bf16 => {
+                let prepared = m.prepare_mma_probe_peak(config).map_err(|x| e(&x))?;
+                crate::launches::record();
+                m.mma_probe_peak(stream, &prepared, iterations, threads, out)
+                    .map_err(|x| e(&x))
+            }
+            PeakKind::E4m3 => {
+                let prepared = m.prepare_mma_probe_peak_e4m3(config).map_err(|x| e(&x))?;
+                crate::launches::record();
+                m.mma_probe_peak_e4m3(stream, &prepared, iterations, threads, out)
+                    .map_err(|x| e(&x))
+            }
+            PeakKind::F8f6f4 => {
+                let prepared = m.prepare_mma_probe_peak_f8f6f4(config).map_err(|x| e(&x))?;
+                crate::launches::record();
+                m.mma_probe_peak_f8f6f4(stream, &prepared, iterations, threads, out)
+                    .map_err(|x| e(&x))
+            }
+            PeakKind::Mxf8f6f4 => {
+                let prepared = m
+                    .prepare_mma_probe_peak_mxf8f6f4(config)
+                    .map_err(|x| e(&x))?;
+                crate::launches::record();
+                m.mma_probe_peak_mxf8f6f4(stream, &prepared, iterations, threads, out)
+                    .map_err(|x| e(&x))
+            }
+        }
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
@@ -346,17 +486,23 @@ impl MmaProbeKernels {
 
 /// Floating-point operations of one [`MmaProbeKernels::peak`] run over `threads` threads.
 pub fn peak_flop(threads: u32, iterations: u32) -> u64 {
-    let warps = u64::from(threads / 32);
-    warps * u64::from(iterations) * PEAK_CHAINS * FLOP_PER_MMA
+    peak_flop_of(PeakKind::Bf16, threads, iterations)
 }
 
-/// Rounds of [`PEAK_CHAINS`] MMAs per warp in one run of [`measure_peak`].
+/// Floating-point operations of one [`MmaProbeKernels::peak_of`] run of `kind` over `threads`
+/// threads.
+pub fn peak_flop_of(kind: PeakKind, threads: u32, iterations: u32) -> u64 {
+    let warps = u64::from(threads / 32);
+    warps * u64::from(iterations) * PEAK_CHAINS * kind.flop_per_mma()
+}
+
+/// Rounds of [`PEAK_CHAINS`] MMAs per warp in one run of [`measure_peak_of`].
 pub const PEAK_ITERATIONS: u32 = 1024;
 
-/// Warm-up runs, then timed runs, of [`measure_peak`].
+/// Warm-up runs, then timed runs, of [`measure_peak_of`].
 pub const PEAK_RUNS: (usize, usize) = (2, 20);
 
-/// The measured BF16 tensor-core peak ([`measure_peak`]).
+/// A measured tensor-core peak ([`measure_peak_of`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Peak {
     /// TFLOP/s of the median run.
@@ -373,6 +519,13 @@ pub struct Peak {
 /// ([`PEAK_RUNS`]). Every thread's checksum must come back positive and finite, so a run that
 /// did not compute cannot report a speed.
 pub fn measure_peak(gpu: &Gpu) -> Result<Peak, GpuError> {
+    measure_peak_of(gpu, PeakKind::Bf16)
+}
+
+/// The day's peak of the tensor-core instruction `kind`, measured as [`measure_peak`] measures
+/// BF16's: the same grid, chains, rounds, runs and checksum test, with `kind`'s MMA (each FP8 MMA
+/// counted as [`FLOP_PER_MMA_K32`]).
+pub fn measure_peak_of(gpu: &Gpu, kind: PeakKind) -> Result<Peak, GpuError> {
     let kernels = MmaProbeKernels::load(gpu.context())?;
     let threads = gpu.info().sm_count * PEAK_BLOCKS_PER_SM * PEAK_THREADS;
     let stream = gpu.stream();
@@ -390,7 +543,7 @@ pub fn measure_peak(gpu: &Gpu) -> Result<Peak, GpuError> {
         start
             .record(stream)
             .map_err(GpuError::driver("timing a run"))?;
-        kernels.peak(stream, PEAK_ITERATIONS, &mut out)?;
+        kernels.peak_of(stream, kind, PEAK_ITERATIONS, &mut out)?;
         stop.record(stream)
             .map_err(GpuError::driver("timing a run"))?;
         let ms = start
@@ -408,14 +561,14 @@ pub fn measure_peak(gpu: &Gpu) -> Result<Peak, GpuError> {
         .map_err(GpuError::driver("waiting for the peak probe"))?;
     if !sums.iter().all(|s| s.is_finite() && *s > 0.0) {
         return Err(GpuError::ResultMismatch {
-            kernel: "mma_probe_peak",
+            kernel: kind.kernel(),
             detail: "a checksum is not a positive finite value".to_string(),
         });
     }
     times.sort_by(f64::total_cmp);
     let ms = times[times.len() / 2];
     Ok(Peak {
-        tflop_s: peak_flop(threads, PEAK_ITERATIONS) as f64 / (ms * 1e-3) / 1e12,
+        tflop_s: peak_flop_of(kind, threads, PEAK_ITERATIONS) as f64 / (ms * 1e-3) / 1e12,
         micros: ms * 1e3,
         warps: threads / 32,
     })

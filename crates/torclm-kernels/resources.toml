@@ -91,6 +91,26 @@ registers = 44
 local_bytes = 0
 shared_bytes = 0
 
+[mma_probe_fp8_fragment]
+registers = 18
+local_bytes = 0
+shared_bytes = 0
+
+[mma_probe_peak_e4m3]
+registers = 42
+local_bytes = 0
+shared_bytes = 0
+
+[mma_probe_peak_f8f6f4]
+registers = 42
+local_bytes = 0
+shared_bytes = 0
+
+[mma_probe_peak_mxf8f6f4]
+registers = 42
+local_bytes = 0
+shared_bytes = 0
+
 [gemm_mma_small]
 registers = 54
 local_bytes = 0
