@@ -10,7 +10,7 @@
     "nll_corpus": 0.0010106821208530545,
     "nll_corpus_standard_error": 0.001915339584227916
   },
-  "corpus_limit": "epsilon_nll_corpus is the larger of two terms over the references given (two, or three: first and second, first and third, second and third): twice the widest pairwise standard error of the corpus NLL difference (for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts), and the widest pairwise corpus NLL difference itself (|sum over prompts of S_i| / N), so the limit is never smaller than the gap two correct references show; epsilon_nll_corpus_terms records both terms, their pairs and which set the limit; the engine's numbers play no part (the owner's decision of 10 December 2026)",
+  "corpus_limit": "epsilon_nll_corpus is the larger of two terms over the references given (two, or three: first and second, first and third, second and third): twice the widest pairwise standard error of the corpus NLL difference (for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts), and twice the widest pairwise corpus NLL difference (|sum over prompts of S_i| / N), so the limit is never smaller than twice the gap two correct references show, as every other limit is twice a spread; epsilon_nll_corpus_terms records both terms, their pairs and which set the limit; the engine's numbers play no part (the owner's decisions of 10 and 11 December 2026)",
   "delta": 1.5000001192092896,
   "epsilon": 0.661418080329895,
   "epsilon_mean": 0.2880246134707821,
@@ -108,8 +108,8 @@
       "value": 0.004404806199540263,
       "pair": "first and third"
     },
-    "corpus_difference": {
-      "value": 0.0020326249413998815,
+    "twice_corpus_difference": {
+      "value": 0.004065249882799763,
       "pair": "first and third"
     },
     "set_by": "twice_standard_error"
@@ -119,5 +119,5 @@
     "sha256": "486a72464121d4ccdb6a66637aeac291db7d55c1f9da8e3e7d099ef74c9d503f",
     "epsilon_nll_corpus": 0.004404806199540263
   },
-  "reason": "the owner's decision of 10 December 2026: epsilon_nll_corpus is no smaller than the references' own corpus gap (the larger of twice the widest pairwise standard error and the widest pairwise corpus NLL difference, --corpus-gap-floor), for every file derived from then on; the M4b FP8 files are derived again by it from the same references, before any TorcLM run against them, so all of 0.3.0's FP8 limits share one method; every other limit keeps its method"
+  "reason": "the owner's decisions of 10 and 11 December 2026: epsilon_nll_corpus is the larger of twice the widest pairwise standard error and twice the widest pairwise corpus NLL difference (--corpus-gap-floor), for every file derived from then on; the M4b FP8 files are derived again by it from the same references, before any TorcLM run against them, so all of 0.3.0's FP8 limits share one method; every other limit keeps its method"
 }

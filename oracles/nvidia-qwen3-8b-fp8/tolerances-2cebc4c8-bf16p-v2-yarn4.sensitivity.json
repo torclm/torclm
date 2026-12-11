@@ -2,7 +2,7 @@
   "reference": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-bf16p-yarn4",
   "nudged": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-bf16p-yarn4-nudge",
   "tolerances": "tolerances-2cebc4c8-bf16p-v2-yarn4.json",
-  "tolerances_sha256": "1a80510ac8ec2cd4909655f526b667e29339e34f915491e3a1ad16286318d677",
+  "tolerances_sha256": "63af28ecb4343b5347956d83a92d1296bc9212d8bfd0f2e4145a4d75fdc6eb14",
   "nudge": "rope inv_freq[0] + 1 FP32 ulp",
   "date": "2026-12-11",
   "share": 0.5,

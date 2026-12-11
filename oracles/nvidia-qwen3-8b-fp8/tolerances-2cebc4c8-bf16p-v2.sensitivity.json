@@ -2,7 +2,7 @@
   "reference": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-bf16p",
   "nudged": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-bf16p-nudge",
   "tolerances": "tolerances-2cebc4c8-bf16p-v2.json",
-  "tolerances_sha256": "547fbb296a1a0af18dbb9f6b5b089ae654f3a7e5b37cece8acf6eedfc8aa8335",
+  "tolerances_sha256": "2017a2ed8c9dc68efa2aca74d2f29b025c26a11803d316ad7304a4e22d53bfed",
   "nudge": "rope inv_freq[0] + 1 FP32 ulp",
   "date": "2026-12-11",
   "share": 0.5,
