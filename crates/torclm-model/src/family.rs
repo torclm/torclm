@@ -142,6 +142,18 @@ pub trait Family {
         })
     }
 
+    /// For checks only, outside the serving interface: this family reading its projections as
+    /// BF16, to bind a copy of an FP8 checkpoint whose projections were dequantized to BF16 on
+    /// the device (the check that an FP8 run gives that copy's bits). Refused by a family whose
+    /// checkpoint is not FP8, and by one that does not offer it.
+    #[doc(hidden)]
+    fn dequantized(&self) -> Result<Box<dyn Family>, ModelError> {
+        Err(ModelError::Config {
+            field: "quantization_config".to_string(),
+            detail: "this family has no FP8 weights to read as BF16".to_string(),
+        })
+    }
+
     /// The output head is the embedding table (tied embeddings): the checkpoint has no tensor of
     /// its own for it and the table is loaded, and counted in the memory plan, once.
     fn tied_embeddings(&self) -> bool {

@@ -12,7 +12,7 @@ use torclm_kernels::registry::{Kernels, LinearRoute};
 use torclm_model::plan::{check_context, serve_request};
 use torclm_model::{
     Checkpoint, Family, Forward, KvCache, LoadStats, ModelShape, PrecisionConfig, Run, StepBatch,
-    Workspace, load_with_progress,
+    WeightMap, Workspace, load_with_progress,
 };
 
 use crate::{EngineError, Step};
@@ -177,7 +177,76 @@ impl<'g> Session<'g> {
         })
         .map_err(torclm_model::ModelError::from)?;
         observe(OpenEvent::WeightsLoaded(load));
-        let model = family.bind(gpu, &weights)?;
+        Session::bind(gpu, family, arena, &weights, load, plan, options, observe)
+    }
+
+    /// For checks only, outside the serving interface: a session over weights already in
+    /// `arena` (`weights` says where), such as a check's dequantized copy of an FP8 checkpoint.
+    /// The options are checked and the pool, the workspace and the family's bound bytes planned
+    /// against `MemAvailable` minus `options.reserve` (the arena is allocated already, so it is
+    /// out of `MemAvailable`), then the family binds as in [`Session::open`].
+    ///
+    /// It trusts `weights`: nothing here checks them against the family (no `loadable`, no
+    /// `check_weights`), so the caller must have loaded them from a checked checkpoint, or built
+    /// them from one (the dequantized copy keeps the checked checkpoint's names and shapes).
+    #[doc(hidden)]
+    pub fn from_weights(
+        gpu: &'g Gpu,
+        family: Box<dyn Family>,
+        arena: Arena,
+        weights: &WeightMap,
+        options: &SessionOptions,
+    ) -> Result<Session<'g>, EngineError> {
+        check_context(family.shape(), options.context)?;
+        options.check()?;
+        let request = serve_request(
+            family.bound_bytes(),
+            &family.state_spec(),
+            family.shape(),
+            options.kv_tokens,
+            options.step_rows,
+        );
+        let plan = plan(mem_available_bytes()?, options.reserve, request)?;
+        let load = LoadStats {
+            bytes: 0,
+            seconds: 0.0,
+            read_seconds: 0.0,
+            copy_seconds: 0.0,
+        };
+        Session::bind(
+            gpu,
+            family,
+            arena,
+            weights,
+            load,
+            plan,
+            options,
+            &mut |_| {},
+        )
+    }
+
+    /// For checks only: the arena back, the forward pass, the pool and the workspace dropped (a
+    /// check that binds the same weights again, differently).
+    #[doc(hidden)]
+    pub fn into_arena(self) -> Arena {
+        self.arena
+    }
+
+    /// The end of [`Session::open_with`] and [`Session::from_weights`]: binds the forward pass
+    /// over the loaded `weights`, loads the kernels for the options' route and precision, and
+    /// allocates the pool and the workspace.
+    #[allow(clippy::too_many_arguments)]
+    fn bind(
+        gpu: &'g Gpu,
+        family: Box<dyn Family>,
+        arena: Arena,
+        weights: &WeightMap,
+        load: LoadStats,
+        plan: MemoryPlan,
+        options: &SessionOptions,
+        observe: &mut dyn FnMut(OpenEvent),
+    ) -> Result<Session<'g>, EngineError> {
+        let model = family.bind(gpu, weights)?;
         let loading = Instant::now();
         let mut kernels = Kernels::load(gpu.context())?;
         if options.reproducible {
@@ -189,6 +258,7 @@ impl<'g> Session<'g> {
             seconds: loading.elapsed().as_secs_f64(),
         });
         let allocating = Instant::now();
+        let spec = family.state_spec();
         let kv = KvCache::new(gpu, &spec, options.kv_tokens)?;
         let ws = Workspace::new(gpu, family.shape(), options.step_rows)?;
         observe(OpenEvent::Stage {

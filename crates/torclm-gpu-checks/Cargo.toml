@@ -13,9 +13,11 @@ cuda-core.workspace = true
 cuda-device.workspace = true
 safetensors.workspace = true
 serde.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 torclm-api = { path = "../torclm-api" }
+torclm-cache = { path = "../torclm-cache" }
 torclm-engine = { path = "../torclm-engine" }
 torclm-families = { path = "../../models/families" }
 torclm-gpu = { path = "../torclm-gpu" }
@@ -35,5 +37,4 @@ workspace = true
 torclm-engine = { path = "../torclm-engine", features = ["testing"] }
 xtask = { path = "../../xtask" }
 # The CPU tests of the verdict's sensitivity file.
-sha2.workspace = true
 tempfile.workspace = true

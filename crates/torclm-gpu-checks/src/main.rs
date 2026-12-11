@@ -4,6 +4,7 @@
 mod checks;
 mod engine_equality;
 mod engine_smoke;
+mod fp8_identity;
 mod gate;
 mod gemm_inputs;
 mod hidden;
@@ -127,6 +128,32 @@ fn main() -> ExitCode {
             Err(detail) => {
                 failed = true;
                 println!("FAIL {name}: {detail}");
+            }
+        }
+    }
+    // The FP8 checks of a real FP8 checkpoint: no NaN byte, the dequantized weights against the
+    // references' hashes, the model against its dequantized copy (skipped for BF16).
+    if fp8_identity::NAMES.iter().any(|n| selected(n)) {
+        match &model_dir {
+            Some(model) => fp8_identity::run(
+                &gpu,
+                Path::new(model),
+                oracle_dir.as_deref().map(Path::new),
+                &selected,
+                &mut |name, result| match result {
+                    Ok(CheckOutcome::Pass) => println!("PASS {name}"),
+                    Ok(CheckOutcome::PassWith(detail)) => println!("PASS {name}: {detail}"),
+                    Ok(CheckOutcome::Skip(why)) => println!("INFO {name} skipped: {why}"),
+                    Err(detail) => {
+                        failed = true;
+                        println!("FAIL {name}: {detail}");
+                    }
+                },
+            ),
+            None => {
+                for name in fp8_identity::NAMES.iter().filter(|n| selected(n)) {
+                    println!("INFO {name} skipped: needs --model-dir");
+                }
             }
         }
     }
@@ -353,6 +380,7 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
         .iter()
         .copied()
         .chain([LOAD_CHECK, ORACLE_MATCH, ENGINE_SMOKE, HIDDEN_REPORT])
+        .chain(fp8_identity::NAMES)
         .chain(oracle_match::SETS.iter().map(|set| set.name))
         .any(|name| name.starts_with(prefix))
         || engine_equality::names().any(|name| name.starts_with(prefix))
@@ -431,6 +459,10 @@ mod tests {
             "the hidden-state report counts"
         );
         assert!(names_match("resources_match_pins", &names));
+        assert!(
+            names_match("fp8_model_equals", &names),
+            "the FP8 model checks count"
+        );
         assert!(!names_match("no_such_check", &names));
         assert!(!names_match("arena_viewx", &names));
     }

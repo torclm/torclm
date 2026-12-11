@@ -3,7 +3,7 @@
 //! - [`tiny_forward_matches_cpu`]: a random model with the real structure, small enough to
 //!   compute in float64 in a moment, written as a real checkpoint and loaded the way a real one
 //!   is; seven prompt rows, then two decode steps (so both the GEMM and the GEMV paths run);
-//!   the logits against [`logits_f64`].
+//!   the logits against [`logits_f64`](crate::reference::logits_f64).
 //! - [`tiny_forward_tied_matches_cpu`]: the same with tied embeddings (`tie_word_embeddings`
 //!   true, no `lm_head.weight`): the head reads the embedding table, loaded once.
 //! - [`layer_matches_cpu`]: the real weights, the 19 tokens of the oracle prompt `01-one-line`;
@@ -24,7 +24,9 @@
 //!
 //! - hidden states (the layer check):
 //!   `2^-5 · rms(row) + step(out) + step(h) + step(a) + step(o)`, all from the reference;
-//! - logits (the tiny model): `2^-5 · rms(row) + step(out)`.
+//! - logits (the tiny model): `2^-5 · rms(row) + step(out)` plus the other roundings, the
+//!   residual adds of every layer included, carried through the final norm and the head: derived
+//!   in [`logits_bound`](crate::logits_bound) (owner's decision of 11 December 2026).
 //!
 //! How the layer bound was reached (owner's decisions, 2 and 3 December 2026). `2^-5 · rms(row)`
 //! alone failed on 5 values of layer 0 and 6 of layer 35, each one step of an outlier value (worst
@@ -55,34 +57,36 @@ use torclm_model::{
     Workspace, load, read_config,
 };
 use torclm_reference::bf16;
-use torclm_reference::compare::{Mismatch, compare};
 
-use crate::reference::{LayerParts, LayerWeightsF64, ModelWeightsF64, layer_f64_parts, logits_f64};
-use crate::weights::read_f64;
-use crate::{EMBED, FINAL_NORM, LM_HEAD, LayerTensors, Qwen3, Qwen3Config, expected_tensors};
+use crate::check_compare::{Bound, compare_rows, describe, row_rms};
+use crate::checks_fp8::{
+    dequantized_tiny_copy, read_layer_f64, read_model_f64, same_bits, with_block_fp8,
+    write_tiny_fp8_model,
+};
+use crate::checks_layers::tiny_layers_catch_moved_positions;
+use crate::logits_bound::logits_with_bound_terms;
+use crate::reference::{LayerWeightsF64, ModelWeightsF64, layer_f64_parts};
+use crate::{EMBED, LM_HEAD, Qwen3, Qwen3Config, expected_tensors};
 
-/// The bound's share of a row's RMS.
-const ROW_RMS_SHARE: f64 = 1.0 / 32.0;
-
-fn text(e: impl std::fmt::Display) -> String {
+pub(crate) fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
 /// A model loaded on the GPU with its KV cache and workspace, ready for steps.
-struct Loaded {
-    family: Qwen3,
+pub(crate) struct Loaded {
+    pub(crate) family: Qwen3,
     ckpt: Checkpoint,
-    arena: Arena,
-    model: Box<dyn Forward>,
-    kernels: Kernels,
-    kv: KvCache,
-    ws: Workspace,
+    pub(crate) arena: Arena,
+    pub(crate) model: Box<dyn Forward>,
+    pub(crate) kernels: Kernels,
+    pub(crate) kv: KvCache,
+    pub(crate) ws: Workspace,
 }
 
 impl Loaded {
     /// Opens the checkpoint in `dir`, checks it against its configuration and plans weights,
     /// KV cache and workspace for `context` tokens, all before allocating; then loads and binds.
-    fn open(
+    pub(crate) fn open(
         gpu: &Gpu,
         dir: &Path,
         context: usize,
@@ -145,7 +149,11 @@ impl Loaded {
 }
 
 /// Rows of one request: `tokens` at positions `first..`, all prompt rows.
-fn batch(tokens: &[u32], first: u32, logit_rows: Vec<usize>) -> Result<StepBatch, String> {
+pub(crate) fn batch(
+    tokens: &[u32],
+    first: u32,
+    logit_rows: Vec<usize>,
+) -> Result<StepBatch, String> {
     let rows = tokens
         .iter()
         .zip(first..)
@@ -159,87 +167,14 @@ fn batch(tokens: &[u32], first: u32, logit_rows: Vec<usize>) -> Result<StepBatch
     StepBatch::new(rows, logit_rows).map_err(text)
 }
 
-/// Where a comparison of rows of `width` values failed, or how close it came.
-struct RowReport {
-    /// The comparator's verdict.
-    verdict: Result<(), (usize, usize, Mismatch)>,
-    /// The largest `|got - want| / bound`, and its row and column.
-    worst: (f64, usize, usize),
-    /// Values that differ from the reference at all.
-    differ: usize,
-    /// Values more than one BF16 step from the reference.
-    beyond_ulp: usize,
-    /// Values outside their bound.
-    outside: usize,
-}
-
-/// The bound of each value (see the module documentation).
-#[derive(Clone, Copy)]
-enum Bound<'a> {
-    /// `2^-5 · rms(row)` plus one BF16 step of the value and of each computed value of the
-    /// layer's two residual adds, `o`, `h` and `a`: hidden states.
-    Hidden {
-        /// The reference's `o`, `h` and `a`.
-        parts: &'a LayerParts,
-    },
-    /// `2^-5 · rms(row) + one BF16 step of the value`: logits.
-    Logits,
-}
-
-/// Compares `got` with `want` (rows of `width`) through the comparator, each value within its
-/// `bound`, computed from the reference.
-fn compare_rows(got: &[f64], want: &[f64], width: usize, kind: Bound<'_>) -> RowReport {
-    let rms: Vec<f64> = (0..want.len() / width)
-        .map(|row| row_rms(want, row, width))
-        .collect();
-    let bound = |i: usize| {
-        let (share, step) = (ROW_RMS_SHARE * rms[i / width], bf16::ulp(want[i]));
-        match kind {
-            Bound::Hidden { parts } => {
-                let (o, h, a) = (parts.attn[i], parts.residual[i], parts.mlp[i]);
-                share + step + bf16::ulp(o) + bf16::ulp(h) + bf16::ulp(a)
-            }
-            Bound::Logits => share + step,
-        }
-    };
-    let verdict = compare(got, want, &bound)
-        .map(|_| ())
-        .map_err(|m| (m.index / width, m.index % width, m));
-    let mut worst = (0.0, 0, 0);
-    let (mut differ, mut beyond_ulp, mut outside) = (0, 0, 0);
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        let diff = (g - w).abs();
-        if diff / bound(i) > worst.0 {
-            worst = (diff / bound(i), i / width, i % width);
-        }
-        differ += usize::from(diff > 0.0);
-        beyond_ulp += usize::from(diff > bf16::ulp(*w));
-        outside += usize::from(diff > bound(i));
-    }
-    RowReport {
-        verdict,
-        worst,
-        differ,
-        beyond_ulp,
-        outside,
-    }
-}
-
-fn describe((row, column, m): &(usize, usize, Mismatch)) -> String {
-    format!(
-        "row {row}, column {column}: got {}, reference {}, bound {:.3e}",
-        m.got, m.want, m.bound
-    )
-}
-
 // ---- the tiny model ------------------------------------------------------------------------
 
 /// A pseudo-random stream (splitmix64): reproducible, and enough for test weights.
-struct Stream(u64);
+pub(crate) struct Stream(pub(crate) u64);
 
 impl Stream {
     /// A BF16-exact value, uniform in about `[-scale, scale]`.
-    fn next(&mut self, scale: f64) -> f64 {
+    pub(crate) fn next(&mut self, scale: f64) -> f64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -310,31 +245,6 @@ fn write_tiny_model(dir: &Path, config: &serde_json::Value) -> Result<(), String
     safetensors::serialize_to_file(views, None, &dir.join("model.safetensors")).map_err(text)
 }
 
-/// The whole model's weights read back from the checkpoint's files, as float64.
-fn read_model_f64(c: &Qwen3Config, ckpt: &Checkpoint) -> Result<ModelWeightsF64, String> {
-    Ok(ModelWeightsF64 {
-        embed: read_f64(ckpt, EMBED).map_err(text)?,
-        layers: (0..c.num_hidden_layers)
-            .map(|layer| read_layer_f64(ckpt, layer))
-            .collect::<Result<_, _>>()?,
-        final_norm: read_f64(ckpt, FINAL_NORM).map_err(text)?,
-        // Tied embeddings: the head is the embedding table.
-        lm_head: read_f64(
-            ckpt,
-            if c.tie_word_embeddings {
-                EMBED
-            } else {
-                LM_HEAD
-            },
-        )
-        .map_err(text)?,
-    })
-}
-
-fn read_layer_f64(ckpt: &Checkpoint, layer: usize) -> Result<LayerWeightsF64, String> {
-    LayerTensors::names(layer).try_map(|name| read_f64(ckpt, name).map_err(text))
-}
-
 /// A tiny random model, written as a real checkpoint and loaded as one: seven prompt rows (the
 /// GEMM path), then two decode steps (the GEMV path), each step's logits against the float64
 /// forward of the whole sequence. Planted: the reference with every position + 1 must fail.
@@ -351,17 +261,47 @@ pub fn tiny_forward_tied_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), St
 }
 
 fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
+    tiny_forward_with(gpu, scratch, tied, false)
+}
+
+/// The tiny model's three steps over `tokens`: seven prompt rows, then two decode rows; the
+/// logits of each step's last row.
+pub(crate) fn tiny_steps(
+    loaded: &mut Loaded,
+    gpu: &Gpu,
+    tokens: &[u32],
+) -> Result<Vec<Vec<f64>>, String> {
+    let mut got = loaded.step(gpu, &batch(&tokens[..7], 0, vec![6])?)?;
+    got.extend(loaded.step(gpu, &batch(&tokens[7..8], 7, vec![0])?)?);
+    got.extend(loaded.step(gpu, &batch(&tokens[8..9], 8, vec![0])?)?);
+    Ok(got)
+}
+
+/// The tiny model check, its projections BF16 or (`fp8`) e4m3 with block scales
+/// (`checks_fp8`): the same prompt, steps, reference and bound; FP8 adds the planted fault of a
+/// grid shifted by one block.
+pub(crate) fn tiny_forward_with(
+    gpu: &Gpu,
+    scratch: &Path,
+    tied: bool,
+    fp8: bool,
+) -> Result<(), String> {
     const CONTEXT: usize = 16;
-    let label = if tied {
-        "tiny model (tied)"
-    } else {
-        "tiny model"
+    let label = match (tied, fp8) {
+        (false, false) => "tiny model",
+        (true, false) => "tiny model (tied)",
+        (false, true) => "tiny FP8 model",
+        (true, true) => "tiny FP8 model (tied)",
     };
     let dir = tempfile::Builder::new()
         .prefix("tiny-model-")
         .tempdir_in(scratch)
         .map_err(text)?;
-    write_tiny_model(dir.path(), &tiny_config(tied))?;
+    if fp8 {
+        write_tiny_fp8_model(dir.path(), &with_block_fp8(tiny_config(tied)))?;
+    } else {
+        write_tiny_model(dir.path(), &tiny_config(tied))?;
+    }
     let mut loaded = Loaded::open(gpu, dir.path(), CONTEXT, &HfOverrides::default())?;
     if loaded.ckpt.tensors.contains_key(LM_HEAD) == tied {
         return Err(format!(
@@ -375,19 +315,39 @@ fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
     let tokens: Vec<u32> = (0..9)
         .map(|_| ((stream.next(1.0) + 1.0) / 2.0 * (c.vocab_size - 1) as f64) as u32)
         .collect();
-    let mut got = loaded.step(gpu, &batch(&tokens[..7], 0, vec![6])?)?;
-    got.extend(loaded.step(gpu, &batch(&tokens[7..8], 7, vec![0])?)?);
-    got.extend(loaded.step(gpu, &batch(&tokens[8..9], 8, vec![0])?)?);
+    let got = tiny_steps(&mut loaded, gpu, &tokens)?;
+    if fp8 {
+        // The FP8 kernels against the BF16 ones on the same weights, before the reference.
+        let copy = dequantized_tiny_copy(scratch, &loaded.ckpt, &c, tiny_config(tied))?;
+        let mut copy = Loaded::open(gpu, copy.path(), CONTEXT, &HfOverrides::default())?;
+        same_bits(&got, &tiny_steps(&mut copy, gpu, &tokens)?, label)?;
+    }
 
-    let weights = read_model_f64(&c, &loaded.ckpt)?;
+    let weights = read_model_f64(&c, &loaded.ckpt, 0)?;
     let table = c.rope_table(&(0..=10).collect::<Vec<_>>());
+    // Each reference with its bound's derived terms (`logits_bound`).
     let reference = |weights: &ModelWeightsF64, first: u32| {
         let positions: Vec<u32> = (first..first + 9).collect();
-        logits_f64(&c, weights, &tokens, &positions, &table, &[6, 7, 8])
+        logits_with_bound_terms(&c, weights, &tokens, &positions, &table, &[6, 7, 8])
     };
-    let want = reference(&weights, 0);
-    // The planted faults, each a reference that must not match the GPU.
-    let mut faults = vec![("positions + 1", reference(&weights, 1))];
+    let (want, extra) = reference(&weights, 0);
+    // The position fault is judged at the layers (owner's decision of 11 December 2026): the
+    // strict logits bound is too wide to see it; its logits verdict is printed for information.
+    let (moved, moved_extra) = reference(&weights, 1);
+    let moved_logits = got
+        .iter()
+        .zip(moved.iter().zip(&moved_extra))
+        .any(|(g, (b, extra))| {
+            compare_rows(g, b, c.vocab_size, Bound::Logits { extra })
+                .verdict
+                .is_err()
+        });
+    // The other planted faults, each a reference whose logits must not match the GPU.
+    let mut faults = Vec::new();
+    if fp8 {
+        let shifted = read_model_f64(&c, &loaded.ckpt, 1)?;
+        faults.push(("every grid shifted by one block", reference(&shifted, 0)));
+    }
     if tied {
         // A head that is not the table: its rows in reverse order.
         let hidden = c.hidden_size;
@@ -405,10 +365,12 @@ fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
         faults.push(("head rows reversed", reference(&other, 0)));
     }
 
-    for (step, (got, want)) in got.iter().zip(&want).enumerate() {
-        let report = compare_rows(got, want, c.vocab_size, Bound::Logits);
-        if let Err(at) = &report.verdict {
-            return Err(format!("logits of step {step}, {}", describe(at)));
+    // Every step's ratio is printed before the verdict.
+    let mut failed = None;
+    for (step, ((got, want), extra)) in got.iter().zip(&want).zip(&extra).enumerate() {
+        let report = compare_rows(got, want, c.vocab_size, Bound::Logits { extra });
+        if let (Err(at), None) = (&report.verdict, &failed) {
+            failed = Some(format!("logits of step {step}, {}", describe(at)));
         }
         println!(
             "INFO {label}, step {step} ({} rows): max |diff| / bound {:.4}; of {} logits, \
@@ -420,13 +382,25 @@ fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
             report.beyond_ulp,
         );
     }
-    for (fault, planted) in &faults {
+    if let Some(failure) = failed {
+        return Err(failure);
+    }
+    tiny_layers_catch_moved_positions(&mut loaded, gpu, &tokens[..7], &weights, label)?;
+    println!(
+        "INFO {label}, planted fault (positions + 1): the logits comparison {}",
+        if moved_logits {
+            "fails too"
+        } else {
+            "passes (the strict bound is too wide for it)"
+        }
+    );
+    for (fault, (planted, planted_extra)) in &faults {
         let caught = got
             .iter()
-            .zip(planted)
+            .zip(planted.iter().zip(planted_extra))
             .enumerate()
-            .find_map(|(step, (got, bad))| {
-                compare_rows(got, bad, c.vocab_size, Bound::Logits)
+            .find_map(|(step, (got, (bad, extra)))| {
+                compare_rows(got, bad, c.vocab_size, Bound::Logits { extra })
                     .verdict
                     .err()
                     .map(|at| (step, at))
@@ -514,7 +488,7 @@ pub fn layer_matches_cpu_with(
     // Both layers are compared and reported before the verdict, so a failure shows both.
     let mut failures = Vec::new();
     for (layer, input, output) in [(0, &hidden[0], &hidden[1]), (last, &hidden[2], &hidden[3])] {
-        let mut weights = read_layer_f64(&ckpt, layer)?;
+        let mut weights = read_layer_f64(&ckpt, layer, c.weight_format, 0)?;
         let want = layer_f64_parts(&c, &weights, input, &positions, &table);
         let bound = Bound::Hidden { parts: &want };
         let report = compare_rows(output, &want.out, c.hidden_size, bound);
@@ -572,10 +546,4 @@ fn swap_query_heads(w: &mut LayerWeightsF64, c: &Qwen3Config, a: usize, b: usize
     let (low, high) = (a.min(b), a.max(b));
     let (first, rest) = w.q_proj.split_at_mut(high * block);
     first[low * block..][..block].swap_with_slice(&mut rest[..block]);
-}
-
-/// The RMS of row `row` of `values` (rows of `width`).
-fn row_rms(values: &[f64], row: usize, width: usize) -> f64 {
-    let row = &values[row * width..][..width];
-    (row.iter().map(|v| v * v).sum::<f64>() / width as f64).sqrt()
 }

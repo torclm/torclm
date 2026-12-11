@@ -6,16 +6,22 @@
 //!   headers before anything is allocated.
 //! - [`forward`]: the forward pass on the GPU, a page of calls into the shared blocks.
 //! - [`reference`]: the same layer in float64 on the CPU, which the GPU is checked against.
+//! - [`fp8`]: FP8 checkpoints' scale grids, built and uploaded at bind.
 //! - [`checks`]: the family's GPU self-checks (a tiny random model, and one layer of the real
-//!   weights), run by `torclm-gpu-checks`.
+//!   weights), run by `torclm-gpu-checks`; [`checks_fp8`]: the tiny model with FP8 weights.
 //! - [`yarn_check`]: the YaRN RoPE table against the reference implementation's dump.
 //!
 //! The per-head `q_norm` and `k_norm` are what set Qwen3 apart from a Llama-style layer, and why
 //! the family writes its own forward pass.
 
+mod check_compare;
 pub mod checks;
+pub mod checks_fp8;
+mod checks_layers;
 pub mod config;
 pub mod forward;
+pub mod fp8;
+pub mod logits_bound;
 pub mod reference;
 pub mod weights;
 pub mod yarn_check;
@@ -110,6 +116,21 @@ impl Family for Qwen3 {
         Ok(Box::new(Qwen3::new(
             self.config.with_rope_pos_freqs(pos_freqs)?,
         )))
+    }
+
+    /// The configuration without its `quantization_config`: the projections read as BF16 (a
+    /// check's dequantized copy). Refused for a BF16 checkpoint.
+    fn dequantized(&self) -> Result<Box<dyn Family>, ModelError> {
+        if !self.config.weight_format.is_fp8() {
+            return Err(ModelError::Config {
+                field: "quantization_config".to_string(),
+                detail: "the checkpoint is BF16 already".to_string(),
+            });
+        }
+        let mut config = self.config.clone();
+        config.weight_format = WeightFormat::Bf16;
+        config.kv_cache_scales = false;
+        Ok(Box::new(Qwen3::new(config)))
     }
 
     fn tied_embeddings(&self) -> bool {

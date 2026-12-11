@@ -7,7 +7,8 @@
 //! [`ModelError::Shape`] naming the block and the buffer, never a launch that half-works.
 //!
 //! Everything is asynchronous on the GPU's one stream. Buffers are BF16, weights are
-//! `[out][in]` row-major.
+//! `[out][in]` row-major: BF16, or for the projections of an FP8 checkpoint e4m3 with a scale
+//! grid ([`LinearWeight`]).
 //!
 //! **Decode or prefill is chosen in one place: [`linear`].** Up to 16 rows (a decode batch) go
 //! to the GEMV kernels, which stream the weight at about 95% of the ceiling (one row to the
@@ -179,27 +180,133 @@ pub fn linear_kernel(rows: usize, route: LinearRoute) -> LinearKernel {
     }
 }
 
+/// A projection's weight as the checkpoint stores it: BF16, or FP8 e4m3 (one byte a value) with
+/// its FP32 scale grid (one scale per 128 × 128 block, `[n / 128][k / 128]`, row-major; a fused
+/// weight's grid is its members' grids stacked).
+#[derive(Clone, Copy)]
+pub enum LinearWeight<'a> {
+    /// A BF16 `[n][k]` matrix.
+    Bf16(&'a DeviceBuffer<Bf16>),
+    /// An FP8 `[n][k]` matrix and its grid. The FP8 kernels dequantize each weight to BF16 as
+    /// `fp8_dequantize` does, then compute as the BF16 kernel of the same [`LinearKernel`]: the
+    /// bits of the BF16 path on the dequantized matrix.
+    Fp8 {
+        /// The e4m3 values, row-major.
+        w: &'a DeviceBuffer<u8>,
+        /// The FP32 scale grid.
+        scales: &'a DeviceBuffer<f32>,
+    },
+}
+
+impl LinearWeight<'_> {
+    /// Values in the weight buffer (BF16 values or FP8 bytes: one each).
+    pub fn len(&self) -> usize {
+        match self {
+            LinearWeight::Bf16(w) => w.len(),
+            LinearWeight::Fp8 { w, .. } => w.len(),
+        }
+    }
+
+    /// True when the buffer holds no value.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// True for FP8 weights.
+    pub fn is_fp8(&self) -> bool {
+        matches!(self, LinearWeight::Fp8 { .. })
+    }
+}
+
+/// The kernel [`linear`] launches: [`LinearKernel`]'s route, in the weight's format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearLaunch {
+    /// `gemv_reference`.
+    GemvReference,
+    /// `gemv_rows`.
+    GemvRows,
+    /// `gemm_mma`.
+    GemmMma,
+    /// `gemv_fp8_reference`.
+    GemvFp8Reference,
+    /// `gemv_fp8_rows`.
+    GemvFp8Rows,
+    /// `gemm_mma_fp8`.
+    GemmMmaFp8,
+}
+
+impl LinearLaunch {
+    /// The kernel's name.
+    pub fn kernel_name(self) -> &'static str {
+        match self {
+            LinearLaunch::GemvReference => "gemv_reference",
+            LinearLaunch::GemvRows => "gemv_rows",
+            LinearLaunch::GemmMma => "gemm_mma",
+            LinearLaunch::GemvFp8Reference => "gemv_fp8_reference",
+            LinearLaunch::GemvFp8Rows => "gemv_fp8_rows",
+            LinearLaunch::GemmMmaFp8 => "gemm_mma_fp8",
+        }
+    }
+}
+
+/// What [`linear`] launches for `rows` rows under `route` on a weight that is FP8 (`fp8`) or
+/// not: the one decision `linear` dispatches on. The format picks the kernel family, never the
+/// route ([`linear_kernel`] is the same for both).
+pub fn linear_launch(rows: usize, route: LinearRoute, fp8: bool) -> LinearLaunch {
+    match (linear_kernel(rows, route), fp8) {
+        (LinearKernel::Gemv, false) => LinearLaunch::GemvReference,
+        (LinearKernel::GemvRows, false) => LinearLaunch::GemvRows,
+        (LinearKernel::Mma, false) => LinearLaunch::GemmMma,
+        (LinearKernel::Gemv, true) => LinearLaunch::GemvFp8Reference,
+        (LinearKernel::GemvRows, true) => LinearLaunch::GemvFp8Rows,
+        (LinearKernel::Mma, true) => LinearLaunch::GemmMmaFp8,
+    }
+}
+
 /// `y[r][j] = sum_i x[r][i] * w[j][i]`, rounded once to BF16, for each of `rows` rows, on the
-/// kernel [`linear_kernel`] picks for `kernels.linear_route`: this is where prefill and decode
-/// part. The tensor-core GEMM refuses a `k` that is not a multiple of 32 (`KernelLaunch`).
+/// kernel [`linear_launch`] picks for `kernels.linear_route` and the weight's format: this is
+/// where prefill and decode part. FP8 weights take the FP8 kernel of the same route, which gives
+/// the bits the BF16 kernel gives on the dequantized weights; the FP8 kernels also refuse an `n`
+/// or `k` that is not a multiple of 128, or a grid of another shape (`KernelLaunch`). The
+/// tensor-core GEMM refuses a `k` that is not a multiple of 32 (`KernelLaunch`).
 #[allow(clippy::too_many_arguments)]
 pub fn linear(
     gpu: &Gpu,
     kernels: &Kernels,
     x: &DeviceBuffer<Bf16>,
-    w: &DeviceBuffer<Bf16>,
+    w: LinearWeight<'_>,
     rows: usize,
     n: usize,
     k: usize,
     y: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
+    use LinearLaunch as L;
+    use LinearWeight::{Bf16 as B, Fp8};
     check_linear(rows, n, k, x.len(), w.len(), y.len())?;
-    match linear_kernel(rows, kernels.linear_route) {
-        LinearKernel::Gemv => kernels.gemv.reference(gpu.stream(), x, w, n, k, y)?,
-        LinearKernel::GemvRows => kernels.gemv.rows(gpu.stream(), x, w, rows, n, k, y)?,
-        LinearKernel::Mma => kernels
-            .gemm_mma
-            .matmul_t(gpu.stream(), x, w, rows, n, k, y)?,
+    let s = gpu.stream();
+    match (linear_launch(rows, kernels.linear_route, w.is_fp8()), w) {
+        (L::GemvReference, B(w)) => kernels.gemv.reference(s, x, w, n, k, y)?,
+        (L::GemvRows, B(w)) => kernels.gemv.rows(s, x, w, rows, n, k, y)?,
+        (L::GemmMma, B(w)) => kernels.gemm_mma.matmul_t(s, x, w, rows, n, k, y)?,
+        (L::GemvFp8Reference, Fp8 { w, scales }) => {
+            kernels.gemv_fp8.reference(s, x, w, scales, n, k, y)?
+        }
+        (L::GemvFp8Rows, Fp8 { w, scales }) => {
+            kernels.gemv_fp8.rows(s, x, w, scales, rows, n, k, y)?
+        }
+        (L::GemmMmaFp8, Fp8 { w, scales }) => kernels
+            .gemm_mma_fp8
+            .matmul_t(s, x, w, scales, rows, n, k, y)?,
+        // `linear_launch` was given the weight's own format: no other pair is reached.
+        (launch, _) => {
+            return Err(shape_error(
+                "linear",
+                format!(
+                    "{} does not read this weight's format",
+                    launch.kernel_name()
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -407,5 +514,15 @@ pub fn lm_head(
     if rows == 0 {
         return Ok(());
     }
-    linear(gpu, kernels, x, w, rows, vocab, hidden, logits)
+    // The head is BF16 in every checkpoint this engine reads, FP8 ones included.
+    linear(
+        gpu,
+        kernels,
+        x,
+        LinearWeight::Bf16(w),
+        rows,
+        vocab,
+        hidden,
+        logits,
+    )
 }

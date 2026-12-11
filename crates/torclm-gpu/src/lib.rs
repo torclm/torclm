@@ -22,7 +22,7 @@ pub mod upload;
 pub use arena::{
     ALIGNMENT, Arena, ArenaError, ArenaLayout, Region, RegionView, padded_size, typed_len,
 };
-pub use copy::{CopyStats, copy_file_to_device, copy_to_host, gb_per_s};
+pub use copy::{CopyStats, copy_buffer_to_region, copy_file_to_device, copy_to_host, gb_per_s};
 pub use device::{DeviceInfo, Gpu, check_device};
 pub use error::{GpuError, cuda_version};
 pub use memory::{

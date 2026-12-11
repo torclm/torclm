@@ -137,6 +137,9 @@ class RopeTable(unittest.TestCase):
         a = rope_table.parse_args(["--model", "m", "--out", "o"])
         self.assertEqual((a.factor, a.original, a.positions), ([2.0, 4.0], 32768, 131072))
         self.assertEqual([o["max_position_embeddings"] for o in a.overrides], [65536, 131072])
+        self.assertFalse(a.dequantize_fp8)
+        b = rope_table.parse_args(["--model", "m", "--out", "o", "--dequantize-fp8"])
+        self.assertTrue(b.dequantize_fp8)
 
     def test_refusals(self):
         import rope_table

@@ -2,14 +2,16 @@
 compare its own table against.
 
     python rope_table.py --model <snapshot folder> --out <new folder> [--factor 2.0 --factor 4.0]
-                         [--original 32768] [--positions 131072]
+                         [--original 32768] [--positions 131072] [--dequantize-fp8]
 
 For each factor the model is loaded the way generate.py loads it (BF16, on the GPU, with
 `--hf-overrides '{"rope_parameters": {"rope_type": "yarn", "factor": F,
 "original_max_position_embeddings": 32768}, "max_position_embeddings": 32768 x F}'`), and its own
 rotary module (`model.model.rotary_emb`) is called on positions 0..positions-1 with a BF16 input
 on the GPU, exactly as the forward pass calls it: the angles, `cos` and `sin` in FP32, times
-YaRN's attention factor, then rounded to BF16. `yarn-factor<F>.safetensors` holds `cos` and `sin`
+YaRN's attention factor, then rounded to BF16. An FP8 checkpoint (`--dequantize-fp8`) is loaded
+as generate.py loads it with that flag (its weights dequantized to BF16 in memory): the rotary
+module depends on the configuration only, and this way the one loader serves both. `yarn-factor<F>.safetensors` holds `cos` and `sin`
 (`[positions, head size]`, BF16). `manifest.json` records versions, the attention factor, the
 files' SHA-256 and how many BF16 values the same module gives differently on the CPU (the engine
 builds its table on the host). The files are large: keep them outside the repository; the
@@ -31,6 +33,8 @@ def parse_args(argv=None):
                     help="original_max_position_embeddings (default 32768)")
     ap.add_argument("--positions", type=int, default=131072,
                     help="positions 0..N-1 dumped (default 131072)")
+    ap.add_argument("--dequantize-fp8", action="store_true",
+                    help="an FP8 checkpoint, loaded as generate.py --dequantize-fp8 loads it")
     args = ap.parse_args(argv)
     args.factor = args.factor or [2.0, 4.0]
     if len(set(args.factor)) != len(args.factor):
@@ -76,9 +80,15 @@ def main():
         tables = []
         for factor, overrides in zip(args.factor, args.overrides):
             config = generate.load_config(model_path, overrides)
-            model = AutoModelForCausalLM.from_pretrained(
-                model_path, config=config, dtype=torch.bfloat16,
-                attn_implementation="eager").to("cuda").eval()
+            if args.dequantize_fp8:
+                model, loaded = generate.load_model(torch, model_path, overrides, "eager", True)
+                model = model.to("cuda").eval()
+                weights = loaded["weights"]
+            else:
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_path, config=config, dtype=torch.bfloat16,
+                    attn_implementation="eager").to("cuda").eval()
+                weights = None
             rope = generate.rope_facts(model, overrides)
             rotary = model.model.rotary_emb
             positions = torch.arange(args.positions, device="cuda")[None, :]
@@ -107,6 +117,7 @@ def main():
         here = Path(__file__).resolve().parent
         manifest = {
             "model": model_id, "revision": revision, "positions": args.positions,
+            **({"weights": weights} if weights else {}),
             "computed_on": "cuda, by the loaded model's own rotary module",
             "tables": tables,
             "transformers": transformers.__version__, "torch": torch.__version__,

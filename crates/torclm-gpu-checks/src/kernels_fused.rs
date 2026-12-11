@@ -19,7 +19,7 @@ use torclm_gpu::Gpu;
 use torclm_kernels::registry::{Kernels, LinearRoute};
 use torclm_kernels::rmsnorm::RmsnormKernels;
 use torclm_kernels::{Bf16, Strided};
-use torclm_model::blocks::linear;
+use torclm_model::blocks::{LinearWeight, linear};
 
 use crate::checks::Check;
 use crate::gemm_inputs::CHUNK_VALUES;
@@ -117,7 +117,17 @@ fn product(
     n: usize,
 ) -> Result<Vec<u16>, String> {
     let mut y = zeroed(gpu, rows * n)?;
-    linear(gpu, kernels, x, w, rows, n, HIDDEN, &mut y).map_err(text)?;
+    linear(
+        gpu,
+        kernels,
+        x,
+        LinearWeight::Bf16(w),
+        rows,
+        n,
+        HIDDEN,
+        &mut y,
+    )
+    .map_err(text)?;
     bits(gpu, &y, rows * n)
 }
 
