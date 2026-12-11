@@ -1,0 +1,83 @@
+{
+  "reference": "220b46e3b2180893580a4454f21f22d3ebb187d3-bf16p-yarn4",
+  "nudged": "220b46e3b2180893580a4454f21f22d3ebb187d3-bf16p-yarn4-nudge",
+  "tolerances": "tolerances-220b46e3-bf16p-yarn4.json",
+  "tolerances_sha256": "0203dab46f9549e85a6e0d054a34c611f1464cdf843af4031a8deb60acaa3b52",
+  "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+  "date": "2026-12-11",
+  "share": 0.5,
+  "prompts": [
+    {
+      "prompt": "01-one-line",
+      "gap_shift": 0.0,
+      "top1": 0.0,
+      "mean_abs": 0.0,
+      "nll": 0.0,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "02-long-text",
+      "gap_shift": 0.2500000596046448,
+      "top1": 0.13302797079086304,
+      "mean_abs": 0.1139534510203886,
+      "nll": 0.004105653746845572,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "03-three-turns",
+      "gap_shift": 0.0,
+      "top1": 0.005871303379535675,
+      "mean_abs": 0.02114669180948494,
+      "nll": 0.00017482652588619708,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "04-tools",
+      "gap_shift": 0.0,
+      "top1": 0.00002143625169992447,
+      "mean_abs": 0.003906828941745988,
+      "nll": 5.860809069885466e-7,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "05-thinking-on",
+      "gap_shift": 0.0,
+      "top1": 0.0,
+      "mean_abs": 0.0,
+      "nll": 0.0,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "06-thinking-off",
+      "gap_shift": 0.0,
+      "top1": 0.00007852376438677311,
+      "mean_abs": 0.002179768685045717,
+      "nll": 1.2269338185433298e-6,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "07-french-chinese",
+      "gap_shift": 0.0,
+      "top1": 0.0,
+      "mean_abs": 0.0,
+      "nll": 0.0,
+      "over_half": [],
+      "sensitive": false
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "gap_shift": 8.940696716308594e-8,
+      "top1": 0.07048499584197998,
+      "mean_abs": 0.017987132655539105,
+      "nll": 0.00101141803557514,
+      "over_half": [],
+      "sensitive": false
+    }
+  ]
+}

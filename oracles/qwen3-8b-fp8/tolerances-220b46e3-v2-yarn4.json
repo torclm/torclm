@@ -1,0 +1,123 @@
+{
+  "reference": "220b46e3b2180893580a4454f21f22d3ebb187d3-fp32r-yarn4",
+  "second_reference": "220b46e3b2180893580a4454f21f22d3ebb187d3-fp32r-yarn4-sdpa",
+  "multiplier": 2,
+  "spread": {
+    "gap_shift": 0.7500000596046448,
+    "top1": 0.3307090401649475,
+    "mean_abs": 0.14401230673539106,
+    "nll": 0.010825260217012451,
+    "nll_corpus": 0.0010106821208530545,
+    "nll_corpus_standard_error": 0.001915339584227916
+  },
+  "corpus_limit": "epsilon_nll_corpus is the larger of two terms over the references given (two, or three: first and second, first and third, second and third): twice the widest pairwise standard error of the corpus NLL difference (for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts), and the widest pairwise corpus NLL difference itself (|sum over prompts of S_i| / N), so the limit is never smaller than the gap two correct references show; epsilon_nll_corpus_terms records both terms, their pairs and which set the limit; the engine's numbers play no part (the owner's decision of 10 December 2026)",
+  "delta": 1.5000001192092896,
+  "epsilon": 0.661418080329895,
+  "epsilon_mean": 0.2880246134707821,
+  "epsilon_nll": 0.021650520434024902,
+  "epsilon_nll_corpus": 0.004404806199540263,
+  "uncertain_gap": 1.0,
+  "plausible_logprob": -10.0,
+  "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
+  "free_run_consequences": [
+    {
+      "prompt": "01-one-line",
+      "positions": 8,
+      "compared_exactly": 8,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "02-long-text",
+      "positions": 64,
+      "compared_exactly": 40,
+      "stopped_at_near_tie": 40
+    },
+    {
+      "prompt": "03-three-turns",
+      "positions": 18,
+      "compared_exactly": 18,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "04-tools",
+      "positions": 62,
+      "compared_exactly": 62,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "05-thinking-on",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "06-thinking-off",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "07-french-chinese",
+      "positions": 54,
+      "compared_exactly": 37,
+      "stopped_at_near_tie": 37
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    }
+  ],
+  "date": "2026-12-11",
+  "rule": "replaces the file named in supersedes, for the reason given (which says whether TorcLM had been compared with these references); never loosened without a stated reason; a change is a new file saying why",
+  "third_reference": "220b46e3b2180893580a4454f21f22d3ebb187d3-fp32r-yarn4-gemm",
+  "spread_third": {
+    "gap_shift": 0.6250000596046448,
+    "top1": 0.2665413022041321,
+    "mean_abs": 0.16809661294933279,
+    "nll": 0.013199926985096143,
+    "nll_corpus": 0.0020326249413998815,
+    "nll_corpus_standard_error": 0.0022024030997701313
+  },
+  "corpus_standard_errors": [
+    {
+      "pair": [
+        "first",
+        "second"
+      ],
+      "nll_corpus_standard_error": 0.001915339584227916
+    },
+    {
+      "pair": [
+        "first",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.0022024030997701313
+    },
+    {
+      "pair": [
+        "second",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.0005983174847430435
+    }
+  ],
+  "epsilon_nll_corpus_terms": {
+    "twice_standard_error": {
+      "value": 0.004404806199540263,
+      "pair": "first and third"
+    },
+    "corpus_difference": {
+      "value": 0.0020326249413998815,
+      "pair": "first and third"
+    },
+    "set_by": "twice_standard_error"
+  },
+  "supersedes": {
+    "file": "tolerances-220b46e3-yarn4.json",
+    "sha256": "486a72464121d4ccdb6a66637aeac291db7d55c1f9da8e3e7d099ef74c9d503f",
+    "epsilon_nll_corpus": 0.004404806199540263
+  },
+  "reason": "the owner's decision of 10 December 2026: epsilon_nll_corpus is no smaller than the references' own corpus gap (the larger of twice the widest pairwise standard error and the widest pairwise corpus NLL difference, --corpus-gap-floor), for every file derived from then on; the M4b FP8 files are derived again by it from the same references, before any TorcLM run against them, so all of 0.3.0's FP8 limits share one method; every other limit keeps its method"
+}
