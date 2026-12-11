@@ -14,11 +14,13 @@
 //! The per-head `q_norm` and `k_norm` are what set Qwen3 apart from a Llama-style layer, and why
 //! the family writes its own forward pass.
 
+mod check_compare;
 pub mod checks;
 pub mod checks_fp8;
 pub mod config;
 pub mod forward;
 pub mod fp8;
+pub mod logits_bound;
 pub mod reference;
 pub mod weights;
 pub mod yarn_check;

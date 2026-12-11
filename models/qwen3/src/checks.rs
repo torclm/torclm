@@ -3,7 +3,7 @@
 //! - [`tiny_forward_matches_cpu`]: a random model with the real structure, small enough to
 //!   compute in float64 in a moment, written as a real checkpoint and loaded the way a real one
 //!   is; seven prompt rows, then two decode steps (so both the GEMM and the GEMV paths run);
-//!   the logits against [`logits_f64`].
+//!   the logits against [`logits_f64`](crate::reference::logits_f64).
 //! - [`tiny_forward_tied_matches_cpu`]: the same with tied embeddings (`tie_word_embeddings`
 //!   true, no `lm_head.weight`): the head reads the embedding table, loaded once.
 //! - [`layer_matches_cpu`]: the real weights, the 19 tokens of the oracle prompt `01-one-line`;
@@ -24,7 +24,9 @@
 //!
 //! - hidden states (the layer check):
 //!   `2^-5 · rms(row) + step(out) + step(h) + step(a) + step(o)`, all from the reference;
-//! - logits (the tiny model): `2^-5 · rms(row) + step(out)`.
+//! - logits (the tiny model): `2^-5 · rms(row) + step(out)` plus the other roundings, the
+//!   residual adds of every layer included, carried through the final norm and the head: derived
+//!   in [`logits_bound`](crate::logits_bound) (owner's decision of 11 December 2026).
 //!
 //! How the layer bound was reached (owner's decisions, 2 and 3 December 2026). `2^-5 · rms(row)`
 //! alone failed on 5 values of layer 0 and 6 of layer 35, each one step of an outlier value (worst
@@ -55,17 +57,15 @@ use torclm_model::{
     Workspace, load, read_config,
 };
 use torclm_reference::bf16;
-use torclm_reference::compare::{Mismatch, compare};
 
+use crate::check_compare::{Bound, compare_rows, describe, row_rms};
 use crate::checks_fp8::{
     dequantized_tiny_copy, read_layer_f64, read_model_f64, same_bits, with_block_fp8,
     write_tiny_fp8_model,
 };
-use crate::reference::{LayerParts, LayerWeightsF64, ModelWeightsF64, layer_f64_parts, logits_f64};
+use crate::logits_bound::logits_with_bound_terms;
+use crate::reference::{LayerWeightsF64, ModelWeightsF64, layer_f64_parts};
 use crate::{EMBED, LM_HEAD, Qwen3, Qwen3Config, expected_tensors};
-
-/// The bound's share of a row's RMS.
-const ROW_RMS_SHARE: f64 = 1.0 / 32.0;
 
 fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -160,79 +160,6 @@ fn batch(tokens: &[u32], first: u32, logit_rows: Vec<usize>) -> Result<StepBatch
         })
         .collect();
     StepBatch::new(rows, logit_rows).map_err(text)
-}
-
-/// Where a comparison of rows of `width` values failed, or how close it came.
-struct RowReport {
-    /// The comparator's verdict.
-    verdict: Result<(), (usize, usize, Mismatch)>,
-    /// The largest `|got - want| / bound`, and its row and column.
-    worst: (f64, usize, usize),
-    /// Values that differ from the reference at all.
-    differ: usize,
-    /// Values more than one BF16 step from the reference.
-    beyond_ulp: usize,
-    /// Values outside their bound.
-    outside: usize,
-}
-
-/// The bound of each value (see the module documentation).
-#[derive(Clone, Copy)]
-enum Bound<'a> {
-    /// `2^-5 · rms(row)` plus one BF16 step of the value and of each computed value of the
-    /// layer's two residual adds, `o`, `h` and `a`: hidden states.
-    Hidden {
-        /// The reference's `o`, `h` and `a`.
-        parts: &'a LayerParts,
-    },
-    /// `2^-5 · rms(row) + one BF16 step of the value`: logits.
-    Logits,
-}
-
-/// Compares `got` with `want` (rows of `width`) through the comparator, each value within its
-/// `bound`, computed from the reference.
-fn compare_rows(got: &[f64], want: &[f64], width: usize, kind: Bound<'_>) -> RowReport {
-    let rms: Vec<f64> = (0..want.len() / width)
-        .map(|row| row_rms(want, row, width))
-        .collect();
-    let bound = |i: usize| {
-        let (share, step) = (ROW_RMS_SHARE * rms[i / width], bf16::ulp(want[i]));
-        match kind {
-            Bound::Hidden { parts } => {
-                let (o, h, a) = (parts.attn[i], parts.residual[i], parts.mlp[i]);
-                share + step + bf16::ulp(o) + bf16::ulp(h) + bf16::ulp(a)
-            }
-            Bound::Logits => share + step,
-        }
-    };
-    let verdict = compare(got, want, &bound)
-        .map(|_| ())
-        .map_err(|m| (m.index / width, m.index % width, m));
-    let mut worst = (0.0, 0, 0);
-    let (mut differ, mut beyond_ulp, mut outside) = (0, 0, 0);
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        let diff = (g - w).abs();
-        if diff / bound(i) > worst.0 {
-            worst = (diff / bound(i), i / width, i % width);
-        }
-        differ += usize::from(diff > 0.0);
-        beyond_ulp += usize::from(diff > bf16::ulp(*w));
-        outside += usize::from(diff > bound(i));
-    }
-    RowReport {
-        verdict,
-        worst,
-        differ,
-        beyond_ulp,
-        outside,
-    }
-}
-
-fn describe((row, column, m): &(usize, usize, Mismatch)) -> String {
-    format!(
-        "row {row}, column {column}: got {}, reference {}, bound {:.3e}",
-        m.got, m.want, m.bound
-    )
 }
 
 // ---- the tiny model ------------------------------------------------------------------------
@@ -393,11 +320,12 @@ pub(crate) fn tiny_forward_with(
 
     let weights = read_model_f64(&c, &loaded.ckpt, 0)?;
     let table = c.rope_table(&(0..=10).collect::<Vec<_>>());
+    // Each reference with its bound's derived terms (`logits_bound`).
     let reference = |weights: &ModelWeightsF64, first: u32| {
         let positions: Vec<u32> = (first..first + 9).collect();
-        logits_f64(&c, weights, &tokens, &positions, &table, &[6, 7, 8])
+        logits_with_bound_terms(&c, weights, &tokens, &positions, &table, &[6, 7, 8])
     };
-    let want = reference(&weights, 0);
+    let (want, extra) = reference(&weights, 0);
     // The planted faults, each a reference that must not match the GPU.
     let mut faults = vec![("positions + 1", reference(&weights, 1))];
     if fp8 {
@@ -421,10 +349,12 @@ pub(crate) fn tiny_forward_with(
         faults.push(("head rows reversed", reference(&other, 0)));
     }
 
-    for (step, (got, want)) in got.iter().zip(&want).enumerate() {
-        let report = compare_rows(got, want, c.vocab_size, Bound::Logits);
-        if let Err(at) = &report.verdict {
-            return Err(format!("logits of step {step}, {}", describe(at)));
+    // Every step's ratio is printed before the verdict.
+    let mut failed = None;
+    for (step, ((got, want), extra)) in got.iter().zip(&want).zip(&extra).enumerate() {
+        let report = compare_rows(got, want, c.vocab_size, Bound::Logits { extra });
+        if let (Err(at), None) = (&report.verdict, &failed) {
+            failed = Some(format!("logits of step {step}, {}", describe(at)));
         }
         println!(
             "INFO {label}, step {step} ({} rows): max |diff| / bound {:.4}; of {} logits, \
@@ -436,13 +366,16 @@ pub(crate) fn tiny_forward_with(
             report.beyond_ulp,
         );
     }
-    for (fault, planted) in &faults {
+    if let Some(failure) = failed {
+        return Err(failure);
+    }
+    for (fault, (planted, planted_extra)) in &faults {
         let caught = got
             .iter()
-            .zip(planted)
+            .zip(planted.iter().zip(planted_extra))
             .enumerate()
-            .find_map(|(step, (got, bad))| {
-                compare_rows(got, bad, c.vocab_size, Bound::Logits)
+            .find_map(|(step, (got, (bad, extra)))| {
+                compare_rows(got, bad, c.vocab_size, Bound::Logits { extra })
                     .verdict
                     .err()
                     .map(|at| (step, at))
@@ -588,10 +521,4 @@ fn swap_query_heads(w: &mut LayerWeightsF64, c: &Qwen3Config, a: usize, b: usize
     let (low, high) = (a.min(b), a.max(b));
     let (first, rest) = w.q_proj.split_at_mut(high * block);
     first[low * block..][..block].swap_with_slice(&mut rest[..block]);
-}
-
-/// The RMS of row `row` of `values` (rows of `width`).
-fn row_rms(values: &[f64], row: usize, width: usize) -> f64 {
-    let row = &values[row * width..][..width];
-    (row.iter().map(|v| v * v).sum::<f64>() / width as f64).sqrt()
 }
