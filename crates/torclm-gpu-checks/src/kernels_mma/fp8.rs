@@ -81,15 +81,18 @@ fn scale_register(t: usize, ones: bool) -> u32 {
     }))
 }
 
-/// The scales one row of `A` and one column of `B` get, as PTX lays out the scale factors of
-/// `scale_vec::1X` (one per row of `A`, one per column of `B`): row `r`'s scale comes from lane
-/// `4 (r % 8) + thread_a + 2 (r / 8)` (the two threads of each group's pair, rows `g` and `g + 8`),
-/// column `c`'s from lane `4 c + thread_b`; each from the selected byte. Only `l % 4` matters
-/// here, since every group holds the same registers.
+/// The scales one row of `A` and one column of `B` get at `scale_vec::1X` (one per row of `A`,
+/// one per column of `B`), each from the selected byte. Row `r`'s scale comes from lane
+/// `4 (r % 8) + 2 thread_a + r / 8`: `thread-id-a` picks a pair of threads in each group, the
+/// first holding row `g`'s scale, the second row `g + 8`'s. This was read off the GB10 (the first
+/// run of this check assumed lanes `thread_a` and `thread_a + 2`; it printed rows 0-7 at 2^1 and
+/// 8-15 at 2^5 with `thread_a` 1, byte 1, which only lane groups 2 and 3 hold). Column `c`'s scale
+/// comes from lane `4 c + thread_b`. Only `l % 4` matters here, since every group holds the same
+/// registers.
 fn scale_exponents(s: ScaleSelectors, ones_a: bool, ones_b: bool) -> (Vec<i32>, Vec<i32>) {
     let a = (0..MMA_M)
         .map(|r| {
-            let t = usize::from(s.thread_a) + 2 * (r / 8);
+            let t = 2 * usize::from(s.thread_a) + r / 8;
             if ones_a {
                 0
             } else {
@@ -291,7 +294,7 @@ mod tests {
         assert_eq!(
             (a[0], a[8], b[5]),
             (
-                scale_exponent(1, 1),
+                scale_exponent(2, 1),
                 scale_exponent(3, 1),
                 scale_exponent(3, 2)
             )
