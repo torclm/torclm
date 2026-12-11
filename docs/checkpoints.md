@@ -38,13 +38,42 @@ All offsets are 64-bit with checked arithmetic; files larger than 4 GiB are norm
 - No shard name may point outside the model folder. Links inside the folder are followed, as in the Hugging Face cache, whose snapshot files link into its blob store.
 - Every region is 256-byte aligned and exactly the tensor's size.
 
+## FP8 checkpoints
+
+Since 0.3.0 (M4b), two FP8 checkpoints of Qwen3-8B are served, each at a pinned revision. Both store the seven projections of every layer in e4m3 (one byte a weight) and keep the embedding, the norms and `lm_head` in BF16. They differ in their scales:
+
+| Checkpoint | Revision | Scales | Weights on the device |
+| --- | --- | --- | --- |
+| [`Qwen/Qwen3-8B-FP8`](https://huggingface.co/Qwen/Qwen3-8B-FP8) | `220b46e3b2180893580a4454f21f22d3ebb187d3` | one BF16 `weight_scale_inv` per 128 × 128 block | 9.44 GB |
+| [`nvidia/Qwen3-8B-FP8`](https://huggingface.co/nvidia/Qwen3-8B-FP8) | `2cebc4c89e25abc17668c81b01dceaf3d8b914d5` | one FP32 `weight_scale` per matrix (ModelOpt); also an `input_scale` per projection and a `k_scale` and `v_scale` per layer, read and not used | 9.44 GB |
+
+**What is accepted** (`crates/torclm-model/src/quant.rs`, from `config.json`'s `quantization_config`): `quant_method: fp8` with `fmt: e4m3` and `weight_block_size: [128, 128]` (transformers' fine-grained FP8; any `activation_scheme`, since the activations stay BF16 here), and `quant_method: modelopt` with `quant_algo: FP8`, one config group of 8-bit float weights and inputs with static scales, `ignore` exactly `["lm_head"]`, and a KV cache scheme, if any, of static 8-bit floats. **What is refused**, before anything is loaded, naming the field: any other `quant_method` (per-channel `compressed-tensors` checkpoints such as `RedHatAI/Qwen3-8B-FP8-dynamic`, for example), another `fmt` or block size, dynamic weight scales, more than one config group, another `ignore` list, and any key the reader does not know. The model family then checks the tensors: e4m3 projections, each with its scale tensor, and BF16 for the rest, or a refusal naming the tensor ([Qwen3](qwen3.md#the-weights)). No byte of an FP8 tensor may be one of e4m3's NaN codes (`0x7f`, `0xff`); a GPU check scans both checkpoints for them.
+
+**What the engine computes.** Each weight is widened to FP32, multiplied by its block's scale and rounded once to BF16 inside the kernel, then used as the BF16 kernels use it. So a run of an FP8 checkpoint gives, bit for bit, the logits of a run of its dequantized BF16 copy, which the GPU checks verify on both checkpoints ([checks](checks.md)). The activations and the KV cache stay BF16 (W8A16): each checkpoint's makers run it with FP8 activations (W8A8), which this engine does not do.
+
+**Each checkpoint's quality against the BF16 model** (information only, never a gate). This measures the makers' quantization, not the engine. The FP8 checkpoint's dequantized copy is teacher-forced on the BF16 model's `--exact` reference tokens (`oracles/qwen3-8b/b968826d…-fp32r`), and `cargo xtask oracle-quality` compares them position by position: **top-1 agreement** is the share of positions where the FP8 copy's most likely token is the BF16 model's, and **KL** is KL(BF16 ‖ FP8) over the BF16 model's top 20 tokens plus one bucket for the rest, averaged over the positions ([checks](checks.md#the-oracle-comparison-rule-cratestorclm-oracle)). The files are `oracles/qwen3-8b-fp8/quality-220b46e3.json` and `oracles/nvidia-qwen3-8b-fp8/quality-2cebc4c8.json`.
+
+| Prompt | Positions | `Qwen/Qwen3-8B-FP8`: top-1 agreement | KL | `nvidia/Qwen3-8B-FP8`: top-1 agreement | KL |
+| --- | --- | --- | --- | --- | --- |
+| 01-one-line | 11 | 100 % | 0.0000 | 100 % | 0.0011 |
+| 02-long-text | 64 | 96.9 % | 0.0100 | 98.4 % | 0.0096 |
+| 03-three-turns | 16 | 93.8 % | 0.0050 | 87.5 % | 0.0133 |
+| 04-tools | 62 | 100 % | 0.0000 | 100 % | 0.0000 |
+| 05-thinking-on | 64 | 100 % | 0.0024 | 98.4 % | 0.0032 |
+| 06-thinking-off | 64 | 98.4 % | 0.0024 | 100 % | 0.0013 |
+| 07-french-chinese | 63 | 98.4 % | 0.0099 | 100 % | 0.0110 |
+| 08-code-emoji-literal | 64 | 100 % | 0.0032 | 100 % | 0.0019 |
+| **Corpus** | 408 | **98.8 %** | **0.0046** | **99.0 %** | **0.0048** |
+
+On these eight prompts both checkpoints pick the BF16 model's token at about 99 positions in 100, and their distributions stay close to it (a KL of about 0.005 nats a position on average). The prompts are few and short: the table says the two quantizations are of the same order, not which one is better at a task.
+
 ## Where the code is
 
-`crates/torclm-model/src/`: `checkpoint.rs` (reading and validation), `load.rs`, `verify.rs`, `error.rs`. The tests, with small crafted files for every refusal in the table, are in `crates/torclm-model/tests/checkpoint.rs`.
+`crates/torclm-model/src/`: `checkpoint.rs` (reading and validation), `load.rs`, `verify.rs`, `error.rs`, `quant.rs` (the `quantization_config` reader). The tests, with small crafted files for every refusal in the table, are in `crates/torclm-model/tests/checkpoint.rs`.
 
 ## Not done yet
 
 - No family knows its weight names, so nothing says "this checkpoint is the model it claims to be": only that it is a sound safetensors checkpoint.
-- Quantized layouts (block scales, packed FP4) load as plain bytes; their meaning belongs to a model family.
+- Quantized layouts load as plain bytes; their meaning belongs to a model family (for FP8, the Qwen3 family builds the scale grids, [above](#fp8-checkpoints)). Packed FP4 (NVFP4) is not read yet.
 - No download, no checksum of the whole checkpoint against a published hash.
 - One device and one arena; no loading of part of a checkpoint.
