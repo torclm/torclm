@@ -57,9 +57,9 @@ use torclm_model::{
 use torclm_reference::bf16;
 use torclm_reference::compare::{Mismatch, compare};
 
+use crate::checks_fp8::{read_layer_f64, read_model_f64, with_block_fp8, write_tiny_fp8_model};
 use crate::reference::{LayerParts, LayerWeightsF64, ModelWeightsF64, layer_f64_parts, logits_f64};
-use crate::weights::read_f64;
-use crate::{EMBED, FINAL_NORM, LM_HEAD, LayerTensors, Qwen3, Qwen3Config, expected_tensors};
+use crate::{EMBED, LM_HEAD, Qwen3, Qwen3Config, expected_tensors};
 
 /// The bound's share of a row's RMS.
 const ROW_RMS_SHARE: f64 = 1.0 / 32.0;
@@ -235,11 +235,11 @@ fn describe((row, column, m): &(usize, usize, Mismatch)) -> String {
 // ---- the tiny model ------------------------------------------------------------------------
 
 /// A pseudo-random stream (splitmix64): reproducible, and enough for test weights.
-struct Stream(u64);
+pub(crate) struct Stream(pub(crate) u64);
 
 impl Stream {
     /// A BF16-exact value, uniform in about `[-scale, scale]`.
-    fn next(&mut self, scale: f64) -> f64 {
+    pub(crate) fn next(&mut self, scale: f64) -> f64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -310,31 +310,6 @@ fn write_tiny_model(dir: &Path, config: &serde_json::Value) -> Result<(), String
     safetensors::serialize_to_file(views, None, &dir.join("model.safetensors")).map_err(text)
 }
 
-/// The whole model's weights read back from the checkpoint's files, as float64.
-fn read_model_f64(c: &Qwen3Config, ckpt: &Checkpoint) -> Result<ModelWeightsF64, String> {
-    Ok(ModelWeightsF64 {
-        embed: read_f64(ckpt, EMBED).map_err(text)?,
-        layers: (0..c.num_hidden_layers)
-            .map(|layer| read_layer_f64(ckpt, layer))
-            .collect::<Result<_, _>>()?,
-        final_norm: read_f64(ckpt, FINAL_NORM).map_err(text)?,
-        // Tied embeddings: the head is the embedding table.
-        lm_head: read_f64(
-            ckpt,
-            if c.tie_word_embeddings {
-                EMBED
-            } else {
-                LM_HEAD
-            },
-        )
-        .map_err(text)?,
-    })
-}
-
-fn read_layer_f64(ckpt: &Checkpoint, layer: usize) -> Result<LayerWeightsF64, String> {
-    LayerTensors::names(layer).try_map(|name| read_f64(ckpt, name).map_err(text))
-}
-
 /// A tiny random model, written as a real checkpoint and loaded as one: seven prompt rows (the
 /// GEMM path), then two decode steps (the GEMV path), each step's logits against the float64
 /// forward of the whole sequence. Planted: the reference with every position + 1 must fail.
@@ -351,17 +326,34 @@ pub fn tiny_forward_tied_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), St
 }
 
 fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
+    tiny_forward_with(gpu, scratch, tied, false)
+}
+
+/// The tiny model check, its projections BF16 or (`fp8`) e4m3 with block scales
+/// (`checks_fp8`): the same prompt, steps, reference and bound; FP8 adds the planted fault of a
+/// grid shifted by one block.
+pub(crate) fn tiny_forward_with(
+    gpu: &Gpu,
+    scratch: &Path,
+    tied: bool,
+    fp8: bool,
+) -> Result<(), String> {
     const CONTEXT: usize = 16;
-    let label = if tied {
-        "tiny model (tied)"
-    } else {
-        "tiny model"
+    let label = match (tied, fp8) {
+        (false, false) => "tiny model",
+        (true, false) => "tiny model (tied)",
+        (false, true) => "tiny FP8 model",
+        (true, true) => "tiny FP8 model (tied)",
     };
     let dir = tempfile::Builder::new()
         .prefix("tiny-model-")
         .tempdir_in(scratch)
         .map_err(text)?;
-    write_tiny_model(dir.path(), &tiny_config(tied))?;
+    if fp8 {
+        write_tiny_fp8_model(dir.path(), &with_block_fp8(tiny_config(tied)))?;
+    } else {
+        write_tiny_model(dir.path(), &tiny_config(tied))?;
+    }
     let mut loaded = Loaded::open(gpu, dir.path(), CONTEXT, &HfOverrides::default())?;
     if loaded.ckpt.tensors.contains_key(LM_HEAD) == tied {
         return Err(format!(
@@ -379,7 +371,7 @@ fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
     got.extend(loaded.step(gpu, &batch(&tokens[7..8], 7, vec![0])?)?);
     got.extend(loaded.step(gpu, &batch(&tokens[8..9], 8, vec![0])?)?);
 
-    let weights = read_model_f64(&c, &loaded.ckpt)?;
+    let weights = read_model_f64(&c, &loaded.ckpt, 0)?;
     let table = c.rope_table(&(0..=10).collect::<Vec<_>>());
     let reference = |weights: &ModelWeightsF64, first: u32| {
         let positions: Vec<u32> = (first..first + 9).collect();
@@ -388,6 +380,10 @@ fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
     let want = reference(&weights, 0);
     // The planted faults, each a reference that must not match the GPU.
     let mut faults = vec![("positions + 1", reference(&weights, 1))];
+    if fp8 {
+        let shifted = read_model_f64(&c, &loaded.ckpt, 1)?;
+        faults.push(("every grid shifted by one block", reference(&shifted, 0)));
+    }
     if tied {
         // A head that is not the table: its rows in reverse order.
         let hidden = c.hidden_size;
@@ -514,7 +510,7 @@ pub fn layer_matches_cpu_with(
     // Both layers are compared and reported before the verdict, so a failure shows both.
     let mut failures = Vec::new();
     for (layer, input, output) in [(0, &hidden[0], &hidden[1]), (last, &hidden[2], &hidden[3])] {
-        let mut weights = read_layer_f64(&ckpt, layer)?;
+        let mut weights = read_layer_f64(&ckpt, layer, c.weight_format, 0)?;
         let want = layer_f64_parts(&c, &weights, input, &positions, &table);
         let bound = Bound::Hidden { parts: &want };
         let report = compare_rows(output, &want.out, c.hidden_size, bound);

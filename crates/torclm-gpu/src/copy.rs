@@ -119,6 +119,49 @@ pub fn copy_to_host(gpu: &Gpu, arena: &Arena, region: &Region) -> Result<Vec<u8>
     Ok(host)
 }
 
+/// Copies the first `region.bytes` bytes of `src` into `region` and returns once they are there.
+/// For checks that build weights on the device (a dequantized copy of an FP8 checkpoint): the
+/// stream is synchronized before the copy (work queued on `src` is done) and after it.
+/// `src` shorter than the region is [`GpuError::CopyRange`] (in bytes).
+pub fn copy_buffer_to_region<T: DeviceCopy>(
+    gpu: &Gpu,
+    arena: &Arena,
+    region: &Region,
+    src: &DeviceBuffer<T>,
+) -> Result<(), GpuError> {
+    arena.check_gpu(gpu)?;
+    let dst = arena.device_ptr(region)?;
+    // `device_ptr` showed the region lies inside the arena, whose size fits `usize`.
+    let len = usize::try_from(region.bytes).map_err(|_| GpuError::RegionOutsideArena {
+        offset: region.offset,
+        bytes: region.bytes,
+        capacity: arena.capacity(),
+    })?;
+    check_prefix(len, src.num_bytes())?;
+    if len == 0 {
+        return Ok(());
+    }
+    gpu.context()
+        .bind_to_thread()
+        .map_err(GpuError::driver("binding the context"))?;
+    gpu.stream().synchronize().map_err(GpuError::driver(
+        "synchronizing before a copy into a region",
+    ))?;
+    // SAFETY: `device_ptr` showed `region.bytes` device bytes are allocated at `dst`, and `src`
+    // holds at least that many (`check_prefix`); the two are different allocations (`src` is a
+    // buffer, not a view of this arena: a view's storage would alias, and the driver copies
+    // identical ranges harmlessly, overlapping ones are not made here). The stream is idle
+    // (synchronized above), so no launch through a tracked handle is in flight on either side,
+    // and the synchronize below returns before any is queued: the raw copy obeys the arena's
+    // access-exclusion contract (`Arena::view_as`), like the host-to-device copies. The bytes
+    // written are valid as any `T` a view may later read (`AnyBitPattern`).
+    unsafe { memory::memcpy_dtod_async(dst, src.cu_deviceptr(), len, gpu.stream().cu_stream()) }
+        .map_err(GpuError::driver("copying a buffer into a region"))?;
+    gpu.stream()
+        .synchronize()
+        .map_err(GpuError::driver("synchronizing after a copy into a region"))
+}
+
 /// Refuses a prefix of `len` elements of a buffer that holds `available`.
 pub(crate) fn check_prefix(len: usize, available: usize) -> Result<(), GpuError> {
     if len > available {

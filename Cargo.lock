@@ -2061,6 +2061,7 @@ dependencies = [
  "tokio",
  "toml",
  "torclm-api",
+ "torclm-cache",
  "torclm-engine",
  "torclm-families",
  "torclm-gpu",

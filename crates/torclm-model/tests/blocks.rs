@@ -6,7 +6,7 @@ use torclm_kernels::registry::LinearRoute;
 use torclm_model::blocks::{
     LinearKernel, RopeLens, check_add, check_add_rms_norm, check_attention, check_embed,
     check_gather_logit_rows, check_linear, check_lm_head, check_qk_norm_rope_and_store,
-    check_rms_norm, check_swiglu, linear_kernel,
+    check_rms_norm, check_swiglu, linear_kernel, linear_kernel_name,
 };
 use torclm_model::rope::rope_table;
 use torclm_model::{ModelError, ModelShape};
@@ -26,6 +26,41 @@ fn linear_shape_is_checked() {
     assert!(detail(check_linear(2, 4, 8, 16, 31, 8), "linear").contains("w has 31"));
     assert!(detail(check_linear(2, 4, 8, 16, 32, 7), "linear").contains("y has 7"));
     assert!(detail(check_linear(2, 4, 12, 24, 48, 8), "linear").contains("multiple of 8"));
+}
+
+#[test]
+fn linear_routes_fp8_weights_to_fp8_kernels() {
+    use LinearRoute::{GemvForSmallBatches, MmaAlways};
+    // The route depends on the rows and the mode only; the format picks the kernel of that
+    // route: the FP8 one, whose bits are the BF16 one's on the dequantized weights.
+    let want = [
+        (
+            1,
+            GemvForSmallBatches,
+            "gemv_reference",
+            "gemv_fp8_reference",
+        ),
+        (2, GemvForSmallBatches, "gemv_rows", "gemv_fp8_rows"),
+        (16, GemvForSmallBatches, "gemv_rows", "gemv_fp8_rows"),
+        (17, GemvForSmallBatches, "gemm_mma", "gemm_mma_fp8"),
+        (4096, GemvForSmallBatches, "gemm_mma", "gemm_mma_fp8"),
+        (1, MmaAlways, "gemm_mma", "gemm_mma_fp8"),
+        (16, MmaAlways, "gemm_mma", "gemm_mma_fp8"),
+        (17, MmaAlways, "gemm_mma", "gemm_mma_fp8"),
+    ];
+    for (rows, route, bf16, fp8) in want {
+        let kernel = linear_kernel(rows, route);
+        assert_eq!(
+            linear_kernel_name(kernel, false),
+            bf16,
+            "{rows} rows, {route:?}"
+        );
+        assert_eq!(
+            linear_kernel_name(kernel, true),
+            fp8,
+            "{rows} rows, {route:?}"
+        );
+    }
 }
 
 #[test]

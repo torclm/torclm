@@ -39,7 +39,7 @@ mod verdict;
 pub use sets::SETS;
 pub use verdict::{
     AGAINST_REFERENCES, CROSS_CHECKPOINT_INFO, Judged, PromptVerdict, cross_checkpoint_line,
-    judge_prompt, judged_line, references_match_checkpoint, sensitivity_for,
+    judge_prompt, judged_line, references_match_checkpoint, sensitivity_for, snapshot_of,
 };
 use verdict::{describe_free_run, measured};
 

@@ -36,7 +36,7 @@ use torclm_gpu::{Arena, Gpu, Region};
 use torclm_kernels::Bf16;
 use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_model::blocks::{
-    add, add_rms_norm, attention, embed, gather_logit_rows, linear, lm_head,
+    LinearWeight, add, add_rms_norm, attention, embed, gather_logit_rows, linear, lm_head,
     qk_norm_rope_and_store, rms_norm, swiglu,
 };
 use torclm_model::rope::{upload_rope_table, upload_rope_table_from_pos_freqs};
@@ -158,19 +158,19 @@ impl Qwen3Forward {
         if !normed_in {
             rms_norm(gpu, kern, &ws.stream_a, &w.input_norm, rows, hidden, eps, &mut ws.normed)?;
         }
-        linear(gpu, kern, &ws.normed, &qkv_w, rows, qkv_width, hidden, &mut ws.qkv)?;
+        linear(gpu, kern, &ws.normed, LinearWeight::Bf16(&qkv_w), rows, qkv_width, hidden, &mut ws.qkv)?;
         qk_norm_rope_and_store(gpu, kern, s, rows, (&ws.qkv, at), (&w.q_norm, &w.k_norm), eps,
             &ws.batch, &self.rope_table, &mut ws.q, kv.layer_mut(i))?;
         attention(gpu, kern, s, rows, &ws.q, kv.layer(i), &ws.batch, &mut ws.attn)?;
-        linear(gpu, kern, &ws.attn, &w.o_proj, rows, hidden, q_width, &mut ws.proj)?;
+        linear(gpu, kern, &ws.attn, LinearWeight::Bf16(&w.o_proj), rows, hidden, q_width, &mut ws.proj)?;
         add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &w.post_norm, rows, hidden, eps,
             &mut ws.stream_b, &mut ws.normed)?;
         ws.swap_streams();
 
         // Feed-forward: x + down_proj(silu(gate_proj(n)) * up_proj(n)), n = post_norm(x).
-        linear(gpu, kern, &ws.normed, &gate_up_w, rows, gate_up_width, hidden, &mut ws.gate_up)?;
+        linear(gpu, kern, &ws.normed, LinearWeight::Bf16(&gate_up_w), rows, gate_up_width, hidden, &mut ws.gate_up)?;
         swiglu(gpu, kern, &ws.gate_up, rows, inter, &mut ws.act)?;
-        linear(gpu, kern, &ws.act, &w.down_proj, rows, hidden, inter, &mut ws.proj)?;
+        linear(gpu, kern, &ws.act, LinearWeight::Bf16(&w.down_proj), rows, hidden, inter, &mut ws.proj)?;
         match next {
             Some(n) => {
                 let next_norm = arena.view_as::<Bf16>(gpu, &self.layers[n].input_norm)?;
