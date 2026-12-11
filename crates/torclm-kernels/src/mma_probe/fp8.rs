@@ -11,9 +11,10 @@
 //! - `mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.f32.e4m3.e4m3.f32.ue8m0`
 //!   ([`PeakKind::Mxf8f6f4`]), the block-scaled form: one UE8M0 scale per row of `A` and per
 //!   column of `B` over the 32 values of `k` (`scale_vec::1X`, which cuda-oxide leaves implied:
-//!   it is the only vector size of this kind), every scale [`UE8M0_ONE`], exactly 1. It is here
-//!   because, on consumer Blackwell, it has been reported to avoid the plain form's half-rate
-//!   FP32 accumulation (see `CREDITS.md`); the probe measures whether that holds on the GB10.
+//!   it is the only vector size of this kind), every scale [`UE8M0_ONE`], exactly 1, in the peak
+//!   loop. It is here because, on consumer Blackwell, it has been reported to avoid the plain
+//!   form's half-rate FP32 accumulation (see `CREDITS.md`); the probe compares the forms' rates
+//!   on the GB10 (it does not measure the accumulator's width).
 //!
 //! Fragments (PTX's layout for 8-bit types at `m16n8k32`; lane `l`, `g = l / 4`, `t = l % 4`; each
 //! register holds four e4m3 bytes, the lowest `k` in the lowest byte): `a[0]` row `g`, `k` `4t` to
