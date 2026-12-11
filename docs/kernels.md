@@ -577,11 +577,11 @@ With the kept ways the prompt shapes take 0.94 to 1.10 of BF16's time here, and 
 
 ### FP8 in 0.3.0: what fell short
 
-Three kernel targets were missed, and they stay as they are in 0.3.0:
+Two kernel targets were missed, and one kernel falls short of BF16's share of the ceiling; all three stay as they are in 0.3.0:
 
 - **`gemv_fp8_rows` at 8 and 16 rows**: 77 to 87 % of the day's ceiling at 8 rows, 57 to 63 % at 16, against a target of about 90 % (one row reaches 92 to 96 %). The kernel is still faster than `gemv_rows` on BF16 weights there (0.71 to 0.80 of its time at 16 rows), so batched decode gains from FP8, only less than one request does. The work per byte sets the time: two FP8 values a byte, each multiplied into every row's FP32 accumulator in the BF16 kernel's order. Going further means packed BF16 products or tensor cores for a few rows, and either one changes the order of the additions, so the bits would no longer be the BF16 kernel's. That trade is not made in 0.3.0.
 - **`gemm_mma_fp8_deep` on `down` at 1,024 rows**: 1.11 of `gemm_mma`'s time, just outside the 10 % target (every other prompt shape is within it).
-- **`gemm_mma_fp8_small`**: 37 to 44 % of the ceiling on decode batches in the reproducible mode, against 71 to 79 % for `gemm_mma_small` on BF16 weights. Its time target, within 10 % of BF16's, is met (0.86 to 1.03 of it), and no share of the ceiling was set as a target; it is listed because halving the bytes should have halved the time, and `--reproducible` decode barely gains from FP8.
+- **`gemm_mma_fp8_small`, a shortfall rather than a missed target**: on decode batches in the reproducible mode it meets its time target, 0.86 to 1.03 of `gemm_mma_small`'s time (the target: within 10 %), but it reads 37 to 44 % of the ceiling against 71 to 79 % for `gemm_mma_small` on BF16 weights. No share of the ceiling was set as a target. With half the bytes it could take about half the time, so `--reproducible` decode barely gains from FP8.
 
 In the whole model the decode step is still the weight reading. A profile of one request after a short prompt on `Qwen/Qwen3-8B-FP8` (`nsys`, 11 December 2026, final `main`): 38.9 ms a step, of which `gemv_fp8_reference` 29.3 ms (the 6.95 GB of FP8 projections, about 237 GB/s), `gemv_reference` 5.3 ms for the BF16 `lm_head` (1.24 GB, now 14 % of the step against 8 % in BF16), the other kernels 2.0 ms and the GPU idle 2.4 ms. NVIDIA's checkpoint gives the same breakdown within 0.1 ms. A 4K prompt: 1,001 ms under `nsys`, projections 790 ms (`gemm_mma_fp8_large` 567, `gemm_mma_fp8_deep` 217), against 752 ms for the BF16 projections in 0.2.0's profile.
 
