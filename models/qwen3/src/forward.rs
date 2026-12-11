@@ -28,11 +28,18 @@
 //! per-head norms and the cache write read them there (a [`QkvAt`] layout, no copy). Each output
 //! value is the one the separate product gave (the same row of the input, the same row of the
 //! weight, the same kernel arithmetic: only the width of the product changes).
+//!
+//! **FP8 weights** (`quantization_config`, a 128 × 128 block-scale checkpoint): the four
+//! products of a layer read e4m3 weights with their scale grids ([`LayerGrids`], uploaded at
+//! bind), through `blocks::linear`'s FP8 kernels; the embedding, the norms and `lm_head` stay
+//! BF16. Each FP8 kernel gives the bits its BF16 kernel gives on the dequantized weights, so the
+//! listing above, and every bit of the result, is that of the checkpoint's dequantized BF16 copy
+//! (the `fp8_model_equals_dequantized_copy` check).
 
 use std::ops::Range;
 
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Arena, Gpu, Region};
+use torclm_gpu::{Arena, Gpu, Region, RegionView};
 use torclm_kernels::Bf16;
 use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_model::blocks::{
@@ -40,8 +47,12 @@ use torclm_model::blocks::{
     qk_norm_rope_and_store, rms_norm, swiglu,
 };
 use torclm_model::rope::{upload_rope_table, upload_rope_table_from_pos_freqs};
-use torclm_model::{Forward, ModelError, ModelShape, Run, StepBatch, WeightMap};
+use torclm_model::{
+    Dtype, Forward, ModelError, ModelShape, Run, StepBatch, WeightFormat, WeightMap,
+};
 
+use crate::fp8::{LayerGrids, upload_grids};
+use crate::weights::projection_names;
 use crate::{EMBED, FINAL_NORM, LM_HEAD, LayerTensors, Qwen3Config, fused_names};
 
 /// A layer's two fused weights: q/k/v, then gate/up.
@@ -61,6 +72,28 @@ pub struct Qwen3Forward {
     final_norm: Region,
     lm_head: Region,
     rope_table: DeviceBuffer<Bf16>,
+    /// Each layer's scale grids when the projections are FP8; `None` for BF16.
+    grids: Option<Vec<LayerGrids>>,
+}
+
+/// A layer's four product weights (q/k/v fused, `o_proj`, gate/up fused, `down_proj`) as views of
+/// the arena: BF16, or FP8 with the layer's grids.
+enum Products<'a> {
+    Bf16([RegionView<'a, Bf16>; 4]),
+    Fp8([RegionView<'a, u8>; 4], &'a LayerGrids),
+}
+
+impl Products<'_> {
+    /// Product `i` (0 q/k/v, 1 `o_proj`, 2 gate/up, 3 `down_proj`) as `blocks::linear` takes it.
+    fn get(&self, i: usize) -> LinearWeight<'_> {
+        match self {
+            Products::Bf16(w) => LinearWeight::Bf16(&w[i]),
+            Products::Fp8(w, g) => LinearWeight::Fp8 {
+                w: &w[i],
+                scales: [&g.qkv, &g.o, &g.gate_up, &g.down][i],
+            },
+        }
+    }
 }
 
 impl Qwen3Forward {
@@ -69,16 +102,34 @@ impl Qwen3Forward {
     /// YaRN when the configuration has it) for all `positions()` positions: 10 MiB at 40,960,
     /// 32 MiB at 131,072.
     ///
-    /// FP8 weights are refused first thing: their kernels come in a later change of release
-    /// 0.3.0, and nothing runs an FP8 checkpoint half-built.
+    /// With FP8 weights, the scale grids are built from the checkpoint's scale tensors and
+    /// uploaded (`fp8::upload_grids`); each projection must be the format's dtype (e4m3, or BF16
+    /// without FP8), refused naming it otherwise. Per-tensor FP8 scales are refused: they are
+    /// served by a later change of release 0.3.0.
     pub fn bind(c: &Qwen3Config, gpu: &Gpu, weights: &WeightMap) -> Result<Self, ModelError> {
-        if c.weight_format.is_fp8() {
+        if c.weight_format == WeightFormat::Fp8PerTensor {
             return Err(ModelError::Config {
                 field: "quantization_config".to_string(),
-                detail: "FP8 weights are served from release 0.3.0; this build has no FP8 \
-                         kernels yet"
+                detail: "FP8 weights with per-tensor scales (ModelOpt) are not served by this \
+                         build yet; 128x128 block scales are"
                     .to_string(),
             });
+        }
+        let dtype = if c.weight_format.is_fp8() {
+            Dtype::F8E4M3
+        } else {
+            Dtype::BF16
+        };
+        for name in (0..c.num_hidden_layers).flat_map(projection_names) {
+            if let Some((_, info)) = weights.entries.get(&name)
+                && info.dtype != dtype
+            {
+                return Err(ModelError::TensorDtype {
+                    name,
+                    expected: dtype,
+                    found: info.dtype,
+                });
+            }
         }
         let region = |name: &String| {
             weights
@@ -131,6 +182,29 @@ impl Qwen3Forward {
                     c.positions(),
                 )?,
             },
+            grids: if c.weight_format.is_fp8() {
+                Some(upload_grids(c, gpu, weights)?)
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Layer `i`'s four product weights as views of `arena`, in the checkpoint's format.
+    fn products<'a>(
+        &'a self,
+        gpu: &Gpu,
+        arena: &'a Arena,
+        i: usize,
+    ) -> Result<Products<'a>, ModelError> {
+        let (fused, w) = (&self.fused[i], &self.layers[i]);
+        let regions = [&fused.qkv, &w.o_proj, &fused.gate_up, &w.down_proj];
+        Ok(match &self.grids {
+            None => Products::Bf16(try_views(regions, |r| arena.view_as::<Bf16>(gpu, r))?),
+            Some(grids) => Products::Fp8(
+                try_views(regions, |r| arena.view_as::<u8>(gpu, r))?,
+                &grids[i],
+            ),
         })
     }
 
@@ -148,29 +222,32 @@ impl Qwen3Forward {
         let (hidden, inter, hd, eps) = (s.hidden, s.intermediate, s.head_dim, self.eps);
         let (q_width, kv_width) = (s.heads * hd, s.kv_heads * hd);
         let (qkv_width, gate_up_width) = (q_width + 2 * kv_width, 2 * inter);
-        let w = self.layers[i].try_map(|region| arena.view_as::<Bf16>(gpu, region))?;
-        let qkv_w = arena.view_as::<Bf16>(gpu, &self.fused[i].qkv)?;
-        let gate_up_w = arena.view_as::<Bf16>(gpu, &self.fused[i].gate_up)?;
+        let l = &self.layers[i];
+        let norm = |region: &Region| arena.view_as::<Bf16>(gpu, region);
+        let (input_norm, post_norm) = (norm(&l.input_norm)?, norm(&l.post_norm)?);
+        let (q_norm, k_norm) = (norm(&l.q_norm)?, norm(&l.k_norm)?);
+        // The four products' weights: q/k/v, o_proj, gate/up, down_proj.
+        let p = self.products(gpu, arena, i)?;
         // Where the queries, keys and values are in each row of `ws.qkv`.
         let at = QkvAt::fused(q_width, kv_width);
 
         // Attention: x + o_proj(attention(rope(q_norm(q)), rope(k_norm(k)), v)).
         if !normed_in {
-            rms_norm(gpu, kern, &ws.stream_a, &w.input_norm, rows, hidden, eps, &mut ws.normed)?;
+            rms_norm(gpu, kern, &ws.stream_a, &input_norm, rows, hidden, eps, &mut ws.normed)?;
         }
-        linear(gpu, kern, &ws.normed, LinearWeight::Bf16(&qkv_w), rows, qkv_width, hidden, &mut ws.qkv)?;
-        qk_norm_rope_and_store(gpu, kern, s, rows, (&ws.qkv, at), (&w.q_norm, &w.k_norm), eps,
+        linear(gpu, kern, &ws.normed, p.get(0), rows, qkv_width, hidden, &mut ws.qkv)?;
+        qk_norm_rope_and_store(gpu, kern, s, rows, (&ws.qkv, at), (&q_norm, &k_norm), eps,
             &ws.batch, &self.rope_table, &mut ws.q, kv.layer_mut(i))?;
         attention(gpu, kern, s, rows, &ws.q, kv.layer(i), &ws.batch, &mut ws.attn)?;
-        linear(gpu, kern, &ws.attn, LinearWeight::Bf16(&w.o_proj), rows, hidden, q_width, &mut ws.proj)?;
-        add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &w.post_norm, rows, hidden, eps,
+        linear(gpu, kern, &ws.attn, p.get(1), rows, hidden, q_width, &mut ws.proj)?;
+        add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &post_norm, rows, hidden, eps,
             &mut ws.stream_b, &mut ws.normed)?;
         ws.swap_streams();
 
         // Feed-forward: x + down_proj(silu(gate_proj(n)) * up_proj(n)), n = post_norm(x).
-        linear(gpu, kern, &ws.normed, LinearWeight::Bf16(&gate_up_w), rows, gate_up_width, hidden, &mut ws.gate_up)?;
+        linear(gpu, kern, &ws.normed, p.get(2), rows, gate_up_width, hidden, &mut ws.gate_up)?;
         swiglu(gpu, kern, &ws.gate_up, rows, inter, &mut ws.act)?;
-        linear(gpu, kern, &ws.act, LinearWeight::Bf16(&w.down_proj), rows, hidden, inter, &mut ws.proj)?;
+        linear(gpu, kern, &ws.act, p.get(3), rows, hidden, inter, &mut ws.proj)?;
         match next {
             Some(n) => {
                 let next_norm = arena.view_as::<Bf16>(gpu, &self.layers[n].input_norm)?;
@@ -182,6 +259,15 @@ impl Qwen3Forward {
         ws.swap_streams();
         Ok(())
     }
+}
+
+/// `view` of each of the four regions, stopping at the first error.
+fn try_views<'a, T, E>(
+    regions: [&'a Region; 4],
+    mut view: impl FnMut(&'a Region) -> Result<T, E>,
+) -> Result<[T; 4], E> {
+    let [a, b, c, d] = regions;
+    Ok([view(a)?, view(b)?, view(c)?, view(d)?])
 }
 
 /// The fused weight `name`'s region, checked to hold exactly `members`, back to back in that
