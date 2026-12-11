@@ -1,5 +1,5 @@
-//! FP8 weights in the family's checks: the tiny model with 128 × 128 block-scaled e4m3
-//! projections, and reading a checkpoint's projections as float64 whatever their format.
+//! FP8 weights in the family's checks: the tiny model with e4m3 projections, and reading a
+//! checkpoint's projections as float64 whatever their format.
 //!
 //! - [`tiny_fp8_forward_matches_cpu`] and [`tiny_fp8_forward_tied_matches_cpu`]: the tiny model
 //!   of `checks` (`tie_word_embeddings` false, then true) with its seven projections a layer
@@ -12,6 +12,12 @@
 //!   `(r, c)` scaled by block `(r, c + 1)`'s scale) must fail.
 //!   Before the reference, the same steps on the model's dequantized BF16 copy (written as a BF16
 //!   checkpoint) must give the same logits bit for bit: the FP8 kernels against the BF16 ones.
+//! - [`tiny_fp8_per_tensor_forward_matches_cpu`]: the same with NVIDIA's ModelOpt layout, one
+//!   FP32 `weight_scale` per projection (q, k and v three different scalars, so the fused q/k/v
+//!   grid has three bands), the unused `input_scale`, `k_scale` and `v_scale` shipped too. A
+//!   shifted grid is the same grid here, so its planted fault is the reference with each fused
+//!   member read with its neighbour's scalar (q with k's, k with v's, v with q's; gate and up
+//!   swapped): a band boundary read on the wrong side.
 //! - [`read_weight_f64`]: a tensor as float64, an FP8 projection dequantized first; the layer
 //!   check reads the real weights with it, so it runs on an FP8 checkpoint too.
 
@@ -33,7 +39,7 @@ fn text(e: impl std::fmt::Display) -> String {
 
 /// The tiny FP8 model against its float64 reference on the dequantized weights.
 pub fn tiny_fp8_forward_matches_cpu(gpu: &torclm_gpu::Gpu, scratch: &Path) -> Result<(), String> {
-    crate::checks::tiny_forward_with(gpu, scratch, false, true)
+    crate::checks::tiny_forward_with(gpu, scratch, false, WeightFormat::Fp8Block128)
 }
 
 /// [`tiny_fp8_forward_matches_cpu`] with tied embeddings (no `lm_head.weight`).
@@ -41,18 +47,71 @@ pub fn tiny_fp8_forward_tied_matches_cpu(
     gpu: &torclm_gpu::Gpu,
     scratch: &Path,
 ) -> Result<(), String> {
-    crate::checks::tiny_forward_with(gpu, scratch, true, true)
+    crate::checks::tiny_forward_with(gpu, scratch, true, WeightFormat::Fp8Block128)
 }
 
-/// `config` with a 128 × 128 block-scale `quantization_config` (the model makers' layout).
-pub(crate) fn with_block_fp8(mut config: serde_json::Value) -> serde_json::Value {
-    config["quantization_config"] = serde_json::json!({
-        "quant_method": "fp8",
-        "fmt": "e4m3",
-        "weight_block_size": [128, 128],
-        "activation_scheme": "dynamic"
-    });
+/// The tiny per-tensor FP8 model against its float64 reference on the dequantized weights.
+pub fn tiny_fp8_per_tensor_forward_matches_cpu(
+    gpu: &torclm_gpu::Gpu,
+    scratch: &Path,
+) -> Result<(), String> {
+    crate::checks::tiny_forward_with(gpu, scratch, false, WeightFormat::Fp8PerTensor)
+}
+
+/// `config` with the `quantization_config` of `format`: 128 × 128 block scales (the model
+/// makers' layout), or ModelOpt's per-tensor scales with static KV cache scales (NVIDIA's).
+pub(crate) fn with_fp8(mut config: serde_json::Value, format: WeightFormat) -> serde_json::Value {
+    let static_fp8 = serde_json::json!({ "dynamic": false, "num_bits": 8, "type": "float" });
+    config["quantization_config"] = match format {
+        WeightFormat::Fp8PerTensor => serde_json::json!({
+            "quant_method": "modelopt",
+            "quant_algo": "FP8",
+            "config_groups": { "group_0": {
+                "input_activations": static_fp8,
+                "weights": static_fp8,
+                "targets": ["Linear"]
+            }},
+            "ignore": ["lm_head"],
+            "kv_cache_scheme": static_fp8
+        }),
+        _ => serde_json::json!({
+            "quant_method": "fp8",
+            "fmt": "e4m3",
+            "weight_block_size": [128, 128],
+            "activation_scheme": "dynamic"
+        }),
+    };
     config
+}
+
+/// How the float64 reference reads the FP8 projections' scales: as they are, or with one of the
+/// planted faults of the tiny FP8 checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleReading {
+    /// Each projection with its own scales.
+    AsStored,
+    /// Every grid moved by one block along `k`: block `(r, c)` takes the scale of
+    /// `(r, (c + 1) mod (k / 128))`.
+    ShiftedOneBlock,
+    /// Each fused member with its neighbour's scales: q with k's, k with v's, v with q's, gate
+    /// with up's and up with gate's (the members' shapes must allow it: per-tensor scalars).
+    Neighbours,
+}
+
+/// The projection whose scales `name` reads under [`ScaleReading::Neighbours`]: the next member
+/// of its fused weight, round the members; `o_proj` and `down_proj` their own.
+fn neighbour(name: &str) -> String {
+    const ROUNDS: [(&str, &str); 5] = [
+        ("self_attn.q_proj.", "self_attn.k_proj."),
+        ("self_attn.k_proj.", "self_attn.v_proj."),
+        ("self_attn.v_proj.", "self_attn.q_proj."),
+        ("mlp.gate_proj.", "mlp.up_proj."),
+        ("mlp.up_proj.", "mlp.gate_proj."),
+    ];
+    ROUNDS
+        .iter()
+        .find(|(from, _)| name.contains(from))
+        .map_or_else(|| name.to_string(), |(from, to)| name.replace(from, to))
 }
 
 /// The finite e4m3 codes with their values, for the nearest-code search.
@@ -78,14 +137,25 @@ fn bf16_bits(x: f64) -> u16 {
     ((torclm_reference::bf16::round(x) as f32).to_bits() >> 16) as u16
 }
 
-/// Writes `config.json` and a `model.safetensors` of a tiny FP8 model into `dir`: the
-/// projections e4m3 (codes nearest uniform values in `[-448, 448]`) with a BF16 grid each (every
-/// block its own scale, `sqrt(3 / k) / 448` times a factor in `[0.5, 1.5]`, so the dequantized
-/// projections keep values near 1 as the BF16 tiny model's), everything else BF16 as there.
-pub(crate) fn write_tiny_fp8_model(dir: &Path, config: &serde_json::Value) -> Result<(), String> {
+/// Writes `config.json` and a `model.safetensors` of a tiny FP8 model of `format` into `dir`:
+/// the projections e4m3 (codes nearest uniform values in `[-448, 448]`), each with its scales,
+/// `sqrt(3 / k) / 448` times a factor in `[0.5, 1.5]` (so the dequantized projections keep values
+/// near 1 as the BF16 tiny model's): a BF16 grid with every block its own scale, or one FP32
+/// scalar (with an `input_scale`, and `k_scale`, `v_scale` for k and v, which the engine does
+/// not use), refused unless q, k and v get three different scalars. Everything else BF16 as
+/// there.
+pub(crate) fn write_tiny_fp8_model(
+    dir: &Path,
+    config: &serde_json::Value,
+    format: WeightFormat,
+) -> Result<(), String> {
     let parsed = Qwen3Config::parse(&config.to_string()).map_err(text)?;
-    if parsed.weight_format != WeightFormat::Fp8Block128 {
-        return Err("the tiny FP8 configuration is not read as 128 x 128 block scales".to_string());
+    if parsed.weight_format != format || !format.is_fp8() {
+        return Err(format!(
+            "the tiny FP8 configuration is read as `{}`, not `{}`",
+            parsed.weight_format.line(),
+            format.line()
+        ));
     }
     std::fs::write(dir.join("config.json"), config.to_string()).map_err(text)?;
     let projections: Vec<String> = (0..parsed.num_hidden_layers)
@@ -94,6 +164,7 @@ pub(crate) fn write_tiny_fp8_model(dir: &Path, config: &serde_json::Value) -> Re
     let codes = codes();
     let mut stream = Stream(0x6670_3865_3466);
     let mut tensors: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut scalars: Vec<(String, f32)> = Vec::new();
     let bf16 = |values: &[f64]| -> Vec<u8> {
         values
             .iter()
@@ -120,13 +191,48 @@ pub(crate) fn write_tiny_fp8_model(dir: &Path, config: &serde_json::Value) -> Re
             .map(|_| nearest(&codes, stream.next(448.0) as f32))
             .collect();
         let unit = (3.0 / k as f64).sqrt() / 448.0;
-        let grid: Vec<f64> = (0..(n / FP8_BLOCK) * (k / FP8_BLOCK))
-            .map(|_| unit * (1.0 + stream.next(0.5)))
-            .collect();
-        let scale = scale_name(&name, WeightFormat::Fp8Block128).ok_or("no scale name")?;
+        let scale = scale_name(&name, format).ok_or("no scale name")?;
+        let base = name.trim_end_matches("weight").to_string();
         tensors.push((name, safetensors::Dtype::F8_E4M3, shape, bytes));
-        let grid_shape = vec![n / FP8_BLOCK, k / FP8_BLOCK];
-        tensors.push((scale, safetensors::Dtype::BF16, grid_shape, bf16(&grid)));
+        if format == WeightFormat::Fp8Block128 {
+            let grid: Vec<f64> = (0..(n / FP8_BLOCK) * (k / FP8_BLOCK))
+                .map(|_| unit * (1.0 + stream.next(0.5)))
+                .collect();
+            let grid_shape = vec![n / FP8_BLOCK, k / FP8_BLOCK];
+            tensors.push((scale, safetensors::Dtype::BF16, grid_shape, bf16(&grid)));
+            continue;
+        }
+        let scalar = |v: f32| v.to_le_bytes().to_vec();
+        let value = (unit * (1.0 + stream.next(0.5))) as f32;
+        scalars.push((base.clone(), value));
+        tensors.push((scale, safetensors::Dtype::F32, Vec::new(), scalar(value)));
+        let input = format!("{base}input_scale");
+        tensors.push((input, safetensors::Dtype::F32, Vec::new(), scalar(0.01)));
+        for (member, cache) in [
+            ("self_attn.k_proj.", "k_scale"),
+            ("self_attn.v_proj.", "v_scale"),
+        ] {
+            if parsed.kv_cache_scales && base.ends_with(member) {
+                let name = format!("{base}{cache}");
+                tensors.push((name, safetensors::Dtype::F32, Vec::new(), scalar(1.0)));
+            }
+        }
+    }
+    // Three bands in each fused q/k/v grid: q, k and v scalars all different.
+    for qkv in scalars.chunks(7) {
+        if !(qkv[0].0.ends_with("q_proj.") && qkv[2].0.ends_with("v_proj.")) {
+            return Err(format!(
+                "the scalars are not in layer order at {}",
+                qkv[0].0
+            ));
+        }
+        let (q, k, v) = (qkv[0].1, qkv[1].1, qkv[2].1);
+        if q == k || k == v || q == v {
+            return Err(format!(
+                "{}: the q, k and v scalars ({q}, {k}, {v}) are not three different values",
+                qkv[0].0
+            ));
+        }
     }
     let views = tensors
         .iter()
@@ -155,7 +261,8 @@ pub(crate) fn dequantized_tiny_copy(
     let tensors = expected_tensors(c)
         .into_iter()
         .map(|(name, shape)| {
-            let values = read_weight_f64(ckpt, &name, c.weight_format, 0).map_err(text)?;
+            let values = read_weight_f64(ckpt, &name, c.weight_format, ScaleReading::AsStored)
+                .map_err(text)?;
             let bytes: Vec<u8> = values
                 .iter()
                 .flat_map(|&v| bf16_bits(v).to_le_bytes())
@@ -211,14 +318,13 @@ pub(crate) fn same_bits(fp8: &[Vec<f64>], copy: &[Vec<f64>], label: &str) -> Res
 }
 
 /// Tensor `name` of `ckpt` as float64: BF16 widened ([`read_f64`]), or an e4m3 projection
-/// dequantized to BF16 with its grid (scale tensor of `format`), then widened. `shift` moves
-/// every grid by that many blocks along `k` first (block `(r, c)` takes the scale of
-/// `(r, (c + shift) mod (k / 128))`): 0 for the weights, 1 for the planted fault.
+/// dequantized to BF16 with its grid (scale tensor of `format`), then widened. `reading` says
+/// whose scales and where ([`ScaleReading`]): as stored for the weights, or a planted fault.
 pub fn read_weight_f64(
     ckpt: &Checkpoint,
     name: &str,
     format: WeightFormat,
-    shift: usize,
+    reading: ScaleReading,
 ) -> Result<Vec<f64>, ModelError> {
     let Some(info) = ckpt.tensors.get(name).filter(|t| t.dtype == Dtype::F8E4M3) else {
         return read_f64(ckpt, name);
@@ -231,7 +337,11 @@ pub fn read_weight_f64(
         return Err(refuse(format!("an FP8 tensor of shape {:?}", info.shape)));
     };
     let (n, k) = (n as usize, k as usize);
-    let scale = scale_name(name, format).ok_or_else(|| refuse("no scale tensor".to_string()))?;
+    let owner = match reading {
+        ScaleReading::Neighbours => neighbour(name),
+        _ => name.to_string(),
+    };
+    let scale = scale_name(&owner, format).ok_or_else(|| refuse("no scale tensor".to_string()))?;
     let scale_info = ckpt
         .tensors
         .get(&scale)
@@ -240,6 +350,7 @@ pub fn read_weight_f64(
         })?;
     let mut grid = scale_grid(scale_info, &scale_info.read_bytes()?, format, n, k)?;
     let width = k / FP8_BLOCK;
+    let shift = usize::from(reading == ScaleReading::ShiftedOneBlock);
     for row in grid.chunks_mut(width) {
         row.rotate_left(shift % width);
     }
@@ -251,17 +362,17 @@ pub fn read_weight_f64(
 }
 
 /// The whole model's weights read back from the checkpoint's files, as float64 (FP8 projections
-/// dequantized, their grids shifted by `shift` blocks: [`read_weight_f64`]).
+/// dequantized, their scales read as `reading` says: [`read_weight_f64`]).
 pub(crate) fn read_model_f64(
     c: &Qwen3Config,
     ckpt: &Checkpoint,
-    shift: usize,
+    reading: ScaleReading,
 ) -> Result<ModelWeightsF64, String> {
     let read = |name: &str| read_f64(ckpt, name).map_err(text);
     Ok(ModelWeightsF64 {
         embed: read(EMBED)?,
         layers: (0..c.num_hidden_layers)
-            .map(|layer| read_layer_f64(ckpt, layer, c.weight_format, shift))
+            .map(|layer| read_layer_f64(ckpt, layer, c.weight_format, reading))
             .collect::<Result<_, _>>()?,
         final_norm: read(FINAL_NORM)?,
         // Tied embeddings: the head is the embedding table.
@@ -277,8 +388,69 @@ pub(crate) fn read_layer_f64(
     ckpt: &Checkpoint,
     layer: usize,
     format: WeightFormat,
-    shift: usize,
+    reading: ScaleReading,
 ) -> Result<LayerWeightsF64, String> {
     LayerTensors::names(layer)
-        .try_map(|name| read_weight_f64(ckpt, name, format, shift).map_err(text))
+        .try_map(|name| read_weight_f64(ckpt, name, format, reading).map_err(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use torclm_model::Family;
+
+    use super::*;
+
+    #[test]
+    fn neighbours_go_round_each_fused_weight() {
+        let n = |s: &str| neighbour(&format!("model.layers.3.{s}.weight"));
+        assert_eq!(
+            n("self_attn.q_proj"),
+            "model.layers.3.self_attn.k_proj.weight"
+        );
+        assert_eq!(
+            n("self_attn.k_proj"),
+            "model.layers.3.self_attn.v_proj.weight"
+        );
+        assert_eq!(
+            n("self_attn.v_proj"),
+            "model.layers.3.self_attn.q_proj.weight"
+        );
+        assert_eq!(n("mlp.gate_proj"), "model.layers.3.mlp.up_proj.weight");
+        assert_eq!(n("mlp.up_proj"), "model.layers.3.mlp.gate_proj.weight");
+        assert_eq!(
+            n("self_attn.o_proj"),
+            "model.layers.3.self_attn.o_proj.weight"
+        );
+        assert_eq!(n("mlp.down_proj"), "model.layers.3.mlp.down_proj.weight");
+    }
+
+    /// The tiny per-tensor model is NVIDIA's layout as the family reads it (KV cache scales
+    /// included), and reading it with the neighbours' scalars changes every fused member.
+    #[test]
+    fn tiny_per_tensor_model_has_the_modelopt_layout() {
+        let format = WeightFormat::Fp8PerTensor;
+        let dir = tempfile::tempdir().unwrap();
+        let config = with_fp8(crate::checks::tiny_config(false), format);
+        write_tiny_fp8_model(dir.path(), &config, format).unwrap();
+        let c = Qwen3Config::parse(&config.to_string()).unwrap();
+        assert_eq!(c.weight_format, format);
+        assert!(c.kv_cache_scales);
+        let ckpt = Checkpoint::open(dir.path()).unwrap();
+        let family = crate::Qwen3::new(c.clone());
+        family.check_weights(&ckpt).unwrap();
+        assert!(
+            ckpt.tensors["model.layers.1.self_attn.v_proj.v_scale"]
+                .shape
+                .is_empty()
+        );
+        for name in projection_names(0) {
+            let stored = read_weight_f64(&ckpt, &name, format, ScaleReading::AsStored).unwrap();
+            let swapped = read_weight_f64(&ckpt, &name, format, ScaleReading::Neighbours).unwrap();
+            let fused = !(name.contains("o_proj") || name.contains("down_proj"));
+            assert_eq!(stored != swapped, fused, "{name}");
+        }
+        // The block layout is refused for a per-tensor writer, and the reverse.
+        let block = with_fp8(crate::checks::tiny_config(false), WeightFormat::Fp8Block128);
+        assert!(write_tiny_fp8_model(dir.path(), &block, format).is_err());
+    }
 }

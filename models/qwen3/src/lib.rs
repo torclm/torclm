@@ -8,7 +8,8 @@
 //! - [`reference`]: the same layer in float64 on the CPU, which the GPU is checked against.
 //! - [`fp8`]: FP8 checkpoints' scale grids, built and uploaded at bind.
 //! - [`checks`]: the family's GPU self-checks (a tiny random model, and one layer of the real
-//!   weights), run by `torclm-gpu-checks`; [`checks_fp8`]: the tiny model with FP8 weights.
+//!   weights), run by `torclm-gpu-checks`; [`checks_fp8`]: the tiny model with FP8 weights;
+//!   [`checks_bands`]: the scale bands of a per-tensor FP8 checkpoint's fused weights.
 //! - [`yarn_check`]: the YaRN RoPE table against the reference implementation's dump.
 //!
 //! The per-head `q_norm` and `k_norm` are what set Qwen3 apart from a Llama-style layer, and why
@@ -16,6 +17,7 @@
 
 mod check_compare;
 pub mod checks;
+pub mod checks_bands;
 pub mod checks_fp8;
 mod checks_layers;
 pub mod config;

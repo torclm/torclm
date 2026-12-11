@@ -112,6 +112,11 @@ pub fn self_checks() -> Vec<FamilyCheck> {
             "qwen3_tiny_fp8_forward_tied_matches_cpu",
             qwen3_tiny_fp8_forward_tied,
         ),
+        (
+            "qwen3_tiny_fp8_per_tensor_forward_matches_cpu",
+            qwen3_tiny_fp8_per_tensor_forward,
+        ),
+        ("qwen3_fp8_fused_bands_nvidia", qwen3_fp8_fused_bands),
         ("qwen3_layer_matches_cpu", qwen3_layer),
         ("qwen3_layer_matches_cpu_yarn", qwen3_layer_yarn),
         (
@@ -175,22 +180,55 @@ fn qwen3_tiny_fp8_forward_tied(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckO
     Ok(CheckOutcome::Pass)
 }
 
+fn qwen3_tiny_fp8_per_tensor_forward(
+    gpu: &Gpu,
+    inputs: &CheckInputs,
+) -> Result<CheckOutcome, String> {
+    torclm_qwen3::checks_fp8::tiny_fp8_per_tensor_forward_matches_cpu(gpu, inputs.scratch)?;
+    Ok(CheckOutcome::Pass)
+}
+
+/// The fused weights' scale bands on a per-tensor FP8 checkpoint (`--model-dir`); skipped for
+/// any other.
+fn qwen3_fp8_fused_bands(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {
+    let Some(model_dir) = inputs.model_dir else {
+        return Ok(CheckOutcome::Skip("needs --model-dir".to_string()));
+    };
+    if let Some(skip) = another_family(model_dir)? {
+        return Ok(skip);
+    }
+    match torclm_qwen3::checks_bands::fused_bands_match(gpu, model_dir)? {
+        Some(summary) => Ok(CheckOutcome::PassWith(summary)),
+        None => Ok(CheckOutcome::Skip(
+            "the checkpoint does not have per-tensor FP8 scales".to_string(),
+        )),
+    }
+}
+
 fn qwen3_layer(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {
     let (Some(model_dir), Some(oracle_dir)) = (inputs.model_dir, inputs.oracle_dir) else {
         return Ok(CheckOutcome::Skip(
             "needs --model-dir and --oracle-dir".to_string(),
         ));
     };
-    let found = architectures(&read_config(model_dir).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    if !found
-        .iter()
-        .any(|a| torclm_qwen3::FAMILY.architectures.contains(&a.as_str()))
-    {
-        return Ok(CheckOutcome::Skip(format!(
-            "the model in --model-dir is {found:?}, another family"
-        )));
+    if let Some(skip) = another_family(model_dir)? {
+        return Ok(skip);
     }
     torclm_qwen3::checks::layer_matches_cpu(gpu, model_dir, oracle_dir)?;
     Ok(CheckOutcome::Pass)
+}
+
+/// A skip naming the architectures when the model in `model_dir` is not a Qwen3 one.
+fn another_family(model_dir: &Path) -> Result<Option<CheckOutcome>, String> {
+    let found = architectures(&read_config(model_dir).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if found
+        .iter()
+        .any(|a| torclm_qwen3::FAMILY.architectures.contains(&a.as_str()))
+    {
+        return Ok(None);
+    }
+    Ok(Some(CheckOutcome::Skip(format!(
+        "the model in --model-dir is {found:?}, another family"
+    ))))
 }

@@ -190,6 +190,12 @@ impl Qwen3Forward {
         })
     }
 
+    /// Each layer's FP8 scale grids as bound (`None` for BF16 weights): read by the fused-bands
+    /// check (`checks_bands`).
+    pub(crate) fn grids(&self) -> Option<&[LayerGrids]> {
+        self.grids.as_deref()
+    }
+
     /// Layer `i`'s four product weights as views of `arena`, in the checkpoint's format.
     fn products<'a>(
         &'a self,

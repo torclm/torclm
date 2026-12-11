@@ -54,13 +54,13 @@ use torclm_kernels::registry::Kernels;
 use torclm_model::plan::run_request;
 use torclm_model::{
     Checkpoint, Family, Forward, HfOverrides, KvCache, RequestId, Row, RowKind, Run, StepBatch,
-    Workspace, load, read_config,
+    WeightFormat, Workspace, load, read_config,
 };
 use torclm_reference::bf16;
 
 use crate::check_compare::{Bound, compare_rows, describe, row_rms};
 use crate::checks_fp8::{
-    dequantized_tiny_copy, read_layer_f64, read_model_f64, same_bits, with_block_fp8,
+    ScaleReading, dequantized_tiny_copy, read_layer_f64, read_model_f64, same_bits, with_fp8,
     write_tiny_fp8_model,
 };
 use crate::checks_layers::tiny_layers_catch_moved_positions;
@@ -186,7 +186,7 @@ impl Stream {
 
 /// The served model's `config.json` with small numbers: two layers of 512, four query heads
 /// and two key/value heads of 128 (the served head size), a vocabulary of 1024.
-fn tiny_config(tied: bool) -> serde_json::Value {
+pub(crate) fn tiny_config(tied: bool) -> serde_json::Value {
     json!({
         "architectures": ["Qwen3ForCausalLM"],
         "attention_bias": false,
@@ -261,7 +261,7 @@ pub fn tiny_forward_tied_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), St
 }
 
 fn tiny_forward(gpu: &Gpu, scratch: &Path, tied: bool) -> Result<(), String> {
-    tiny_forward_with(gpu, scratch, tied, false)
+    tiny_forward_with(gpu, scratch, tied, WeightFormat::Bf16)
 }
 
 /// The tiny model's three steps over `tokens`: seven prompt rows, then two decode rows; the
@@ -277,28 +277,32 @@ pub(crate) fn tiny_steps(
     Ok(got)
 }
 
-/// The tiny model check, its projections BF16 or (`fp8`) e4m3 with block scales
-/// (`checks_fp8`): the same prompt, steps, reference and bound; FP8 adds the planted fault of a
-/// grid shifted by one block.
+/// The tiny model check, its projections in `format`: BF16, or e4m3 with block or per-tensor
+/// scales (`checks_fp8`). The same prompt, steps, reference and bound; FP8 adds the planted
+/// fault of scales read in the wrong place (a grid shifted by one block; per-tensor, each fused
+/// member with its neighbour's scalar).
 pub(crate) fn tiny_forward_with(
     gpu: &Gpu,
     scratch: &Path,
     tied: bool,
-    fp8: bool,
+    format: WeightFormat,
 ) -> Result<(), String> {
     const CONTEXT: usize = 16;
-    let label = match (tied, fp8) {
-        (false, false) => "tiny model",
-        (true, false) => "tiny model (tied)",
-        (false, true) => "tiny FP8 model",
-        (true, true) => "tiny FP8 model (tied)",
+    let fp8 = format.is_fp8();
+    let label = match (tied, format) {
+        (false, WeightFormat::Bf16) => "tiny model",
+        (true, WeightFormat::Bf16) => "tiny model (tied)",
+        (false, WeightFormat::Fp8Block128) => "tiny FP8 model",
+        (true, WeightFormat::Fp8Block128) => "tiny FP8 model (tied)",
+        (false, WeightFormat::Fp8PerTensor) => "tiny per-tensor FP8 model",
+        (true, WeightFormat::Fp8PerTensor) => "tiny per-tensor FP8 model (tied)",
     };
     let dir = tempfile::Builder::new()
         .prefix("tiny-model-")
         .tempdir_in(scratch)
         .map_err(text)?;
     if fp8 {
-        write_tiny_fp8_model(dir.path(), &with_block_fp8(tiny_config(tied)))?;
+        write_tiny_fp8_model(dir.path(), &with_fp8(tiny_config(tied), format), format)?;
     } else {
         write_tiny_model(dir.path(), &tiny_config(tied))?;
     }
@@ -323,7 +327,7 @@ pub(crate) fn tiny_forward_with(
         same_bits(&got, &tiny_steps(&mut copy, gpu, &tokens)?, label)?;
     }
 
-    let weights = read_model_f64(&c, &loaded.ckpt, 0)?;
+    let weights = read_model_f64(&c, &loaded.ckpt, ScaleReading::AsStored)?;
     let table = c.rope_table(&(0..=10).collect::<Vec<_>>());
     // Each reference with its bound's derived terms (`logits_bound`).
     let reference = |weights: &ModelWeightsF64, first: u32| {
@@ -344,9 +348,16 @@ pub(crate) fn tiny_forward_with(
         });
     // The other planted faults, each a reference whose logits must not match the GPU.
     let mut faults = Vec::new();
-    if fp8 {
-        let shifted = read_model_f64(&c, &loaded.ckpt, 1)?;
+    if format == WeightFormat::Fp8Block128 {
+        let shifted = read_model_f64(&c, &loaded.ckpt, ScaleReading::ShiftedOneBlock)?;
         faults.push(("every grid shifted by one block", reference(&shifted, 0)));
+    }
+    if format == WeightFormat::Fp8PerTensor {
+        let swapped = read_model_f64(&c, &loaded.ckpt, ScaleReading::Neighbours)?;
+        faults.push((
+            "fused members with their neighbours' scalars",
+            reference(&swapped, 0),
+        ));
     }
     if tied {
         // A head that is not the table: its rows in reverse order.
@@ -488,7 +499,7 @@ pub fn layer_matches_cpu_with(
     // Both layers are compared and reported before the verdict, so a failure shows both.
     let mut failures = Vec::new();
     for (layer, input, output) in [(0, &hidden[0], &hidden[1]), (last, &hidden[2], &hidden[3])] {
-        let mut weights = read_layer_f64(&ckpt, layer, c.weight_format, 0)?;
+        let mut weights = read_layer_f64(&ckpt, layer, c.weight_format, ScaleReading::AsStored)?;
         let want = layer_f64_parts(&c, &weights, input, &positions, &table);
         let bound = Bound::Hidden { parts: &want };
         let report = compare_rows(output, &want.out, c.hidden_size, bound);
