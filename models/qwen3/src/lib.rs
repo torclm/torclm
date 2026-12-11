@@ -17,6 +17,7 @@
 mod check_compare;
 pub mod checks;
 pub mod checks_fp8;
+mod checks_layers;
 pub mod config;
 pub mod forward;
 pub mod fp8;

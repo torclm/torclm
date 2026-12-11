@@ -63,23 +63,24 @@ use crate::checks_fp8::{
     dequantized_tiny_copy, read_layer_f64, read_model_f64, same_bits, with_block_fp8,
     write_tiny_fp8_model,
 };
+use crate::checks_layers::tiny_layers_catch_moved_positions;
 use crate::logits_bound::logits_with_bound_terms;
 use crate::reference::{LayerWeightsF64, ModelWeightsF64, layer_f64_parts};
 use crate::{EMBED, LM_HEAD, Qwen3, Qwen3Config, expected_tensors};
 
-fn text(e: impl std::fmt::Display) -> String {
+pub(crate) fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
 /// A model loaded on the GPU with its KV cache and workspace, ready for steps.
 pub(crate) struct Loaded {
-    family: Qwen3,
+    pub(crate) family: Qwen3,
     ckpt: Checkpoint,
-    arena: Arena,
-    model: Box<dyn Forward>,
-    kernels: Kernels,
-    kv: KvCache,
-    ws: Workspace,
+    pub(crate) arena: Arena,
+    pub(crate) model: Box<dyn Forward>,
+    pub(crate) kernels: Kernels,
+    pub(crate) kv: KvCache,
+    pub(crate) ws: Workspace,
 }
 
 impl Loaded {
@@ -148,7 +149,11 @@ impl Loaded {
 }
 
 /// Rows of one request: `tokens` at positions `first..`, all prompt rows.
-fn batch(tokens: &[u32], first: u32, logit_rows: Vec<usize>) -> Result<StepBatch, String> {
+pub(crate) fn batch(
+    tokens: &[u32],
+    first: u32,
+    logit_rows: Vec<usize>,
+) -> Result<StepBatch, String> {
     let rows = tokens
         .iter()
         .zip(first..)
@@ -326,8 +331,19 @@ pub(crate) fn tiny_forward_with(
         logits_with_bound_terms(&c, weights, &tokens, &positions, &table, &[6, 7, 8])
     };
     let (want, extra) = reference(&weights, 0);
-    // The planted faults, each a reference that must not match the GPU.
-    let mut faults = vec![("positions + 1", reference(&weights, 1))];
+    // The position fault is judged at the layers (owner's decision of 11 December 2026): the
+    // strict logits bound is too wide to see it; its logits verdict is printed for information.
+    let (moved, moved_extra) = reference(&weights, 1);
+    let moved_logits = got
+        .iter()
+        .zip(moved.iter().zip(&moved_extra))
+        .any(|(g, (b, extra))| {
+            compare_rows(g, b, c.vocab_size, Bound::Logits { extra })
+                .verdict
+                .is_err()
+        });
+    // The other planted faults, each a reference whose logits must not match the GPU.
+    let mut faults = Vec::new();
     if fp8 {
         let shifted = read_model_f64(&c, &loaded.ckpt, 1)?;
         faults.push(("every grid shifted by one block", reference(&shifted, 0)));
@@ -369,6 +385,15 @@ pub(crate) fn tiny_forward_with(
     if let Some(failure) = failed {
         return Err(failure);
     }
+    tiny_layers_catch_moved_positions(&mut loaded, gpu, &tokens[..7], &weights, label)?;
+    println!(
+        "INFO {label}, planted fault (positions + 1): the logits comparison {}",
+        if moved_logits {
+            "fails too"
+        } else {
+            "passes (the strict bound is too wide for it)"
+        }
+    );
     for (fault, (planted, planted_extra)) in &faults {
         let caught = got
             .iter()
