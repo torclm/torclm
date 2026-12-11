@@ -10,7 +10,9 @@
 //! comparator: the two `B` fragment registers swapped, and the last step of 16 skipped. How the
 //! GB10's tensor cores round is printed case by case, with a verdict on the bound's premise
 //! (each case within `dot_mma`, and a model of aligned, truncated sums explains them all); the
-//! BF16 MMA peak is information only.
+//! BF16 MMA peak is information only. The FP8 forms of the probe have their checks in [`fp8`].
+
+mod fp8;
 
 use std::path::Path;
 
@@ -38,6 +40,11 @@ pub fn all() -> Vec<Check> {
         ("mma_fragment_layout", mma_fragment_layout),
         ("mma_rounding_mode", mma_rounding_mode),
         ("mma_peak", mma_peak),
+        (
+            "mma_probe_fp8_fragment_exact",
+            fp8::mma_probe_fp8_fragment_exact,
+        ),
+        ("mma_probe_fp8_peak", fp8::mma_probe_fp8_peak),
     ]
 }
 
