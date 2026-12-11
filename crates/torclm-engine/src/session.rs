@@ -185,6 +185,10 @@ impl<'g> Session<'g> {
     /// The options are checked and the pool, the workspace and the family's bound bytes planned
     /// against `MemAvailable` minus `options.reserve` (the arena is allocated already, so it is
     /// out of `MemAvailable`), then the family binds as in [`Session::open`].
+    ///
+    /// It trusts `weights`: nothing here checks them against the family (no `loadable`, no
+    /// `check_weights`), so the caller must have loaded them from a checked checkpoint, or built
+    /// them from one (the dequantized copy keeps the checked checkpoint's names and shapes).
     #[doc(hidden)]
     pub fn from_weights(
         gpu: &'g Gpu,

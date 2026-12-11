@@ -178,7 +178,21 @@ pub(crate) fn dequantized_tiny_copy(
 
 /// Refuses two runs' logits (`fp8`, then `copy`'s) that differ in any bit; prints the count.
 pub(crate) fn same_bits(fp8: &[Vec<f64>], copy: &[Vec<f64>], label: &str) -> Result<(), String> {
+    if fp8.len() != copy.len() {
+        return Err(format!(
+            "{label}: {} steps on FP8 weights, {} on the copy",
+            fp8.len(),
+            copy.len()
+        ));
+    }
     for (step, (a, b)) in fp8.iter().zip(copy).enumerate() {
+        if a.len() != b.len() {
+            return Err(format!(
+                "{label}, step {step}: {} logits on FP8 weights, {} on the copy",
+                a.len(),
+                b.len()
+            ));
+        }
         if let Some(j) = (0..a.len()).find(|&j| a[j].to_bits() != b[j].to_bits()) {
             return Err(format!(
                 "{label}, step {step}, logit {j}: {} on FP8 weights, {} on the dequantized BF16 \

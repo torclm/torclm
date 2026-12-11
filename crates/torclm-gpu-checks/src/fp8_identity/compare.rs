@@ -188,7 +188,22 @@ fn lockstep(
     for step in 0..=DECODE_STEPS {
         let x = a.step(&batch).map_err(|e| run(text(e)))?;
         let y = b.step(&batch).map_err(|e| run(text(e)))?;
+        if x.len() != y.len() {
+            return Err(run(format!(
+                "step {step}: {} logit rows against {}",
+                x.len(),
+                y.len()
+            )));
+        }
         for (r, (x, y)) in x.iter().zip(&y).enumerate() {
+            if x.len() != y.len() {
+                let p = prompts[r].0;
+                return Err(run(format!(
+                    "step {step}, {p}: {} logits against {}",
+                    x.len(),
+                    y.len()
+                )));
+            }
             if let Some(j) = (0..x.len()).find(|&j| x[j].to_bits() != y[j].to_bits()) {
                 return Err(Difference::Logits(format!(
                     "step {step}, {}, logit {j}: {} against {}",

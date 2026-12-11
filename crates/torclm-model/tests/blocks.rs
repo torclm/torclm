@@ -6,7 +6,7 @@ use torclm_kernels::registry::LinearRoute;
 use torclm_model::blocks::{
     LinearKernel, RopeLens, check_add, check_add_rms_norm, check_attention, check_embed,
     check_gather_logit_rows, check_linear, check_lm_head, check_qk_norm_rope_and_store,
-    check_rms_norm, check_swiglu, linear_kernel, linear_kernel_name,
+    check_rms_norm, check_swiglu, linear_kernel, linear_launch,
 };
 use torclm_model::rope::rope_table;
 use torclm_model::{ModelError, ModelShape};
@@ -48,18 +48,15 @@ fn linear_routes_fp8_weights_to_fp8_kernels() {
         (16, MmaAlways, "gemm_mma", "gemm_mma_fp8"),
         (17, MmaAlways, "gemm_mma", "gemm_mma_fp8"),
     ];
+    // `linear_launch` is what `linear` dispatches on (one match, one kernel per launch).
     for (rows, route, bf16, fp8) in want {
-        let kernel = linear_kernel(rows, route);
+        let at = format!("{rows} rows, {route:?}");
         assert_eq!(
-            linear_kernel_name(kernel, false),
+            linear_launch(rows, route, false).kernel_name(),
             bf16,
-            "{rows} rows, {route:?}"
+            "{at}"
         );
-        assert_eq!(
-            linear_kernel_name(kernel, true),
-            fp8,
-            "{rows} rows, {route:?}"
-        );
+        assert_eq!(linear_launch(rows, route, true).kernel_name(), fp8, "{at}");
     }
 }
 

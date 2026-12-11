@@ -218,22 +218,54 @@ impl LinearWeight<'_> {
     }
 }
 
-/// The kernel [`linear`] launches for `kernel` on a weight that is FP8 (`fp8`) or not: the
-/// format picks the kernel family, never the route ([`linear_kernel`] is the same for both).
-pub fn linear_kernel_name(kernel: LinearKernel, fp8: bool) -> &'static str {
-    match (kernel, fp8) {
-        (LinearKernel::Gemv, false) => "gemv_reference",
-        (LinearKernel::GemvRows, false) => "gemv_rows",
-        (LinearKernel::Mma, false) => "gemm_mma",
-        (LinearKernel::Gemv, true) => "gemv_fp8_reference",
-        (LinearKernel::GemvRows, true) => "gemv_fp8_rows",
-        (LinearKernel::Mma, true) => "gemm_mma_fp8",
+/// The kernel [`linear`] launches: [`LinearKernel`]'s route, in the weight's format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearLaunch {
+    /// `gemv_reference`.
+    GemvReference,
+    /// `gemv_rows`.
+    GemvRows,
+    /// `gemm_mma`.
+    GemmMma,
+    /// `gemv_fp8_reference`.
+    GemvFp8Reference,
+    /// `gemv_fp8_rows`.
+    GemvFp8Rows,
+    /// `gemm_mma_fp8`.
+    GemmMmaFp8,
+}
+
+impl LinearLaunch {
+    /// The kernel's name.
+    pub fn kernel_name(self) -> &'static str {
+        match self {
+            LinearLaunch::GemvReference => "gemv_reference",
+            LinearLaunch::GemvRows => "gemv_rows",
+            LinearLaunch::GemmMma => "gemm_mma",
+            LinearLaunch::GemvFp8Reference => "gemv_fp8_reference",
+            LinearLaunch::GemvFp8Rows => "gemv_fp8_rows",
+            LinearLaunch::GemmMmaFp8 => "gemm_mma_fp8",
+        }
+    }
+}
+
+/// What [`linear`] launches for `rows` rows under `route` on a weight that is FP8 (`fp8`) or
+/// not: the one decision `linear` dispatches on. The format picks the kernel family, never the
+/// route ([`linear_kernel`] is the same for both).
+pub fn linear_launch(rows: usize, route: LinearRoute, fp8: bool) -> LinearLaunch {
+    match (linear_kernel(rows, route), fp8) {
+        (LinearKernel::Gemv, false) => LinearLaunch::GemvReference,
+        (LinearKernel::GemvRows, false) => LinearLaunch::GemvRows,
+        (LinearKernel::Mma, false) => LinearLaunch::GemmMma,
+        (LinearKernel::Gemv, true) => LinearLaunch::GemvFp8Reference,
+        (LinearKernel::GemvRows, true) => LinearLaunch::GemvFp8Rows,
+        (LinearKernel::Mma, true) => LinearLaunch::GemmMmaFp8,
     }
 }
 
 /// `y[r][j] = sum_i x[r][i] * w[j][i]`, rounded once to BF16, for each of `rows` rows, on the
-/// kernel [`linear_kernel`] picks for `kernels.linear_route`: this is where prefill and decode
-/// part. FP8 weights take the FP8 kernel of the same route ([`linear_kernel_name`]), which gives
+/// kernel [`linear_launch`] picks for `kernels.linear_route` and the weight's format: this is
+/// where prefill and decode part. FP8 weights take the FP8 kernel of the same route, which gives
 /// the bits the BF16 kernel gives on the dequantized weights; the FP8 kernels also refuse an `n`
 /// or `k` that is not a multiple of 128, or a grid of another shape (`KernelLaunch`). The
 /// tensor-core GEMM refuses a `k` that is not a multiple of 32 (`KernelLaunch`).
@@ -248,25 +280,33 @@ pub fn linear(
     k: usize,
     y: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
+    use LinearLaunch as L;
+    use LinearWeight::{Bf16 as B, Fp8};
     check_linear(rows, n, k, x.len(), w.len(), y.len())?;
     let s = gpu.stream();
-    match (linear_kernel(rows, kernels.linear_route), w) {
-        (LinearKernel::Gemv, LinearWeight::Bf16(w)) => kernels.gemv.reference(s, x, w, n, k, y)?,
-        (LinearKernel::GemvRows, LinearWeight::Bf16(w)) => {
-            kernels.gemv.rows(s, x, w, rows, n, k, y)?
-        }
-        (LinearKernel::Mma, LinearWeight::Bf16(w)) => {
-            kernels.gemm_mma.matmul_t(s, x, w, rows, n, k, y)?
-        }
-        (LinearKernel::Gemv, LinearWeight::Fp8 { w, scales }) => {
+    match (linear_launch(rows, kernels.linear_route, w.is_fp8()), w) {
+        (L::GemvReference, B(w)) => kernels.gemv.reference(s, x, w, n, k, y)?,
+        (L::GemvRows, B(w)) => kernels.gemv.rows(s, x, w, rows, n, k, y)?,
+        (L::GemmMma, B(w)) => kernels.gemm_mma.matmul_t(s, x, w, rows, n, k, y)?,
+        (L::GemvFp8Reference, Fp8 { w, scales }) => {
             kernels.gemv_fp8.reference(s, x, w, scales, n, k, y)?
         }
-        (LinearKernel::GemvRows, LinearWeight::Fp8 { w, scales }) => {
+        (L::GemvFp8Rows, Fp8 { w, scales }) => {
             kernels.gemv_fp8.rows(s, x, w, scales, rows, n, k, y)?
         }
-        (LinearKernel::Mma, LinearWeight::Fp8 { w, scales }) => kernels
+        (L::GemmMmaFp8, Fp8 { w, scales }) => kernels
             .gemm_mma_fp8
             .matmul_t(s, x, w, scales, rows, n, k, y)?,
+        // `linear_launch` was given the weight's own format: no other pair is reached.
+        (launch, _) => {
+            return Err(shape_error(
+                "linear",
+                format!(
+                    "{} does not read this weight's format",
+                    launch.kernel_name()
+                ),
+            ));
+        }
     }
     Ok(())
 }
