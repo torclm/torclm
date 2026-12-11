@@ -1,0 +1,72 @@
+{
+ "model": "nvidia/Qwen3-8B-FP8",
+ "revision": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5",
+ "positions": 131072,
+ "weights": "fp8 e4m3 dequantized to bf16",
+ "computed_on": "cuda, by the loaded model's own rotary module",
+ "tables": [
+  {
+   "factor": 2.0,
+   "file": "yarn-factor2.safetensors",
+   "sha256": "a57083003a511b25399da507e741e2ff590523aa131e8d590c72526b67d226c5",
+   "hf_overrides": {
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 2.0,
+     "original_max_position_embeddings": 32768
+    },
+    "max_position_embeddings": 65536
+   },
+   "rope": {
+    "rope_type": "yarn",
+    "attention_scaling": 1.0693147180559945,
+    "inv_freq_dtype": "float32"
+   },
+   "shape": [
+    131072,
+    128
+   ],
+   "dtype": "bfloat16",
+   "cpu_differing_bf16_values": {
+    "cos": 50,
+    "sin": 48
+   }
+  },
+  {
+   "factor": 4.0,
+   "file": "yarn-factor4.safetensors",
+   "sha256": "4c1f698bbbb63267b48b3883f74352b999b46cb5d4d7b84acac8d028d03b8ff0",
+   "hf_overrides": {
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4.0,
+     "original_max_position_embeddings": 32768
+    },
+    "max_position_embeddings": 131072
+   },
+   "rope": {
+    "rope_type": "yarn",
+    "attention_scaling": 1.138629436111989,
+    "inv_freq_dtype": "float32"
+   },
+   "shape": [
+    131072,
+    128
+   ],
+   "dtype": "bfloat16",
+   "cpu_differing_bf16_values": {
+    "cos": 34,
+    "sin": 34
+   }
+  }
+ ],
+ "transformers": "5.23.0",
+ "torch": "2.13.0a0+9186a08b2c.nv26.07",
+ "cuda_runtime": "13.3",
+ "driver": "580.173.02",
+ "gpu": "NVIDIA GB10",
+ "image_base": "nvcr.io/nvidia/pytorch@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
+ "date": "2026-12-11",
+ "rope_table_py_sha256": "f2b5644537ea832258cd1ba70e5cb4015bfe9685157705eebdd6485a06654e5f",
+ "generate_py_sha256": "8ce0ee32177b42f4473eead8b6f638246360ae160fd56667ae69a56bfaccea5a"
+}
