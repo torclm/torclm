@@ -28,6 +28,7 @@ use crate::registry::ModuleInfo;
 
 pub mod fp8;
 
+pub use fp8::ScaleSelectors;
 use fp8::{E4m3, F8f6f4, FORM_E4M3, FORM_F8F6F4, FORM_MXF8F6F4, Mxf8f6f4};
 pub use fp8::{FLOP_PER_MMA_K32, PeakKind};
 
@@ -248,26 +249,33 @@ mod kernels {
     /// One warp, one `m16n8k32` of the FP8 instruction `form` (a [`PeakKind`] code, not BF16)
     /// from zero accumulators: `d[r * 8 + c] = sum over j < 32 of a[r][j] · b[c][j]`, FP32, `a`
     /// a `16 x 32` e4m3 tile and `b` an `8 x 32` one (`[n][k]`), each row-major in words of four
-    /// bytes. The fragments are read straight from global memory into the layout of
-    /// [`fp8`]'s documentation. The host launches exactly one block of one warp.
+    /// bytes, read from global memory in [`fp8`]'s layout. Scales and selectors: as
+    /// [`MmaProbeKernels::fp8_fragment`] takes them. One block of one warp.
     #[kernel]
     #[launch_contract(
         domain = 1,
         block = (32, 1, 1),
-        requires = (a.len() >= 128, b.len() >= 64, d.len() >= 128)
+        requires = (a.len() >= 128, b.len() >= 64, scales.len() >= 8, d.len() >= 128)
     )]
-    pub fn mma_probe_fp8_fragment(a: &[u32], b: &[u32], form: u32, mut d: DisjointSlice<f32>) {
+    pub fn mma_probe_fp8_fragment(
+        a: &[u32],
+        b: &[u32],
+        form: u32,
+        scales: &[u32],
+        selectors: u32,
+        mut d: DisjointSlice<f32>,
+    ) {
         let lane = thread::threadIdx_x() as usize;
         // SAFETY: one warp (the launch contract), lane < 32, all lanes converged: `form` is one
-        // value for the warp. a.len() >= 128 = FP8_A_WORDS and b.len() >= 64 = FP8_B_WORDS by
-        // the launch contract.
+        // value for the warp. a.len() >= 128 = FP8_A_WORDS, b.len() >= 64 = FP8_B_WORDS and
+        // scales.len() >= 8 by the launch contract; the host checked the selectors' ranges.
         let acc = unsafe {
             if form == FORM_E4M3 {
                 fp8::fragment::<E4m3>(a, b, lane)
             } else if form == FORM_F8F6F4 {
                 fp8::fragment::<F8f6f4>(a, b, lane)
             } else if form == FORM_MXF8F6F4 {
-                fp8::fragment::<Mxf8f6f4>(a, b, lane)
+                fp8::fragment_scaled(a, b, lane, scales, selectors)
             } else {
                 [f32::NAN; 4]
             }

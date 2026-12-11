@@ -6,7 +6,8 @@ use std::path::Path;
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
-use torclm_kernels::mma_probe::fp8::FP8_MMA_K;
+use torclm_kernels::mma_probe::ScaleSelectors;
+use torclm_kernels::mma_probe::fp8::{FP8_MMA_K, UE8M0_ONE};
 use torclm_kernels::mma_probe::{self, PEAK_CHAINS, PEAK_RUNS, PeakKind, TILE_OUTPUTS};
 use torclm_kernels::mma_tile::{MMA_M, MMA_N};
 use torclm_reference::fp8::e4m3_to_f32;
@@ -61,19 +62,115 @@ fn product(a: &[f64], b: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// The UE8M0 scale exponent the exact cases put in byte `byte` of the scale register of the lanes
+/// `l` with `l % 4 == t`: `4 t + byte - 8`, from -8 to 7, so every (thread, byte) pair has its own
+/// power of two and a scale read from the wrong place moves the result. Scaling by a power of two
+/// keeps the products exact (at most 2^11 · 2^7 · 2^7).
+fn scale_exponent(t: usize, byte: usize) -> i32 {
+    (4 * t + byte) as i32 - 8
+}
+
+/// The scale register of lane group `t` (`l % 4 == t`): all four bytes 1 (`0x7f`) when `ones`,
+/// otherwise [`scale_exponent`]'s powers of two.
+fn scale_register(t: usize, ones: bool) -> u32 {
+    if ones {
+        return UE8M0_ONE;
+    }
+    u32::from_le_bytes(std::array::from_fn(|byte| {
+        (127 + scale_exponent(t, byte)) as u8
+    }))
+}
+
+/// The scales one row of `A` and one column of `B` get, as PTX lays out the scale factors of
+/// `scale_vec::1X` (one per row of `A`, one per column of `B`): row `r`'s scale comes from lane
+/// `4 (r % 8) + thread_a + 2 (r / 8)` (the two threads of each group's pair, rows `g` and `g + 8`),
+/// column `c`'s from lane `4 c + thread_b`; each from the selected byte. Only `l % 4` matters
+/// here, since every group holds the same registers.
+fn scale_exponents(s: ScaleSelectors, ones_a: bool, ones_b: bool) -> (Vec<i32>, Vec<i32>) {
+    let a = (0..MMA_M)
+        .map(|r| {
+            let t = usize::from(s.thread_a) + 2 * (r / 8);
+            if ones_a {
+                0
+            } else {
+                scale_exponent(t, usize::from(s.byte_a))
+            }
+        })
+        .collect();
+    let b = (0..MMA_N)
+        .map(|_| {
+            if ones_b {
+                0
+            } else {
+                scale_exponent(usize::from(s.thread_b), usize::from(s.byte_b))
+            }
+        })
+        .collect();
+    (a, b)
+}
+
+/// `log2(got / plain)` by row (with `B`'s scales 1) or by column (with `A`'s), printed when a
+/// scaled case fails so the scale layout the GB10 uses can be read off.
+fn print_observed(what: &str, got: &[f64], plain: &[f64]) {
+    let ratio = |i: usize| {
+        if plain[i] == 0.0 {
+            "  -".to_string()
+        } else {
+            format!("{:+3.0}", (got[i] / plain[i]).log2())
+        }
+    };
+    for r in 0..MMA_M {
+        let row: Vec<String> = (0..MMA_N).map(|c| ratio(r * MMA_N + c)).collect();
+        println!(
+            "INFO {what}: log2(got / unscaled) row {r:2}: {}",
+            row.join(" ")
+        );
+    }
+}
+
 pub(super) fn mma_probe_fp8_fragment_exact(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = load(gpu)?;
     let a = small_integers(81, MMA_M * FP8_MMA_K, MAX_ABS);
     let b = small_integers(82, MMA_N * FP8_MMA_K, MAX_ABS);
-    let want = product(&a, &b);
+    let plain = product(&a, &b);
     let stream = gpu.stream();
     let a_dev = DeviceBuffer::from_host(stream, &pack(&a, MMA_M)?).map_err(text)?;
     let b_dev = DeviceBuffer::from_host(stream, &pack(&b, MMA_N)?).map_err(text)?;
     stream.synchronize().map_err(text)?;
-    for kind in PeakKind::FP8 {
+    // (form, A's scales all 1, B's scales all 1, selectors). The block-scaled form runs with
+    // scales 1 (what the peak loop times), then with distinct powers of two in every byte and lane
+    // group and non-zero selectors: A's scales alone, B's alone, both together.
+    let zero = ScaleSelectors::default();
+    let s1 = ScaleSelectors {
+        byte_a: 1,
+        thread_a: 1,
+        byte_b: 2,
+        thread_b: 3,
+    };
+    let s2 = ScaleSelectors {
+        byte_a: 3,
+        thread_a: 0,
+        byte_b: 1,
+        thread_b: 2,
+    };
+    let cases = [
+        (PeakKind::E4m3, true, true, zero),
+        (PeakKind::F8f6f4, true, true, zero),
+        (PeakKind::Mxf8f6f4, true, true, zero),
+        (PeakKind::Mxf8f6f4, false, true, s1),
+        (PeakKind::Mxf8f6f4, true, false, s1),
+        (PeakKind::Mxf8f6f4, false, false, s2),
+    ];
+    for (kind, ones_a, ones_b, sel) in cases {
+        let scales: Vec<u32> = (0..4)
+            .map(|t| scale_register(t, ones_a))
+            .chain((0..4).map(|t| scale_register(t, ones_b)))
+            .collect();
+        let scales_dev = DeviceBuffer::from_host(stream, &scales).map_err(text)?;
         let mut d = DeviceBuffer::<f32>::zeroed(stream, TILE_OUTPUTS).map_err(text)?;
+        stream.synchronize().map_err(text)?;
         kernels
-            .fp8_fragment(stream, kind, &a_dev, &b_dev, &mut d)
+            .fp8_fragment(stream, kind, &a_dev, &b_dev, &scales_dev, sel, &mut d)
             .map_err(text)?;
         let got: Vec<f64> = d
             .to_host_vec(stream)
@@ -82,15 +179,29 @@ pub(super) fn mma_probe_fp8_fragment_exact(gpu: &Gpu, _scratch: &Path) -> Result
             .map(f64::from)
             .collect();
         stream.synchronize().map_err(text)?;
-        expect_pass(
-            &format!(
-                "mma_probe_fp8 fragment {}, integers in [-{MAX_ABS}, {MAX_ABS}]",
-                kind.as_str()
-            ),
-            &got,
-            &want,
-            &|_| 0.0,
-        )?;
+        let (ea, eb) = scale_exponents(sel, ones_a, ones_b);
+        let want: Vec<f64> = (0..TILE_OUTPUTS)
+            .map(|i| plain[i] * 2f64.powi(ea[i / MMA_N] + eb[i % MMA_N]))
+            .collect();
+        let what = format!(
+            "mma_probe_fp8 fragment {}, integers in [-{MAX_ABS}, {MAX_ABS}], scales {}{}",
+            kind.as_str(),
+            match (ones_a, ones_b) {
+                (true, true) => "1",
+                (false, true) => "of A",
+                (true, false) => "of B",
+                (false, false) => "of A and B",
+            },
+            if sel == zero {
+                String::new()
+            } else {
+                format!(", {sel:?}")
+            }
+        );
+        if let Err(e) = expect_pass(&what, &got, &want, &|_| 0.0) {
+            print_observed(&what, &got, &plain);
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -152,6 +263,43 @@ mod tests {
         assert_eq!(words[0], u32::from_le_bytes([0x00, 0x38, 0x40, 0x44]));
         // A sum of 32 products of the case's largest magnitude is far inside FP32's integers.
         assert!(FP8_MMA_K as u32 * MAX_ABS * MAX_ABS <= 1 << 11);
+    }
+
+    #[test]
+    fn scales_are_distinct_powers_of_two_by_group_and_byte() {
+        let mut seen = std::collections::BTreeSet::new();
+        for t in 0..4 {
+            for (byte, code) in scale_register(t, false)
+                .to_le_bytes()
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(i32::from(code) - 127, scale_exponent(t, byte));
+                assert!(seen.insert(code));
+            }
+        }
+        assert_eq!(scale_register(2, true), UE8M0_ONE);
+        // The largest scaled sum stays an FP32 integer far from overflow: 2^11 · 2^7 · 2^7.
+        assert!((FP8_MMA_K as u32 * MAX_ABS * MAX_ABS) << 14 <= 1 << 25);
+        let s = ScaleSelectors {
+            byte_a: 1,
+            thread_a: 1,
+            byte_b: 2,
+            thread_b: 3,
+        };
+        let (a, b) = scale_exponents(s, false, false);
+        assert_eq!(
+            (a[0], a[8], b[5]),
+            (
+                scale_exponent(1, 1),
+                scale_exponent(3, 1),
+                scale_exponent(3, 2)
+            )
+        );
+        assert_eq!(
+            scale_exponents(s, true, true),
+            (vec![0; MMA_M], vec![0; MMA_N])
+        );
     }
 
     #[test]

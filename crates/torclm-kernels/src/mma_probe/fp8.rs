@@ -115,21 +115,63 @@ pub(super) const FORM_E4M3: u32 = 1;
 pub(super) const FORM_F8F6F4: u32 = 2;
 pub(super) const FORM_MXF8F6F4: u32 = 3;
 
+/// The scale selectors of the block-scaled form at `scale_vec::1X`: which byte of the scale
+/// register (`byte-id`, 0 to 3) and which thread of each group (`thread-id`: 0 or 1 for `A`, 0 to 3
+/// for `B`) supply the scales. Other values make the instruction undefined, so the launcher
+/// refuses them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScaleSelectors {
+    /// `byte-id-a`.
+    pub byte_a: u8,
+    /// `thread-id-a`.
+    pub thread_a: u8,
+    /// `byte-id-b`.
+    pub byte_b: u8,
+    /// `thread-id-b`.
+    pub thread_b: u8,
+}
+
+impl ScaleSelectors {
+    /// The four selectors in one word, `byte_a` in the lowest byte, then `thread_a`, `byte_b`,
+    /// `thread_b`; an error if one is out of its range.
+    pub fn packed(self) -> Result<u32, String> {
+        if self.byte_a > 3 || self.byte_b > 3 || self.thread_a > 1 || self.thread_b > 3 {
+            return Err(format!(
+                "selectors {self:?} out of range (byte 0 to 3, thread 0 to 1 for A, 0 to 3 for B)"
+            ));
+        }
+        Ok(u32::from_le_bytes([
+            self.byte_a,
+            self.thread_a,
+            self.byte_b,
+            self.thread_b,
+        ]))
+    }
+}
+
 impl MmaProbeKernels {
     /// `d = a · b^T` for one `16 x 8` tile through one `m16n8k32` of the FP8 instruction `kind`:
     /// `a` is a `16 x 32` e4m3 tile and `b` an `8 x 32` one (`[n][k]`), each row-major in words
     /// of four bytes (the lowest `k` in the lowest byte); `d` receives 128 FP32 values
     /// row-major. Asynchronous: ordered on `stream`.
     ///
+    /// The block-scaled form ([`PeakKind::Mxf8f6f4`]) also takes the scale registers: lane `l`
+    /// holds `scales[l % 4]` for `A` and `scales[4 + l % 4]` for `B` (four UE8M0 bytes each), and
+    /// `selectors` picks the byte and the thread of each, as PTX's `byte-id` and `thread-id`. The
+    /// other forms ignore `scales` and `selectors`.
+    ///
     /// Refused ([`GpuError::KernelLaunch`]) for [`PeakKind::Bf16`] (it has
-    /// [`MmaProbeKernels::fragment`]), or when a buffer is shorter than it needs (`a`: 128
-    /// words, `b`: 64, `d`: 128).
+    /// [`MmaProbeKernels::fragment`]), for a selector out of its range, or when a buffer is
+    /// shorter than it needs (`a`: 128 words, `b`: 64, `scales`: 8, `d`: 128).
+    #[allow(clippy::too_many_arguments)]
     pub fn fp8_fragment(
         &self,
         stream: &CudaStream,
         kind: PeakKind,
         a: &DeviceBuffer<u32>,
         b: &DeviceBuffer<u32>,
+        scales: &DeviceBuffer<u32>,
+        selectors: ScaleSelectors,
         d: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let fail = |detail: String| launch_error("mma_probe_fp8_fragment", &detail);
@@ -141,12 +183,14 @@ impl MmaProbeKernels {
         for (name, have, need) in [
             ("a", a.len(), FP8_A_WORDS),
             ("b", b.len(), FP8_B_WORDS),
+            ("scales", scales.len(), 8),
             ("d", d.len(), TILE_OUTPUTS),
         ] {
             if have < need {
                 return Err(fail(format!("{name} holds {have} values; it needs {need}")));
             }
         }
+        let selectors = selectors.packed().map_err(fail)?;
         let config = LaunchConfig1D::new(1, FRAGMENT_THREADS, 0);
         let prepared = self
             .module
@@ -154,7 +198,7 @@ impl MmaProbeKernels {
             .map_err(|e| fail(e.to_string()))?;
         crate::launches::record();
         self.module
-            .mma_probe_fp8_fragment(stream, &prepared, a, b, kind.code(), d)
+            .mma_probe_fp8_fragment(stream, &prepared, a, b, kind.code(), scales, selectors, d)
             .map_err(|e| fail(e.to_string()))
     }
 }
@@ -245,6 +289,39 @@ pub(super) unsafe fn fragment<M: Fp8Mma>(a: &[u32], b: &[u32], lane: usize) -> [
     unsafe { M::mma([0.0; 4], a_fragment(a, lane), b_fragment(b, lane)) }
 }
 
+/// One block-scaled `m16n8k32` from zero accumulators, with lane `l`'s scale registers
+/// `scales[l % 4]` (`A`) and `scales[4 + l % 4]` (`B`) and the selectors packed in `selectors`.
+///
+/// # Safety
+/// As [`fragment`], with `scales.len() >= 8` and `selectors` from [`ScaleSelectors::packed`].
+#[inline(always)]
+pub(super) unsafe fn fragment_scaled(
+    a: &[u32],
+    b: &[u32],
+    lane: usize,
+    scales: &[u32],
+    selectors: u32,
+) -> [f32; 4] {
+    let t = lane % 4;
+    let sel = |i: u32| ((selectors >> (8 * i)) & 0xff) as u16;
+    // SAFETY: the caller's contract: t + 4 < 8 <= scales.len(); the whole warp, converged; the
+    // selectors in range (ScaleSelectors::packed).
+    unsafe {
+        let (scale_a, scale_b) = (*scales.get_unchecked(t), *scales.get_unchecked(4 + t));
+        mma_m16n8k32_mxf8f6f4_f32_e4m3_e4m3(
+            [0.0; 4],
+            a_fragment(a, lane),
+            b_fragment(b, lane),
+            scale_a,
+            sel(0),
+            sel(1),
+            scale_b,
+            sel(2),
+            sel(3),
+        )
+    }
+}
+
 /// The FP8 peak loop: `iterations` rounds of 8 independent MMAs of `M` from registers (as the BF16
 /// loop), and the sum of the lane's 32 accumulators.
 ///
@@ -320,6 +397,21 @@ mod tests {
     fn form_codes_are_distinct() {
         assert_eq!(PeakKind::ALL.map(PeakKind::code), [1, 2, 3, 0]);
         assert_eq!(UE8M0_ONE.to_le_bytes(), [0x7f; 4]);
+        let s = ScaleSelectors {
+            byte_a: 1,
+            thread_a: 1,
+            byte_b: 2,
+            thread_b: 3,
+        };
+        assert_eq!(s.packed(), Ok(0x0302_0101));
+        for bad in [
+            ScaleSelectors { byte_a: 4, ..s },
+            ScaleSelectors { thread_a: 2, ..s },
+            ScaleSelectors { byte_b: 4, ..s },
+            ScaleSelectors { thread_b: 4, ..s },
+        ] {
+            assert!(bad.packed().is_err());
+        }
     }
 
     /// The fragment helpers place every `(row, k)` of `A` and `(column, k)` of `B` exactly once,
