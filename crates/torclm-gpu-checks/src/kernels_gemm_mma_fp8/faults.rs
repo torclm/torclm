@@ -10,7 +10,7 @@ use super::{Kernel, load};
 use crate::kernels_gemv::scattered_bf16;
 use crate::kernels_gemv_fp8::faults::{BANDS, BLOCK_ROW, BYTE_ROW, HIDDEN, K, N, planted_grid};
 use crate::kernels_gemv_fp8::{Fp8Matrix, bits, random_fp8, same_bits, upload_bf16};
-use crate::kit::{download, expect_pass, expect_planted, random_bf16, upload};
+use crate::kit::{download, expect_pass, expect_planted_only, random_bf16, upload};
 
 /// Rows of `x`: 64 as the task gives (`gemm_mma_fp8_large`), and 7 (`gemm_mma_fp8_small`).
 const FUSED_ROWS: [usize; 2] = [64, 7];
@@ -153,9 +153,13 @@ pub(super) fn gemm_mma_fp8_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
                     w.set_grid(gpu, faulty)?;
                     let got = run(&w)?;
                     w.set_grid(gpu, &grid)?;
-                    expect_planted(&format!("{name} m {m} {what}"), &got, &want, &bound, &|i| {
-                        (i % N) / 128 == BLOCK_ROW
-                    })?;
+                    expect_planted_only(
+                        &format!("{name} m {m} {what}"),
+                        &got,
+                        &want,
+                        &bound,
+                        &|i| (i % N) / 128 == BLOCK_ROW,
+                    )?;
                     continue;
                 }
                 None => {
@@ -167,7 +171,7 @@ pub(super) fn gemm_mma_fp8_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
                     got
                 }
             };
-            expect_planted(&format!("{name} m {m} {what}"), &got, &want, &bound, &|i| {
+            expect_planted_only(&format!("{name} m {m} {what}"), &got, &want, &bound, &|i| {
                 i % N == BYTE_ROW
             })?;
             for (at, &r) in rows.iter().enumerate() {

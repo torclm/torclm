@@ -10,7 +10,7 @@ use torclm_reference::compare::bounds;
 
 use super::{Fp8Matrix, bits, load, random_fp8, same_bits, upload_bf16};
 use crate::kernels_gemv::scattered_bf16;
-use crate::kit::{download, expect_pass, expect_planted, random_bf16, upload};
+use crate::kit::{download, expect_pass, expect_planted_only, random_bf16, upload};
 
 /// Rows of the members of the fused q/k/v weight of the served model, and their scalar scales
 /// (a ModelOpt checkpoint's three per-tensor scales, as three bands of one grid).
@@ -152,14 +152,14 @@ pub(super) fn gemv_fp8_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
     for (what, faulty) in faults {
         w.set_grid(gpu, &faulty)?;
         let (one, batch) = run(&w)?;
-        expect_planted(
+        expect_planted_only(
             &format!("gemv_fp8_reference {what}"),
             &one,
             &want[..N],
             &bound,
             &in_block_row,
         )?;
-        expect_planted(
+        expect_planted_only(
             &format!("gemv_fp8_rows {what}"),
             &batch,
             &want,
@@ -173,14 +173,14 @@ pub(super) fn gemv_fp8_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
     w.set_bytes(gpu, &bytes)?;
     let (one, batch) = run(&w)?;
     let at_row = |i: usize| i % N == BYTE_ROW;
-    expect_planted(
+    expect_planted_only(
         "gemv_fp8_reference one byte flipped",
         &one,
         &want[..N],
         &bound,
         &at_row,
     )?;
-    expect_planted(
+    expect_planted_only(
         "gemv_fp8_rows one byte flipped",
         &batch,
         &want,

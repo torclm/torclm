@@ -26,8 +26,8 @@
 //!   every partial sum FP32 holds: bound zero, in each configuration and the reference.
 //! - `gemm_mma_fp8_equals_bf16_on_dequantized`: `gemm_mma_fp8` against `gemm_mma` on the matrix
 //!   `fp8_dequantize` makes (by the route the kernels do not take), bit for bit, at `m` 1, 16,
-//!   17, 512, 1,024, 2,048 and 4,096 on F3's shapes and the fused q/k/v with three FP32 per-tensor
-//!   scales; `gemm_fp8_reference` against `gemm_reference` at 17 rows; the dequantized matrix
+//!   17, 512, 1,024, 2,048 and 4,096 on F3's shapes, the fused q/k/v with three FP32 per-tensor
+//!   scales, and two shapes that reach `deep` with the same kind of scales; `gemm_fp8_reference` against `gemm_reference` at 17 rows; the dequantized matrix
 //!   against the CPU rule, bit for bit.
 //! - `gemm_mma_fp8_rows_are_invariant` (in `invariant`): a row's bits do not depend on `m`, the
 //!   tile or the configuration.
@@ -60,8 +60,8 @@ use crate::checks::Check;
 use crate::gemm_inputs::{PROJECTIONS, Plan};
 use crate::kernels_gemv::scattered_bf16;
 use crate::kernels_gemv_fp8::{
-    EQUAL_SHAPES, Fp8Matrix, bits, check_route, integer_codes, per_tensor_bands, same_bits,
-    upload_bf16,
+    EQUAL_SHAPES, Fp8Matrix, PER_TENSOR, bits, check_route, integer_codes, per_tensor_bands,
+    random_fp8, same_bits, upload_bf16,
 };
 use crate::kernels_rows::{text, zeroed};
 use crate::kit::{exact_in_fp32, expect_pass, random_bf16, small_integers, splitmix, upload};
@@ -393,8 +393,9 @@ fn gemm_mma_fp8_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 /// `gemm_mma_fp8` gives `gemm_mma`'s bits on the matrix `fp8_dequantize` makes (by the route the
 /// kernels do not take), and that matrix is the CPU rule's, bit for bit: F3's six shapes and the
 /// fused q/k/v with three ModelOpt-style FP32 scales (0.0123, 0.0071, 0.0042, not BF16 values, so
-/// the FP32 product rounds before the BF16 rounding), at every row count of [`EQUAL_ROWS`], every
-/// output. `gemm_fp8_reference` against `gemm_reference` at 17 rows, too. Between them the shapes
+/// the FP32 product rounds before the BF16 rounding), and the same kind of scales on two shapes
+/// that reach `gemm_mma_fp8_deep` ([`PER_TENSOR_DEEP`]; the check fails if none does), at every
+/// row count of [`EQUAL_ROWS`], every output. `gemm_fp8_reference` against `gemm_reference` at 17 rows, too. Between them the shapes
 /// and row counts reach all three configurations; the check fails if one is missed.
 fn gemm_mma_fp8_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = load(gpu)?;
@@ -404,8 +405,13 @@ fn gemm_mma_fp8_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result
         .map(|(case, shape)| Fp8Matrix::random(gpu, 2800 + case as u64, shape))
         .collect::<Vec<_>>();
     cases.push(per_tensor_bands(gpu));
+    // ModelOpt-style scales on the deep configuration too (it dequantizes by its own code path):
+    // `down` with one FP32 per-tensor scale, and 384 x 4,096 with three bands of 128 rows.
+    let first_deep = cases.len();
+    cases.extend(PER_TENSOR_DEEP.map(|(shape, bands)| per_tensor(gpu, 2850, shape, bands)));
     let mut reached = BTreeSet::new();
     let most = EQUAL_ROWS.into_iter().max().unwrap_or(1);
+    let mut deep_per_tensor = 0usize;
     for (case, w) in cases.into_iter().enumerate() {
         let w = w?;
         let (n, k, s) = (w.n, w.k, gpu.stream());
@@ -425,6 +431,9 @@ fn gemm_mma_fp8_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result
                 &bits(gpu, &want)?,
             )?;
             reached.insert(config(m, n, k) as u8);
+            if case >= first_deep && config(m, n, k) == Config::Deep {
+                deep_per_tensor += 1;
+            }
             names.push(format!("{m} ({name})"));
         }
         let m = 17;
@@ -450,7 +459,33 @@ fn gemm_mma_fp8_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result
             reached.len()
         ));
     }
+    if deep_per_tensor == 0 {
+        return Err("no per-tensor FP32 scale case reached gemm_mma_fp8_deep".to_string());
+    }
+    println!(
+        "INFO gemm_mma_fp8 per-tensor FP32 scales: {deep_per_tensor} launches on gemm_mma_fp8_deep \
+         with gemm_mma's bits"
+    );
     Ok(())
+}
+
+/// The deep-reaching shapes with ModelOpt-style scales, `((n, k), bands)`: `k` above twice `n`,
+/// so 1,024 rows and more run on `gemm_mma_fp8_deep`.
+const PER_TENSOR_DEEP: [((usize, usize), usize); 2] = [((4096, 12_288), 1), ((384, 4096), 3)];
+
+/// An `[n][k]` matrix of random codes whose grid holds ModelOpt-style FP32 per-tensor scales, not
+/// BF16 values: `bands` equal bands of rows, band `b` with [`PER_TENSOR`]`[b]`.
+fn per_tensor(
+    gpu: &Gpu,
+    seed: u64,
+    (n, k): (usize, usize),
+    bands: usize,
+) -> Result<Fp8Matrix, String> {
+    let (width, band_rows) = (k / 128, n / bands);
+    let grid = (0..grid_cells(n, k))
+        .map(|c| PER_TENSOR[(c / width) * 128 / band_rows])
+        .collect();
+    Fp8Matrix::new(gpu, (n, k), random_fp8(seed + n as u64, n * k), grid)
 }
 
 #[cfg(test)]
@@ -470,6 +505,11 @@ mod tests {
         assert_eq!(config(1143, 256, 12_288), Config::Deep);
         assert_eq!(config(17, 256, 12_288), Config::Large);
         assert_eq!(config(7, 256, 12_288), Config::Small);
+        // The per-tensor cases reach deep from 1,024 rows, and their bands are whole blocks.
+        for ((n, k), bands) in PER_TENSOR_DEEP {
+            assert_eq!(config(1024, n, k), Config::Deep, "{n} x {k}");
+            assert!((n / bands).is_multiple_of(128) && bands <= PER_TENSOR.len());
+        }
     }
 
     #[test]

@@ -14,8 +14,8 @@ use crate::kernels_gemv::scattered_bf16;
 use crate::kernels_gemv_fp8::{bits, random_fp8, random_grid, same_bits, upload_bf16};
 use crate::kernels_rows::{text, zeroed};
 
-/// One call: what it is, and its result.
-type Outcome = (String, Result<(), GpuError>);
+/// One call: what it is, a fragment of the reason it must be refused for, and its result.
+type Outcome = (String, &'static str, Result<(), GpuError>);
 
 /// One launch of `kernel` with explicit buffers and sizes.
 #[allow(clippy::too_many_arguments)]
@@ -41,8 +41,10 @@ fn launch(
 /// above `MAX_ROWS`; then, on hand-built arena regions, a `w` off an 8-byte boundary (offset 4)
 /// for both, and for `gemm_mma_fp8` (which copies 16-byte chunks of both) an `x` at offsets 2 and
 /// 8 and a `w` at offset 8. Each gives `KernelLaunch`, the launch count does not move and the
-/// output keeps its values. `m` 0 is accepted with nothing launched; the same regions at aligned
-/// offsets are accepted, and a valid launch still runs after them all.
+/// output keeps its values. Each refusal must give its own reason (a fragment of the detail): the
+/// `MAX_ROWS + 1` call has `x` and `y` long enough for its rows, so only the row limit can refuse
+/// it. `m` 0 is accepted with nothing launched; the same regions at aligned offsets are accepted,
+/// and a valid launch still runs after them all.
 pub(super) fn gemm_mma_fp8_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = load(gpu)?;
     let (n, k) = (256usize, 256usize);
@@ -57,6 +59,9 @@ pub(super) fn gemm_mma_fp8_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Res
     let x = upload_bf16(gpu, &scattered_bf16(3305, 17 * k))?;
     let sentinel = scattered_bf16(3306, n * k);
     let mut y = upload_bf16(gpu, &sentinel)?;
+    // Long enough for MAX_ROWS + 1 rows (2 x 268 MB), so their lengths cannot refuse that call.
+    let rows = MAX_ROWS + 1;
+    let (tall_x, mut tall_y) = (zeroed(gpu, rows * k)?, zeroed(gpu, rows * n)?);
     let before = launches::count();
 
     let mut outcomes: Vec<Outcome> = Vec::new();
@@ -68,22 +73,26 @@ pub(super) fn gemm_mma_fp8_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Res
         let name = kernel.name(m, n, k);
         let short_x = upload_bf16(gpu, &scattered_bf16(3307, m * k - 1))?;
         let mut short_y = zeroed(gpu, m * n - 1)?;
-        let mut call = |what: &str, x, ws, shape, y: &mut DeviceBuffer<Bf16>| {
+        let mut call = |what: &str, reason, x, ws, shape, y: &mut DeviceBuffer<Bf16>| {
             let result = launch(&kernels, gpu, kernel, x, ws, shape, y);
-            outcomes.push((format!("{name} m {m}: {what}"), result));
+            outcomes.push((format!("{name} m {m}: {what}"), reason, result));
         };
         let ok = (&w, &scales);
-        call("n 0", &x, ok, (m, 0, k), &mut y);
-        call("k 0", &x, ok, (m, n, 0), &mut y);
-        call("n 136", &x, ok, (m, 136, k), &mut y);
-        call("k 136", &x, ok, (m, n, 136), &mut y);
-        call("n x k overflows", &x, ok, (m, 1 << 62, k), &mut y);
-        call("a grid one cell short", &x, (&w, &few), (m, n, k), &mut y);
-        call("a grid one cell long", &x, (&w, &many), (m, n, k), &mut y);
-        call("short w", &x, (&short_w, &scales), (m, n, k), &mut y);
-        call("short x", &short_x, ok, (m, n, k), &mut y);
-        call("short y", &x, ok, (m, n, k), &mut short_y);
-        call("m above MAX_ROWS", &x, ok, (MAX_ROWS + 1, n, k), &mut y);
+        call("n 0", "n is 0;", &x, ok, (m, 0, k), &mut y);
+        call("k 0", "k is 0;", &x, ok, (m, n, 0), &mut y);
+        call("n 136", "n is 136;", &x, ok, (m, 136, k), &mut y);
+        call("k 136", "k is 136;", &x, ok, (m, n, 136), &mut y);
+        let over = (m, 1 << 62, k);
+        call("n x k overflows", "values overflow", &x, ok, over, &mut y);
+        let (shape, grid) = ((m, n, k), "scales holds");
+        call("a grid one cell short", grid, &x, (&w, &few), shape, &mut y);
+        call("a grid one cell long", grid, &x, (&w, &many), shape, &mut y);
+        call("short w", "w holds", &x, (&short_w, &scales), shape, &mut y);
+        call("short x", "x holds", &short_x, ok, shape, &mut y);
+        call("short y", "y holds", &x, ok, shape, &mut short_y);
+        let tall = (rows, n, k);
+        let limit = "a launch computes at most";
+        call("m above MAX_ROWS", limit, &tall_x, ok, tall, &mut tall_y);
     }
     expect_refused(&outcomes, before)?;
     // Nothing to compute: accepted, nothing launched.
@@ -107,13 +116,17 @@ pub(super) fn gemm_mma_fp8_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Res
     gpu.stream().synchronize().map_err(text)
 }
 
-/// Every outcome is a `KernelLaunch` refusal, and the launch count is still `before`.
+/// Every outcome is a `KernelLaunch` refusal for its own reason (its detail holds the fragment),
+/// and the launch count is still `before`.
 fn expect_refused(outcomes: &[Outcome], before: u64) -> Result<(), String> {
-    for (what, result) in outcomes {
-        if !matches!(result, Err(GpuError::KernelLaunch { .. })) {
-            return Err(format!(
-                "{what} was not refused with KernelLaunch: {result:?}"
-            ));
+    for (what, reason, result) in outcomes {
+        match result {
+            Err(GpuError::KernelLaunch { detail, .. }) if detail.contains(reason) => {}
+            other => {
+                return Err(format!(
+                    "{what} was not refused with KernelLaunch for \"{reason}\": {other:?}"
+                ));
+            }
         }
     }
     match launches::count() - before {
@@ -159,6 +172,7 @@ fn misaligned(gpu: &Gpu, kernels: &Loaded, y: &mut DeviceBuffer<Bf16>) -> Result
         let w_bad = w_at(131_072 + 4)?;
         outcomes.push((
             format!("{name} m {m}: w at offset 4"),
+            "w starts at an address that is not a multiple of 8",
             launch(kernels, gpu, kernel, &x_ok, (&w_bad, &scales), (m, n, k), y),
         ));
         if kernel == Kernel::Mma {
@@ -166,12 +180,14 @@ fn misaligned(gpu: &Gpu, kernels: &Loaded, y: &mut DeviceBuffer<Bf16>) -> Result
                 let x_bad = x_at(8192 + offset, m)?;
                 outcomes.push((
                     format!("{name} m {m}: x at offset {offset}"),
+                    "x starts at an address that is not a multiple of 16",
                     launch(kernels, gpu, kernel, &x_bad, (&w_ok, &scales), (m, n, k), y),
                 ));
             }
             let w_8 = w_at(131_072 + 8)?;
             outcomes.push((
                 format!("{name} m {m}: w at offset 8"),
+                "w starts at an address that is not a multiple of 16",
                 launch(kernels, gpu, kernel, &x_ok, (&w_8, &scales), (m, n, k), y),
             ));
         }
