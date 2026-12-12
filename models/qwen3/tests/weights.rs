@@ -435,7 +435,7 @@ fn fp8_nvidia_checkpoint_passes_the_weight_check() {
     let family = fp8(FP8_NVIDIA, false);
     family.check_weights(&ckpt).unwrap();
     // The weight scales, the input scales and the KV cache scales: none is in the arena, and
-    // only the weight scales are ever read (W8A16, BF16 KV cache).
+    // only the weight scales are ever read (FP8 KV and FP8 activations compute their own).
     assert_eq!(scales(&ckpt).len(), 36 * (7 + 7 + 2));
     assert_eq!(host_sorted(&family), scales(&ckpt));
     assert_eq!(family.loadable(&ckpt).unwrap().host.len(), 576);
@@ -446,7 +446,11 @@ fn fp8_nvidia_checkpoint_passes_the_weight_check() {
         note.contains("k_scale") && note.contains("v_scale"),
         "{note}"
     );
-    assert!(note.contains("not used") && note.contains("BF16"), "{note}");
+    assert_eq!(
+        note,
+        "KV cache scales (k_scale, v_scale per layer) and input_scale recognised, not used: FP8 \
+         KV and FP8 activations compute their own scales"
+    );
 }
 
 #[test]

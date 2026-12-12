@@ -39,7 +39,7 @@ pub struct Qwen3Config {
     /// per-tensor scales.
     pub weight_format: WeightFormat,
     /// The checkpoint ships a `k_scale` and a `v_scale` per layer (a ModelOpt
-    /// `kv_cache_scheme`): checked and not used (the KV cache is BF16).
+    /// `kv_cache_scheme`): checked and not used (an FP8 KV cache computes its own scales).
     pub kv_cache_scales: bool,
     /// `--hf-overrides` (YaRN), checked against this configuration; empty unless given.
     pub hf_overrides: HfOverrides,

@@ -29,11 +29,32 @@ mod speed;
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use torclm_families::{CheckInputs, CheckOutcome};
 use torclm_gpu::{Gpu, cuda_version};
+use torclm_model::{
+    GemmInputChoice, KvCacheChoice, PrecisionConfig, PrecisionRequest, WeightFormat,
+};
 
 fn main() -> ExitCode {
+    // The first line names the precision of the checks that open the model, or refuses it.
+    match resolved_precision() {
+        Ok((config, auto)) => {
+            println!(
+                "INFO {} for the checks that open the model{}",
+                config.line(),
+                if config.is_exact() { " (--exact)" } else { "" }
+            );
+            if let Some(auto) = auto {
+                println!("INFO {auto}");
+            }
+        }
+        Err(e) => {
+            println!("FAIL precision: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     let scratch = scratch_dir();
     let gpu = match Gpu::open(0) {
         Ok(gpu) => gpu,
@@ -56,15 +77,6 @@ fn main() -> ExitCode {
     );
 
     println!("INFO libcuda in use: {}", loaded_libcuda());
-    println!(
-        "INFO {} for the checks that open the model{}",
-        precision().line(),
-        if precision().is_exact() {
-            " (--exact)"
-        } else {
-            ""
-        }
-    );
 
     let only = arg_value("--only");
     if let Some(prefix) = &only
@@ -411,10 +423,34 @@ fn plain(name: &str, result: &Result<(), String>) -> (String, bool) {
 }
 
 /// The precision configuration of the checks that open the model (the oracle verdict, the
-/// engine's equality checks, the smoke and speed checks): the default, or every field exact
-/// with `--exact`. The kernel checks name their kernel themselves.
-pub(crate) fn precision() -> torclm_model::PrecisionConfig {
-    torclm_model::PrecisionConfig::from_exact(std::env::args().skip(1).any(|a| a == "--exact"))
+/// engine's equality checks, the smoke and speed checks), resolved as the commands resolve it
+/// ([`resolved_precision`]). `main` fails the run first when it is refused. The kernel checks
+/// name their kernel themselves.
+pub(crate) fn precision() -> PrecisionConfig {
+    resolved_precision().map_or_else(|_| PrecisionConfig::default(), |(config, _)| *config)
+}
+
+/// `--exact`, `--kv-cache-dtype` and `--gemm-a` resolved for the weights of `--model-dir` (BF16
+/// without one), once: the configuration and the line saying what `auto` chose, or the refusal.
+fn resolved_precision() -> Result<&'static (PrecisionConfig, Option<String>), &'static String> {
+    static RESOLVED: OnceLock<Result<(PrecisionConfig, Option<String>), String>> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            let request = PrecisionRequest {
+                exact: std::env::args().skip(1).any(|a| a == "--exact"),
+                kv: arg_value("--kv-cache-dtype").map_or(Ok(KvCacheChoice::Auto), |v| v.parse())?,
+                gemm_a: arg_value("--gemm-a").map_or(Ok(GemmInputChoice::Auto), |v| v.parse())?,
+            };
+            let weights = match arg_value("--model-dir") {
+                Some(dir) => torclm_families::open(Path::new(&dir))
+                    .map_err(|e| format!("--model-dir: {e}"))?
+                    .weight_format(),
+                None => WeightFormat::Bf16,
+            };
+            let config = PrecisionConfig::resolve(request, weights).map_err(|e| e.to_string())?;
+            Ok((config, PrecisionConfig::auto_line(request, weights)))
+        })
+        .as_ref()
 }
 
 /// The value after `flag` on the command line, if the flag is there.

@@ -32,7 +32,7 @@ use std::path::Path;
 
 use torclm_gpu::Gpu;
 use torclm_model::{
-    Checkpoint, Dtype, Family, FamilyEntry, Forward, FusedWeight, HfOverrides, LayerState,
+    Checkpoint, Family, FamilyEntry, Forward, FusedWeight, HfOverrides, KvDtype, LayerState,
     ModelError, ModelShape, StateSpec, WeightFormat, WeightMap, Yarn, read_config,
 };
 
@@ -82,12 +82,13 @@ impl Family for Qwen3 {
         &self.shape
     }
 
-    /// Every layer keeps full-attention keys and values: `kv_heads x head_dim`, BF16.
+    /// Every layer keeps full-attention keys and values: `kv_heads x head_dim`, declared BF16 (the
+    /// precision configuration chooses the pool's type, `StateSpec::with_kv`).
     fn state_spec(&self) -> StateSpec {
         let layer = LayerState::FullAttentionKv {
             kv_heads: self.shape.kv_heads,
             head_dim: self.shape.head_dim,
-            dtype: Dtype::BF16,
+            dtype: KvDtype::Bf16,
         };
         StateSpec {
             layers: vec![layer; self.shape.layers],

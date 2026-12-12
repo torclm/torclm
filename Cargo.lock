@@ -2131,6 +2131,9 @@ dependencies = [
 [[package]]
 name = "torclm-reference"
 version = "0.3.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "torclm-server"

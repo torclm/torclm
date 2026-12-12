@@ -1,5 +1,5 @@
-//! Command-line option values: vLLM's number forms, the model argument, and the vLLM-only
-//! options accepted for compatibility.
+//! Command-line option values: vLLM's number forms, the model argument, the precision options,
+//! and the vLLM-only options accepted for compatibility.
 //!
 //! TorcLM's option names follow vLLM's where the meaning is the same (`--max-model-len`,
 //! `--kv-cache-memory-bytes`, `--max-num-seqs`, ...), so a command pasted from a vLLM recipe
@@ -7,8 +7,12 @@
 //! thing or the value is the neutral one ([`VllmOnly`]); anything else is an unknown option.
 
 use clap::Args;
-use torclm_model::HfOverrides;
 use torclm_model::generation::GenerationOverride;
+use torclm_model::{
+    Family, GemmInputChoice, HfOverrides, KvCacheChoice, PrecisionConfig, PrecisionRequest,
+};
+
+use crate::error::CliError;
 
 /// vLLM's human-readable integers (`vllm/utils/argparse_utils.py`, `human_readable_int`): a
 /// plain number, or a number with a suffix. A lowercase `k`, `m`, `g`, `t` is decimal (`1k` is
@@ -223,10 +227,6 @@ fn dtype_arg(text: &str) -> Result<String, String> {
     only("--dtype", &["auto", "bfloat16"])(text)
 }
 
-fn kv_cache_dtype_arg(text: &str) -> Result<String, String> {
-    only("--kv-cache-dtype", &["auto"])(text)
-}
-
 fn tool_call_parser_arg(text: &str) -> Result<String, String> {
     only("--tool-call-parser", &["hermes"])(text)
 }
@@ -281,6 +281,65 @@ pub fn output_cap_line(cap: usize) -> String {
     format!("output cap: {cap} tokens per reply (--override-generation-config max_new_tokens)")
 }
 
+/// The precision options of `serve`, `chat`, `bench` and `inspect` (`torclm_model::PrecisionRequest`),
+/// resolved once the checkpoint's weight format is known ([`resolve_precision`]).
+#[derive(Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrecisionArgs {
+    /// Every lossy precision choice off (`precision attention_p=f32 kv=bf16 gemm_a=bf16`):
+    /// prompt attention keeps its weights in FP32 on CUDA cores, slower for long prompts. The
+    /// default rounds them to BF16 on the tensor cores (`attention_p=bf16`).
+    #[arg(long)]
+    exact: bool,
+    /// The KV cache's type: `auto` follows the weights (BF16 for BF16 checkpoints; for FP8
+    /// checkpoints, BF16 until FP8 KV passes its references), `bf16`, or `fp8` (e4m3 with an
+    /// FP32 scale per position and KV head; refused with `--exact`).
+    #[arg(long, value_name = "TYPE", default_value = "auto")]
+    kv_cache_dtype: KvCacheChoice,
+    /// The GEMM's activations for FP8 weights: `auto` (BF16 until FP8 activations pass their
+    /// references), `bf16`, or `fp8` (FP8 weights only; refused with `--exact`).
+    #[arg(long, value_name = "TYPE", default_value = "auto")]
+    gemm_a: GemmInputChoice,
+}
+
+impl PrecisionArgs {
+    /// What was asked, checked against what no weights can serve (`--exact` with `fp8`): a
+    /// refusal exits 64 before the model is fetched.
+    pub fn request(&self) -> Result<PrecisionRequest, CliError> {
+        let request = PrecisionRequest {
+            exact: self.exact,
+            kv: self.kv_cache_dtype,
+            gemm_a: self.gemm_a,
+        };
+        request.check()?;
+        Ok(request)
+    }
+}
+
+/// A resolved precision and the start-up lines that name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Precision {
+    /// The configuration the model is served with.
+    pub config: PrecisionConfig,
+    /// `precision …`, the line saying what `auto` chose and why (when it chose), and the KV
+    /// cache's type with its bytes a token.
+    pub lines: Vec<String>,
+}
+
+/// Resolves `request` for the checkpoint `family` opened (its weight format decides `auto`); a
+/// refusal exits 64.
+pub fn resolve_precision(
+    request: PrecisionRequest,
+    family: &dyn Family,
+) -> Result<Precision, CliError> {
+    let weights = family.weight_format();
+    let config = PrecisionConfig::resolve(request, weights)?;
+    let mut lines = vec![config.line()];
+    lines.extend(PrecisionConfig::auto_line(request, weights));
+    let bytes = family.state_spec().with_kv(config.kv).bytes_per_token();
+    lines.push(config.kv.line(bytes));
+    Ok(Precision { config, lines })
+}
+
 /// A `--gpu-memory-utilization` value: a fraction in (0, 1] of the machine's memory.
 pub fn fraction_arg(text: &str) -> Result<f64, String> {
     match text.trim().parse::<f64>() {
@@ -313,9 +372,6 @@ pub struct VllmOnly {
     /// Only 1: one GPU.
     #[arg(long, value_name = "N", value_parser = tensor_parallel_arg)]
     tensor_parallel_size: Option<String>,
-    /// Only `auto`: the KV cache is BF16.
-    #[arg(long, value_name = "TYPE", value_parser = kv_cache_dtype_arg)]
-    kv_cache_dtype: Option<String>,
     /// Only 16: the size of a KV block.
     #[arg(long, value_name = "TOKENS", value_parser = block_size_arg)]
     block_size: Option<String>,
@@ -345,7 +401,6 @@ impl VllmOnly {
             ("--reasoning-parser", &self.reasoning_parser),
             ("--dtype", &self.dtype),
             ("--tensor-parallel-size", &self.tensor_parallel_size),
-            ("--kv-cache-dtype", &self.kv_cache_dtype),
             ("--block-size", &self.block_size),
         ] {
             if let Some(value) = value {
@@ -449,7 +504,6 @@ mod tests {
                 .unwrap_err()
                 .contains("`auto` or `bfloat16`")
         );
-        assert!(kv_cache_dtype_arg("auto").is_ok() && kv_cache_dtype_arg("fp8").is_err());
         assert!(tool_call_parser_arg("hermes").is_ok() && tool_call_parser_arg("other").is_err());
         assert!(
             reasoning_parser_arg(torclm_families::VLLM_REASONING_PARSER).is_ok()

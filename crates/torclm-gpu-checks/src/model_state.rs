@@ -5,7 +5,8 @@
 //!   any launch; and a context that does not fit in memory is refused by the plan, before
 //!   allocating anything.
 //! - `kv_pool_allocates`: the checks' pool of 32,768 token slots allocates what the plan
-//!   counts, and a batch of three requests with their block tables uploads its slots and tables.
+//!   counts, in BF16 and in FP8 (codes and scales), and a batch of three requests with their
+//!   block tables uploads its slots and tables.
 //! - `memory_probe`: the CUDA probe the session plans with gives back everything it took.
 
 use std::path::Path;
@@ -16,7 +17,7 @@ use torclm_gpu::{
 };
 use torclm_model::plan::{run_request, serve_request};
 use torclm_model::{
-    BatchError, Dtype, KvCache, LayerState, ModelError, ModelShape, PromptRun, RequestId, Row,
+    BatchError, KvCache, KvDtype, LayerState, ModelError, ModelShape, PromptRun, RequestId, Row,
     RowKind, SeqBlocks, StateSpec, StepBatch, Workspace,
 };
 
@@ -60,7 +61,7 @@ fn spec() -> StateSpec {
             LayerState::FullAttentionKv {
                 kv_heads: SHAPE.kv_heads,
                 head_dim: SHAPE.head_dim,
-                dtype: Dtype::BF16,
+                dtype: KvDtype::Bf16,
             };
             SHAPE.layers
         ],
@@ -204,6 +205,19 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         kv.blocks(),
         kv.allocated_bytes() as f64 / 1e9
     );
+    // The FP8 pool of the same slots: codes and a scale per slot and KV head, as planned.
+    let fp8_spec = spec.clone().with_kv(KvDtype::Fp8E4m3);
+    let fp8_request = serve_request(0, &fp8_spec, &SHAPE, KV_TOKENS, 64);
+    let fp8 = KvCache::new(gpu, &fp8_spec, KV_TOKENS).map_err(text)?;
+    if fp8.allocated_bytes() != fp8_request.state || fp8.dtype() != KvDtype::Fp8E4m3 {
+        return Err(format!(
+            "an FP8 pool of {} bytes ({}); the plan counts {} bytes",
+            fp8.allocated_bytes(),
+            fp8.dtype().as_str(),
+            fp8_request.state
+        ));
+    }
+    drop(fp8);
     let mut ws = Workspace::new(gpu, &SHAPE, 64).map_err(text)?;
 
     // Three requests: a prompt chunk crossing a block boundary, a decode row in its third block,

@@ -41,3 +41,37 @@ fn single_request_is_m2_s_geometry() {
     assert!(!o.reproducible);
     assert!(o.check().is_ok());
 }
+
+#[test]
+fn fp8_choices_are_refused_until_their_kernels_exist() {
+    // Session::open_with and from_weights check the options first: nothing is allocated.
+    use torclm_model::{GemmInput, KvDtype, PrecisionConfig};
+    let with = |precision: PrecisionConfig| SessionOptions {
+        precision,
+        ..options(4096, 4096, 4096)
+    };
+    let fp8_kv = PrecisionConfig {
+        kv: KvDtype::Fp8E4m3,
+        ..PrecisionConfig::default()
+    };
+    let fp8_a = PrecisionConfig {
+        gemm_a: GemmInput::Fp8 { keep_bf16: None },
+        ..PrecisionConfig::default()
+    };
+    for (config, names) in [
+        (fp8_kv, ["--kv-cache-dtype fp8", "FP8 KV cache kernels"]),
+        (fp8_a, ["--gemm-a fp8", "W8A8 GEMM kernels"]),
+    ] {
+        match with(config).check() {
+            Err(EngineError::Options(message)) => {
+                assert!(message.contains("arrive"), "{message}");
+                assert!(message.contains("this build has no"), "{message}");
+                for name in names {
+                    assert!(message.contains(name), "{message}");
+                }
+            }
+            other => panic!("{config}: {other:?}"),
+        }
+    }
+    assert!(with(PrecisionConfig::EXACT).check().is_ok());
+}

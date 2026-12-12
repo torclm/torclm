@@ -1,20 +1,27 @@
 //! The precision configuration (design §5.8): one typed record of the lossy choices a model is
 //! served with, each field with a recorded default. The active set is printed at start-up
-//! (`precision attention_p=bf16`), marked on every bench line, and named in the prefix cache's
-//! root, so blocks computed under one configuration are never served under another. `--exact`
-//! ([`PrecisionConfig::exact`]) sets every field to its exact value.
+//! (`precision attention_p=bf16 kv=bf16 gemm_a=bf16`), marked on every bench line, and named in
+//! the prefix cache's root, so blocks computed under one configuration are never served under
+//! another. `--exact` ([`PrecisionConfig::EXACT`]) sets every field to its exact value.
+//!
+//! The command line asks ([`PrecisionRequest`]: `--exact`, `--kv-cache-dtype`, `--gemm-a`) and
+//! [`PrecisionConfig::resolve`] answers once the checkpoint's weight format is known: `auto`
+//! follows the weights (the owner's decision of 12 December 2026).
 //!
 //! It is orthogonal to the reproducible mode, which chooses how projections are routed (bits
 //! independent of the batch), not how precisely anything is computed.
 
 use std::fmt;
+use std::str::FromStr;
 
 use torclm_kernels::registry::Kernels;
 
-pub use torclm_kernels::registry::AttentionP;
+pub use torclm_kernels::registry::{AttentionP, GemmInput, Projection};
+
+use crate::{KvDtype, ModelError, WeightFormat};
 
 /// The lossy choices of a served model, one field each. The default is the configuration a
-/// family is served with unless the operator asks for `--exact`.
+/// family is served with unless the operator asks otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PrecisionConfig {
     /// The precision of prompt attention's weights `p`. Default [`AttentionP::Bf16`]: the
@@ -25,22 +32,194 @@ pub struct PrecisionConfig {
     /// `--exact` keeps the references it always had; its gain and quality change are recorded in
     /// `docs/kernels.md` ("Tensor-core prompt attention"). Exact: [`AttentionP::F32`].
     pub attention_p: AttentionP,
+    /// The KV cache's element type. Default and exact [`KvDtype::Bf16`]; [`KvDtype::Fp8E4m3`]
+    /// with `--kv-cache-dtype fp8`, or by `auto` for FP8 checkpoints once its references pass.
+    pub kv: KvDtype,
+    /// The GEMM route's activations for FP8 weights. Default and exact [`GemmInput::Bf16`];
+    /// [`GemmInput::Fp8`] with `--gemm-a fp8` (FP8 weights only), or by `auto` once its references
+    /// pass and its speed bar is met.
+    pub gemm_a: GemmInput,
+}
+
+/// What `auto` chooses for an FP8 checkpoint ([`PrecisionConfig::AUTO_FOR_FP8_WEIGHTS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoDefaults {
+    /// The KV cache's type.
+    pub kv: KvDtype,
+    /// The GEMM route's activations.
+    pub gemm_a: GemmInput,
+}
+
+/// `--kv-cache-dtype`: `auto` (the default, follows the weights), `bf16` or `fp8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvCacheChoice {
+    /// FP8 for FP8 checkpoints once its references pass, BF16 for BF16 checkpoints.
+    #[default]
+    Auto,
+    /// BF16, whatever the weights.
+    Bf16,
+    /// FP8 e4m3, whatever the weights (an opt-in for BF16 checkpoints).
+    Fp8,
+}
+
+/// `--gemm-a`: `auto` (the default, follows the weights), `bf16` or `fp8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GemmInputChoice {
+    /// FP8 for FP8 checkpoints once its references and speed bar pass, BF16 otherwise.
+    #[default]
+    Auto,
+    /// BF16 activations.
+    Bf16,
+    /// FP8 activations (FP8 weights only).
+    Fp8,
+}
+
+/// The values the two options accept, and the refusal of any other.
+fn choice<T>(option: &str, text: &str, auto: T, bf16: T, fp8: T) -> Result<T, String> {
+    match text {
+        "auto" => Ok(auto),
+        "bf16" => Ok(bf16),
+        "fp8" => Ok(fp8),
+        other => Err(format!(
+            "{option} `{other}` is not supported; give `auto`, `bf16` or `fp8`"
+        )),
+    }
+}
+
+impl FromStr for KvCacheChoice {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        use KvCacheChoice::{Auto, Bf16, Fp8};
+        choice("--kv-cache-dtype", text, Auto, Bf16, Fp8)
+    }
+}
+
+impl FromStr for GemmInputChoice {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        use GemmInputChoice::{Auto, Bf16, Fp8};
+        choice("--gemm-a", text, Auto, Bf16, Fp8)
+    }
+}
+
+/// What the command line asks for: `--exact`, `--kv-cache-dtype`, `--gemm-a`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrecisionRequest {
+    /// `--exact`: every field at its exact value.
+    pub exact: bool,
+    /// `--kv-cache-dtype`.
+    pub kv: KvCacheChoice,
+    /// `--gemm-a`.
+    pub gemm_a: GemmInputChoice,
+}
+
+impl PrecisionRequest {
+    /// Refuses what no weight format can serve: `--exact` with an FP8 choice.
+    pub fn check(&self) -> Result<(), ModelError> {
+        let refused = |flag: &str| {
+            Err(ModelError::Precision(format!(
+                "`--exact` keeps the KV cache and the activations BF16; drop `{flag} fp8` or \
+                 `--exact`"
+            )))
+        };
+        if self.exact && self.kv == KvCacheChoice::Fp8 {
+            return refused("--kv-cache-dtype");
+        }
+        if self.exact && self.gemm_a == GemmInputChoice::Fp8 {
+            return refused("--gemm-a");
+        }
+        Ok(())
+    }
 }
 
 impl PrecisionConfig {
     /// Every field at its exact value (`--exact`).
     pub const EXACT: PrecisionConfig = PrecisionConfig {
         attention_p: AttentionP::F32,
+        kv: KvDtype::Bf16,
+        gemm_a: GemmInput::Bf16,
     };
 
-    /// The configuration for a command line: [`PrecisionConfig::EXACT`] with `--exact`, the
-    /// default otherwise.
-    pub fn from_exact(exact: bool) -> PrecisionConfig {
-        if exact {
-            PrecisionConfig::EXACT
-        } else {
-            PrecisionConfig::default()
+    /// What `auto` chooses for an FP8 checkpoint. BF16 both, 0.3.0's configuration, until the
+    /// verdict tasks of 0.4.0 each change one field in a pull request that cites its receipts.
+    pub const AUTO_FOR_FP8_WEIGHTS: AutoDefaults = AutoDefaults {
+        kv: KvDtype::Bf16,
+        gemm_a: GemmInput::Bf16,
+    };
+
+    /// The configuration `req` asks for, for a checkpoint whose weights are `weights`: `--exact`
+    /// gives [`PrecisionConfig::EXACT`]; `auto` gives [`PrecisionConfig::AUTO_FOR_FP8_WEIGHTS`]
+    /// for FP8 weights and BF16 for BF16 weights; `bf16` and `fp8` force either way. Refused:
+    /// `--exact` with an FP8 choice, and FP8 activations on BF16 weights.
+    pub fn resolve(
+        req: PrecisionRequest,
+        weights: WeightFormat,
+    ) -> Result<PrecisionConfig, ModelError> {
+        req.check()?;
+        if req.gemm_a == GemmInputChoice::Fp8 && !weights.is_fp8() {
+            return Err(ModelError::Precision(
+                "`--gemm-a fp8`: FP8 activations need FP8 weights; this checkpoint's are BF16"
+                    .to_string(),
+            ));
         }
+        if req.exact {
+            return Ok(PrecisionConfig::EXACT);
+        }
+        let auto = PrecisionConfig::auto_for(weights);
+        Ok(PrecisionConfig {
+            attention_p: AttentionP::Bf16,
+            kv: match req.kv {
+                KvCacheChoice::Auto => auto.kv,
+                KvCacheChoice::Bf16 => KvDtype::Bf16,
+                KvCacheChoice::Fp8 => KvDtype::Fp8E4m3,
+            },
+            gemm_a: match req.gemm_a {
+                GemmInputChoice::Auto => auto.gemm_a,
+                GemmInputChoice::Bf16 => GemmInput::Bf16,
+                GemmInputChoice::Fp8 => GemmInput::Fp8 { keep_bf16: None },
+            },
+        })
+    }
+
+    /// What `auto` chooses for `weights`.
+    fn auto_for(weights: WeightFormat) -> AutoDefaults {
+        if weights.is_fp8() {
+            PrecisionConfig::AUTO_FOR_FP8_WEIGHTS
+        } else {
+            AutoDefaults {
+                kv: KvDtype::Bf16,
+                gemm_a: GemmInput::Bf16,
+            }
+        }
+    }
+
+    /// The start-up line saying what `auto` chose and why, when it chose anything (`None` under
+    /// `--exact` or when both options were forced).
+    pub fn auto_line(req: PrecisionRequest, weights: WeightFormat) -> Option<String> {
+        if req.exact {
+            return None;
+        }
+        let auto = PrecisionConfig::auto_for(weights);
+        let mut chose = Vec::new();
+        if req.kv == KvCacheChoice::Auto {
+            chose.push(format!("kv={}", auto.kv.as_str()));
+        }
+        if req.gemm_a == GemmInputChoice::Auto {
+            chose.push(format!("gemm_a={}", auto.gemm_a.as_str()));
+        }
+        if chose.is_empty() {
+            return None;
+        }
+        let why = if !weights.is_fp8() {
+            "BF16 weights: an FP8 KV cache is an opt-in, --kv-cache-dtype fp8"
+        } else if auto.kv == KvDtype::Bf16 && auto.gemm_a == GemmInput::Bf16 {
+            "FP8 weights: FP8 KV and FP8 activations stay off until their references pass"
+        } else {
+            "FP8 weights: the FP8 choices that passed their references"
+        };
+        Some(format!("auto chose {} ({why})", chose.join(" ")))
     }
 
     /// True when every field is at its exact value.
@@ -48,28 +227,39 @@ impl PrecisionConfig {
         *self == PrecisionConfig::EXACT
     }
 
-    /// Makes `kernels` run this configuration.
+    /// Makes `kernels` run this configuration's kernel choices (`attention_p`, `gemm_a`); the KV
+    /// cache's type is the pool's ([`StateSpec::with_kv`](crate::StateSpec::with_kv)).
     pub fn apply(&self, kernels: &mut Kernels) {
         kernels.attention_p = self.attention_p;
+        kernels.gemm_a = self.gemm_a;
     }
 
-    /// The configuration `kernels` runs.
-    pub fn of(kernels: &Kernels) -> PrecisionConfig {
+    /// The configuration `kernels` runs over a KV pool of type `kv`.
+    pub fn of(kernels: &Kernels, kv: KvDtype) -> PrecisionConfig {
         PrecisionConfig {
             attention_p: kernels.attention_p,
+            kv,
+            gemm_a: kernels.gemm_a,
         }
     }
 
-    /// The start-up line: `precision attention_p=bf16`.
+    /// The start-up line: `precision attention_p=bf16 kv=bf16 gemm_a=bf16`.
     pub fn line(&self) -> String {
         format!("precision {self}")
     }
 }
 
-/// Every field as `name=value`, space separated, in declaration order (`attention_p=bf16`): the
-/// spelling of the start-up line, the bench receipts and the prefix cache's root.
+/// Every field as `name=value`, space separated, in declaration order
+/// (`attention_p=bf16 kv=bf16 gemm_a=bf16`): the spelling of the start-up line, the bench
+/// receipts and the prefix cache's root.
 impl fmt::Display for PrecisionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "attention_p={}", self.attention_p.as_str())
+        write!(
+            f,
+            "attention_p={} kv={} gemm_a={}",
+            self.attention_p.as_str(),
+            self.kv.as_str(),
+            self.gemm_a.as_str()
+        )
     }
 }

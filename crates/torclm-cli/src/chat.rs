@@ -23,13 +23,13 @@ use torclm_engine::{
 };
 use torclm_gpu::mem_available_bytes;
 use torclm_model::generation::{SamplingDefaults, eos_ids, sampling_defaults};
-use torclm_model::{Checkpoint, HfOverrides, ModelShape, PrecisionConfig};
+use torclm_model::{Checkpoint, HfOverrides, ModelShape, PrecisionRequest};
 use torclm_server::{Ending, Outcome, PromptError, Reply, TextSide};
 
 use crate::config::Config;
 use crate::error::CliError;
 use crate::inspect::RunSizing;
-use crate::options::prefix_cache_line;
+use crate::options::{prefix_cache_line, resolve_precision};
 use crate::serve::{NO_KERNELS, prefix_cache, print_started, start_engine};
 
 /// What the command line asked for.
@@ -49,8 +49,9 @@ pub struct Options {
     pub prefix_caching: bool,
     /// `--hf-overrides` (YaRN), none by default.
     pub hf_overrides: HfOverrides,
-    /// The precision configuration: the default, or every field exact (`--exact`).
-    pub precision: PrecisionConfig,
+    /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved once the
+    /// checkpoint's weight format is known.
+    pub precision: PrecisionRequest,
 }
 
 /// The text side of a model folder: how a conversation becomes ids and ids become text.
@@ -108,14 +109,20 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     // Refused before the load, with the hint, when the context does not fit.
     let family = torclm_families::open_with(dir, &options.hf_overrides)?;
     let tied = family.tied_embeddings();
-    RunSizing::of(&*family, &Checkpoint::open(dir)?, options.context)?
-        .plan(mem_available_bytes()?, config.host_reserve_bytes)?;
+    let precision = resolve_precision(options.precision, &*family)?;
+    RunSizing::of(
+        &*family,
+        &Checkpoint::open(dir)?,
+        options.context,
+        precision.config.kv,
+    )?
+    .plan(mem_available_bytes()?, config.host_reserve_bytes)?;
     let text = Text::open(dir)?;
     let defaults = sampling_defaults(dir)?;
     // M2's geometry, on the engine thread: one request, a pool of its own context (whole
     // blocks), the whole prompt in one step.
     let session = SessionOptions {
-        precision: options.precision,
+        precision: precision.config,
         ..SessionOptions::single_request(options.context, config.host_reserve_bytes)
     };
     let engine = EngineConfig {
@@ -131,7 +138,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         )?,
         ..EngineConfig::default()
     };
-    let started = start_engine(dir, &options.hf_overrides, session, engine)?;
+    let started = start_engine(dir, &options.hf_overrides, session, engine, precision.lines)?;
     print_started(&started, options.context);
     println!("{}", prefix_cache_line(options.prefix_caching));
     let stdin = std::io::stdin();

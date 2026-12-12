@@ -217,7 +217,6 @@ fn only_neutral_vllm_values_are_accepted() {
     for args in [
         vec!["--dtype", "float16"],
         vec!["--tensor-parallel-size", "2"],
-        vec!["--kv-cache-dtype", "fp8"],
         vec!["--block-size", "32"],
         vec!["--tool-call-parser", "mistral"],
         vec!["--reasoning-parser", "deepseek_r1"],
@@ -320,6 +319,80 @@ fn the_new_names_and_the_vllm_forms_are_accepted() {
     // `inspect` loads nothing and has no cache to switch.
     let output = torclm(&["inspect", &dir, "--no-enable-prefix-caching"]);
     assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
+}
+
+#[cfg(not(feature = "kernels"))]
+#[test]
+fn the_precision_options_parse_on_every_command() {
+    let dir = tiny();
+    for command in ["serve", "chat", "bench"] {
+        for options in [
+            vec!["--kv-cache-dtype", "fp8", "--gemm-a", "fp8"],
+            vec!["--kv-cache-dtype", "bf16", "--gemm-a", "bf16"],
+            vec!["--kv-cache-dtype", "auto", "--gemm-a", "auto", "--exact"],
+            vec!["--exact", "--kv-cache-dtype", "bf16"],
+        ] {
+            let mut args = vec![command, dir.as_str()];
+            args.extend_from_slice(&options);
+            // Parsed, then stopped by the missing kernels (exit 3), not by the command line.
+            let output = torclm(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "{args:?}: {}",
+                stderr(&output)
+            );
+        }
+    }
+    let output = torclm(&[
+        "inspect",
+        &dir,
+        "--kv-cache-dtype",
+        "fp8",
+        "--gemm-a",
+        "bf16",
+    ]);
+    assert_ne!(output.status.code(), Some(64), "{}", stderr(&output));
+}
+
+#[test]
+fn precision_refusals_exit_64_before_anything_runs() {
+    let dir = tiny();
+    for command in ["serve", "chat", "bench", "inspect"] {
+        let output = torclm(&[command, &dir, "--kv-cache-dtype", "fp16"]);
+        assert_eq!(output.status.code(), Some(64), "{command}");
+        assert!(stderr(&output).contains("fp16"), "{}", stderr(&output));
+        let output = torclm(&[command, &dir, "--gemm-a", "int8"]);
+        assert_eq!(output.status.code(), Some(64), "{command}");
+        for (flag, value) in [("--gemm-a", "fp8"), ("--kv-cache-dtype", "fp8")] {
+            let output = torclm(&[command, &dir, "--exact", flag, value]);
+            assert_eq!(
+                output.status.code(),
+                Some(64),
+                "{command} {flag}: {}",
+                stderr(&output)
+            );
+            let message = stderr(&output);
+            assert!(
+                message.contains("`--exact` keeps the KV cache and the activations BF16"),
+                "{message}"
+            );
+            assert!(message.contains(flag), "{message}");
+            assert!(stdout(&output).is_empty());
+        }
+    }
+}
+
+#[test]
+fn kv_cache_dtype_is_no_longer_a_vllm_no_effect_option() {
+    let help = stdout(&torclm(&["serve", "--help"]));
+    let (own, vllm) = help
+        .split_once("vLLM options accepted without effect")
+        .expect("the vLLM heading");
+    assert!(own.contains("--kv-cache-dtype <TYPE>"), "{own}");
+    assert!(own.contains("--gemm-a <TYPE>"), "{own}");
+    assert!(!vllm.contains("--kv-cache-dtype"), "{vllm}");
+    assert!(vllm.contains("--block-size"), "{vllm}");
 }
 
 /// `torclm` with the hub settings pointed at `cache` and an address nothing listens on.

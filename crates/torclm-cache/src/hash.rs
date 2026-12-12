@@ -76,7 +76,7 @@ pub struct RootParts<'a> {
     pub rope: &'a str,
     /// The KV cache's element type.
     pub dtype: &'a str,
-    /// The precision configuration, as the engine spells it (`attention_p=bf16`): a prompt row's
+    /// The precision configuration, as the engine spells it (`attention_p=bf16 kv=bf16 gemm_a=bf16`): a prompt row's
     /// K and V bits depend on how the rows before it were computed.
     pub precision: &'a str,
     /// Whether the session runs in the reproducible mode (its prompt rows' K and V are not the

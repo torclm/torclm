@@ -154,6 +154,21 @@ mod tests {
     }
 
     #[test]
+    fn an_fp8_pool_holds_254192_tokens_in_18_gib() {
+        // An 8B model's FP8 pool: 36 layers x 8 KV heads x keys and values x (128 codes and a
+        // 4-byte scale) = 76,032 bytes a token, against 147,456 in BF16.
+        const FP8_BYTES_PER_TOKEN_8B: u64 = 36 * 8 * 2 * (128 + 4);
+        assert_eq!(FP8_BYTES_PER_TOKEN_8B, 76_032);
+        let pool = pool_bytes(None, None, 120 * GIB, 17 * GIB).unwrap();
+        let tokens =
+            kv_pool_tokens(pool.bytes, FP8_BYTES_PER_TOKEN_8B, 40_960, pool.source).unwrap();
+        assert_eq!(tokens, 254_192);
+        assert_eq!(tokens % BLOCK_SIZE, 0);
+        // 131,072 positions with YaRN fit at once in the default pool, with room for a second.
+        assert!(kv_pool_tokens(pool.bytes, FP8_BYTES_PER_TOKEN_8B, 131_072, pool.source).is_ok());
+    }
+
+    #[test]
     fn the_pool_is_whole_blocks_and_holds_one_full_request() {
         let tokens = kv_pool_tokens(10_000_000, 1000, 100, PoolSource::Bytes).unwrap();
         assert_eq!(tokens, 10_000);

@@ -9,7 +9,17 @@ use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_kernels::registry::{AttentionP, Kernels};
 
 use super::{holds, product, shape_error};
+use crate::state::{KvView, KvViewMut};
 use crate::{DeviceBatch, LayerKv, LayerKvMut, ModelError, ModelShape};
+
+/// The refusal of an FP8 pool, whose store and attention kernels come with 0.4.0's later tasks:
+/// nothing is launched.
+fn no_fp8_kernels(block: &'static str) -> ModelError {
+    shape_error(
+        block,
+        "an FP8 KV cache; this build has no FP8 KV kernels yet".to_string(),
+    )
+}
 
 // ---- qk_norm_rope_and_store ----------------------------------------------------------------
 
@@ -107,11 +117,14 @@ pub fn qk_norm_rope_and_store(
     q_out: &mut DeviceBuffer<Bf16>,
     cache: LayerKvMut<'_>,
 ) -> Result<(), ModelError> {
-    let LayerKvMut {
+    let LayerKvMut { view, capacity } = cache;
+    let KvViewMut::Bf16 {
         k: k_cache,
         v: v_cache,
-        capacity,
-    } = cache;
+    } = view
+    else {
+        return Err(no_fp8_kernels("qk_norm_rope_and_store"));
+    };
     let rope_rows = batch.rope_rows()?;
     let lens = RopeLens {
         positions: rope_rows.len(),
@@ -197,11 +210,14 @@ pub fn attention(
     batch: &DeviceBatch,
     out: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
-    let LayerKv {
+    let LayerKv { view, capacity } = cache;
+    let KvView::Bf16 {
         k: k_cache,
         v: v_cache,
-        capacity,
-    } = cache;
+    } = view
+    else {
+        return Err(no_fp8_kernels("attention"));
+    };
     let paged = batch.paged_rows()?;
     check_attention(
         shape,

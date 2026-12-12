@@ -219,13 +219,15 @@ At 120,000 tokens, a turn adding 6,500 to 7,100 tokens (prompts of 126,400 to 12
 | `--max-num-batched-tokens` | 2,048 | rows one step computes at most |
 | `--long-prefill-token-threshold` | 512 | rows of a prompt chunk while another request runs; alone, a prompt is not cut (vLLM's default is off) |
 | `--reproducible` | off | every projection on the tensor-core GEMM |
-| `--exact` | off | every lossy [precision](#precision) choice off: `attention_p=f32` |
+| `--exact` | off | every lossy [precision](#precision) choice off: `attention_p=f32 kv=bf16 gemm_a=bf16` |
+| `--kv-cache-dtype` | `auto` | the KV cache's type, `auto`, `bf16` or `fp8` ([precision](#precision)) |
+| `--gemm-a` | `auto` | the GEMM's activations for FP8 weights, `auto`, `bf16` or `fp8` ([precision](#precision)) |
 | `--enable-prefix-caching`, `--no-enable-prefix-caching` | on | the [prefix cache](#the-prefix-cache), vLLM's flags (the last one given wins) |
 | `--log-level` | `info` | accepted anywhere on the line |
 
-`chat` and `inspect` take `--max-model-len` (default 4,096 there, also for `auto` and `-1`) and `--hf-overrides`; `chat` takes the prefix cache's flags and `--exact` too (the cache on by default).
+`chat` and `inspect` take `--max-model-len` (default 4,096 there, also for `auto` and `-1`), `--hf-overrides` and the three precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`; `inspect` plans the KV cache in the type they resolve to); `chat` takes the prefix cache's flags too (the cache on by default).
 
-Some vLLM options are accepted so a pasted command still starts, and one start-up line says they have no effect: `--enable-auto-tool-choice`, `--tool-call-parser hermes`, `--reasoning-parser qwen3` (TorcLM always parses Qwen3's tool calls and reasoning), `--trust-remote-code` (TorcLM never runs code from a checkpoint), and, at the value TorcLM already uses and no other, `--dtype auto|bfloat16`, `--tensor-parallel-size 1`, `--kv-cache-dtype auto`, `--block-size 16`, `--enable-chunked-prefill`, `--enforce-eager`. Any other option is unknown.
+Some vLLM options are accepted so a pasted command still starts, and one start-up line says they have no effect: `--enable-auto-tool-choice`, `--tool-call-parser hermes`, `--reasoning-parser qwen3` (TorcLM always parses Qwen3's tool calls and reasoning), `--trust-remote-code` (TorcLM never runs code from a checkpoint), and, at the value TorcLM already uses and no other, `--dtype auto|bfloat16`, `--tensor-parallel-size 1`, `--block-size 16`, `--enable-chunked-prefill`, `--enforce-eager`. Any other option is unknown.
 
 There are no CUDA graphs yet: every step launches its kernels one by one, and there is no flag to turn graphs on or off. CUDA graphs and programmatic dependent launch for decode steps are planned for 0.5.0 ([roadmap](roadmap.md)). In a batch-1 decode step of Qwen3-8B (about 70 ms) the GPU idles 1.3 ms median, 2.5 ms mean, between and around its kernels; graphs and dependent launch address the part spent between queued kernels and in launches.
 
@@ -258,7 +260,7 @@ torclm serve --model Qwen/Qwen3-8B-FP8 --port 8000
 ```
 
 - **Offline, the revision.** `hf download Qwen/Qwen3-8B-FP8` (or a first run without `--offline`) records the `main` branch in the cache, and `--offline` then finds it. A snapshot fetched by commit (`hf download Qwen/Qwen3-8B-FP8 --revision <commit>`) has no `main` in the cache: with `--offline` it needs the same `--revision <commit>`, or the start is refused (`Qwen/Qwen3-8B-FP8 at revision main is not in the Hugging Face cache … and downloads are off`). The revisions the checks ran on are `220b46e3b2180893580a4454f21f22d3ebb187d3` (Qwen) and `2cebc4c89e25abc17668c81b01dceaf3d8b914d5` (NVIDIA).
-- **The start-up lines** name the format, beside the precision line: `weights fp8 e4m3, 128x128 block scales`, or `weights fp8 e4m3, per-tensor scales` followed by `the checkpoint ships KV cache scales (k_scale, v_scale per layer); not used: the KV cache is BF16` for NVIDIA's. The KV cache stays BF16 and `--kv-cache-dtype fp8` is refused (an FP8 KV cache is planned for 0.4.0, [roadmap](roadmap.md)). The activations stay BF16 too, whatever the checkpoint's `input_scale` or `activation_scheme` say.
+- **The start-up lines** name the format, beside the precision line: `weights fp8 e4m3, 128x128 block scales`, or `weights fp8 e4m3, per-tensor scales` followed by `KV cache scales (k_scale, v_scale per layer) and input_scale recognised, not used: FP8 KV and FP8 activations compute their own scales` for NVIDIA's. The KV cache and the activations stay BF16 unless [the precision options](#precision) say otherwise, whatever the checkpoint's `input_scale` or `activation_scheme` say.
 - **Memory.** The weights take 8.79 GiB (9.44 GB) instead of 15.26 GiB (16.38 GB). The KV pool is a fixed 18 GiB by default whatever the weights, so the memory freed shows only when the pool is sized from what is left: with `--gpu-memory-utilization 0.3` (36.49 GiB for the server on a 121.63 GiB machine), the pool holds 199,456 tokens with either FP8 checkpoint against 152,368 with the BF16 one, 47,088 tokens more (start-up lines of `torclm serve` on 11 December 2026).
 - **Everything else is the BF16 model's**: the same options, `--exact` and `--reproducible` included, the same prefix cache, YaRN with `--hf-overrides`, tool calls and reasoning. A run is, bit for bit, a run of the checkpoint's dequantized BF16 copy ([checks](checks.md)). Speed: [measuring speed](bench.md) and the [README](../README.md#status).
 
@@ -343,11 +345,22 @@ With a key, add `-H "Authorization: Bearer $TORCLM_API_KEY"`. Any OpenAI client 
 
 ## Precision
 
-The lossy choices a model is served with are one typed configuration (`torclm_model::PrecisionConfig`, design §5.8), printed at start-up (`precision attention_p=bf16`), marked on every [`torclm bench`](bench.md) line, and named in the prefix cache's root, so blocks computed under one configuration are never served under another. `--exact` (on `serve`, `chat` and `bench`) sets every field to its exact value. It is independent of `--reproducible`, which chooses how projections are routed, not how precisely anything is computed.
+The lossy choices a model is served with are one typed configuration (`torclm_model::PrecisionConfig`, design §5.8), printed at start-up (`precision attention_p=bf16 kv=bf16 gemm_a=bf16`), marked on every [`torclm bench`](bench.md) line, and named in the prefix cache's root, so blocks computed under one configuration are never served under another. `--exact` (on `serve`, `chat`, `bench`, `inspect` and the GPU checks) sets every field to its exact value. It is independent of `--reproducible`, which chooses how projections are routed, not how precisely anything is computed.
+
+Two options choose the 0.4.0 fields, each `auto` (the default), `bf16` or `fp8`, resolved once the checkpoint's weight format is known:
+
+- **`--kv-cache-dtype`**: the KV cache in BF16, or in FP8 e4m3 with an FP32 scale per position and KV head (`amax / 448` of the row's 128 values), 76,032 bytes a token for Qwen3-8B against 147,456, so an 18 GiB pool holds 254,192 tokens instead of 131,072. `auto` follows the weights: BF16 for BF16 checkpoints (FP8 is an opt-in there), FP8 for FP8 checkpoints **once FP8 KV passes its references**. Until then `auto` keeps BF16 for every checkpoint.
+- **`--gemm-a`**: the activations the GEMM route multiplies FP8 weights with, BF16 or FP8 (a scale per row and 128 values, computed each step). `fp8` needs FP8 weights. `auto` is BF16, and becomes FP8 for FP8 checkpoints only once FP8 activations pass their references and give a real speed-up.
+
+When `auto` chose, a start-up line says what and why (`auto chose kv=bf16 gemm_a=bf16 (FP8 weights: FP8 KV and FP8 activations stay off until their references pass)`), and the next names the pool (`kv cache bf16: 147,456 bytes a token`, or `kv cache fp8 e4m3, an FP32 scale per position and KV head: 76,032 bytes a token`).
+
+Refused with exit code 64, before anything is allocated: `--exact` with `--kv-cache-dtype fp8` or `--gemm-a fp8` (`--exact` keeps the KV cache and the activations BF16) and any other value, before the model is even fetched; `--gemm-a fp8` on BF16 weights (FP8 activations need FP8 weights) once the checkpoint's configuration is read. In this build the FP8 KV cache and FP8 activations parse and resolve (`inspect` plans the FP8 pool) but a model is not served with either: the session refuses them before any allocation, saying the kernels arrive with 0.4.0.
 
 | Field | Default | Exact | What the default changes |
 | --- | --- | --- | --- |
 | `attention_p` | `bf16` | `f32` | Prompt rows' attention runs on the tensor cores (`attention_prefill_mma_flash`, FlashAttention-2's structure) with the softmax weights rounded to BF16 before they multiply the values, as FlashAttention and `transformers`' eager attention in BF16 do; `f32` keeps the CUDA-core kernel, weights in FP32 (`attention_prefill_tiled`). Decode rows are unchanged (FP32). A mode that loses some precision: it is held to references made with the same rounding and to tolerances derived from them beforehand by the usual method, `--exact` to the references it always had ([checks](checks.md)). Gain and quality: [kernels](kernels.md#tensor-core-prompt-attention-attention_prefill_mma_flash). |
+| `kv` | `bf16` (`auto`) | `bf16` | `fp8` stores the keys and values as e4m3 codes with an FP32 scale per position and KV head; each value reads back as `bf16(e4m3 × scale)`, the product in FP32. |
+| `gemm_a` | `bf16` (`auto`) | `bf16` | `fp8` quantizes the GEMM's BF16 input per row and 128 values before the FP8 tensor-core product (W8A8), FP8 weights only; spelled `fp8-except-<projection>` if one projection must stay BF16. |
 
 ## The reproducible mode
 

@@ -115,6 +115,8 @@ pub struct Kernels {
     /// The precision of prompt attention's weights, which picks its kernel
     /// (`blocks::attention`).
     pub attention_p: AttentionP,
+    /// The type of the GEMM route's activations ([`GemmInput::Bf16`] until the W8A8 kernels exist).
+    pub gemm_a: GemmInput,
 }
 
 /// How `blocks::linear` chooses a projection's kernel.
@@ -160,9 +162,78 @@ impl AttentionP {
     }
 }
 
+/// A projection of a decoder layer, as the GEMM route groups them: the fused Q/K/V, the output,
+/// the fused gate/up, and down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Projection {
+    /// The fused query, key and value projection.
+    Qkv,
+    /// The attention output projection.
+    O,
+    /// The fused gate and up projection.
+    GateUp,
+    /// The down projection.
+    Down,
+}
+
+impl Projection {
+    /// How the receipts spell it: `qkv`, `o`, `gate_up`, `down`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Projection::Qkv => "qkv",
+            Projection::O => "o",
+            Projection::GateUp => "gate_up",
+            Projection::Down => "down",
+        }
+    }
+}
+
+/// The type of the activations the GEMM route multiplies FP8 weights with (0.4.0's W8A8): BF16,
+/// or FP8 e4m3 with an FP32 scale per row and 128 values, computed from each step's BF16 input.
+/// FP8 may keep one named projection BF16 (the owner's decision of 12 December 2026, should
+/// all-FP8 fail its references). The `gemm_a` field of the model's precision configuration
+/// (`torclm_model::PrecisionConfig`, the GEMM's A operand); `--exact` keeps BF16. Its name avoids
+/// spelling a model family's (the repository's rules, case-insensitive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GemmInput {
+    /// BF16 activations: 0.3.0's GEMM, bit for bit.
+    #[default]
+    Bf16,
+    /// FP8 activations on every projection of the GEMM route, except `keep_bf16` if named.
+    Fp8 {
+        /// The one projection kept on BF16 activations, if any.
+        keep_bf16: Option<Projection>,
+    },
+}
+
+impl GemmInput {
+    /// How the start-up line and the receipts spell it: `bf16`, `fp8`, or
+    /// `fp8-except-<projection>` (`fp8-except-down`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GemmInput::Bf16 => "bf16",
+            GemmInput::Fp8 { keep_bf16: None } => "fp8",
+            GemmInput::Fp8 { keep_bf16: Some(p) } => match p {
+                Projection::Qkv => "fp8-except-qkv",
+                Projection::O => "fp8-except-o",
+                Projection::GateUp => "fp8-except-gate_up",
+                Projection::Down => "fp8-except-down",
+            },
+        }
+    }
+
+    /// True when projection `p` takes FP8 activations on the GEMM route.
+    pub fn applies_to(self, p: Projection) -> bool {
+        match self {
+            GemmInput::Bf16 => false,
+            GemmInput::Fp8 { keep_bf16 } => keep_bf16 != Some(p),
+        }
+    }
+}
+
 impl Kernels {
     /// Loads every module from the artifact compiled into this program, with
-    /// [`LinearRoute::GemvForSmallBatches`] and [`AttentionP::Bf16`].
+    /// [`LinearRoute::GemvForSmallBatches`], [`AttentionP::Bf16`] and [`GemmInput::Bf16`].
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
         Ok(Self {
             probe: ProbeKernels::load(ctx)?,
@@ -187,6 +258,7 @@ impl Kernels {
             gemm_mma_fp8: GemmMmaFp8Kernels::load(ctx)?,
             linear_route: LinearRoute::GemvForSmallBatches,
             attention_p: AttentionP::Bf16,
+            gemm_a: GemmInput::Bf16,
         })
     }
 

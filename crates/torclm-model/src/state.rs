@@ -1,19 +1,79 @@
 //! Per-layer state: what a family declares it needs for each request, and the KV cache that
 //! holds it.
 //!
-//! The family says *what* ("full attention, 8 key/value heads of 128, BF16, in each of 36
-//! layers"); the cache decides *how* it is stored: a pool of blocks of [`BLOCK_SIZE`] token
-//! slots, per layer one K and one V buffer `[slot][kv_head][head_dim]`, shared by every request
-//! through its block table (`torclm-cache` hands the blocks out, the batch carries the tables).
-//! No family sees a block: it passes the opaque [`LayerKv`] and [`LayerKvMut`] to the blocks.
-//! Later kinds of state (a recurrent state, a sliding window) are new [`LayerState`] variants.
+//! The family says *what* ("full attention, 8 key/value heads of 128, in each of 36 layers");
+//! the cache decides *how* it is stored: a pool of blocks of [`BLOCK_SIZE`] token slots, per
+//! layer one K and one V buffer `[slot][kv_head][head_dim]`, shared by every request through its
+//! block table (`torclm-cache` hands the blocks out, the batch carries the tables), in BF16 or in
+//! FP8 e4m3 with an FP32 scale per slot and KV head ([`KvDtype`], chosen by the precision
+//! configuration, [`StateSpec::with_kv`]). No family sees a block: it passes the opaque
+//! [`LayerKv`] and [`LayerKvMut`] to the blocks. Later kinds of state (a recurrent state, a
+//! sliding window) are new [`LayerState`] variants.
 
 use cuda_core::DeviceBuffer;
 use torclm_cache::{BLOCK_SIZE, blocks_for};
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::Bf16;
 
-use crate::{Dtype, ModelError};
+use crate::ModelError;
+
+/// The element type of the KV cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvDtype {
+    /// BF16 keys and values, as the forward pass computes them (the default).
+    #[default]
+    Bf16,
+    /// FP8 e4m3 keys and values, each row of `head_dim` values (one position, one KV head) with
+    /// its own FP32 scale, `amax / 448` (`torclm_reference::fp8_rows`).
+    Fp8E4m3,
+}
+
+impl KvDtype {
+    /// How the start-up line, the receipts and the prefix root spell it: `bf16` or `fp8`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KvDtype::Bf16 => "bf16",
+            KvDtype::Fp8E4m3 => "fp8",
+        }
+    }
+
+    /// Bytes of one row of `head_dim` values (one position, one KV head, keys or values):
+    /// `2 · head_dim` in BF16, `head_dim + 4` in FP8 (the codes and the scale).
+    pub fn row_bytes(self, head_dim: usize) -> u64 {
+        let head_dim = head_dim as u64;
+        match self {
+            KvDtype::Bf16 => 2 * head_dim,
+            KvDtype::Fp8E4m3 => head_dim + 4,
+        }
+    }
+
+    /// The start-up line naming the type and the bytes a token takes in the pool:
+    /// `kv cache bf16: 147,456 bytes a token`, or `kv cache fp8 e4m3, an FP32 scale per position
+    /// and KV head: 76,032 bytes a token`.
+    pub fn line(self, bytes_per_token: u64) -> String {
+        let kind = match self {
+            KvDtype::Bf16 => "bf16",
+            KvDtype::Fp8E4m3 => "fp8 e4m3, an FP32 scale per position and KV head",
+        };
+        format!(
+            "kv cache {kind}: {} bytes a token",
+            grouped(bytes_per_token)
+        )
+    }
+}
+
+/// `n` with a comma between groups of three digits (`76,032`).
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// The state one layer keeps for a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,19 +85,19 @@ pub enum LayerState {
         /// Values per head.
         head_dim: usize,
         /// Element type of the cache.
-        dtype: Dtype,
+        dtype: KvDtype,
     },
 }
 
 impl LayerState {
-    /// Bytes this layer keeps per token of context.
+    /// Bytes this layer keeps per token of context: keys and values of every KV head.
     pub fn bytes_per_token(&self) -> u64 {
         match *self {
             LayerState::FullAttentionKv {
                 kv_heads,
                 head_dim,
                 dtype,
-            } => 2 * kv_heads as u64 * head_dim as u64 * dtype.size_bytes(),
+            } => 2 * kv_heads as u64 * dtype.row_bytes(head_dim),
         }
     }
 }
@@ -54,25 +114,66 @@ impl StateSpec {
     pub fn bytes_per_token(&self) -> u64 {
         self.layers.iter().map(LayerState::bytes_per_token).sum()
     }
+
+    /// The same state with every layer's KV cache in `kv`: a family declares its state in BF16,
+    /// and the precision configuration chooses the pool's type.
+    pub fn with_kv(mut self, kv: KvDtype) -> StateSpec {
+        for layer in &mut self.layers {
+            let LayerState::FullAttentionKv { dtype, .. } = layer;
+            *dtype = kv;
+        }
+        self
+    }
+}
+
+/// One layer's pool buffers.
+enum LayerPool {
+    Bf16 {
+        k: DeviceBuffer<Bf16>,
+        v: DeviceBuffer<Bf16>,
+    },
+    Fp8 {
+        k: DeviceBuffer<u8>,
+        k_scales: DeviceBuffer<f32>,
+        v: DeviceBuffer<u8>,
+        v_scales: DeviceBuffer<f32>,
+    },
+}
+
+impl LayerPool {
+    fn bytes(&self) -> u64 {
+        match self {
+            LayerPool::Bf16 { k, v } => ((k.len() + v.len()) * size_of::<Bf16>()) as u64,
+            LayerPool::Fp8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => (k.len() + v.len() + (k_scales.len() + v_scales.len()) * size_of::<f32>()) as u64,
+        }
+    }
 }
 
 /// The KV pool: per layer one K and one V buffer of `blocks * 16` slots, each
-/// `[slot][kv_head][head_dim]` in BF16. A request's position `p` is in slot `table[p / 16] * 16 +
-/// p % 16` of its block table; a batch of one request with the identity table
-/// ([`StepBatch::new`](crate::StepBatch::new)) uses slot `p`, as M2's contiguous cache did.
+/// `[slot][kv_head][head_dim]`, in BF16, or in FP8 e4m3 codes with an FP32 scale per slot and KV
+/// head (`[slot][kv_head]`, one for the keys and one for the values). A request's position `p` is
+/// in slot `table[p / 16] * 16 + p % 16` of its block table; a batch of one request with the
+/// identity table ([`StepBatch::new`](crate::StepBatch::new)) uses slot `p`, as M2's contiguous
+/// cache did.
 ///
 /// These are owned buffers, not regions of the weight arena: cuda-oxide only writes through
 /// owned buffers at the pinned revision. The memory plan counts them all the same
 /// ([`plan::serve_request`](crate::plan::serve_request)), in the same whole blocks.
 pub struct KvCache {
-    layers: Vec<(DeviceBuffer<Bf16>, DeviceBuffer<Bf16>)>,
+    layers: Vec<LayerPool>,
     blocks: usize,
+    dtype: KvDtype,
 }
 
 impl KvCache {
     /// Allocates the pool for `capacity` token slots, rounded up to whole blocks
-    /// (`blocks_for(capacity)` blocks of 16), of the state `spec` declares. Refused when
-    /// `capacity` is zero or a layer's state is not BF16 (the only type the kernels read).
+    /// (`blocks_for(capacity)` blocks of 16), of the state `spec` declares, in its type. Refused
+    /// when `capacity` is zero or the layers ask for different types.
     pub fn new(gpu: &Gpu, spec: &StateSpec, capacity: usize) -> Result<KvCache, ModelError> {
         let refused = |detail: String| ModelError::Shape {
             block: "kv_cache",
@@ -81,6 +182,10 @@ impl KvCache {
         if capacity == 0 {
             return Err(refused("the capacity is zero".to_string()));
         }
+        let dtype = match spec.layers.first() {
+            Some(LayerState::FullAttentionKv { dtype, .. }) => *dtype,
+            None => KvDtype::Bf16,
+        };
         let blocks = blocks_for(capacity);
         let slots = blocks
             .checked_mul(BLOCK_SIZE)
@@ -90,23 +195,44 @@ impl KvCache {
             let LayerState::FullAttentionKv {
                 kv_heads,
                 head_dim,
-                dtype,
+                dtype: own,
             } = *layer;
-            if dtype != Dtype::BF16 {
+            if own != dtype {
                 return Err(refused(format!(
-                    "layer {index} asks for {dtype:?}; only BF16"
+                    "layer {index} asks for a {} cache, layer 0 for {}; one type for every layer",
+                    own.as_str(),
+                    dtype.as_str()
                 )));
             }
-            let len = slots
-                .checked_mul(kv_heads * head_dim)
-                .ok_or_else(|| refused(format!("layer {index}: the size overflows")))?;
-            let alloc = || {
-                DeviceBuffer::<Bf16>::zeroed(gpu.stream(), len)
-                    .map_err(GpuError::driver("allocating the KV cache"))
-            };
-            layers.push((alloc()?, alloc()?));
+            let overflow = || refused(format!("layer {index}: the size overflows"));
+            let rows = slots.checked_mul(kv_heads).ok_or_else(overflow)?;
+            let len = rows.checked_mul(head_dim).ok_or_else(overflow)?;
+            let driver = || GpuError::driver("allocating the KV cache");
+            layers.push(match dtype {
+                KvDtype::Bf16 => {
+                    let alloc = || DeviceBuffer::<Bf16>::zeroed(gpu.stream(), len);
+                    LayerPool::Bf16 {
+                        k: alloc().map_err(driver())?,
+                        v: alloc().map_err(driver())?,
+                    }
+                }
+                KvDtype::Fp8E4m3 => {
+                    let codes = || DeviceBuffer::<u8>::zeroed(gpu.stream(), len);
+                    let scales = || DeviceBuffer::<f32>::zeroed(gpu.stream(), rows);
+                    LayerPool::Fp8 {
+                        k: codes().map_err(driver())?,
+                        k_scales: scales().map_err(driver())?,
+                        v: codes().map_err(driver())?,
+                        v_scales: scales().map_err(driver())?,
+                    }
+                }
+            });
         }
-        Ok(KvCache { layers, blocks })
+        Ok(KvCache {
+            layers,
+            blocks,
+            dtype,
+        })
     }
 
     /// Token slots the pool holds: `blocks() * 16`.
@@ -119,12 +245,14 @@ impl KvCache {
         self.blocks
     }
 
-    /// Bytes the cache allocated, all layers (for the memory plan's checks).
+    /// The pool's element type.
+    pub fn dtype(&self) -> KvDtype {
+        self.dtype
+    }
+
+    /// Bytes the cache allocated, all layers, codes and scales (for the memory plan's checks).
     pub fn allocated_bytes(&self) -> u64 {
-        self.layers
-            .iter()
-            .map(|(k, v)| ((k.len() + v.len()) * size_of::<Bf16>()) as u64)
-            .sum()
+        self.layers.iter().map(LayerPool::bytes).sum()
     }
 
     /// Layers.
@@ -136,30 +264,85 @@ impl KvCache {
     /// family passes it to the blocks and never looks inside, so how the state is stored can
     /// change without changing the family.
     pub fn layer(&self, i: usize) -> LayerKv<'_> {
-        let (k, v) = &self.layers[i];
+        let view = match &self.layers[i] {
+            LayerPool::Bf16 { k, v } => KvView::Bf16 { k, v },
+            LayerPool::Fp8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => KvView::Fp8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            },
+        };
         LayerKv {
-            k,
-            v,
+            view,
             capacity: self.blocks * BLOCK_SIZE,
         }
     }
 
     /// Layer `i`'s state, to write (panics if there is no such layer).
     pub fn layer_mut(&mut self, i: usize) -> LayerKvMut<'_> {
-        let (k, v) = &mut self.layers[i];
+        let view = match &mut self.layers[i] {
+            LayerPool::Bf16 { k, v } => KvViewMut::Bf16 { k, v },
+            LayerPool::Fp8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => KvViewMut::Fp8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            },
+        };
         LayerKvMut {
-            k,
-            v,
+            view,
             capacity: self.blocks * BLOCK_SIZE,
         }
     }
 }
 
+/// One layer's pool buffers, to read: BF16 keys and values, or FP8 codes with their scales.
+pub(crate) enum KvView<'a> {
+    Bf16 {
+        k: &'a DeviceBuffer<Bf16>,
+        v: &'a DeviceBuffer<Bf16>,
+    },
+    // Read by the FP8 attention kernels (0.4.0 K3, K4).
+    #[allow(dead_code)]
+    Fp8 {
+        k: &'a DeviceBuffer<u8>,
+        k_scales: &'a DeviceBuffer<f32>,
+        v: &'a DeviceBuffer<u8>,
+        v_scales: &'a DeviceBuffer<f32>,
+    },
+}
+
+/// One layer's pool buffers, to write.
+pub(crate) enum KvViewMut<'a> {
+    Bf16 {
+        k: &'a mut DeviceBuffer<Bf16>,
+        v: &'a mut DeviceBuffer<Bf16>,
+    },
+    // Written by the FP8 store (0.4.0 K3).
+    #[allow(dead_code)]
+    Fp8 {
+        k: &'a mut DeviceBuffer<u8>,
+        k_scales: &'a mut DeviceBuffer<f32>,
+        v: &'a mut DeviceBuffer<u8>,
+        v_scales: &'a mut DeviceBuffer<f32>,
+    },
+}
+
 /// One layer's keys and values for reading, with the number of slots they hold. Opaque:
 /// only the blocks ([`blocks::attention`](crate::blocks::attention)) open it.
 pub struct LayerKv<'a> {
-    pub(crate) k: &'a DeviceBuffer<Bf16>,
-    pub(crate) v: &'a DeviceBuffer<Bf16>,
+    pub(crate) view: KvView<'a>,
     pub(crate) capacity: usize,
 }
 
@@ -173,7 +356,6 @@ impl LayerKv<'_> {
 /// One layer's keys and values for writing, with the number of slots they hold. Opaque:
 /// only the blocks ([`blocks::rope_and_store`](crate::blocks::rope_and_store)) open it.
 pub struct LayerKvMut<'a> {
-    pub(crate) k: &'a mut DeviceBuffer<Bf16>,
-    pub(crate) v: &'a mut DeviceBuffer<Bf16>,
+    pub(crate) view: KvViewMut<'a>,
     pub(crate) capacity: usize,
 }

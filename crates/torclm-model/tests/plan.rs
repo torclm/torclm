@@ -5,7 +5,7 @@ use torclm_gpu::{PlanError, plan};
 use torclm_model::plan::{check_context, run_request, serve_request};
 use torclm_model::rope::rope_table_bytes;
 use torclm_model::{
-    Dtype, LayerState, MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace,
+    KvDtype, LayerState, MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace,
 };
 
 const SHAPE: ModelShape = ModelShape {
@@ -25,11 +25,52 @@ fn spec() -> StateSpec {
             LayerState::FullAttentionKv {
                 kv_heads: 8,
                 head_dim: 128,
-                dtype: Dtype::BF16,
+                dtype: KvDtype::Bf16,
             };
             36
         ],
     }
+}
+
+#[test]
+fn bytes_per_token_by_kv_type() {
+    // 36 layers x 8 KV heads x keys and values x (128 values of 2 bytes, or 128 codes and a
+    // 4-byte scale).
+    assert_eq!(spec().bytes_per_token(), 147_456);
+    assert_eq!(spec().bytes_per_token(), 36 * 8 * 2 * 128 * 2);
+    let fp8 = spec().with_kv(KvDtype::Fp8E4m3);
+    assert_eq!(fp8.bytes_per_token(), 76_032);
+    assert_eq!(fp8.bytes_per_token(), 36 * 8 * 2 * (128 + 4));
+    assert_eq!(fp8.clone().with_kv(KvDtype::Bf16), spec());
+    assert_eq!(
+        (
+            KvDtype::Bf16.row_bytes(128),
+            KvDtype::Fp8E4m3.row_bytes(128)
+        ),
+        (256, 132)
+    );
+    assert_eq!(
+        (KvDtype::Bf16.as_str(), KvDtype::Fp8E4m3.as_str()),
+        ("bf16", "fp8")
+    );
+    // The plan counts the pool in its type.
+    assert_eq!(
+        serve_request(0, &fp8, &SHAPE, 4096, 64).state,
+        76_032 * 4096
+    );
+    assert_eq!(
+        KvDtype::Fp8E4m3.line(fp8.bytes_per_token()),
+        "kv cache fp8 e4m3, an FP32 scale per position and KV head: 76,032 bytes a token"
+    );
+    assert_eq!(
+        KvDtype::Bf16.line(spec().bytes_per_token()),
+        "kv cache bf16: 147,456 bytes a token"
+    );
+    assert_eq!(KvDtype::Bf16.line(256), "kv cache bf16: 256 bytes a token");
+    assert_eq!(
+        KvDtype::Bf16.line(1_000_000),
+        "kv cache bf16: 1,000,000 bytes a token"
+    );
 }
 
 #[test]

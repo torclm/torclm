@@ -11,8 +11,8 @@ use torclm_gpu::{
 use torclm_kernels::registry::{Kernels, LinearRoute};
 use torclm_model::plan::{check_context, serve_request};
 use torclm_model::{
-    Checkpoint, Family, Forward, KvCache, LoadStats, ModelShape, PrecisionConfig, Run, StepBatch,
-    WeightMap, Workspace, load_with_progress,
+    Checkpoint, Family, Forward, GemmInput, KvCache, KvDtype, LoadStats, ModelShape,
+    PrecisionConfig, Run, StepBatch, WeightMap, Workspace, load_with_progress,
 };
 
 use crate::{EngineError, Step};
@@ -80,15 +80,31 @@ impl SessionOptions {
     }
 
     /// Refuses options that cannot describe a run: a pool that is not whole blocks or smaller
-    /// than one request's context, or a step of no rows. (The context itself is judged against
-    /// the model when the session opens.)
+    /// than one request's context, a step of no rows, or a precision this build has no kernels
+    /// for (an FP8 KV cache, FP8 activations: 0.4.0's later tasks bring them). (The context
+    /// itself is judged against the model when the session opens.)
     pub fn check(&self) -> Result<(), EngineError> {
         let SessionOptions {
             context,
             kv_tokens,
             step_rows,
+            precision,
             ..
         } = *self;
+        if precision.kv == KvDtype::Fp8E4m3 {
+            return Err(EngineError::Options(
+                "an FP8 KV cache (`--kv-cache-dtype fp8`) arrives with 0.4.0; this build has no \
+                 FP8 KV cache kernels yet"
+                    .to_string(),
+            ));
+        }
+        if precision.gemm_a != GemmInput::Bf16 {
+            return Err(EngineError::Options(format!(
+                "FP8 activations (`--gemm-a fp8`, gemm_a={}) arrive with 0.4.0; this build has no \
+                 W8A8 GEMM kernels yet",
+                precision.gemm_a.as_str()
+            )));
+        }
         if !kv_tokens.is_multiple_of(BLOCK_SIZE) || kv_tokens < context {
             return Err(EngineError::Options(format!(
                 "a KV pool of {kv_tokens} tokens; it must be a multiple of {BLOCK_SIZE} and at \
@@ -122,7 +138,8 @@ pub struct Session<'g> {
 }
 
 impl<'g> Session<'g> {
-    /// Opens the checkpoint in `dir` as `family`: checks the options and the checkpoint's tensors
+    /// Opens the checkpoint in `dir` as `family`: checks the options (an FP8 KV cache or FP8
+    /// activations are refused here until their kernels exist) and the checkpoint's tensors
     /// against the family's configuration, plans weights, KV pool and workspace against
     /// `MemAvailable` minus `options.reserve`, then asks the CUDA driver for those bytes (a probe,
     /// in chunks of [`PROBE_CHUNK_BYTES`], all freed) and plans again with the smaller of the two
@@ -150,7 +167,7 @@ impl<'g> Session<'g> {
         options.check()?;
         let ckpt = Checkpoint::open(dir).map_err(torclm_model::ModelError::from)?;
         let ckpt = family.loadable(&ckpt)?;
-        let spec = family.state_spec();
+        let spec = family.state_spec().with_kv(options.precision.kv);
         // The weights: the arena, and what the family allocates at bind (FP8 scale grids).
         let request = serve_request(
             family.planned_weight_bytes(&ckpt),
@@ -201,7 +218,7 @@ impl<'g> Session<'g> {
         options.check()?;
         let request = serve_request(
             family.bound_bytes(),
-            &family.state_spec(),
+            &family.state_spec().with_kv(options.precision.kv),
             family.shape(),
             options.kv_tokens,
             options.step_rows,
@@ -258,7 +275,7 @@ impl<'g> Session<'g> {
             seconds: loading.elapsed().as_secs_f64(),
         });
         let allocating = Instant::now();
-        let spec = family.state_spec();
+        let spec = family.state_spec().with_kv(options.precision.kv);
         let kv = KvCache::new(gpu, &spec, options.kv_tokens)?;
         let ws = Workspace::new(gpu, family.shape(), options.step_rows)?;
         observe(OpenEvent::Stage {
@@ -304,7 +321,7 @@ impl<'g> Session<'g> {
     /// The precision configuration the session runs, fixed when it opens
     /// ([`SessionOptions::precision`]).
     pub fn precision(&self) -> PrecisionConfig {
-        PrecisionConfig::of(&self.kernels)
+        PrecisionConfig::of(&self.kernels, self.kv.dtype())
     }
 
     /// The memory plan the session was admitted with.
