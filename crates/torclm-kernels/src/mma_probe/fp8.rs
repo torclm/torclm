@@ -463,5 +463,17 @@ mod tests {
             }
         }
         assert!(seen_a.iter().all(|&s| s) && seen_b.iter().all(|&s| s));
+        // A tile at an offset gives the fragments of the same tile at word 0.
+        let (a2, b2) = (
+            [vec![0; 3], a.clone()].concat(),
+            [vec![0; 5], b.clone()].concat(),
+        );
+        for lane in 0..32 {
+            // SAFETY: lane < 32, and each tile lies inside its slice.
+            unsafe {
+                assert_eq!(a_fragment_at(&a2, 3, lane), a_fragment(&a, lane));
+                assert_eq!(b_fragment_at(&b2, 5, lane), b_fragment(&b, lane));
+            }
+        }
     }
 }

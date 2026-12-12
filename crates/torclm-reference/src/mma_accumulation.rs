@@ -22,8 +22,9 @@
 //! [`cases`] are crafted e4m3 tiles, one MMA or four chained, that tell every model from every
 //! other ([`classify`] must find exactly one); [`classify`] names the model that explains every
 //! output bit for bit. When none does, [`diagnose`] tries a wider family (the products added in
-//! blocks, up to 40 kept bits, the sum truncated instead of rounded), for the report: the
-//! references are not bent to fit.
+//! blocks, up to 40 kept bits, the alignment on the operands' exponents, the sum truncated instead
+//! of rounded), for the report: the references are not bent to fit. On the GB10 none of the
+//! references' models fits; one of the wider family does (`docs/kernels.md`, 0.4.0 K5a).
 
 mod cases;
 
@@ -87,11 +88,13 @@ impl Accumulation {
                 block: MMA_K,
                 kept: None,
                 truncate: false,
+                by_operands: false,
             },
             Self::Narrower { kept_bits } => Model::Aligned {
                 block: MMA_K,
                 kept: Some(kept_bits),
                 truncate: false,
+                by_operands: false,
             },
         }
     }
@@ -110,13 +113,18 @@ enum Model {
     /// Each product added to the accumulator and rounded to nearest FP32, in `k` order.
     Sequential,
     /// The products taken `block` at a time, in `k` order; each block's terms (the accumulator
-    /// and the products) truncated to `kept` bits below the largest's leading bit (exact when
-    /// `None`), summed exactly, and the sum rounded to FP32: to nearest, or toward zero when
-    /// `truncate`.
+    /// and the products) truncated toward zero to `kept` bits below the largest leading bit
+    /// (exact when `None`), summed exactly, and the sum rounded to FP32: to nearest, or toward
+    /// zero when `truncate`. The leading bit is the largest term's, or with `by_operands` the
+    /// largest *exponent* among the accumulator's and the products', a product's exponent being
+    /// the sum of its two operands' (`floor(log2 |a|) + floor(log2 |b|)`, one less than the
+    /// product's own when the significands multiply to 2 or more): what a multiplier that aligns
+    /// before it normalises sees.
     Aligned {
         block: usize,
         kept: Option<u32>,
         truncate: bool,
+        by_operands: bool,
     },
 }
 
@@ -128,9 +136,15 @@ impl Model {
                 block,
                 kept,
                 truncate,
+                by_operands,
             } => format!(
-                "the products {block} at a time with the accumulator, {}, the sum {}",
+                "the products {block} at a time with the accumulator, {}{}, the sum {}",
                 kept.map_or("exact".to_string(), |b| format!("{b} bits kept")),
+                if by_operands && kept.is_some() {
+                    " below the largest operand exponent sum"
+                } else {
+                    ""
+                },
                 if truncate {
                     "truncated"
                 } else {
@@ -140,21 +154,41 @@ impl Model {
         }
     }
 
-    /// One MMA's output: `c` plus the exact `products`.
-    fn mma(self, c: f32, products: &[f64]) -> f32 {
+    /// One MMA's output: `c` plus the exact `products` (each with its operands' exponent sum).
+    fn mma(self, c: f32, products: &[Product]) -> f32 {
         match self {
-            Self::Sequential => products.iter().fold(c, |d, &p| d + p as f32),
+            Self::Sequential => products.iter().fold(c, |d, p| d + p.value as f32),
             Self::Aligned {
                 block,
                 kept,
                 truncate,
+                by_operands,
             } => products.chunks(block).fold(c, |d, part| {
-                let terms: Vec<f64> = std::iter::once(f64::from(d))
-                    .chain(part.iter().copied())
+                let d = f64::from(d);
+                let terms: Vec<f64> = std::iter::once(d)
+                    .chain(part.iter().map(|p| p.value))
                     .collect();
                 let sum = match kept {
                     None => exact_sum(&terms),
-                    Some(bits) => exact_sum(&aligned(&terms, bits)),
+                    Some(bits) => {
+                        let lead = if by_operands {
+                            part.iter()
+                                .filter(|p| p.value != 0.0)
+                                .map(|p| p.exponents)
+                                .chain((d != 0.0).then(|| exponent(d)))
+                                .max()
+                        } else {
+                            terms
+                                .iter()
+                                .filter(|t| **t != 0.0)
+                                .map(|t| exponent(*t))
+                                .max()
+                        };
+                        match lead {
+                            None => 0.0,
+                            Some(e) => exact_sum(&aligned(&terms, e, bits)),
+                        }
+                    }
                 };
                 if truncate {
                     f32_toward_zero(sum)
@@ -166,16 +200,15 @@ impl Model {
     }
 }
 
-/// The terms truncated toward zero to multiples of `2^(e + 1 - bits)`, `2^e <= the largest
-/// magnitude < 2^(e + 1)` (a power of two: every division and product here is exact).
-fn aligned(terms: &[f64], bits: u32) -> Vec<f64> {
-    let largest = terms.iter().fold(0.0f64, |m, t| m.max(t.abs()));
-    if largest == 0.0 {
-        return terms.to_vec();
-    }
-    // The terms are normal float64 values (at least 2^-18 in magnitude), so the exponent field
-    // gives `e` exactly.
-    let e = ((largest.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+/// `floor(log2 |x|)` of a non-zero value of the cases: normal in float64 (at least 2^-18 in
+/// magnitude), so the exponent field gives it exactly.
+fn exponent(x: f64) -> i32 {
+    ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023
+}
+
+/// The terms truncated toward zero to multiples of `2^(e + 1 - bits)`, `e` the leading exponent
+/// (a power of two: every division and product here is exact).
+fn aligned(terms: &[f64], e: i32, bits: u32) -> Vec<f64> {
     let quantum = 2f64.powi(e + 1 - bits as i32);
     terms
         .iter()
@@ -242,7 +275,8 @@ impl AccumulationCase {
             .map(|i| {
                 let c = if with_c { f64::from(self.c[i]) } else { 0.0 };
                 let products = self.products(i / COLS, i % COLS);
-                exact_sum(&[c, exact_sum(&products[..mmas * MMA_K])])
+                let values: Vec<f64> = products[..mmas * MMA_K].iter().map(|p| p.value).collect();
+                exact_sum(&[c, exact_sum(&values)])
             })
             .collect()
     }
@@ -260,12 +294,30 @@ impl AccumulationCase {
 
     /// The `32 mmas` products of output `(r, c)`, in `k` order, each exact in float64 (and in
     /// FP32: two e4m3 values have 4 significant bits each).
-    fn products(&self, r: usize, c: usize) -> Vec<f64> {
+    fn products(&self, r: usize, c: usize) -> Vec<Product> {
         let k = self.k();
         (0..k)
-            .map(|j| value(self.a[r * k + j]) * value(self.b[c * k + j]))
+            .map(|j| {
+                let (a, b) = (value(self.a[r * k + j]), value(self.b[c * k + j]));
+                Product {
+                    value: a * b,
+                    exponents: if a == 0.0 || b == 0.0 {
+                        i32::MIN
+                    } else {
+                        exponent(a) + exponent(b)
+                    },
+                }
+            })
             .collect()
     }
+}
+
+/// One product of two e4m3 values: its exact value, and the sum of its operands' exponents
+/// (`i32::MIN` when it is zero).
+#[derive(Debug, Clone, Copy)]
+struct Product {
+    value: f64,
+    exponents: i32,
 }
 
 /// The value of an e4m3 code the cases hold (never a NaN code).
@@ -377,19 +429,23 @@ pub fn classify(cases: &[AccumulationCase], observed: &[f32]) -> Result<Accumula
 }
 
 /// The models of a wider family that explain every observed output, by name: `fp32-rn`, and the
-/// products added 32, 16, 8 or 4 at a time with the accumulator, 1 to 40 bits kept or exact, the
-/// sum rounded to nearest or truncated. For the report when [`classify`] finds no model of the
+/// products added 32, 16, 8 or 4 at a time with the accumulator, 1 to 40 bits kept (below the
+/// largest term's leading bit, or below the largest operand exponent sum) or exact, the sum
+/// rounded to nearest or truncated. For the report when [`classify`] finds no model of the
 /// references; empty when none of these fits either.
 pub fn diagnose(cases: &[AccumulationCase], observed: &[f32]) -> Vec<String> {
     let mut models = vec![Model::Sequential];
     for block in [32, 16, 8, 4] {
         for truncate in [false, true] {
             for kept in (1..=40).map(Some).chain([None]) {
-                models.push(Model::Aligned {
-                    block,
-                    kept,
-                    truncate,
-                });
+                for by_operands in [false, kept.is_some()] {
+                    models.push(Model::Aligned {
+                        block,
+                        kept,
+                        truncate,
+                        by_operands,
+                    });
+                }
             }
         }
     }

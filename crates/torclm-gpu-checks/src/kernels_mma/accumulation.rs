@@ -156,10 +156,25 @@ pub(super) fn mma_probe_fp8_accumulation_exact(gpu: &Gpu, _scratch: &Path) -> Re
     Ok(())
 }
 
-pub(super) fn mma_probe_fp8_accumulation(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+pub(super) fn mma_probe_fp8_accumulation(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
     let kernels = load(gpu)?;
     let cases = model::cases();
     let observed = observe(gpu, &kernels, &cases)?;
+    // The raw outputs, for a reading the models here do not cover: one line per case, its name
+    // then the 128 FP32 bit patterns, row-major.
+    let raw: String = cases
+        .iter()
+        .zip(observed.chunks(TILE_OUTPUTS))
+        .map(|(case, tile)| {
+            let bits: Vec<String> = tile
+                .iter()
+                .map(|v| format!("{:08x}", v.to_bits()))
+                .collect();
+            format!("{}\t{}\n", case.name, bits.join(" "))
+        })
+        .collect();
+    let file = scratch.join("mma_probe_fp8_accumulation.observed.txt");
+    std::fs::write(&file, raw).map_err(|e| format!("{}: {e}", file.display()))?;
     if let Some(i) = observed.iter().position(|v| !v.is_finite()) {
         return Err(format!("output {i} is {}", observed[i]));
     }

@@ -112,7 +112,7 @@ local_bytes = 0
 shared_bytes = 0
 
 [mma_probe_fp8_accumulation]
-registers = 32
+registers = 44
 local_bytes = 0
 shared_bytes = 0
 

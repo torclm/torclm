@@ -16,17 +16,18 @@ fn classify_recognises_each_model() {
         let observed = observe(&cases, *model);
         assert_eq!(classify(&cases, &observed), Ok(*model), "{model}");
     }
-    // The BF16 MMA's behaviour on the GB10 (terms truncated to 26 bits, blocks of 8, the sum
-    // truncated): none of the references' models.
+    // What the GB10's FP8 MMA does (0.4.0 K5a): the 33 terms aligned to the largest operand
+    // exponent sum, 26 bits kept, the sum truncated. None of the references' models.
     let other = Model::Aligned {
-        block: 8,
+        block: MMA_K,
         kept: Some(26),
         truncate: true,
+        by_operands: true,
     };
     let observed: Vec<f32> = cases.iter().flat_map(|c| c.predict_with(other)).collect();
     let err = classify(&cases, &observed).unwrap_err();
     assert!(err.starts_with("no model of the references"), "{err}");
-    assert!(diagnose(&cases, &observed).contains(&other.name()));
+    assert_eq!(diagnose(&cases, &observed), vec![other.name()]);
     // One output off by one unit in the last place is enough to refuse the model.
     let mut nudged = observe(&cases, Accumulation::Wider);
     nudged[5] = f32::from_bits(nudged[5].to_bits() + 1);
