@@ -37,6 +37,12 @@ products` (each product of two e4m3 values is exact in FP32):
   largest term's leading bit (to multiples of `2^(e + 1 - b)`, `2^e <= |largest term| < 2^(e+1)`),
   summed exactly, rounded to FP32. Each MMA starts from zero and the block's partial is the four
   results added in FP32, in order (the kernel's `PerMma`: promoted every MMA).
+- `truncated:<b>`: what the GB10 does, with `b` = 26 (K5a's probe). The terms are aligned to the
+  largest *exponent* among `C`'s and the products', a product's exponent being the sum of its
+  operands' (`floor(log2 |a|) + floor(log2 |w|)`, one less than the product's own when the
+  significands multiply to 2 or more): each term truncated toward zero to a multiple of
+  `2^(E + 1 - b)`, `E` that largest exponent, the terms summed exactly, the sum truncated toward
+  zero to FP32. Chained as `wider` (the kernel's `PerBlock`).
 
 The weights are the checkpoint's codes and scales as stored (`load_fp8`), never the dequantized
 BF16 copy, which rounds `code x scale` to BF16. `check_codes` ties them to the loaded model: the
@@ -58,15 +64,34 @@ KEEP = ("qkv", "o", "gate_up", "down")
 BUDGET = 1 << 25
 
 
+# The bits each kind with a parameter takes.
+BITS = {"narrower": (1, 23), "truncated": (1, 32)}
+
+
 def parse_accumulation(text):
-    """`wider`, `fp32-rn` or `narrower:<b>` (1 <= b <= 23) to `(kind, b)`; ValueError otherwise."""
+    """`wider`, `fp32-rn`, `narrower:<b>` (1 <= b <= 23) or `truncated:<b>` (1 <= b <= 32) to
+    `(kind, b)`; ValueError otherwise."""
     if text in ("wider", "fp32-rn"):
         return text, None
     kind, _, bits = text.partition(":")
-    if kind == "narrower" and bits.isdigit() and bits == str(int(bits)) and 1 <= int(bits) <= 23:
+    if (kind in BITS and bits.isdigit() and bits == str(int(bits))
+            and BITS[kind][0] <= int(bits) <= BITS[kind][1]):
         return kind, int(bits)
-    raise ValueError(f"{text!r}: the accumulation models are wider, fp32-rn and narrower:<bits> "
-                     "(1 to 23 bits)")
+    raise ValueError(f"{text!r}: the accumulation models are wider, fp32-rn, narrower:<bits> "
+                     "(1 to 23 bits) and truncated:<bits> (1 to 32)")
+
+
+def rz32(x):
+    """float64 `x` rounded toward zero to FP32, as float64."""
+    r = x.float()
+    toward_zero = torch.nextafter(r, torch.zeros_like(r))
+    return torch.where(r.double().abs() > x.abs(), toward_zero, r).double()
+
+
+def _exponent(x):
+    """`floor(log2 |x|)` of float64 `x`, as float64, and -inf where `x` is 0."""
+    _, e = torch.frexp(x)  # 2^(e-1) <= |x| < 2^e
+    return torch.where(x != 0, (e - 1).double(), torch.full_like(x, float("-inf")))
 
 
 def bf16_from_f64(x):
@@ -111,6 +136,12 @@ def _mma(c, a, w, kind, bits):
             d = d + a32[:, j:j + 1] * w32[None, :, j]  # an exact product, one FP32 rounding
         return d.double()
     terms = torch.cat([c.unsqueeze(-1), a[:, None, :] * w[None, :, :]], dim=-1)
+    if kind == "truncated":
+        products = _exponent(a)[:, None, :] + _exponent(w)[None, :, :]  # -inf for a zero product
+        lead = torch.maximum(products.amax(dim=-1), _exponent(c)).unsqueeze(-1)
+        lead = torch.where(torch.isinf(lead), torch.zeros_like(lead), lead)  # every term zero
+        quantum = torch.exp2(lead + 1 - bits)  # a power of two, exactly
+        return rz32((torch.trunc(terms / quantum) * quantum).sum(dim=-1))
     _, e = torch.frexp(terms.abs().amax(dim=-1, keepdim=True))  # 2^(e-1) <= largest < 2^e
     quantum = torch.exp2((e - bits).to(torch.float64))  # a power of two, exactly
     return (torch.trunc(terms / quantum) * quantum).sum(dim=-1).float().double()
@@ -151,7 +182,7 @@ def w8a8_matmul(x2, codes, grid, order, accumulation=None):
     a_all, s_all = a_codes.double(), a_scales.double()
     g = grid.double().repeat_interleave(BLOCK, dim=0)  # [n, k / 128]: each output's row of cells
     kind, bits = accumulation if order == "blocked" else (None, None)
-    terms = MMA_K + 1 if kind == "narrower" else 1
+    terms = MMA_K + 1 if kind in ("narrower", "truncated") else 1
     out = torch.empty(m, n, dtype=torch.bfloat16, device=x2.device)
     step = _rows_at_once(m, n, terms)
     for r0 in range(0, m, step):

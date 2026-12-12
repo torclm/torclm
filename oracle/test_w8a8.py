@@ -103,11 +103,46 @@ class Roundings(unittest.TestCase):
         self.assertEqual(w8a8._mma(zero, a, w, "narrower", 24).item(), 2.0 ** 16)  # truncated
         self.assertEqual(w8a8._mma(zero, a, w, "narrower", 25).item(), 2.0 ** 16 + 2.0 ** -7)
 
+    def test_truncated_differs_from_wider_and_fp32_rn(self):
+        # The GB10's model (K5a), on one output: 256 x 256 = 2^16, then (1.5 x 2^-4) x 2^-3 =
+        # 1.5 x 2^-7, halfway between the FP32 values 2^16 + 2^-7 and 2^16 + 2^-6. `wider` and
+        # `fp32-rn` round the tie to even, 2^16 + 2^-6; `truncated:26` keeps the term (quantum
+        # 2^(16 + 1 - 26) = 2^-9) and truncates the sum, 2^16 + 2^-7.
+        a = torch.zeros(1, 32, dtype=torch.float64)
+        w = torch.zeros(1, 32, dtype=torch.float64)
+        a[0, :2] = torch.tensor([256.0, 1.5 * 2.0 ** -4])
+        w[0, :2] = torch.tensor([256.0, 2.0 ** -3])
+        zero = torch.zeros(1, 1, dtype=torch.float64)
+        tie_even, truncated = 2.0 ** 16 + 2.0 ** -6, 2.0 ** 16 + 2.0 ** -7
+        self.assertEqual(w8a8._mma(zero, a, w, "wider", None).item(), tie_even)
+        self.assertEqual(w8a8._mma(zero, a, w, "fp32-rn", None).item(), tie_even)
+        self.assertEqual(w8a8._mma(zero, a, w, "truncated", 26).item(), truncated)
+        # The alignment follows the operands' exponents, not the product's: 1.5 x 1.5 = 2.25 has
+        # exponent 1, its operands' sum is 0. With 2 bits the quantum is then 2^(0 + 1 - 2) =
+        # 0.5: 2.25 truncates to 2.0 and 0.75 to 0.5, 2.5 in all (aligned on the product's own
+        # exponent the quantum would be 1, giving 2.0 + 0 = 2.0).
+        a[0, :3] = torch.tensor([1.5, 0.75, 0.0])
+        w[0, :3] = torch.tensor([1.5, 1.0, 0.0])
+        self.assertEqual(w8a8._mma(zero, a, w, "truncated", 2).item(), 2.5)
+        # A negative term is truncated toward zero, and the sum toward zero too: -(2^16 + 3 x
+        # 2^-8) truncates to -(2^16 + 2^-7) (round to nearest would give -(2^16 + 2^-6)).
+        a[0, :3] = torch.tensor([-256.0, -1.5 * 2.0 ** -4, 0.0])
+        w[0, :3] = torch.tensor([256.0, 2.0 ** -3, 0.0])
+        self.assertEqual(w8a8._mma(zero, a, w, "truncated", 26).item(), -truncated)
+        self.assertEqual(w8a8._mma(zero, a, w, "wider", None).item(), -tie_even)
+        # C takes part in the alignment with its own exponent: C = 2^20 moves the quantum to
+        # 2^(20 + 1 - 26) = 2^-5, which drops the 1.5 x 2^-7 term.
+        c = torch.full((1, 1), 2.0 ** 20, dtype=torch.float64)
+        a[0, :3] = torch.tensor([256.0, 1.5 * 2.0 ** -4, 0.0])
+        self.assertEqual(w8a8._mma(c, a, w, "truncated", 26).item(), 2.0 ** 20 + 2.0 ** 16)
+
     def test_parse_accumulation(self):
         self.assertEqual(w8a8.parse_accumulation("wider"), ("wider", None))
         self.assertEqual(w8a8.parse_accumulation("fp32-rn"), ("fp32-rn", None))
         self.assertEqual(w8a8.parse_accumulation("narrower:13"), ("narrower", 13))
-        for bad in ("narrow", "narrower:0", "narrower:24", "narrower:x", "fp32"):
+        self.assertEqual(w8a8.parse_accumulation("truncated:26"), ("truncated", 26))
+        for bad in ("narrow", "narrower:0", "narrower:24", "narrower:x", "fp32", "truncated",
+                    "truncated:0", "truncated:33", "truncated:026"):
             with self.assertRaises(ValueError):
                 w8a8.parse_accumulation(bad)
 
@@ -142,7 +177,7 @@ class Orders(unittest.TestCase):
     def test_blocked_equals_fake_on_exact_inputs(self):
         x2, codes, grid = exact_case(20, 256, 384, 7)
         fake = w8a8.w8a8_matmul(x2, codes, grid, "fake")
-        for model in ("wider", "fp32-rn", "narrower:12"):
+        for model in ("wider", "fp32-rn", "narrower:12", "truncated:26"):
             got = w8a8.w8a8_matmul(x2, codes, grid, "blocked", w8a8.parse_accumulation(model))
             self.assertTrue(torch.equal(bf16_bits(got), bf16_bits(fake)), model)
         self.assertGreater((fake.float() != 0).float().mean().item(), 0.9)
@@ -210,7 +245,7 @@ class Orders(unittest.TestCase):
         codes = e4m3_values(12, (256, 384)).to(torch.float8_e4m3fn)
         grid = torch.rand(2, 3, generator=torch.Generator().manual_seed(13)) * 1e-2 + 1e-3
         cases = [("fake", None)] + [("blocked", w8a8.parse_accumulation(m))
-                                    for m in ("wider", "fp32-rn", "narrower:13")]
+                                    for m in ("wider", "fp32-rn", "narrower:13", "truncated:26")]
         budget = w8a8.BUDGET
         w8a8.BUDGET = 256 * 33 * 7  # seven rows a slice for `narrower`
         try:

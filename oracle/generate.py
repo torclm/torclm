@@ -5,7 +5,7 @@
                        [--teacher-forced-from <oracle folder>] [--reruns 2]
                        [--dequantize-fp8] [--nudge-rope-freq | --nudge-route]
                        [--kv-cache-dtype bf16|fp8] [--gemm-a bf16|fp8[:keep=<projection>]]
-                       [--mma-accumulation wider|fp32-rn|narrower:<bits>]
+                       [--mma-accumulation wider|fp32-rn|narrower:<bits>|truncated:<bits>]
                        [--dump-hidden <prompt id> --dump-dir <folder>]
                        [--hf-overrides <json>]
                        [--long-prompts <file> --sdpa-backend flash|efficient]
@@ -123,7 +123,7 @@ KV_DTYPES = ("bf16", "fp8")
 # `--gemm-a fp8:keep=<p>`: the engine's projection names (`torclm_model::Projection`).
 KEEP_PROJECTIONS = ("qkv", "o", "gate_up", "down")
 # `--mma-accumulation`: the names `w8a8.parse_accumulation` reads (checked here without torch).
-ACCUMULATION = re.compile(r"wider|fp32-rn|narrower:([1-9]|1[0-9]|2[0-3])")
+ACCUMULATION = re.compile(r"wider|fp32-rn|narrower:([1-9]|1[0-9]|2[0-3])|truncated:([1-9]|[12][0-9]|3[0-2])")
 
 
 def sha256(path):
@@ -319,7 +319,8 @@ def parse_args(argv=None):
     ap.add_argument("--gemm-a", default="bf16", metavar="bf16|fp8[:keep=<projection>]",
                     help="fp8: FP8 activations on the GEMM route's projections (W8A8)")
     ap.add_argument("--mma-accumulation", metavar="MODEL",
-                    help="the FP8 MMA's accumulation (wider, fp32-rn, narrower:<bits>), for the "
+                    help="the FP8 MMA's accumulation (wider, fp32-rn, narrower:<bits>, truncated:<bits>; "
+                         "the GB10: truncated:26), for the "
                          "third reference under --gemm-a fp8")
     args = ap.parse_args(argv)
     try:
@@ -339,8 +340,8 @@ def parse_args(argv=None):
     if args.mma_accumulation and not blocked:
         ap.error("--mma-accumulation is for the third reference under --gemm-a fp8")
     if args.mma_accumulation and not ACCUMULATION.fullmatch(args.mma_accumulation):
-        ap.error(f"--mma-accumulation {args.mma_accumulation!r}: wider, fp32-rn or "
-                 "narrower:<bits> (1 to 23; w8a8.py's models)")
+        ap.error(f"--mma-accumulation {args.mma_accumulation!r}: wider, fp32-rn, "
+                 "narrower:<bits> (1 to 23) or truncated:<bits> (1 to 32; w8a8.py's models)")
     if args.nudge_route and args.attention not in THIRD_REFERENCES:
         ap.error("--nudge-route nudges a third reference: it needs --attention torclm_gemm or "
                  "torclm_gemm_bf16p")
