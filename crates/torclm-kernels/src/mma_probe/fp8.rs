@@ -256,9 +256,22 @@ impl Fp8Mma for Mxf8f6f4 {
 /// `lane < 32` and `a.len() >= FP8_A_WORDS`.
 #[inline(always)]
 pub(super) unsafe fn a_fragment(a: &[u32], lane: usize) -> [u32; 4] {
+    // SAFETY: the caller's contract, with the tile at word 0.
+    unsafe { a_fragment_at(a, 0, lane) }
+}
+
+/// [`a_fragment`] of the tile that starts at word `base` of `a`.
+///
+/// # Safety
+/// `lane < 32` and `a.len() >= base + FP8_A_WORDS`.
+#[inline(always)]
+pub(super) unsafe fn a_fragment_at(a: &[u32], base: usize, lane: usize) -> [u32; 4] {
     let (g, t) = (lane / 4, lane % 4);
-    // SAFETY: r < 16 and half * 4 + t < 8, so the index is below 16 * 8 = FP8_A_WORDS <= a.len().
-    let row = |r: usize, half: usize| unsafe { *a.get_unchecked(r * FP8_ROW_WORDS + half * 4 + t) };
+    // SAFETY: r < 16 and half * 4 + t < 8, so the index is below base + 16 * 8 = base +
+    // FP8_A_WORDS <= a.len().
+    let row = |r: usize, half: usize| unsafe {
+        *a.get_unchecked(base + r * FP8_ROW_WORDS + half * 4 + t)
+    };
     [row(g, 0), row(g + 8, 0), row(g, 1), row(g + 8, 1)]
 }
 
@@ -269,12 +282,23 @@ pub(super) unsafe fn a_fragment(a: &[u32], lane: usize) -> [u32; 4] {
 /// `lane < 32` and `b.len() >= FP8_B_WORDS`.
 #[inline(always)]
 pub(super) unsafe fn b_fragment(b: &[u32], lane: usize) -> [u32; 2] {
+    // SAFETY: the caller's contract, with the tile at word 0.
+    unsafe { b_fragment_at(b, 0, lane) }
+}
+
+/// [`b_fragment`] of the tile that starts at word `base` of `b`.
+///
+/// # Safety
+/// `lane < 32` and `b.len() >= base + FP8_B_WORDS`.
+#[inline(always)]
+pub(super) unsafe fn b_fragment_at(b: &[u32], base: usize, lane: usize) -> [u32; 2] {
     let (g, t) = (lane / 4, lane % 4);
-    // SAFETY: g < 8 and 4 + t < 8, so both indices are below 8 * 8 = FP8_B_WORDS <= b.len().
+    // SAFETY: g < 8 and 4 + t < 8, so both indices are below base + 8 * 8 = base + FP8_B_WORDS
+    // <= b.len().
     unsafe {
         [
-            *b.get_unchecked(g * FP8_ROW_WORDS + t),
-            *b.get_unchecked(g * FP8_ROW_WORDS + 4 + t),
+            *b.get_unchecked(base + g * FP8_ROW_WORDS + t),
+            *b.get_unchecked(base + g * FP8_ROW_WORDS + 4 + t),
         ]
     }
 }

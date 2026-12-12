@@ -111,6 +111,11 @@ registers = 42
 local_bytes = 0
 shared_bytes = 0
 
+[mma_probe_fp8_accumulation]
+registers = 32
+local_bytes = 0
+shared_bytes = 0
+
 [gemm_mma_small]
 registers = 54
 local_bytes = 0

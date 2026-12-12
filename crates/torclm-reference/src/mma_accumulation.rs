@@ -1,0 +1,405 @@
+//! How an FP8 tensor-core MMA accumulates, on the CPU: the models the 0.4.0 W8A8 references
+//! choose from, and the classification of what the GPU returned for the probe's cases (0.4.0
+//! K5a, `mma_probe_fp8_accumulation`).
+//!
+//! One `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` computes, for each of its `16 x 8`
+//! outputs, `D = C + the sum of 32 products`. Each product of two e4m3 values is exact in FP32;
+//! how the 33 terms are added is not documented. The models are `oracle/w8a8.py`'s, which takes
+//! the probe's answer by name (`--mma-accumulation`, [`Accumulation::oracle_name`]):
+//!
+//! - `wider`: `D = rn32(C + the exact sum)`, one rounding to nearest (ties to even) per MMA.
+//! - `fp32-rn`: the products added to `C` one at a time, in `k` order, each sum rounded to
+//!   nearest FP32.
+//! - `narrower:<b>`: the 33 terms (`C` and the products) truncated toward zero to multiples of
+//!   `2^(e + 1 - b)`, `2^e <= |largest term| < 2^(e + 1)`, summed exactly, the sum rounded to
+//!   nearest FP32.
+//!
+//! MMAs chained through `C` pass each `D` on as the next `C`, under every model: that is what the
+//! hardware does with `C`, which the probe tests. (How a kernel *uses* the answer is another
+//! matter: under `narrower`, `w8a8.py` and the W8A8 kernel start each MMA from zero and add the
+//! results in FP32 on the CUDA cores.)
+//!
+//! [`cases`] are crafted e4m3 tiles, one MMA or four chained, that tell every model from every
+//! other ([`classify`] must find exactly one); [`classify`] names the model that explains every
+//! output bit for bit. When none does, [`diagnose`] tries a wider family (the products added in
+//! blocks, up to 40 kept bits, the sum truncated instead of rounded), for the report: the
+//! references are not bent to fit.
+
+mod cases;
+
+use std::fmt;
+use std::ops::RangeInclusive;
+
+pub use cases::{cases, exact_case};
+
+use crate::fp8::e4m3_to_f32;
+
+/// Rows of an MMA's output tile.
+pub const ROWS: usize = 16;
+/// Columns of an MMA's output tile.
+pub const COLS: usize = 8;
+/// Values of `k` one MMA multiplies.
+pub const MMA_K: usize = 32;
+/// Outputs of one tile, row-major (`r * COLS + c`).
+pub const OUTPUTS: usize = ROWS * COLS;
+/// The kept bits `narrower` takes (`w8a8.parse_accumulation`: 1 to 23).
+pub const NARROWER_BITS: RangeInclusive<u32> = 1..=23;
+
+/// How one FP8 MMA adds its terms: the models of the module documentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accumulation {
+    /// `fp32-rn`: one FP32 rounding to nearest per product, in `k` order.
+    Fp32Rn,
+    /// `wider`: the exact sum, one rounding to nearest per MMA.
+    Wider,
+    /// `narrower:<kept_bits>`: terms truncated to `kept_bits` below the largest term's leading bit
+    /// (that bit counted), summed exactly, rounded to nearest.
+    Narrower {
+        /// Bits kept, the leading one included.
+        kept_bits: u32,
+    },
+}
+
+impl Accumulation {
+    /// Every model the references take: `wider`, `fp32-rn`, then `narrower` at each of
+    /// [`NARROWER_BITS`].
+    pub fn candidates() -> Vec<Self> {
+        [Self::Wider, Self::Fp32Rn]
+            .into_iter()
+            .chain(NARROWER_BITS.map(|kept_bits| Self::Narrower { kept_bits }))
+            .collect()
+    }
+
+    /// The name `oracle/generate.py --mma-accumulation` takes: `wider`, `fp32-rn` or
+    /// `narrower:<kept_bits>`.
+    pub fn oracle_name(self) -> String {
+        match self {
+            Self::Wider => "wider".to_string(),
+            Self::Fp32Rn => "fp32-rn".to_string(),
+            Self::Narrower { kept_bits } => format!("narrower:{kept_bits}"),
+        }
+    }
+
+    fn model(self) -> Model {
+        match self {
+            Self::Fp32Rn => Model::Sequential,
+            Self::Wider => Model::Aligned {
+                block: MMA_K,
+                kept: None,
+                truncate: false,
+            },
+            Self::Narrower { kept_bits } => Model::Aligned {
+                block: MMA_K,
+                kept: Some(kept_bits),
+                truncate: false,
+            },
+        }
+    }
+}
+
+impl fmt::Display for Accumulation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.oracle_name())
+    }
+}
+
+/// The arithmetic of one MMA, general enough for [`diagnose`]; the references' models are the
+/// cases `Sequential`, and `Aligned` with blocks of 32 rounded to nearest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Model {
+    /// Each product added to the accumulator and rounded to nearest FP32, in `k` order.
+    Sequential,
+    /// The products taken `block` at a time, in `k` order; each block's terms (the accumulator
+    /// and the products) truncated to `kept` bits below the largest's leading bit (exact when
+    /// `None`), summed exactly, and the sum rounded to FP32: to nearest, or toward zero when
+    /// `truncate`.
+    Aligned {
+        block: usize,
+        kept: Option<u32>,
+        truncate: bool,
+    },
+}
+
+impl Model {
+    fn name(self) -> String {
+        match self {
+            Self::Sequential => "fp32-rn".to_string(),
+            Self::Aligned {
+                block,
+                kept,
+                truncate,
+            } => format!(
+                "the products {block} at a time with the accumulator, {}, the sum {}",
+                kept.map_or("exact".to_string(), |b| format!("{b} bits kept")),
+                if truncate {
+                    "truncated"
+                } else {
+                    "rounded to nearest"
+                }
+            ),
+        }
+    }
+
+    /// One MMA's output: `c` plus the exact `products`.
+    fn mma(self, c: f32, products: &[f64]) -> f32 {
+        match self {
+            Self::Sequential => products.iter().fold(c, |d, &p| d + p as f32),
+            Self::Aligned {
+                block,
+                kept,
+                truncate,
+            } => products.chunks(block).fold(c, |d, part| {
+                let terms: Vec<f64> = std::iter::once(f64::from(d))
+                    .chain(part.iter().copied())
+                    .collect();
+                let sum = match kept {
+                    None => exact_sum(&terms),
+                    Some(bits) => exact_sum(&aligned(&terms, bits)),
+                };
+                if truncate {
+                    f32_toward_zero(sum)
+                } else {
+                    sum as f32
+                }
+            }),
+        }
+    }
+}
+
+/// The terms truncated toward zero to multiples of `2^(e + 1 - bits)`, `2^e <= the largest
+/// magnitude < 2^(e + 1)` (a power of two: every division and product here is exact).
+fn aligned(terms: &[f64], bits: u32) -> Vec<f64> {
+    let largest = terms.iter().fold(0.0f64, |m, t| m.max(t.abs()));
+    if largest == 0.0 {
+        return terms.to_vec();
+    }
+    // The terms are normal float64 values (at least 2^-18 in magnitude), so the exponent field
+    // gives `e` exactly.
+    let e = ((largest.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    let quantum = 2f64.powi(e + 1 - bits as i32);
+    terms
+        .iter()
+        .map(|t| (t / quantum).trunc() * quantum)
+        .collect()
+}
+
+/// The sum of `terms`, which must be exact in float64 (the cases keep every value a multiple of
+/// `2^-18` below `2^30`, so it always is).
+///
+/// # Panics
+/// If an addition rounds (TwoSum's error is not zero): a case outside that range.
+fn exact_sum(terms: &[f64]) -> f64 {
+    terms.iter().fold(0.0, |s, &t| {
+        let sum = s + t;
+        let back = sum - s;
+        let error = (s - (sum - back)) + (t - back);
+        assert!(error == 0.0, "an inexact float64 sum: {s} + {t}");
+        sum
+    })
+}
+
+/// `x` rounded to FP32 toward zero.
+fn f32_toward_zero(x: f64) -> f32 {
+    let r = x as f32;
+    if f64::from(r).abs() > x.abs() {
+        f32::from_bits(r.to_bits() - 1)
+    } else {
+        r
+    }
+}
+
+/// One probe case: `mmas` MMAs of `16 x 8 x 32` chained through `C`, from the starting `c`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccumulationCase {
+    /// What the case shows.
+    pub name: &'static str,
+    /// MMAs chained through `C`.
+    pub mmas: usize,
+    /// `A`, `16 x (32 mmas)` e4m3 codes, row-major (`k` contiguous); never a NaN code.
+    pub a: Vec<u8>,
+    /// `B`, `8 x (32 mmas)` e4m3 codes stored `[n][k]`, row-major; never a NaN code.
+    pub b: Vec<u8>,
+    /// The first `C`, [`OUTPUTS`] FP32 values row-major, each a multiple of `2^-18` below `2^30`.
+    pub c: Vec<f32>,
+}
+
+impl AccumulationCase {
+    /// `k` of the whole chain: `32 mmas`.
+    pub fn k(&self) -> usize {
+        self.mmas * MMA_K
+    }
+
+    /// The case's [`OUTPUTS`] values under `model`, row-major.
+    pub fn predict(&self, model: Accumulation) -> Vec<f32> {
+        self.predict_with(model.model())
+    }
+
+    /// The exact sums (`C` plus every product of the chain), row-major, as float64, and the
+    /// same with only the first `mmas` MMAs, or without `C`: what a correct probe returns on
+    /// [`exact_case`], and what its planted faults do.
+    pub fn exact(&self, mmas: usize, with_c: bool) -> Vec<f64> {
+        (0..OUTPUTS)
+            .map(|i| {
+                let c = if with_c { f64::from(self.c[i]) } else { 0.0 };
+                let products = self.products(i / COLS, i % COLS);
+                exact_sum(&[c, exact_sum(&products[..mmas * MMA_K])])
+            })
+            .collect()
+    }
+
+    fn predict_with(&self, model: Model) -> Vec<f32> {
+        (0..OUTPUTS)
+            .map(|i| {
+                let products = self.products(i / COLS, i % COLS);
+                products
+                    .chunks(MMA_K)
+                    .fold(self.c[i], |c, mma| model.mma(c, mma))
+            })
+            .collect()
+    }
+
+    /// The `32 mmas` products of output `(r, c)`, in `k` order, each exact in float64 (and in
+    /// FP32: two e4m3 values have 4 significant bits each).
+    fn products(&self, r: usize, c: usize) -> Vec<f64> {
+        let k = self.k();
+        (0..k)
+            .map(|j| value(self.a[r * k + j]) * value(self.b[c * k + j]))
+            .collect()
+    }
+}
+
+/// The value of an e4m3 code the cases hold (never a NaN code).
+fn value(code: u8) -> f64 {
+    f64::from(e4m3_to_f32(code).expect("the cases hold no NaN code"))
+}
+
+/// Whether `got` is `want`, bit for bit (the two zeros counted equal).
+fn same(got: f32, want: f32) -> bool {
+    got.to_bits() == want.to_bits() || (got == 0.0 && want == 0.0)
+}
+
+/// How well one model explains the observed outputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fit {
+    /// The model's name.
+    pub name: String,
+    /// Outputs it does not explain.
+    pub mismatches: usize,
+    /// The first of them: case, row, column, observed and predicted values.
+    pub first: Option<String>,
+}
+
+fn fit_of(cases: &[AccumulationCase], observed: &[f32], model: Model) -> Fit {
+    let mut mismatches = 0;
+    let mut first = None;
+    for (case, got) in cases.iter().zip(observed.chunks(OUTPUTS)) {
+        for (i, (&got, want)) in got.iter().zip(case.predict_with(model)).enumerate() {
+            if !same(got, want) {
+                mismatches += 1;
+                first.get_or_insert_with(|| {
+                    format!(
+                        "{}, output ({}, {}): got {got:e}, the model gives {want:e}",
+                        case.name,
+                        i / COLS,
+                        i % COLS
+                    )
+                });
+            }
+        }
+    }
+    Fit {
+        name: model.name(),
+        mismatches,
+        first,
+    }
+}
+
+/// How `model` fits `observed` (the cases' outputs one after the other, [`OUTPUTS`] each).
+pub fn fit(cases: &[AccumulationCase], observed: &[f32], model: Accumulation) -> Fit {
+    Fit {
+        name: model.oracle_name(),
+        ..fit_of(cases, observed, model.model())
+    }
+}
+
+/// The one model of [`Accumulation::candidates`] that explains every observed output bit for
+/// bit (`observed`: the cases' outputs one after the other, [`OUTPUTS`] each). An error when
+/// none does (with the closest models and their first mismatch) or when several do (the cases
+/// cannot tell them apart), or when `observed` is not one tile per case.
+pub fn classify(cases: &[AccumulationCase], observed: &[f32]) -> Result<Accumulation, String> {
+    if observed.len() != cases.len() * OUTPUTS {
+        return Err(format!(
+            "{} observed values for {} cases of {OUTPUTS}",
+            observed.len(),
+            cases.len()
+        ));
+    }
+    let mut fits: Vec<(Accumulation, Fit)> = Accumulation::candidates()
+        .into_iter()
+        .map(|m| (m, fit(cases, observed, m)))
+        .collect();
+    let explaining: Vec<Accumulation> = fits
+        .iter()
+        .filter(|(_, f)| f.mismatches == 0)
+        .map(|(m, _)| *m)
+        .collect();
+    match explaining.as_slice() {
+        [one] => Ok(*one),
+        [] => {
+            fits.sort_by_key(|(_, f)| f.mismatches);
+            let closest: Vec<String> = fits
+                .iter()
+                .take(3)
+                .map(|(_, f)| {
+                    format!(
+                        "{} misses {} of {} ({})",
+                        f.name,
+                        f.mismatches,
+                        observed.len(),
+                        f.first.as_deref().unwrap_or("")
+                    )
+                })
+                .collect();
+            Err(format!(
+                "no model of the references explains every output; closest: {}",
+                closest.join("; ")
+            ))
+        }
+        several => Err(format!(
+            "the cases do not tell these models apart: {}",
+            several
+                .iter()
+                .map(|m| m.oracle_name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// The models of a wider family that explain every observed output, by name: `fp32-rn`, and the
+/// products added 32, 16, 8 or 4 at a time with the accumulator, 1 to 40 bits kept or exact, the
+/// sum rounded to nearest or truncated. For the report when [`classify`] finds no model of the
+/// references; empty when none of these fits either.
+pub fn diagnose(cases: &[AccumulationCase], observed: &[f32]) -> Vec<String> {
+    let mut models = vec![Model::Sequential];
+    for block in [32, 16, 8, 4] {
+        for truncate in [false, true] {
+            for kept in (1..=40).map(Some).chain([None]) {
+                models.push(Model::Aligned {
+                    block,
+                    kept,
+                    truncate,
+                });
+            }
+        }
+    }
+    models
+        .into_iter()
+        .map(|m| fit_of(cases, observed, m))
+        .filter(|f| f.mismatches == 0)
+        .map(|f| f.name)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;
