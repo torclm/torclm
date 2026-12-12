@@ -40,7 +40,7 @@ All offsets are 64-bit with checked arithmetic; files larger than 4 GiB are norm
 
 ## FP8 checkpoints
 
-From 0.3.0 (M4b; on `main`, not released yet), two FP8 checkpoints of Qwen3-8B are served, each at a pinned revision. Both store the seven projections of every layer in e4m3 (one byte a weight) and keep the embedding, the norms and `lm_head` in BF16. They differ in their scales:
+From 0.3.0 (M4b), two FP8 checkpoints of Qwen3-8B are served, each at a pinned revision. Both store the seven projections of every layer in e4m3 (one byte a weight) and keep the embedding, the norms and `lm_head` in BF16. They differ in their scales:
 
 | Checkpoint | Revision | Scales | Weights on the device |
 | --- | --- | --- | --- |
