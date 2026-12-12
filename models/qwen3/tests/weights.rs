@@ -448,8 +448,8 @@ fn fp8_nvidia_checkpoint_passes_the_weight_check() {
     );
     assert_eq!(
         note,
-        "KV cache scales (k_scale, v_scale per layer, all 1.0) and input_scale recognised, not \
-         used: FP8 KV and FP8 activations compute their own scales"
+        "KV cache scales (k_scale, v_scale per layer) and input_scale recognised, not used: FP8 \
+         KV and FP8 activations compute their own scales"
     );
 }
 

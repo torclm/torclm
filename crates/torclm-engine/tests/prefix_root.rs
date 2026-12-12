@@ -126,13 +126,19 @@ fn fp8_and_bf16_configs_have_different_roots() {
 fn kv_and_gemm_a_change_the_root() {
     // Review focus 4 of the 0.4.0 plan: blocks computed under one KV cache type or one GEMM
     // activation type are never served under another, in either mode.
-    use torclm_model::{GemmInput, KvDtype};
+    use torclm_model::{GemmInput, KvDtype, Projection};
     let checkpoint = "folder m; config.json sha256 0";
     let tokens: Vec<u32> = (0..(4 * BLOCK_SIZE) as u32).collect();
     let mut roots = Vec::new();
     let mut names = Vec::new();
     for kv in [KvDtype::Bf16, KvDtype::Fp8E4m3] {
-        for gemm_a in [GemmInput::Bf16, GemmInput::Fp8 { keep_bf16: None }] {
+        for gemm_a in [
+            GemmInput::Bf16,
+            GemmInput::Fp8 { keep_bf16: None },
+            GemmInput::Fp8 {
+                keep_bf16: Some(Projection::Down),
+            },
+        ] {
             let precision = PrecisionConfig { kv, gemm_a, ..D };
             for reproducible in [false, true] {
                 let root = prefix_root(checkpoint, ROPE_AS_CONFIGURED, precision, reproducible);
@@ -144,12 +150,12 @@ fn kv_and_gemm_a_change_the_root() {
     let distinct = |all: &[torclm_cache::BlockHash]| {
         all.iter().collect::<std::collections::HashSet<_>>().len()
     };
-    assert_eq!(roots.len(), 8);
+    assert_eq!(roots.len(), 12);
     assert_eq!(
         distinct(&roots),
-        8,
+        12,
         "every configuration and mode has its own root"
     );
-    assert_eq!(names.len(), 32);
-    assert_eq!(distinct(&names), 32, "and every block name is its own");
+    assert_eq!(names.len(), 48);
+    assert_eq!(distinct(&names), 48, "and every block name is its own");
 }

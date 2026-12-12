@@ -303,8 +303,8 @@ pub fn scale_grid_bytes(c: &Qwen3Config) -> u64 {
 }
 
 /// The note `serve`, `chat` and `inspect` print when the checkpoint ships KV cache scales
-/// (`k_scale`, `v_scale`, NVIDIA's, all 1.0) and `input_scale`, which this engine checks and does
-/// not use: an FP8 KV cache and FP8 activations compute their own scales from each row (the
+/// (`k_scale`, `v_scale`, NVIDIA's) and `input_scale`, which this engine recognises and does not
+/// use (their values are never read): an FP8 KV cache and FP8 activations compute their own scales from each row (the
 /// owner's decision of 12 December 2026); none otherwise.
 pub fn weight_notes(ckpt: &Checkpoint) -> Vec<String> {
     let ships = ckpt
@@ -313,8 +313,8 @@ pub fn weight_notes(ckpt: &Checkpoint) -> Vec<String> {
         .any(|n| n.ends_with(".k_scale") || n.ends_with(".v_scale"));
     if ships {
         vec![
-            "KV cache scales (k_scale, v_scale per layer, all 1.0) and input_scale recognised, \
-             not used: FP8 KV and FP8 activations compute their own scales"
+            "KV cache scales (k_scale, v_scale per layer) and input_scale recognised, not used: \
+             FP8 KV and FP8 activations compute their own scales"
                 .to_string(),
         ]
     } else {

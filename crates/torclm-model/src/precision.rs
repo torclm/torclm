@@ -222,16 +222,6 @@ impl PrecisionConfig {
         Some(format!("auto chose {} ({why})", chose.join(" ")))
     }
 
-    /// The configuration for a command line with `--exact` or nothing else, on BF16 weights. For
-    /// tests; the commands use [`PrecisionConfig::resolve`].
-    pub fn from_exact(exact: bool) -> PrecisionConfig {
-        if exact {
-            PrecisionConfig::EXACT
-        } else {
-            PrecisionConfig::default()
-        }
-    }
-
     /// True when every field is at its exact value.
     pub fn is_exact(&self) -> bool {
         *self == PrecisionConfig::EXACT
