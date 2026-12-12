@@ -184,29 +184,29 @@ pub fn judge_prompt(
     }
 }
 
-/// A verdict against references: `result` (the failed clauses, or `Ok`) and, for a
-/// cross-checkpoint comparison, the line that says what was compared with what. A check that
-/// could not judge (a precision, tolerances or I/O refusal, an engine error) is not a `Judged`
-/// but an `Err` beside it, and always fails.
+/// A verdict against references: `result` (the failed clauses, or `Ok`) and, for an informative
+/// comparison, its label. A check that could not judge (a precision, tolerances or I/O refusal,
+/// an engine error) is not a `Judged` but an `Err` beside it, and always fails.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Judged {
-    /// `Some` when the references are another checkpoint's (`--cross-checkpoint-info`).
+    /// `Some` when the references are another checkpoint's (`--cross-checkpoint-info`) or another
+    /// configuration's (`--cross-precision-info`): the label of the verdict line
+    /// (`cross-checkpoint`, `cross-precision`, or both; `super::informative`).
     pub cross: Option<String>,
     /// The verdict.
     pub result: Result<(), String>,
 }
 
 impl Judged {
-    /// The line to print and whether it fails the run: a cross-checkpoint verdict is information
-    /// ([`cross_checkpoint_line`]); any other goes to `normal` (`PASS`/`FAIL`, or a set's own
-    /// rule).
+    /// The line to print and whether it fails the run: an informative verdict is information
+    /// ([`informative_line`]); any other goes to `normal` (`PASS`/`FAIL`, or a set's own rule).
     pub fn line(
         &self,
         name: &str,
         normal: impl FnOnce(&Result<(), String>) -> (String, bool),
     ) -> (String, bool) {
-        match self.cross {
-            Some(_) => cross_checkpoint_line(name, &self.result),
+        match &self.cross {
+            Some(label) => informative_line(name, label, &self.result),
             None => normal(&self.result),
         }
     }
@@ -230,15 +230,16 @@ pub fn judged_line(
 /// own runs, bit for bit, or the pool's accounting) block as always.
 pub const AGAINST_REFERENCES: [&str; 1] = ["e1_oracle_under_batching"];
 
-/// The line a verdict prints in a cross-checkpoint run, and whether it fails the run (never):
-/// `INFO <name> (cross-checkpoint, informative): PASS` or `OVER LIMIT: …`.
-pub fn cross_checkpoint_line(name: &str, result: &Result<(), String>) -> (String, bool) {
+/// The line an informative verdict prints, and whether it fails the run (never):
+/// `INFO <name> (<label>, informative): PASS` or `OVER LIMIT: …` (`<label>`:
+/// `cross-checkpoint`, `cross-precision`, or both).
+pub fn informative_line(name: &str, label: &str, result: &Result<(), String>) -> (String, bool) {
     let verdict = match result {
         Ok(()) => "PASS".to_string(),
         Err(detail) => format!("OVER LIMIT: {detail}"),
     };
     (
-        format!("INFO {name} (cross-checkpoint, informative): {verdict}"),
+        format!("INFO {name} ({label}, informative): {verdict}"),
         false,
     )
 }
@@ -322,6 +323,8 @@ mod tests {
             hf_overrides: None,
             weights: None,
             nudge: None,
+            kv_cache_dtype: None,
+            gemm_a: None,
         }
     }
 
@@ -408,7 +411,7 @@ mod tests {
         };
         let failed: Result<(), String> = Err("clause (e)".to_string());
         let cross = Judged {
-            cross: Some(said.clone()),
+            cross: Some("cross-checkpoint".into()),
             result: failed.clone(),
         };
         assert!(!judged_line("x", Ok(cross), plain).1);
@@ -426,7 +429,7 @@ mod tests {
         // Of the E checks, only E1 compares with the references.
         assert_eq!(AGAINST_REFERENCES, ["e1_oracle_under_batching"]);
         let over = Err("01-one-line: teacher-forced: clause (e)".to_string());
-        let (line, fails) = cross_checkpoint_line("oracle_match", &over);
+        let (line, fails) = informative_line("oracle_match", "cross-checkpoint", &over);
         assert!(!fails);
         assert_eq!(
             line,
@@ -434,7 +437,7 @@ mod tests {
              teacher-forced: clause (e)"
         );
         assert_eq!(
-            cross_checkpoint_line("long_oracle_30k", &Ok(())),
+            informative_line("long_oracle_30k", "cross-checkpoint", &Ok(())),
             (
                 "INFO long_oracle_30k (cross-checkpoint, informative): PASS".to_string(),
                 false
@@ -543,7 +546,10 @@ mod tests {
                 nll: 0.008,
                 over_half: vec!["nll".into()],
                 sensitive: true,
+                by: Vec::new(),
+                per_nudge: Vec::new(),
             }],
+            nudges: Vec::new(),
         };
         s.write(&path_for(&tolerances)).unwrap();
         let files = [r];

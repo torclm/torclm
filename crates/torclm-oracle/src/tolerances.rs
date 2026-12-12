@@ -477,6 +477,8 @@ mod tests {
             hf_overrides: None,
             weights: None,
             nudge: None,
+            kv_cache_dtype: None,
+            gemm_a: None,
         };
         let dir = Path::new("x/abd-yarn4");
         assert!(check_derived_for("abd-yarn4", &[], dir, &manifest, &[]).is_err());

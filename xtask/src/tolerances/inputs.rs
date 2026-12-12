@@ -54,6 +54,19 @@ pub(super) fn same_checkpoint(
             first.weights()
         ));
     }
+    // 0.4.0's configurations: a set's references share the KV cache's type and the GEMM
+    // route's activations (`oracle/generate.py --kv-cache-dtype`, `--gemm-a`).
+    if (first.kv_cache_dtype(), first.gemm_a()) != (other.kv_cache_dtype(), other.gemm_a()) {
+        return Err(format!(
+            "{} holds references made with kv_cache_dtype {} and gemm_a {}, the first reference \
+             with {} and {}: references of two configurations set no tolerance",
+            dir.display(),
+            other.kv_cache_dtype(),
+            other.gemm_a(),
+            first.kv_cache_dtype(),
+            first.gemm_a()
+        ));
+    }
     Ok(())
 }
 

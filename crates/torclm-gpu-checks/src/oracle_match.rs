@@ -16,7 +16,10 @@
 //!
 //! References are checked to be the model folder's own (`verdict::references_match_checkpoint`:
 //! the manifest's model and revision against the cache snapshot's), unless the run is the
-//! informative cross-checkpoint one (`--cross-checkpoint-info`). In the default mode, a
+//! informative cross-checkpoint one (`--cross-checkpoint-info`), and the run's precision
+//! configuration's own (`configuration::references_match_precision`: the attention's rounding,
+//! and 0.4.0's `kv` and `gemm_a`), unless the run is the informative cross-precision one
+//! (`--cross-precision-info`, which lifts the `kv` and `gemm_a` refusal only). In the default mode, a
 //! sensitivity file beside the tolerances (`<stem>.sensitivity.json`) classes prompts: a
 //! sensitive prompt over its limit is reported, over twice its limit it fails
 //! (`verdict::judge_prompt`); the corpus clause always blocks; `--exact` never reads the file.
@@ -33,12 +36,14 @@ use torclm_oracle::{
 };
 use torclm_reference::rope_match::{OtherTable, reference_pos_freqs};
 
+mod configuration;
 mod sets;
 mod verdict;
 
+pub use configuration::{CROSS_PRECISION_INFO, informative};
 pub use sets::SETS;
 pub use verdict::{
-    AGAINST_REFERENCES, CROSS_CHECKPOINT_INFO, Judged, PromptVerdict, cross_checkpoint_line,
+    AGAINST_REFERENCES, CROSS_CHECKPOINT_INFO, Judged, PromptVerdict, informative_line,
     judge_prompt, judged_line, references_match_checkpoint, sensitivity_for, snapshot_of,
 };
 use verdict::{describe_free_run, measured};
@@ -90,26 +95,19 @@ impl Geometry {
     }
 }
 
-/// Refuses references made for the other precision: the default mode (`attention_p=bf16`) is held
-/// to references made with `torclm_bf16p` (its rounding), `--exact` to the others.
-pub fn references_match_precision(manifest: &Manifest, folder: &Path) -> Result<(), String> {
-    let precision = crate::precision();
-    let bf16p = manifest.attention == "torclm_bf16p";
-    if bf16p == precision.is_exact() {
-        return Err(format!(
-            "{} holds references made with `{}` attention, which are not the references of \
-             `{}`: give the {} references",
-            folder.display(),
-            manifest.attention,
-            precision.line(),
-            if precision.is_exact() {
-                "--exact (eager, sdpa)"
-            } else {
-                "default mode's (torclm_bf16p)"
-            }
-        ));
-    }
-    Ok(())
+/// Refuses references made for another precision configuration than the run's
+/// ([`configuration::references_match_precision`], with `--cross-precision-info` read from the
+/// command line): `Ok(Some(line))` for an informative cross-precision run.
+pub fn references_match_precision(
+    manifest: &Manifest,
+    folder: &Path,
+) -> Result<Option<String>, String> {
+    configuration::references_match_precision(
+        manifest,
+        folder,
+        &crate::precision(),
+        crate::cross_precision_info(),
+    )
 }
 
 /// The overrides the references were made with (none for the model as configured).
@@ -158,16 +156,17 @@ pub fn check_set(
     rope_reference: Option<&Path>,
 ) -> Result<Judged, String> {
     let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
-    references_match_precision(&manifest, oracle_dir)?;
-    let cross = references_match_checkpoint(
+    let cross_precision = references_match_precision(&manifest, oracle_dir)?;
+    let cross_checkpoint = references_match_checkpoint(
         &manifest,
         oracle_dir,
         model_dir,
         crate::cross_checkpoint_info(),
     )?;
-    if let Some(line) = &cross {
+    for line in cross_checkpoint.iter().chain(&cross_precision) {
         println!("INFO {name}: {line}");
     }
+    let cross = informative(&cross_checkpoint, &cross_precision);
     let tol = read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
     let sensitivity = sensitivity_for(
         oracle_dir,
@@ -183,9 +182,9 @@ pub fn check_set(
             .map(|p| p.prompt.as_str())
             .collect();
         println!(
-            "INFO {name}: sensitive prompts {sensitive:?} (a nudge of one FP32 step moved a \
-             measure by more than half its limit): over their limit they are reported, over \
-             twice it they fail; the corpus clause always blocks"
+            "INFO {name}: sensitive prompts {sensitive:?} (a nudge moved a measure by more \
+             than half its limit): over their limit they are reported, over twice it they \
+             fail; the corpus clause always blocks"
         );
     }
     let overrides = overrides_of(&manifest)?;

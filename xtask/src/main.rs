@@ -18,7 +18,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: cargo xtask rules | gpu-checks --host <ssh target> [...] | \
                  oracle-tolerances --reference <dir> --second <dir> [--third <dir>] --out <file> | \
-                 oracle-sensitivity --reference <dir> --nudged <dir> --tolerances <file> --out <file> | \
+                 oracle-sensitivity --reference <dir> --nudged <dir> [--nudged <dir>] [--third <dir>] --tolerances <file> --out <file> | \
                  oracle-quality --reference <dir> --candidate <dir> --out <file>"
             );
             ExitCode::from(2)

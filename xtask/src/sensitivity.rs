@@ -1,11 +1,21 @@
-//! `cargo xtask oracle-sensitivity --reference <dir> --nudged <dir> --tolerances <file> --out <file>`
+//! `cargo xtask oracle-sensitivity --reference <dir> --nudged <dir> [--nudged <dir>]
+//! [--third <dir>] --tolerances <file> --out <file>`
 //!
 //! Classes each prompt of a set of references as sensitive or not (`torclm_oracle::sensitivity`,
-//! the owner's rule of 7 December 2026 for lossy modes): the nudged run (`oracle/generate.py
-//! --nudge-rope-freq`, teacher-forced from the reference, the same attention) is measured against
-//! the reference prompt by prompt, and a prompt whose measure moves by more than half its limit
-//! is sensitive. The tolerances are read with the reference's own check (they must have been
-//! derived for that folder). `--out` must be `<tolerances stem>.sensitivity.json` beside the
+//! the owner's rule of 7 December 2026 for lossy modes). `--nudged` is repeatable, one folder per
+//! nudge, each teacher-forced from the reference:
+//!
+//! - the RoPE nudge (`oracle/generate.py --nudge-rope-freq`, the reference's own attention) is
+//!   measured against the reference;
+//! - the route nudge (`--nudge-route`, the third reference's attention with its calls of 16 rows
+//!   or fewer on the GEMV order; the owner's decision of 11 December 2026) is measured against
+//!   the third reference, `--third`, which it nudges.
+//!
+//! A prompt whose measure any nudge moves by more than half its limit is sensitive, and the file
+//! records which nudge did. Each nudged run must differ from what it is measured against by its
+//! nudge only (the same model, revision, weights, overrides and configuration) and must have
+//! changed something. The tolerances are read with the reference's own check (they must have
+//! been derived for that folder). `--out` must be `<tolerances stem>.sensitivity.json` beside the
 //! tolerances, where the verdicts look for it, and is never overwritten.
 
 use std::path::{Path, PathBuf};
@@ -13,20 +23,22 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
-use torclm_oracle::sensitivity::{NUDGE, measure, path_for};
-use torclm_oracle::{read_dir, read_tolerances_for};
+use torclm_oracle::sensitivity::{NUDGE, NUDGE_ROUTE, NudgeRun, Nudged, measure_nudges, path_for};
+use torclm_oracle::{Manifest, OracleFile, read_dir, read_tolerances_for};
 
 use crate::tolerances::civil_date;
 
-const USAGE: &str = "usage: cargo xtask oracle-sensitivity --reference <dir> --nudged <dir> --tolerances <file> --out <tolerances stem>.sensitivity.json";
+const USAGE: &str = "usage: cargo xtask oracle-sensitivity --reference <dir> --nudged <dir> [--nudged <dir>] [--third <dir>] --tolerances <file> --out <tolerances stem>.sensitivity.json";
 
 /// The command line, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// The reference folder.
     pub reference: PathBuf,
-    /// The nudged run's folder, teacher-forced from the reference.
-    pub nudged: PathBuf,
+    /// The nudged runs' folders, each teacher-forced from the reference, at most one per nudge.
+    pub nudged: Vec<PathBuf>,
+    /// The third reference, which the route nudge is measured against (with it only).
+    pub third: Option<PathBuf>,
     /// The tolerances derived for the reference.
     pub tolerances: PathBuf,
     /// The file to write: `<tolerances stem>.sensitivity.json`; it must not exist.
@@ -35,7 +47,8 @@ pub struct Options {
 
 /// Parses the arguments after `oracle-sensitivity`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
-    let (mut reference, mut nudged, mut tolerances, mut out) = (None, None, None, None);
+    let (mut reference, mut third, mut tolerances, mut out) = (None, None, None, None);
+    let mut nudged = Vec::new();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it
@@ -43,17 +56,22 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
         let slot = match flag.as_str() {
             "--reference" => &mut reference,
-            "--nudged" => &mut nudged,
+            "--nudged" => {
+                nudged.push(PathBuf::from(value));
+                continue;
+            }
+            "--third" => &mut third,
             "--tolerances" => &mut tolerances,
             "--out" => &mut out,
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         };
         *slot = Some(PathBuf::from(value));
     }
-    match (reference, nudged, tolerances, out) {
-        (Some(reference), Some(nudged), Some(tolerances), Some(out)) => Ok(Options {
+    match (reference, tolerances, out) {
+        (Some(reference), Some(tolerances), Some(out)) if !nudged.is_empty() => Ok(Options {
             reference,
             nudged,
+            third,
             tolerances,
             out,
         }),
@@ -98,52 +116,160 @@ fn parent(path: &Path) -> Option<PathBuf> {
     dir.unwrap_or(Path::new(".")).canonicalize().ok()
 }
 
-/// Refuses a nudge that did not happen: the manifest's `nudge_inv_freq0` must name two
-/// different values, and the nudged run's scores must differ from the reference's somewhere (a
-/// nudge that never reached the forward pass would class every prompt as not sensitive).
-fn nudge_took(
-    dir: &Path,
-    reference: &[torclm_oracle::OracleFile],
-    nudged: &[torclm_oracle::OracleFile],
-) -> Result<(), String> {
+fn raw_manifest(dir: &Path) -> Result<serde_json::Value, String> {
     let path = dir.join("manifest.json");
-    let raw: serde_json::Value = std::fs::read(&path)
+    std::fs::read(&path)
         .map_err(|e| e.to_string())
         .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Refuses a run teacher-forced from another folder than the reference.
+fn forced_from_reference(dir: &Path, reference: &Path) -> Result<(), String> {
+    let raw = raw_manifest(dir)?;
+    let from = raw
+        .pointer("/teacher_forced_from/folder")
+        .and_then(serde_json::Value::as_str);
+    if from != Some(name(reference).as_str()) {
+        return Err(format!(
+            "{} was teacher-forced from {from:?}, not from the reference {}",
+            dir.display(),
+            name(reference)
+        ));
+    }
+    Ok(())
+}
+
+/// The fields a nudged run shares with what it is measured against, in words.
+fn run_of(m: &Manifest) -> String {
+    format!(
+        "{} at {} ({}, {} weights, kv {}, gemm_a {}, overrides {:?})",
+        m.model,
+        m.revision,
+        m.attention,
+        m.weights(),
+        m.kv_cache_dtype(),
+        m.gemm_a(),
+        m.hf_overrides
+    )
+}
+
+/// Refuses a run that differs from `base` by more than its nudge.
+fn same_run(nudged: &Manifest, base: &Manifest, what: &str) -> Result<(), String> {
+    if run_of(nudged) != run_of(base) {
+        return Err(format!(
+            "the nudged run differs from {what} by more than the nudge: {} against {}",
+            run_of(nudged),
+            run_of(base)
+        ));
+    }
+    Ok(())
+}
+
+/// True when every teacher-forced score of `nudged` is bit for bit what it is measured against:
+/// the reference's own scores (`against` `None`), or the third reference's teacher-forced ones.
+fn unchanged(
+    reference: &[OracleFile],
+    against: Option<&[OracleFile]>,
+    nudged: &[OracleFile],
+) -> bool {
+    let same = |a: &[f64], b: &[f64]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    };
+    reference.iter().enumerate().all(|(i, r)| {
+        let Some(tf) = nudged[i].teacher_forced.as_ref() else {
+            return false;
+        };
+        match against {
+            Some(third) => third[i].teacher_forced.as_ref().is_some_and(|base| {
+                tf.scores
+                    .iter()
+                    .zip(&base.scores)
+                    .all(|(s, b)| s.top == b.top && same(&s.of_reference_top, &b.of_reference_top))
+            }),
+            None => tf.scores.iter().zip(&r.top_logprobs).all(|(s, top)| {
+                let own: Vec<f64> = top.iter().map(|e| e.1).collect();
+                s.top == *top && same(&s.of_reference_top, &own)
+            }),
+        }
+    })
+}
+
+/// Refuses a RoPE nudge that changed no value: the manifest's `nudge_inv_freq0` must name two
+/// different values.
+fn rope_nudge_took(dir: &Path) -> Result<(), String> {
+    let raw = raw_manifest(dir)?;
     let value = |key: &str| {
         raw.pointer(&format!("/nudge_inv_freq0/{key}"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     };
     match (value("from"), value("to")) {
-        (Some(from), Some(to)) if from != to => {}
-        (from, to) => {
-            return Err(format!(
-                "{}: nudge_inv_freq0 is {from:?} to {to:?}: the nudge changed no value",
-                path.display()
-            ));
-        }
+        (Some(from), Some(to)) if from != to => Ok(()),
+        (from, to) => Err(format!(
+            "{}: nudge_inv_freq0 is {from:?} to {to:?}: the nudge changed no value",
+            dir.join("manifest.json").display()
+        )),
     }
-    let unchanged = reference.iter().zip(nudged).all(|(r, n)| {
-        n.teacher_forced.as_ref().is_some_and(|tf| {
-            tf.scores.iter().zip(&r.top_logprobs).all(|(s, top)| {
-                s.top == *top
-                    && s.of_reference_top
-                        .iter()
-                        .zip(top)
-                        .all(|(a, b)| a.to_bits() == b.1.to_bits())
-            })
-        })
-    });
-    if unchanged {
+}
+
+/// The third reference, checked: a reference (no nudge) of the reference's run apart from its
+/// attention, a `torclm_gemm*` one, teacher-forced from the reference.
+fn read_third(
+    dir: &Path,
+    reference_dir: &Path,
+    manifest: &Manifest,
+) -> Result<(Manifest, Vec<OracleFile>), String> {
+    let (third, files) = read_dir(dir).map_err(|e| e.to_string())?;
+    if third.nudge.is_some() || !third.attention.starts_with("torclm_gemm") {
         return Err(format!(
-            "{}: every score is bit for bit the reference's: the nudge changed nothing in the \
-             forward pass",
-            dir.display()
+            "--third {}: a third reference (torclm_gemm*, no nudge) is expected, not {} (nudge \
+             {:?})",
+            dir.display(),
+            third.attention,
+            third.nudge
         ));
     }
-    Ok(())
+    let as_reference = Manifest {
+        attention: third.attention.clone(),
+        ..manifest.clone()
+    };
+    same_run(&third, &as_reference, "the reference")
+        .map_err(|e| format!("--third {}: {e}", dir.display()))?;
+    forced_from_reference(dir, reference_dir)?;
+    Ok((third, files))
+}
+
+/// A nudged run: its nudge, folder, manifest and files.
+type Run = (String, PathBuf, Manifest, Vec<OracleFile>);
+
+/// Reads and checks the nudged runs: each a known nudge, at most one of each, teacher-forced
+/// from the reference; a RoPE nudge the reference's run with a value changed.
+fn read_runs(options: &Options, manifest: &Manifest) -> Result<Vec<Run>, String> {
+    let mut runs: Vec<Run> = Vec::new();
+    for dir in &options.nudged {
+        let (m, files) = read_dir(dir).map_err(|e| e.to_string())?;
+        let nudge = match m.nudge.as_deref() {
+            Some(n) if n == NUDGE || n == NUDGE_ROUTE => n.to_string(),
+            other => {
+                return Err(format!(
+                    "{}: its manifest's nudge is {other:?}, not `{NUDGE}` (generate.py \
+                     --nudge-rope-freq) or `{NUDGE_ROUTE}` (--nudge-route)",
+                    dir.display()
+                ));
+            }
+        };
+        if runs.iter().any(|r| r.0 == nudge) {
+            return Err(format!("two runs of the nudge `{nudge}`: give one of each"));
+        }
+        if nudge == NUDGE {
+            same_run(&m, manifest, "the reference")?;
+            rope_nudge_took(dir)?;
+        }
+        forced_from_reference(dir, &options.reference)?;
+        runs.push((nudge, dir.clone(), m, files));
+    }
+    Ok(runs)
 }
 
 /// Measures, checks and writes the sensitivity file; returns what to print.
@@ -165,42 +291,46 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         ));
     }
     let (manifest, reference) = read_dir(&options.reference).map_err(|e| e.to_string())?;
-    let (nudged_manifest, nudged) = read_dir(&options.nudged).map_err(|e| e.to_string())?;
     if manifest.nudge.is_some() {
         return Err(format!(
             "{} is a nudged run, not a reference",
             options.reference.display()
         ));
     }
-    if nudged_manifest.nudge.as_deref() != Some(NUDGE) {
-        return Err(format!(
-            "{}: its manifest's nudge is {:?}, not `{NUDGE}` (made with generate.py --nudge-rope-freq)",
-            options.nudged.display(),
-            nudged_manifest.nudge
-        ));
+    let runs = read_runs(options, &manifest)?;
+    let route = runs.iter().any(|r| r.0 == NUDGE_ROUTE);
+    let third = match (&options.third, route) {
+        (Some(dir), true) => Some(read_third(dir, &options.reference, &manifest)?),
+        (None, false) => None,
+        (None, true) => {
+            return Err(format!(
+                "the route nudge (`{NUDGE_ROUTE}`) is measured against the third reference it \
+                 nudges: give --third"
+            ));
+        }
+        (Some(_), false) => return Err("--third is for the route nudge only".to_string()),
+    };
+    let against = |nudge: &str| match (nudge, &third) {
+        (NUDGE_ROUTE, Some((_, files))) => Some(files.as_slice()),
+        _ => None,
+    };
+    for (nudge, dir, m, files) in &runs {
+        if let (NUDGE_ROUTE, Some((third_manifest, _))) = (nudge.as_str(), &third) {
+            same_run(m, third_manifest, "the third reference")?;
+        }
+        if unchanged(&reference, against(nudge), files) {
+            return Err(format!(
+                "{}: every score is bit for bit {}'s: the nudge changed nothing in the forward \
+                 pass",
+                dir.display(),
+                if against(nudge).is_some() {
+                    "the third reference"
+                } else {
+                    "the reference"
+                }
+            ));
+        }
     }
-    let same_run = manifest.model == nudged_manifest.model
-        && manifest.revision == nudged_manifest.revision
-        && manifest.attention == nudged_manifest.attention
-        && manifest.weights() == nudged_manifest.weights()
-        && manifest.hf_overrides == nudged_manifest.hf_overrides;
-    if !same_run {
-        return Err(format!(
-            "the nudged run differs from the reference by more than the nudge: {} at {} ({}, \
-             {} weights, overrides {:?}) against {} at {} ({}, {} weights, overrides {:?})",
-            nudged_manifest.model,
-            nudged_manifest.revision,
-            nudged_manifest.attention,
-            nudged_manifest.weights(),
-            nudged_manifest.hf_overrides,
-            manifest.model,
-            manifest.revision,
-            manifest.attention,
-            manifest.weights(),
-            manifest.hf_overrides
-        ));
-    }
-    nudge_took(&options.nudged, &reference, &nudged)?;
     let tol = read_tolerances_for(
         &options.tolerances,
         &options.reference,
@@ -208,20 +338,42 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         &reference,
     )
     .map_err(|e| e.to_string())?;
-    let mut sensitivity = measure(&reference, &nudged, &tol).map_err(|e| e.to_string())?;
+    let nudges: Vec<Nudged<'_>> = runs
+        .iter()
+        .map(|(nudge, _, _, files)| Nudged {
+            nudge,
+            runs: files,
+            against: against(nudge),
+        })
+        .collect();
+    let mut sensitivity = measure_nudges(&reference, &nudges, &tol).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&options.tolerances).map_err(|e| e.to_string())?;
     sensitivity.reference = name(&options.reference);
-    sensitivity.nudged = name(&options.nudged);
     sensitivity.tolerances = name(&options.tolerances);
     sensitivity.tolerances_sha256 = format!("{:x}", Sha256::digest(&bytes));
-    sensitivity.nudge = NUDGE.to_string();
     sensitivity.date = date.to_string();
+    if let [(nudge, dir, ..)] = runs.as_slice() {
+        sensitivity.nudged = name(dir);
+        sensitivity.nudge = nudge.clone();
+    } else {
+        sensitivity.nudges = runs
+            .iter()
+            .map(|(nudge, dir, ..)| NudgeRun {
+                nudge: nudge.clone(),
+                nudged: name(dir),
+                against: match (nudge.as_str(), &options.third) {
+                    (NUDGE_ROUTE, Some(t)) => name(t),
+                    _ => name(&options.reference),
+                },
+            })
+            .collect();
+    }
     let mut lines: Vec<String> = sensitivity
         .prompts
         .iter()
         .map(|p| {
             format!(
-                "{}: {} (gap_shift {} of δ {}, top1 {} of ε {}, mean_abs {} of ε̄_mean {}, nll {} of ε̄_nll {}{})",
+                "{}: {} (gap_shift {} of δ {}, top1 {} of ε {}, mean_abs {} of ε̄_mean {}, nll {} of ε̄_nll {}{}{})",
                 p.prompt,
                 if p.sensitive { "sensitive" } else { "not sensitive" },
                 p.gap_shift,
@@ -236,6 +388,11 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
                     String::new()
                 } else {
                     format!("; over half: {}", p.over_half.join(", "))
+                },
+                if p.by.is_empty() {
+                    String::new()
+                } else {
+                    format!("; by: {}", p.by.join(", "))
                 }
             )
         })

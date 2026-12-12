@@ -3,9 +3,12 @@
 //! Measures an FP8 checkpoint's own quality against the original BF16 model
 //! (`torclm_oracle::quality`): per prompt and over the corpus, the top-1 agreement and
 //! KL(BF16 ‖ FP8) over the BF16 reference's top-20 ids plus the rest of the mass. The candidate
-//! is the FP8 checkpoint's dequantized copy (`generate.py --dequantize-fp8`) teacher-forced from
-//! the BF16 reference folder (its manifest says so). Informative: it measures the makers'
-//! quantization, not the engine, and gates nothing. `--out` is never overwritten.
+//! is the FP8 checkpoint's dequantized copy (`generate.py --dequantize-fp8`), or a run of one of
+//! 0.4.0's lossy configurations (`--kv-cache-dtype fp8`, `--gemm-a fp8`) of either checkpoint,
+//! teacher-forced from the BF16 reference folder (its manifest says so); the file then names the
+//! candidate's `kv_cache_dtype` and `gemm_a`. Informative: it measures the makers'
+//! quantization and the configurations' rounding, not the engine, and gates nothing. `--out` is
+//! never overwritten.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -110,19 +113,27 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     }
     let (ref_manifest, reference) = read_dir(&options.reference).map_err(|e| e.to_string())?;
     let (cand_manifest, candidate) = read_dir(&options.candidate).map_err(|e| e.to_string())?;
-    if ref_manifest.weights() != "bf16" || ref_manifest.nudge.is_some() {
+    let lossy = |m: &torclm_oracle::Manifest| (m.kv_cache_dtype(), m.gemm_a()) != ("bf16", "bf16");
+    if ref_manifest.weights() != "bf16" || ref_manifest.nudge.is_some() || lossy(&ref_manifest) {
         return Err(format!(
-            "{}: the reference must be a BF16 model's reference (weights {}, nudge {:?})",
+            "{}: the reference must be a BF16 model's reference (weights {}, nudge {:?}, \
+             kv_cache_dtype {}, gemm_a {})",
             options.reference.display(),
             ref_manifest.weights(),
-            ref_manifest.nudge
+            ref_manifest.nudge,
+            ref_manifest.kv_cache_dtype(),
+            ref_manifest.gemm_a()
         ));
     }
-    if cand_manifest.weights() != WEIGHTS_FP8_DEQUANTIZED || cand_manifest.nudge.is_some() {
+    let quantized = cand_manifest.weights() == WEIGHTS_FP8_DEQUANTIZED || lossy(&cand_manifest);
+    if !quantized || cand_manifest.nudge.is_some() {
         return Err(format!(
-            "{}: the candidate's weights are `{}`, not `{WEIGHTS_FP8_DEQUANTIZED}`",
+            "{}: the candidate's weights are `{}`, not `{WEIGHTS_FP8_DEQUANTIZED}`, and it has \
+             no lossy configuration (kv_cache_dtype {}, gemm_a {}), or it is a nudged run",
             options.candidate.display(),
-            cand_manifest.weights()
+            cand_manifest.weights(),
+            cand_manifest.kv_cache_dtype(),
+            cand_manifest.gemm_a()
         ));
     }
     let reference_name = name(&options.reference);
@@ -148,11 +159,16 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         "corpus: top-1 agreement {:.4}, KL {:.6} over {} positions",
         quality.corpus.top1_agreement, quality.corpus.kl, quality.corpus.positions
     ));
+    let mut candidate_doc = json!({"folder": name(&options.candidate), "model": cand_manifest.model,
+                      "revision": cand_manifest.revision, "weights": cand_manifest.weights()});
+    if lossy(&cand_manifest) {
+        candidate_doc["kv_cache_dtype"] = json!(cand_manifest.kv_cache_dtype());
+        candidate_doc["gemm_a"] = json!(cand_manifest.gemm_a());
+    }
     let doc = json!({
         "reference": {"folder": reference_name, "model": ref_manifest.model,
                       "revision": ref_manifest.revision, "weights": ref_manifest.weights()},
-        "candidate": {"folder": name(&options.candidate), "model": cand_manifest.model,
-                      "revision": cand_manifest.revision, "weights": cand_manifest.weights()},
+        "candidate": candidate_doc,
         "method": "the candidate teacher-forced from the reference; top1_agreement: the share of positions where the candidate's top-1 id is the reference's; kl: the mean over positions of KL(reference || candidate) over the reference's top-20 ids plus one bucket for the rest of the mass (1 - sum of the twenty probabilities, each side floored at rest_floor)",
         "rest_floor": REST_FLOOR,
         "corpus": quality.corpus,

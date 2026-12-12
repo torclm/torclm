@@ -414,6 +414,16 @@ pub(crate) fn cross_checkpoint_info() -> bool {
         .any(|a| a == oracle_match::CROSS_CHECKPOINT_INFO)
 }
 
+/// True with `--cross-precision-info`: the same verdicts may use references made for another
+/// `kv` or `gemm_a` than the run's (an FP8 KV cache against the BF16-cache references, say), and
+/// each becomes an `INFO` line that fails nothing. Refused with the configuration's own
+/// references; every other refusal and check blocks as always.
+pub(crate) fn cross_precision_info() -> bool {
+    std::env::args()
+        .skip(1)
+        .any(|a| a == oracle_match::CROSS_PRECISION_INFO)
+}
+
 /// `PASS name` or `FAIL name: detail`, and whether it fails the run.
 fn plain(name: &str, result: &Result<(), String>) -> (String, bool) {
     match result {

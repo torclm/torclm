@@ -125,16 +125,18 @@ pub fn run(
     }
     let loaded = (|| {
         let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
-        crate::oracle_match::references_match_precision(&manifest, oracle_dir)?;
-        let cross = crate::oracle_match::references_match_checkpoint(
+        let cross_precision =
+            crate::oracle_match::references_match_precision(&manifest, oracle_dir)?;
+        let cross_checkpoint = crate::oracle_match::references_match_checkpoint(
             &manifest,
             oracle_dir,
             model_dir,
             crate::cross_checkpoint_info(),
         )?;
-        if let Some(line) = &cross {
+        for line in cross_checkpoint.iter().chain(&cross_precision) {
             println!("INFO engine_equality: {line}");
         }
+        let cross = crate::oracle_match::informative(&cross_checkpoint, &cross_precision);
         let tol =
             read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
         // E1 judges each prompt as `oracle_match` does: in the default mode, a sensitive prompt
@@ -183,12 +185,15 @@ pub fn run(
     };
     for (name, check) in wanted {
         let result = check(&mut bench);
-        // A cross-checkpoint run: only the checks that compare with the references are
-        // information; the others block as always.
-        if cross.is_some() && crate::oracle_match::AGAINST_REFERENCES.contains(&name) {
+        // A cross-checkpoint or cross-precision run: only the checks that compare with the
+        // references are information; the others block as always.
+        if let Some(label) = cross
+            .as_deref()
+            .filter(|_| crate::oracle_match::AGAINST_REFERENCES.contains(&name))
+        {
             println!(
                 "{}",
-                crate::oracle_match::cross_checkpoint_line(name, &result).0
+                crate::oracle_match::informative_line(name, label, &result).0
             );
         } else {
             report(name, result);

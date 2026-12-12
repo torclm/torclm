@@ -1,10 +1,13 @@
-//! `cargo xtask oracle-sensitivity`: the half-limit line, and the file written beside its
-//! tolerances from small synthetic oracle folders.
+//! `cargo xtask oracle-sensitivity`: the half-limit line, the file written beside its
+//! tolerances from small synthetic oracle folders, and the two nudges (RoPE against the reference,
+//! the route against the third reference).
 
 use std::path::Path;
 
 use serde_json::{Value, json};
-use torclm_oracle::sensitivity::{NUDGE, Sensitivity, measure, path_for};
+use torclm_oracle::sensitivity::{
+    NUDGE, NUDGE_ROUTE, Nudged, Sensitivity, measure, measure_nudges, path_for,
+};
 use torclm_oracle::{OracleFile, PositionScores, TeacherForced, Tolerances};
 use xtask::sensitivity::{Options, derive, parse_args};
 
@@ -83,13 +86,24 @@ fn half_the_limit_is_the_line() {
 }
 
 fn write_folder(dir: &Path, file: &OracleFile, nudge: Option<&str>) {
+    write_run(dir, file, nudge, "torclm_bf16p");
+}
+
+/// An oracle folder of one prompt: a reference, a nudged run or a third reference (`attention`),
+/// the runs teacher-forced from `r-bf16p`.
+fn write_run(dir: &Path, file: &OracleFile, nudge: Option<&str>, attention: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let mut manifest = json!({"model": "m", "revision": "r", "eos_token_ids": [2], "new_tokens": 1,
-        "attention_implementation": "torclm_bf16p"});
+        "attention_implementation": attention});
+    if file.teacher_forced.is_some() {
+        manifest["teacher_forced_from"] = json!({"folder": "r-bf16p"});
+    }
     if let Some(n) = nudge {
         manifest["nudge"] = json!(n);
-        manifest["nudge_inv_freq0"] =
-            json!({"from": "0x1.0000000000000p+0", "to": "0x1.0000020000000p+0"});
+        if n == NUDGE {
+            manifest["nudge_inv_freq0"] =
+                json!({"from": "0x1.0000000000000p+0", "to": "0x1.0000020000000p+0"});
+        }
     }
     std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
     let mut doc = json!({"id": file.id, "input_ids": file.input_ids, "greedy_ids": file.greedy_ids,
@@ -119,7 +133,8 @@ fn setup(dir: &Path, nudge: Option<&str>) -> Options {
     std::fs::write(&tolerances, doc.to_string()).unwrap();
     Options {
         reference: a,
-        nudged: b,
+        nudged: vec![b],
+        third: None,
         out: path_for(&tolerances),
         tolerances,
     }
@@ -190,8 +205,38 @@ fn arguments() {
         "t.sensitivity.json",
     ]))
     .unwrap();
-    assert_eq!(o.nudged, Path::new("n"));
+    assert_eq!(o.nudged, [Path::new("n")]);
+    assert_eq!(o.third, None);
+    let two = parse_args(&a(&[
+        "--reference",
+        "r",
+        "--nudged",
+        "n",
+        "--nudged",
+        "route",
+        "--third",
+        "g",
+        "--tolerances",
+        "t.json",
+        "--out",
+        "t.sensitivity.json",
+    ]))
+    .unwrap();
+    assert_eq!(two.nudged, [Path::new("n"), Path::new("route")]);
+    assert_eq!(two.third.as_deref(), Some(Path::new("g")));
     assert!(parse_args(&a(&["--reference", "r"])).is_err());
+    // No nudged run at all.
+    assert!(
+        parse_args(&a(&[
+            "--reference",
+            "r",
+            "--tolerances",
+            "t.json",
+            "--out",
+            "o"
+        ]))
+        .is_err()
+    );
     assert!(parse_args(&a(&["--bogus", "x"])).is_err());
 }
 
@@ -200,16 +245,201 @@ fn a_nudge_that_changed_nothing_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let options = setup(tmp.path(), Some(NUDGE));
     // The nudged run's scores bit for bit the reference's.
-    write_folder(&options.nudged, &nudged(0.0), Some(NUDGE));
+    write_folder(&options.nudged[0], &nudged(0.0), Some(NUDGE));
     let err = derive(&options, "2026-12-10").unwrap_err();
     assert!(err.contains("changed nothing"), "{err}");
     // A manifest whose two values are equal.
-    write_folder(&options.nudged, &nudged(0.008), Some(NUDGE));
-    let path = options.nudged.join("manifest.json");
+    write_folder(&options.nudged[0], &nudged(0.008), Some(NUDGE));
+    let path = options.nudged[0].join("manifest.json");
     let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     m["nudge_inv_freq0"]["to"] = m["nudge_inv_freq0"]["from"].clone();
     std::fs::write(&path, m.to_string()).unwrap();
     let err = derive(&options, "2026-12-10").unwrap_err();
     assert!(err.contains("changed no value"), "{err}");
     assert!(!options.out.exists());
+}
+
+/// The set of a reference, its RoPE nudge (top-1 moved by `rope`), its third reference (moved by
+/// `third`) and the route nudge of that third reference (moved by `third + route`), with
+/// tolerances whose ε̄_nll is 0.01.
+fn setup_both(dir: &Path, rope: f64, third: f64, route: f64) -> Options {
+    let mut options = setup(dir, Some(NUDGE));
+    write_folder(&options.nudged[0], &nudged(rope), Some(NUDGE));
+    let (g, r) = (dir.join("r-bf16p-gemm"), dir.join("r-bf16p-route"));
+    write_run(&g, &nudged(third), None, "torclm_gemm_bf16p");
+    write_run(
+        &r,
+        &nudged(third + route),
+        Some(NUDGE_ROUTE),
+        "torclm_gemm_bf16p",
+    );
+    options.nudged.push(r);
+    options.third = Some(g);
+    options
+}
+
+#[test]
+fn either_nudge_makes_a_prompt_sensitive() {
+    // In memory: each nudge alone, against what it nudges.
+    let r = [reference()];
+    let measured = |rope: f64, third: f64, route: f64| {
+        let (n, t, g) = ([nudged(rope)], [nudged(third)], [nudged(third + route)]);
+        let nudges = [
+            Nudged {
+                nudge: NUDGE,
+                runs: &n,
+                against: None,
+            },
+            Nudged {
+                nudge: NUDGE_ROUTE,
+                runs: &g,
+                against: Some(&t),
+            },
+        ];
+        measure_nudges(&r, &nudges, &TOL).unwrap().prompts[0].clone()
+    };
+    let by_rope = measured(0.008, 0.004, 0.001);
+    assert!(by_rope.sensitive && by_rope.by == [NUDGE], "{by_rope:?}");
+    let by_route = measured(0.001, 0.004, 0.008);
+    assert!(
+        by_route.sensitive && by_route.by == [NUDGE_ROUTE],
+        "{by_route:?}"
+    );
+    assert_eq!(by_route.per_nudge.len(), 2);
+    assert!((by_route.per_nudge[1].nll - 0.008).abs() < 1e-12);
+    assert!(
+        (by_route.nll - 0.008).abs() < 1e-12,
+        "the largest of the two"
+    );
+    let by_both = measured(0.008, 0.0, 0.009);
+    assert_eq!(by_both.by, [NUDGE, NUDGE_ROUTE]);
+    // The route is measured against the third reference: 0.002 from it is not sensitive, though
+    // the route run is 0.006 from the reference.
+    let neither = measured(0.001, 0.004, 0.002);
+    assert!(!neither.sensitive && neither.by.is_empty(), "{neither:?}");
+    assert!((neither.per_nudge[1].nll - 0.002).abs() < 1e-12);
+
+    // Through the task: the file lists both runs and says which nudge did it.
+    let tmp = tempfile::tempdir().unwrap();
+    let options = setup_both(tmp.path(), 0.001, 0.004, 0.008);
+    let printed = derive(&options, "2026-12-12").unwrap();
+    assert!(
+        printed.contains("p: sensitive") && printed.contains(&format!("by: {NUDGE_ROUTE}")),
+        "{printed}"
+    );
+    let s = Sensitivity::read(&options.out).unwrap();
+    assert!(s.is_sensitive("p"));
+    assert_eq!((s.nudged.as_str(), s.nudge.as_str()), ("", ""));
+    let runs: Vec<(&str, &str, &str)> = s
+        .nudges
+        .iter()
+        .map(|n| (n.nudge.as_str(), n.nudged.as_str(), n.against.as_str()))
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            (NUDGE, "r-bf16p-nudge", "r-bf16p"),
+            (NUDGE_ROUTE, "r-bf16p-route", "r-bf16p-gemm")
+        ]
+    );
+    assert_eq!(s.prompts[0].by, [NUDGE_ROUTE]);
+    let (_, files) = torclm_oracle::read_dir(&options.reference).unwrap();
+    s.check_for(&options.reference, &options.tolerances, &files)
+        .unwrap();
+    // The verdicts' reader takes the two-nudge file as it took the one-nudge files.
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&options.out).unwrap()).unwrap();
+    assert!(v.get("nudged").is_none() && v["nudges"].as_array().unwrap().len() == 2);
+}
+
+#[test]
+fn the_route_nudge_is_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let options = setup_both(tmp.path(), 0.001, 0.004, 0.008);
+    // Without the third reference it nudges.
+    let no_third = Options {
+        third: None,
+        ..options.clone()
+    };
+    assert!(derive(&no_third, "d").unwrap_err().contains("give --third"));
+    // A third reference without a route nudge.
+    let no_route = Options {
+        nudged: vec![options.nudged[0].clone()],
+        ..options.clone()
+    };
+    assert!(
+        derive(&no_route, "d")
+            .unwrap_err()
+            .contains("route nudge only")
+    );
+    // Two runs of one nudge.
+    let twice = Options {
+        nudged: vec![options.nudged[0].clone(), options.nudged[0].clone()],
+        ..options.clone()
+    };
+    assert!(derive(&twice, "d").unwrap_err().contains("two runs"));
+    // A route run identical to the third reference changed nothing.
+    write_run(
+        &options.nudged[1],
+        &nudged(0.004),
+        Some(NUDGE_ROUTE),
+        "torclm_gemm_bf16p",
+    );
+    let err = derive(&options, "d").unwrap_err();
+    assert!(
+        err.contains("changed nothing") && err.contains("third"),
+        "{err}"
+    );
+    // A route run of another configuration than the third reference.
+    write_run(
+        &options.nudged[1],
+        &nudged(0.012),
+        Some(NUDGE_ROUTE),
+        "torclm_gemm_bf16p",
+    );
+    let path = options.nudged[1].join("manifest.json");
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    m["kv_cache_dtype"] = json!("fp8");
+    std::fs::write(&path, m.to_string()).unwrap();
+    let err = derive(&options, "d").unwrap_err();
+    assert!(err.contains("kv fp8") && err.contains("kv bf16"), "{err}");
+    // A third reference teacher-forced from another folder.
+    write_run(
+        &options.nudged[1],
+        &nudged(0.012),
+        Some(NUDGE_ROUTE),
+        "torclm_gemm_bf16p",
+    );
+    let g = options.third.clone().unwrap();
+    let path = g.join("manifest.json");
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    m["teacher_forced_from"]["folder"] = json!("r-bf16p-sdpa");
+    std::fs::write(&path, m.to_string()).unwrap();
+    assert!(
+        derive(&options, "d")
+            .unwrap_err()
+            .contains("teacher-forced from")
+    );
+    // A third reference that is not one.
+    write_run(&g, &nudged(0.004), None, "sdpa");
+    assert!(
+        derive(&options, "d")
+            .unwrap_err()
+            .contains("third reference")
+    );
+    assert!(!options.out.exists());
+}
+
+#[test]
+fn a_rope_nudge_of_another_configuration_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let options = setup(tmp.path(), Some(NUDGE));
+    let path = options.nudged[0].join("manifest.json");
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    m["gemm_a"] = json!("fp8");
+    std::fs::write(&path, m.to_string()).unwrap();
+    let err = derive(&options, "d").unwrap_err();
+    assert!(
+        err.contains("gemm_a fp8") && err.contains("gemm_a bf16"),
+        "{err}"
+    );
 }
