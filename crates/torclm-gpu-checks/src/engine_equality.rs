@@ -143,6 +143,7 @@ pub fn run(
         // over its limit is information, over twice it a failure; `--exact` ignores the file.
         let sensitivity = crate::oracle_match::sensitivity_for(
             oracle_dir,
+            &manifest,
             tolerances,
             &references,
             crate::precision().is_exact(),

@@ -599,7 +599,10 @@ def main():
         if args.nudge_rope_freq and ref_manifest["attention_implementation"] != args.attention:
             sys.exit("--nudge-rope-freq nudges its reference: the same --attention")
         ours = (args.kv_cache_dtype, args.gemm_a)
-        # The quality run of a configuration: eager, from a reference with neither option.
+        # The quality run of a configuration: eager, from a reference with neither option. It
+        # is broad (any eager BF16-configuration reference of either revision); the later
+        # commands guard what it feeds: `cargo xtask oracle-tolerances` refuses a second or third
+        # reference of another configuration, `cargo xtask oracle-quality` a lossy reference.
         lossy_quality = (args.attention == "eager" and not args.nudge_rope_freq
                          and ref_manifest["attention_implementation"] == "eager"
                          and configuration(ref_manifest) == ("bf16", "bf16"))

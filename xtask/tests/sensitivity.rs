@@ -443,3 +443,110 @@ fn a_rope_nudge_of_another_configuration_is_refused() {
         "{err}"
     );
 }
+
+/// Sets `key` to `value` in the manifest of `dir`.
+fn patch(dir: &Path, key: &str, value: Value) {
+    let path = dir.join("manifest.json");
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    m[key] = value;
+    std::fs::write(&path, m.to_string()).unwrap();
+}
+
+#[test]
+fn a_route_nudge_computed_otherwise_than_its_third_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let options = setup_both(tmp.path(), 0.001, 0.004, 0.008);
+    let (route, third) = (options.nudged[1].clone(), options.third.clone().unwrap());
+    // Both with the same model and files: accepted (the route's own GEMV file apart).
+    for dir in [&route, &third] {
+        patch(dir, "mma_accumulation", json!("wider"));
+        patch(dir, "w8a8_py_sha256", json!("aa"));
+    }
+    patch(&route, "gemv_route_py_sha256", json!("cc"));
+    derive(&options, "d").unwrap();
+    std::fs::remove_file(&options.out).unwrap();
+    // Another accumulation model.
+    patch(&route, "mma_accumulation", json!("narrower:13"));
+    let err = derive(&options, "d").unwrap_err();
+    assert!(
+        err.contains("`mma_accumulation`") && err.contains("narrower:13"),
+        "{err}"
+    );
+    // Another file, or a file one of them lacks.
+    patch(&route, "mma_accumulation", json!("wider"));
+    patch(&route, "w8a8_py_sha256", json!("bb"));
+    assert!(
+        derive(&options, "d")
+            .unwrap_err()
+            .contains("`w8a8_py_sha256`")
+    );
+    patch(&route, "w8a8_py_sha256", json!("aa"));
+    patch(&third, "gemm_route_py_sha256", json!("dd"));
+    let err = derive(&options, "d").unwrap_err();
+    assert!(
+        err.contains("`gemm_route_py_sha256`") && err.contains("absent"),
+        "{err}"
+    );
+    assert!(!options.out.exists());
+}
+
+#[test]
+fn a_route_only_file_says_what_it_was_measured_against() {
+    let tmp = tempfile::tempdir().unwrap();
+    let both = setup_both(tmp.path(), 0.001, 0.004, 0.008);
+    let options = Options {
+        nudged: vec![both.nudged[1].clone()],
+        ..both
+    };
+    derive(&options, "d").unwrap();
+    let s = Sensitivity::read(&options.out).unwrap();
+    assert_eq!((s.nudged.as_str(), s.nudge.as_str()), ("", ""));
+    assert_eq!(s.nudges.len(), 1);
+    assert_eq!(
+        (s.nudges[0].nudge.as_str(), s.nudges[0].against.as_str()),
+        (NUDGE_ROUTE, "r-bf16p-gemm")
+    );
+}
+
+#[test]
+fn a_configuration_set_needs_both_nudges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let both = setup_both(tmp.path(), 0.001, 0.004, 0.008);
+    for dir in [&both.reference, &both.nudged[0], &both.nudged[1]] {
+        patch(dir, "kv_cache_dtype", json!("fp8"));
+    }
+    patch(both.third.as_ref().unwrap(), "kv_cache_dtype", json!("fp8"));
+    // The RoPE nudge alone, or the route alone: refused, nothing written.
+    let rope_only = Options {
+        nudged: vec![both.nudged[0].clone()],
+        third: None,
+        ..both.clone()
+    };
+    let err = derive(&rope_only, "d").unwrap_err();
+    assert!(err.contains("lacks") && err.contains(NUDGE_ROUTE), "{err}");
+    let route_only = Options {
+        nudged: vec![both.nudged[1].clone()],
+        ..both.clone()
+    };
+    let err = derive(&route_only, "d").unwrap_err();
+    assert!(err.contains("lacks") && err.contains(NUDGE), "{err}");
+    assert!(!both.out.exists());
+    // Both: accepted.
+    derive(&both, "d").unwrap();
+    let s = Sensitivity::read(&both.out).unwrap();
+    let (manifest, _) = torclm_oracle::read_dir(&both.reference).unwrap();
+    s.check_nudges_for(&manifest).unwrap();
+}
+
+#[test]
+fn a_run_of_other_lengths_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let options = setup_both(tmp.path(), 0.001, 0.004, 0.008);
+    // A route run with no position scored: not compared on a prefix.
+    let path = options.nudged[1].join("p.json");
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    doc["teacher_forced"] = json!({"ids": [], "top_logprobs": [], "reference_top_logprobs": []});
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let err = derive(&options, "d").unwrap_err();
+    assert!(err.contains("teacher-forced positions"), "{err}");
+}

@@ -166,6 +166,71 @@ fn same_run(nudged: &Manifest, base: &Manifest, what: &str) -> Result<(), String
     Ok(())
 }
 
+/// Refuses a route-nudged run that computed otherwise than the third reference it nudges: the
+/// same `mma_accumulation` (the W8A8 third reference's accumulation model) and the same SHA-256
+/// of every file both record (`*_py_sha256`), the route's own `gemv_route_py_sha256` apart. A
+/// field one has and the other not is a difference too. The refusal names the field.
+fn same_computation(route_dir: &Path, third_dir: &Path) -> Result<(), String> {
+    let (route, third) = (raw_manifest(route_dir)?, raw_manifest(third_dir)?);
+    let fields = |v: &serde_json::Value| -> Vec<String> {
+        v.as_object()
+            .map(|o| {
+                o.keys()
+                    .filter(|k| *k == "mma_accumulation" || k.ends_with("_py_sha256"))
+                    .filter(|k| *k != "gemv_route_py_sha256")
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut keys = fields(&route);
+    keys.extend(fields(&third));
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        if route.get(&key) != third.get(&key) {
+            return Err(format!(
+                "{} computed otherwise than the third reference {}: `{key}` is {} against {}",
+                route_dir.display(),
+                third_dir.display(),
+                route
+                    .get(&key)
+                    .map_or("absent".to_string(), ToString::to_string),
+                third
+                    .get(&key)
+                    .map_or("absent".to_string(), ToString::to_string)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a nudged run whose teacher-forced scores do not cover, prompt by prompt, as many
+/// positions as what it is measured against (the reference's ids, or the third reference's
+/// teacher-forced scores): the comparison below would read a prefix.
+fn same_lengths(
+    dir: &Path,
+    reference: &[OracleFile],
+    against: Option<&[OracleFile]>,
+    nudged: &[OracleFile],
+) -> Result<(), String> {
+    for (i, r) in reference.iter().enumerate() {
+        let own = nudged[i].teacher_forced.as_ref().map(|t| t.scores.len());
+        let base = match against {
+            Some(third) => third[i].teacher_forced.as_ref().map(|t| t.scores.len()),
+            None => Some(r.top_logprobs.len()),
+        };
+        if own.is_none() || own != base {
+            return Err(format!(
+                "{}: {}: {own:?} teacher-forced positions against {base:?}",
+                dir.display(),
+                r.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// True when every teacher-forced score of `nudged` is bit for bit what it is measured against:
 /// the reference's own scores (`against` `None`), or the third reference's teacher-forced ones.
 fn unchanged(
@@ -315,9 +380,21 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         _ => None,
     };
     for (nudge, dir, m, files) in &runs {
-        if let (NUDGE_ROUTE, Some((third_manifest, _))) = (nudge.as_str(), &third) {
+        if let (NUDGE_ROUTE, Some((third_manifest, _)), Some(third_dir)) =
+            (nudge.as_str(), &third, &options.third)
+        {
             same_run(m, third_manifest, "the third reference")?;
+            same_computation(dir, third_dir)?;
         }
+        if files.len() != reference.len() {
+            return Err(format!(
+                "{}: {} files, the reference {}",
+                dir.display(),
+                files.len(),
+                reference.len()
+            ));
+        }
+        same_lengths(dir, &reference, against(nudge), files)?;
         if unchanged(&reference, against(nudge), files) {
             return Err(format!(
                 "{}: every score is bit for bit {}'s: the nudge changed nothing in the forward \
@@ -352,7 +429,11 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     sensitivity.tolerances = name(&options.tolerances);
     sensitivity.tolerances_sha256 = format!("{:x}", Sha256::digest(&bytes));
     sensitivity.date = date.to_string();
-    if let [(nudge, dir, ..)] = runs.as_slice() {
+    // The first files' shape for the RoPE nudge alone; a list (which records what each run was
+    // measured against) as soon as the route nudge is there.
+    if let [(nudge, dir, ..)] = runs.as_slice()
+        && nudge == NUDGE
+    {
         sensitivity.nudged = name(dir);
         sensitivity.nudge = nudge.clone();
     } else {
@@ -397,6 +478,9 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             )
         })
         .collect();
+    sensitivity
+        .check_nudges_for(&manifest)
+        .map_err(|e| e.to_string())?;
     sensitivity.write(&options.out).map_err(|e| e.to_string())?;
     lines.push(format!("wrote {}", options.out.display()));
     Ok(lines.join("\n"))

@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::files::{OracleError, OracleFile};
+use crate::files::{Manifest, OracleError, OracleFile};
 use crate::tolerances::{Tolerances, prompt_spread, prompt_spread_between};
 
 /// The share of a limit a nudge may move a measure by before the prompt is sensitive.
@@ -355,6 +355,31 @@ impl Sensitivity {
             ));
         }
         Ok(())
+    }
+
+    /// Refuses a file that lacks a nudge the references need: references of one of 0.4.0's
+    /// configurations (a manifest with a `kv_cache_dtype` or `gemm_a` other than `bf16`) are
+    /// sets made since the route nudge joined the method (the owner's decision of 11 December
+    /// 2026), so their file must list both [`NUDGE`] and [`NUDGE_ROUTE`]. Other references (the
+    /// files made before) are accepted as they are.
+    pub fn check_nudges_for(&self, manifest: &Manifest) -> Result<(), OracleError> {
+        if (manifest.kv_cache_dtype(), manifest.gemm_a()) == ("bf16", "bf16") {
+            return Ok(());
+        }
+        let has = |n: &str| self.nudge == n || self.nudges.iter().any(|r| r.nudge == n);
+        let missing: Vec<&str> = [NUDGE, NUDGE_ROUTE]
+            .into_iter()
+            .filter(|n| !has(n))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(OracleError::Inconsistent(format!(
+            "references of kv_cache_dtype {} and gemm_a {} are measured with both nudges; the \
+             sensitivity file lacks {missing:?}",
+            manifest.kv_cache_dtype(),
+            manifest.gemm_a()
+        )))
     }
 
     /// True when `prompt` is classed sensitive.

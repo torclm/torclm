@@ -166,6 +166,42 @@ class Orders(unittest.TestCase):
                 acc = rn32(Fraction(t) * Fraction(grid[0, kb].item()) + Fraction(acc))
             self.assertEqual(y[r, c].item(), rn_bf16(Fraction(acc)), (r, c))
 
+    def test_blocked_narrower_follows_the_kernel_order(self):
+        # `narrower:<b>` by hand on general inputs where truncation and FP32 both round: each MMA
+        # from zero, its 32 products truncated toward zero to b bits below the largest one's
+        # leading bit, summed exactly, rounded to FP32; the four results added in FP32 (PerMma);
+        # then the epilogue of the `wider` case.
+        bits = 10
+        x2 = (torch.randn(2, 256, generator=torch.Generator().manual_seed(14)) * 5).to(torch.bfloat16)
+        codes = e4m3_values(15, (128, 256)).to(torch.float8_e4m3fn)
+        grid = torch.rand(1, 2, generator=torch.Generator().manual_seed(16)) * 1e-2 + 1e-3
+        y = w8a8.w8a8_matmul(x2, codes, grid, "blocked", ("narrower", bits))
+        wider = w8a8.w8a8_matmul(x2, codes, grid, "blocked", ("wider", None))
+        a, s = fp8_rows.quantize(x2)
+        truncated = 0
+        for r, c in [(0, 0), (0, 31), (1, 77), (1, 127)]:
+            acc = Fraction(0)
+            for kb in range(2):
+                partial = Fraction(0)
+                for q in range(kb * 128, kb * 128 + 128, 32):
+                    terms = [Fraction(a[r, j].float().item()) * Fraction(codes[c, j].float().item())
+                             for j in range(q, q + 32)]
+                    largest = max(abs(t) for t in terms)
+                    e = math.floor(math.log2(largest)) if largest else 0
+                    while largest and Fraction(2) ** e > largest:
+                        e -= 1
+                    while largest and Fraction(2) ** (e + 1) <= largest:
+                        e += 1
+                    quantum = Fraction(2) ** (e + 1 - bits)
+                    kept = [math.trunc(t / quantum) * quantum for t in terms]
+                    truncated += sum(k != t for k, t in zip(kept, terms))
+                    partial = Fraction(rn32(partial + Fraction(rn32(sum(kept)))))
+                t = rn32(partial * Fraction(s[r, kb].item()))
+                acc = Fraction(rn32(Fraction(t) * Fraction(grid[0, kb].item()) + acc))
+            self.assertEqual(y[r, c].item(), rn_bf16(acc), (r, c))
+        self.assertGreater(truncated, 0, "the inputs must make the MMA truncate")
+        self.assertFalse(torch.equal(bf16_bits(y), bf16_bits(wider)), "narrower must show")
+
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "needs a GPU")
     def test_the_gpu_gives_the_cpu_bits(self):
         # The references run on the GPU: each order and model gives the CPU's bits there, on

@@ -170,6 +170,7 @@ pub fn check_set(
     let tol = read_tolerances_for(tolerances, oracle_dir, &manifest, &references).map_err(text)?;
     let sensitivity = sensitivity_for(
         oracle_dir,
+        &manifest,
         tolerances,
         &references,
         crate::precision().is_exact(),

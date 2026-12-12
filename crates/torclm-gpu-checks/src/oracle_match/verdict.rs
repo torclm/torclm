@@ -98,9 +98,11 @@ pub fn references_match_checkpoint(
 
 /// The sensitivity file beside `tolerances` (`<stem>.sensitivity.json`), checked against the
 /// references, when it exists and the run is in the default mode; `None` under `--exact`
-/// (`exact`), whose checks always block, or when there is no such file.
+/// (`exact`), whose checks always block, or when there is no such file. The references of a
+/// 0.4.0 configuration (their `manifest`) need a file of both nudges.
 pub fn sensitivity_for(
     oracle_dir: &Path,
+    manifest: &Manifest,
     tolerances: &Path,
     files: &[OracleFile],
     exact: bool,
@@ -111,6 +113,7 @@ pub fn sensitivity_for(
     }
     let s = Sensitivity::read(&path).map_err(|e| e.to_string())?;
     s.check_for(oracle_dir, tolerances, files)
+        .and_then(|()| s.check_nudges_for(manifest))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Some(s))
 }
@@ -554,14 +557,25 @@ mod tests {
         s.write(&path_for(&tolerances)).unwrap();
         let files = [r];
         // The default mode reads it; --exact never does, so its checks always block.
-        let read = sensitivity_for(&dir, &tolerances, &files, false).unwrap();
+        let m = manifest("o/m", "r");
+        let read = sensitivity_for(&dir, &m, &tolerances, &files, false).unwrap();
         assert!(read.is_some_and(|s| s.is_sensitive("p")));
-        assert_eq!(sensitivity_for(&dir, &tolerances, &files, true), Ok(None));
+        assert_eq!(
+            sensitivity_for(&dir, &m, &tolerances, &files, true),
+            Ok(None)
+        );
+        // References of a 0.4.0 configuration need both nudges: a RoPE-only file is refused.
+        let kv8 = Manifest {
+            kv_cache_dtype: Some("fp8".into()),
+            ..m.clone()
+        };
+        let err = sensitivity_for(&dir, &kv8, &tolerances, &files, false).unwrap_err();
+        assert!(err.contains("lacks") && err.contains("route"), "{err}");
         // No file: nothing sensitive.
         let other = tmp.path().join("tolerances-other.json");
-        assert_eq!(sensitivity_for(&dir, &other, &files, false), Ok(None));
+        assert_eq!(sensitivity_for(&dir, &m, &other, &files, false), Ok(None));
         // A file measured for another reference folder is refused, not ignored.
         let elsewhere = tmp.path().join("r-other");
-        assert!(sensitivity_for(&elsewhere, &tolerances, &files, false).is_err());
+        assert!(sensitivity_for(&elsewhere, &m, &tolerances, &files, false).is_err());
     }
 }

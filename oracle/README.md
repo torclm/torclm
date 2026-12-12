@@ -341,7 +341,8 @@ order"`) and `gemv_route_py_sha256`. `cargo xtask oracle-sensitivity` takes both
 (`--nudged` twice) and measures the RoPE nudge against the first reference and the route nudge
 against the third (`--third`), on the first's positions and ids, so each measure is its nudge's
 alone. A prompt either nudge moves past half a limit is sensitive, and the file says which nudge
-did (`by`).
+did (`by`). The route run must share the third reference's `mma_accumulation` and file hashes,
+and a configuration's file must hold both nudges (`docs/checks.md`).
 
 **Quality and the noise floor** (informative). Each configuration's quality run is the eager
 reference with the configuration's roundings (`--exact` rules otherwise), teacher-forced from the
