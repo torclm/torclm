@@ -12,8 +12,8 @@
 //!   cores take, for the BF16 peak a GEMM is judged against. It writes a checksum per thread so
 //!   nothing is optimised away.
 //! - `mma_probe_fp8_fragment`, `mma_probe_peak_e4m3`, `mma_probe_peak_f8f6f4`,
-//!   `mma_probe_peak_mxf8f6f4`: the same for the three FP8 `m16n8k32` instructions, information
-//!   for a later decision on FP8 arithmetic ([`fp8`]; M4b F4b). No engine path uses them.
+//!   `mma_probe_peak_mxf8f6f4`: the same for the three FP8 `m16n8k32` instructions ([`fp8`]);
+//!   `mma_probe_fp8_accumulation`: how the plain one accumulates ([`accumulation`]). Information.
 
 use std::sync::Arc;
 
@@ -26,11 +26,11 @@ use crate::Bf16;
 use crate::mma_tile::{self, MMA_K, MMA_M, MMA_N, STEP_ROW_WORDS};
 use crate::registry::ModuleInfo;
 
+pub mod accumulation;
 pub mod fp8;
 
-pub use fp8::ScaleSelectors;
 use fp8::{E4m3, F8f6f4, FORM_E4M3, FORM_F8F6F4, FORM_MXF8F6F4, Mxf8f6f4};
-pub use fp8::{FLOP_PER_MMA_K32, PeakKind};
+pub use fp8::{FLOP_PER_MMA_K32, PeakKind, ScaleSelectors};
 
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
@@ -42,6 +42,7 @@ pub const INFO: ModuleInfo = ModuleInfo {
         "mma_probe_peak_e4m3",
         "mma_probe_peak_f8f6f4",
         "mma_probe_peak_mxf8f6f4",
+        "mma_probe_fp8_accumulation",
     ],
 };
 
@@ -195,9 +196,8 @@ mod kernels {
     }
 
     /// Every warp runs `iterations` rounds of 8 independent MMAs (8 accumulators, each starting
-    /// from a different value) from registers,
-    /// then thread `t` writes the sum of its 32 accumulators to `out[t]`. The fragments depend
-    /// on the lane, so no MMA can be folded away.
+    /// from a different value) from registers, then thread `t` writes the sum of its 32
+    /// accumulators to `out[t]`. The fragments depend on the lane, so no MMA can be folded away.
     #[kernel]
     #[launch_contract(domain = 1, block = (128, 1, 1), requires = (out.len() >= threads))]
     pub fn mma_probe_peak(iterations: u32, threads: u32, mut out: DisjointSlice<f32>) {

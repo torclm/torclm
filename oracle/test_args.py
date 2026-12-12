@@ -293,7 +293,9 @@ class LossyOptions(unittest.TestCase):
         except ImportError:
             return  # w8a8 needs torch
         for text in ("wider", "fp32-rn", "narrower:1", "narrower:23", "narrower:24",
-                     "narrower:0", "narrower:07", "fp32", "narrower:x"):
+                     "narrower:0", "narrower:07", "fp32", "narrower:x", "truncated:1",
+                     "truncated:26", "truncated:32", "truncated:33", "truncated:0",
+                     "truncated:026", "truncated"):
             try:
                 w8a8.parse_accumulation(text)
                 ok = True
