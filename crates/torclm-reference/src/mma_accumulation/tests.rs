@@ -11,23 +11,28 @@ fn observe(cases: &[AccumulationCase], model: Accumulation) -> Vec<f32> {
 fn classify_recognises_each_model() {
     let cases = cases();
     let candidates = Accumulation::candidates();
-    assert_eq!(candidates.len(), 25);
+    assert_eq!(candidates.len(), 2 + 23 + 32);
     for model in &candidates {
         let observed = observe(&cases, *model);
         assert_eq!(classify(&cases, &observed), Ok(*model), "{model}");
     }
-    // What the GB10's FP8 MMA does (0.4.0 K5a): the 33 terms aligned to the largest operand
-    // exponent sum, 26 bits kept, the sum truncated. None of the references' models.
+    // What the GB10's FP8 MMA does (0.4.0 K5a) is `truncated:26`, and `diagnose` finds it as one
+    // model of its family, and only it.
+    let gb10 = Accumulation::Truncated { bits: 26 };
+    let observed = observe(&cases, gb10);
+    assert_eq!(diagnose(&cases, &observed), vec![gb10.model().name()]);
+    // The BF16 MMA's model (terms truncated to 26 bits below the largest term, blocks of 8, the
+    // sum truncated): none of the references' models.
     let other = Model::Aligned {
-        block: MMA_K,
+        block: 8,
         kept: Some(26),
         truncate: true,
-        by_operands: true,
+        by_operands: false,
     };
     let observed: Vec<f32> = cases.iter().flat_map(|c| c.predict_with(other)).collect();
     let err = classify(&cases, &observed).unwrap_err();
     assert!(err.starts_with("no model of the references"), "{err}");
-    assert_eq!(diagnose(&cases, &observed), vec![other.name()]);
+    assert!(diagnose(&cases, &observed).contains(&other.name()));
     // One output off by one unit in the last place is enough to refuse the model.
     let mut nudged = observe(&cases, Accumulation::Wider);
     nudged[5] = f32::from_bits(nudged[5].to_bits() + 1);
@@ -43,6 +48,10 @@ fn oracle_names_are_w8a8s() {
     assert_eq!(
         Accumulation::Narrower { kept_bits: 10 }.to_string(),
         "narrower:10"
+    );
+    assert_eq!(
+        Accumulation::Truncated { bits: 26 }.to_string(),
+        "truncated:26"
     );
 }
 
@@ -79,6 +88,23 @@ fn models_match_hand_worked_sums() {
         many.predict(Accumulation::Wider)[i],
         65536.0 + 16.0 * 2f32.powi(-7)
     );
+    // 2^16 + 1.5 · 2^-7 (ladder with a negative small term, row 13, column 4, where B's -1 makes
+    // it positive): halfway between two FP32 values. `wider` and `fp32-rn` round the tie to even,
+    // 2^16 + 2^-6; `truncated:26` keeps the term (a quantum of 2^-9) and truncates the sum to
+    // 2^16 + 2^-7. The GB10 gives the latter.
+    let i = 13 * COLS + 4;
+    assert_eq!(
+        cases[1].predict(Accumulation::Wider)[i],
+        65536.0 + 2f32.powi(-6)
+    );
+    assert_eq!(
+        cases[1].predict(Accumulation::Fp32Rn)[i],
+        65536.0 + 2f32.powi(-6)
+    );
+    assert_eq!(
+        cases[1].predict(Accumulation::Truncated { bits: 26 })[i],
+        65536.0 + 2f32.powi(-7)
+    );
     // A negative term truncated toward zero: 2^8 - 1.5 · 2^5 (ladder, row 1, column 0) is 208
     // with 5 bits kept (a quantum of 2^4); with 4 (a quantum of 2^5), -48 truncates to -32, not
     // -64, giving 224; with 3 (2^6), to 0.
@@ -102,6 +128,8 @@ fn exact_case_is_exact_from_11_bits() {
     for model in Accumulation::candidates() {
         let keeps = match model {
             Accumulation::Narrower { kept_bits } => kept_bits >= 11,
+            // The alignment is at most one bit below the largest term's: one more bit.
+            Accumulation::Truncated { bits } => bits >= 12,
             Accumulation::Wider | Accumulation::Fp32Rn => true,
         };
         if keeps {

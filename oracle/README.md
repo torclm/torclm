@@ -301,10 +301,15 @@ g[c/128][kb]` with `P` the block's sum of 128 products:
   a_s` in FP32, `acc = fma(t, g, acc)` in FP32 (one rounding), then `y = bf16_rne(acc)`.
   `--mma-accumulation` names the model the engine's probe found (0.4.0's K5a): `wider` (each MMA
   is `rn32(C + the exact sum)`, the four chained through `C`), `fp32-rn` (each product added to
-  `C` in `k` order, every sum rounded to FP32; chained the same way), or `narrower:<b>` (the
+  `C` in `k` order, every sum rounded to FP32; chained the same way), `narrower:<b>` (the
   terms truncated toward zero to `b` bits below the largest term's leading bit, summed exactly,
   rounded to FP32; each MMA from zero and the four results added in FP32, as the kernel then
-  promotes every MMA). A model the probe finds outside these three needs a new one here first.
+  promotes every MMA), or `truncated:<b>` (the terms aligned to the largest exponent among `C`'s
+  and the products', a product's exponent being the sum of its operands' exponents, each
+  truncated toward zero to `b` bits below it, summed exactly, the sum truncated to FP32; chained
+  through `C`). **The GB10's FP8 MMA is `truncated:26`** (`mma_probe_fp8_accumulation`; the
+  first three models each miss outputs there). A model the probe finds outside these four needs
+  a new one here first.
 
 `--gemm-a fp8:keep=<projection>` (`qkv`, `o`, `gate_up`, `down`) leaves one projection on BF16
 activations: the engine's `fp8-except-<projection>`, the fallback the owner's decision of 12
@@ -371,7 +376,7 @@ cargo xtask oracle-quality --reference <bf16 model's -fp32r folder> --candidate 
 ```
 
 Cost: `w8a8.py` computes in float64 on the GPU, the `blocked` order an MMA at a time, so a W8A8
-reference's prompts take longer than 0.3.0's; `narrower:<b>` holds every product of an MMA at
+reference's prompts take longer than 0.3.0's; `narrower:<b>` and `truncated:<b>` hold every product of an MMA at
 once and goes through the rows in slices to bound its memory. Host memory adds the checkpoint's
 codes (one byte a weight) to the dequantized load's peak.
 

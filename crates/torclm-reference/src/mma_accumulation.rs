@@ -13,6 +13,12 @@
 //! - `narrower:<b>`: the 33 terms (`C` and the products) truncated toward zero to multiples of
 //!   `2^(e + 1 - b)`, `2^e <= |largest term| < 2^(e + 1)`, summed exactly, the sum rounded to
 //!   nearest FP32.
+//! - `truncated:<b>`: the 33 terms aligned to the largest *exponent* among `C`'s and the
+//!   products', a product's exponent being the sum of its operands'
+//!   (`floor(log2 |a|) + floor(log2 |b|)`, one less than the product's own when the significands
+//!   multiply to 2 or more); each term truncated toward zero to multiples of `2^(E + 1 - b)`, `E`
+//!   that largest exponent; summed exactly; the sum truncated (toward zero) to FP32. The GB10
+//!   does this with `b = 26` (0.4.0 K5a).
 //!
 //! MMAs chained through `C` pass each `D` on as the next `C`, under every model: that is what the
 //! hardware does with `C`, which the probe tests. (How a kernel *uses* the answer is another
@@ -22,9 +28,9 @@
 //! [`cases`] are crafted e4m3 tiles, one MMA or four chained, that tell every model from every
 //! other ([`classify`] must find exactly one); [`classify`] names the model that explains every
 //! output bit for bit. When none does, [`diagnose`] tries a wider family (the products added in
-//! blocks, up to 40 kept bits, the alignment on the operands' exponents, the sum truncated instead
-//! of rounded), for the report: the references are not bent to fit. On the GB10 none of the
-//! references' models fits; one of the wider family does (`docs/kernels.md`, 0.4.0 K5a).
+//! blocks, up to 40 kept bits, either alignment, the sum rounded or truncated), for the report:
+//! the references are not bent to fit. (That is how `truncated` was found: on the GB10 the first
+//! three models missed, and exactly one model of the family fitted.)
 
 mod cases;
 
@@ -45,6 +51,8 @@ pub const MMA_K: usize = 32;
 pub const OUTPUTS: usize = ROWS * COLS;
 /// The kept bits `narrower` takes (`w8a8.parse_accumulation`: 1 to 23).
 pub const NARROWER_BITS: RangeInclusive<u32> = 1..=23;
+/// The bits `truncated` takes (`w8a8.parse_accumulation`: 1 to 32).
+pub const TRUNCATED_BITS: RangeInclusive<u32> = 1..=32;
 
 /// How one FP8 MMA adds its terms: the models of the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,25 +67,33 @@ pub enum Accumulation {
         /// Bits kept, the leading one included.
         kept_bits: u32,
     },
+    /// `truncated:<bits>`: terms truncated to `bits` below the largest operand exponent sum's
+    /// leading bit, summed exactly, the sum truncated to FP32.
+    Truncated {
+        /// Bits kept below the alignment, its leading one included.
+        bits: u32,
+    },
 }
 
 impl Accumulation {
-    /// Every model the references take: `wider`, `fp32-rn`, then `narrower` at each of
-    /// [`NARROWER_BITS`].
+    /// Every model the references take: `wider`, `fp32-rn`, `narrower` at each of
+    /// [`NARROWER_BITS`], then `truncated` at each of [`TRUNCATED_BITS`].
     pub fn candidates() -> Vec<Self> {
         [Self::Wider, Self::Fp32Rn]
             .into_iter()
             .chain(NARROWER_BITS.map(|kept_bits| Self::Narrower { kept_bits }))
+            .chain(TRUNCATED_BITS.map(|bits| Self::Truncated { bits }))
             .collect()
     }
 
-    /// The name `oracle/generate.py --mma-accumulation` takes: `wider`, `fp32-rn` or
-    /// `narrower:<kept_bits>`.
+    /// The name `oracle/generate.py --mma-accumulation` takes: `wider`, `fp32-rn`,
+    /// `narrower:<kept_bits>` or `truncated:<bits>`.
     pub fn oracle_name(self) -> String {
         match self {
             Self::Wider => "wider".to_string(),
             Self::Fp32Rn => "fp32-rn".to_string(),
             Self::Narrower { kept_bits } => format!("narrower:{kept_bits}"),
+            Self::Truncated { bits } => format!("truncated:{bits}"),
         }
     }
 
@@ -95,6 +111,12 @@ impl Accumulation {
                 kept: Some(kept_bits),
                 truncate: false,
                 by_operands: false,
+            },
+            Self::Truncated { bits } => Model::Aligned {
+                block: MMA_K,
+                kept: Some(bits),
+                truncate: true,
+                by_operands: true,
             },
         }
     }

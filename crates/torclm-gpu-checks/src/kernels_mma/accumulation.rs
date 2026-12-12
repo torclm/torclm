@@ -6,7 +6,8 @@
 //!   exactly where the CPU model of each fault moves an output, and nowhere else.
 //! - `mma_probe_fp8_accumulation`: the crafted cases of `torclm_reference::mma_accumulation`, and
 //!   the one model of the W8A8 references that explains every output, printed as
-//!   `INFO mma_probe_fp8_accumulation accumulation <model>` in `oracle/generate.py`'s spelling.
+//!   `INFO mma_probe_fp8_accumulation accumulation <model>` in `oracle/generate.py`'s spelling
+//!   (`truncated:26` on the GB10).
 //!   The check fails when no model, or more than one, explains them all. Then the `INFO bench`
 //!   line.
 //! - `mma_probe_fp8_accumulation_refusals`: what the launcher refuses, with nothing launched.
@@ -183,6 +184,7 @@ pub(super) fn mma_probe_fp8_accumulation(gpu: &Gpu, scratch: &Path) -> Result<()
         Accumulation::Wider,
         Accumulation::Fp32Rn,
         Accumulation::Narrower { kept_bits: 23 },
+        Accumulation::Truncated { bits: 26 },
     ] {
         let fit = model::fit(&cases, &observed, candidate);
         println!(
