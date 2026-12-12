@@ -28,6 +28,8 @@ fn families_open_reads_the_family_config() {
     let family = torclm_families::open(folder(config).path()).unwrap();
     assert_eq!(family.shape().layers, 36);
     assert_eq!(family.state_spec().bytes_per_token(), 147_456);
+    let fp8 = family.state_spec().with_kv(torclm_model::KvDtype::Fp8E4m3);
+    assert_eq!(fp8.bytes_per_token(), 76_032);
 
     // Tied embeddings open: the head reads the embedding table.
     let tied = config.replace(

@@ -43,7 +43,7 @@ pub fn find_nan(bytes: &[u8]) -> Option<usize> {
 
 /// The BF16 bits of the FP32 value `x`, rounded to nearest, ties to even (exact through float64:
 /// every FP32 value is a float64 value).
-fn bf16_bits(x: f32) -> u16 {
+pub(crate) fn bf16_bits(x: f32) -> u16 {
     ((bf16::round(f64::from(x)) as f32).to_bits() >> 16) as u16
 }
 

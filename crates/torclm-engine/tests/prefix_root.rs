@@ -7,6 +7,8 @@ use torclm_model::PrecisionConfig;
 /// The default precision configuration.
 const D: PrecisionConfig = PrecisionConfig {
     attention_p: torclm_model::AttentionP::Bf16,
+    kv: torclm_model::KvDtype::Bf16,
+    gemm_a: torclm_model::GemmInput::Bf16,
 };
 
 #[test]
@@ -118,4 +120,36 @@ fn fp8_and_bf16_configs_have_different_roots() {
         root(fp8),
         "the same configuration names the same root"
     );
+}
+
+#[test]
+fn kv_and_gemm_a_change_the_root() {
+    // Review focus 4 of the 0.4.0 plan: blocks computed under one KV cache type or one GEMM
+    // activation type are never served under another, in either mode.
+    use torclm_model::{GemmInput, KvDtype};
+    let checkpoint = "folder m; config.json sha256 0";
+    let tokens: Vec<u32> = (0..(4 * BLOCK_SIZE) as u32).collect();
+    let mut roots = Vec::new();
+    let mut names = Vec::new();
+    for kv in [KvDtype::Bf16, KvDtype::Fp8E4m3] {
+        for gemm_a in [GemmInput::Bf16, GemmInput::Fp8 { keep_bf16: None }] {
+            let precision = PrecisionConfig { kv, gemm_a, ..D };
+            for reproducible in [false, true] {
+                let root = prefix_root(checkpoint, ROPE_AS_CONFIGURED, precision, reproducible);
+                roots.push(root);
+                names.extend(chain_hashes(root, &tokens));
+            }
+        }
+    }
+    let distinct = |all: &[torclm_cache::BlockHash]| {
+        all.iter().collect::<std::collections::HashSet<_>>().len()
+    };
+    assert_eq!(roots.len(), 8);
+    assert_eq!(
+        distinct(&roots),
+        8,
+        "every configuration and mode has its own root"
+    );
+    assert_eq!(names.len(), 32);
+    assert_eq!(distinct(&names), 32, "and every block name is its own");
 }

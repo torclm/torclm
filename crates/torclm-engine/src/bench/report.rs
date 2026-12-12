@@ -57,8 +57,9 @@ pub struct RunInfo {
     pub yarn: String,
     /// The context one request may use (`--max-model-len`).
     pub max_model_len: usize,
-    /// The precision configuration (`attention_p=bf16`, or `attention_p=f32` with `--exact`):
-    /// a late column, so the columns before it keep their places in older files.
+    /// The precision configuration (`attention_p=bf16 kv=bf16 gemm_a=bf16`, or `attention_p=f32
+    /// kv=bf16 gemm_a=bf16` with `--exact`): a late column, so the columns before it keep their
+    /// places in older files.
     pub precision: String,
     /// How the checkpoint stores its projections (`WeightFormat::name`: `bf16`,
     /// `fp8-e4m3-block128`, `fp8-e4m3-per-tensor`): the last column.
@@ -415,6 +416,32 @@ mod tests {
             .collect();
         assert_eq!(differ, [21], "only the precision column differs");
         assert_eq!(exact.split(',').nth(21), Some("attention_p=f32"));
+    }
+
+    #[test]
+    fn an_fp8_kv_row_differs_in_the_precision_column_only() {
+        let precision = |kv| torclm_model::PrecisionConfig {
+            kv,
+            ..torclm_model::PrecisionConfig::default()
+        };
+        let with = |kv| RunInfo {
+            precision: precision(kv).to_string(),
+            ..run("default")
+        };
+        let bf16 = decode().csv_row(&with(torclm_model::KvDtype::Bf16), &DAY, WARM_GPU);
+        let fp8 = decode().csv_row(&with(torclm_model::KvDtype::Fp8E4m3), &DAY, WARM_GPU);
+        let differ: Vec<usize> = bf16
+            .split(',')
+            .zip(fp8.split(','))
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(differ, [21], "only the precision column differs");
+        assert_eq!(
+            fp8.split(',').nth(21),
+            Some("attention_p=bf16 kv=fp8 gemm_a=bf16")
+        );
     }
 
     #[test]

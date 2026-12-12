@@ -10,8 +10,8 @@
 //! (Qwen's), or an FP32 scalar `weight_scale` (NVIDIA's), which also ships an FP32 scalar
 //! `input_scale` per projection and, with a `kv_cache_scheme`, a `k_scale` and a `v_scale` per
 //! layer. The embedding, the norms and `lm_head` stay BF16. Every scale is a host tensor
-//! ([`host_tensors`]): read at bind time (the weight scales) or never (the others: activations
-//! stay BF16, and so does the KV cache), and never placed in the arena.
+//! ([`host_tensors`]): read at bind time (the weight scales) or never (the others: an FP8 KV
+//! cache and FP8 activations compute their own scales), and never placed in the arena.
 
 use std::collections::BTreeSet;
 
@@ -303,7 +303,9 @@ pub fn scale_grid_bytes(c: &Qwen3Config) -> u64 {
 }
 
 /// The note `serve`, `chat` and `inspect` print when the checkpoint ships KV cache scales
-/// (`k_scale`, `v_scale`), which this engine checks and does not use; none otherwise.
+/// (`k_scale`, `v_scale`, NVIDIA's, all 1.0) and `input_scale`, which this engine checks and does
+/// not use: an FP8 KV cache and FP8 activations compute their own scales from each row (the
+/// owner's decision of 12 December 2026); none otherwise.
 pub fn weight_notes(ckpt: &Checkpoint) -> Vec<String> {
     let ships = ckpt
         .tensors
@@ -311,8 +313,8 @@ pub fn weight_notes(ckpt: &Checkpoint) -> Vec<String> {
         .any(|n| n.ends_with(".k_scale") || n.ends_with(".v_scale"));
     if ships {
         vec![
-            "the checkpoint ships KV cache scales (k_scale, v_scale per layer); not used: the KV \
-             cache is BF16"
+            "KV cache scales (k_scale, v_scale per layer, all 1.0) and input_scale recognised, \
+             not used: FP8 KV and FP8 activations compute their own scales"
                 .to_string(),
         ]
     } else {

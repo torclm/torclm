@@ -40,10 +40,9 @@ use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
 use crate::options::{
-    AUTO_LEN, HfOverridesArg, ModelArg, PrefixCaching, VllmOnly, fraction_arg,
+    AUTO_LEN, HfOverridesArg, ModelArg, PrecisionArgs, PrefixCaching, VllmOnly, fraction_arg,
     generation_override_arg, kv_bytes_arg, max_model_len_arg, positive_arg,
 };
-use torclm_model::PrecisionConfig;
 use torclm_model::generation::GenerationOverride;
 
 /// A `--temperature` value: a number in [0, 2] (0 is greedy).
@@ -120,6 +119,8 @@ enum Command {
         max_model_len: usize,
         #[command(flatten)]
         hf_overrides: HfOverridesArg,
+        #[command(flatten)]
+        precision: PrecisionArgs,
     },
     /// Load a checkpoint onto the GPU and check three tensors against the files.
     Load {
@@ -177,11 +178,8 @@ enum Command {
         prefix_caching: PrefixCaching,
         #[command(flatten)]
         hf_overrides: HfOverridesArg,
-        /// Every lossy precision choice off (`precision attention_p=f32`): prompt attention keeps
-        /// its weights in FP32 on CUDA cores, slower for long prompts. The default rounds them to
-        /// BF16 on the tensor cores (`attention_p=bf16`).
-        #[arg(long)]
-        exact: bool,
+        #[command(flatten)]
+        precision: PrecisionArgs,
     },
     /// Serve the model over HTTP: OpenAI's Chat Completions (`/v1/chat/completions`), with
     /// `/v1/models` and `/health`.
@@ -246,11 +244,8 @@ enum Command {
         /// beside it.
         #[arg(long)]
         reproducible: bool,
-        /// Every lossy precision choice off (`precision attention_p=f32`): prompt attention keeps
-        /// its weights in FP32 on CUDA cores, slower for long prompts. The default rounds them to
-        /// BF16 on the tensor cores (`attention_p=bf16`).
-        #[arg(long)]
-        exact: bool,
+        #[command(flatten)]
+        precision: PrecisionArgs,
         #[command(flatten)]
         prefix_caching: PrefixCaching,
         #[command(flatten)]
@@ -275,11 +270,8 @@ enum Command {
         /// Every projection on the tensor-core GEMM.
         #[arg(long)]
         reproducible: bool,
-        /// Every lossy precision choice off (`precision attention_p=f32`): prompt attention keeps
-        /// its weights in FP32 on CUDA cores, slower for long prompts. The default rounds them to
-        /// BF16 on the tensor cores (`attention_p=bf16`).
-        #[arg(long)]
-        exact: bool,
+        #[command(flatten)]
+        precision: PrecisionArgs,
         /// The workloads, comma separated: names such as `decode-b1-short` or `ttft-32k-warm`,
         /// or the groups `all` (the default), `decode`, `ttft`. `ttft-120k-cold` needs YaRN
         /// (`--hf-overrides`); `all` holds it when YaRN is on.
@@ -341,13 +333,16 @@ fn run(command: Command) -> Result<(), CliError> {
             hub,
             max_model_len,
             hf_overrides,
+            precision,
         } => {
+            let precision = precision.request()?;
             let config = Config::from_env()?;
             let model = model(&value, &hub, &config.hub)?;
             inspect::run(
                 &model.dir,
                 or_default(max_model_len),
                 &hf_overrides.get(),
+                precision,
                 &config,
             )
         }
@@ -383,8 +378,9 @@ fn run(command: Command) -> Result<(), CliError> {
             seed,
             prefix_caching,
             hf_overrides,
-            exact,
+            precision,
         } => {
+            let precision = precision.request()?;
             let config = Config::from_env()?;
             let model = model(value.value(), &hub, &config.hub)?;
             chat::run(
@@ -397,7 +393,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     seed,
                     prefix_caching: prefix_caching.on(),
                     hf_overrides: hf_overrides.get(),
-                    precision: PrecisionConfig::from_exact(exact),
+                    precision,
                 },
                 &config,
             )
@@ -409,11 +405,12 @@ fn run(command: Command) -> Result<(), CliError> {
             kv_cache_memory_bytes,
             hf_overrides,
             reproducible,
-            exact,
+            precision,
             workloads,
             csv,
             note,
         } => {
+            let precision = precision.request()?;
             let config = Config::from_env()?;
             let model = model(value.value(), &hub, &config.hub)?;
             bench::run(
@@ -423,7 +420,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     kv_cache_memory_bytes,
                     hf_overrides: hf_overrides.get(),
                     reproducible,
-                    precision: PrecisionConfig::from_exact(exact),
+                    precision,
                     workloads,
                     csv,
                     note,
@@ -448,10 +445,11 @@ fn run(command: Command) -> Result<(), CliError> {
             max_num_batched_tokens,
             long_prefill_token_threshold,
             reproducible,
-            exact,
+            precision,
             prefix_caching,
             vllm,
         } => {
+            let precision = precision.request()?;
             let config = Config::from_env()?;
             let model = model(value.value(), &hub, &config.hub)?;
             let served_model_name = served_model_name
@@ -474,7 +472,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     max_num_batched_tokens,
                     long_prefill_token_threshold,
                     reproducible,
-                    precision: PrecisionConfig::from_exact(exact),
+                    precision,
                     prefix_caching: prefix_caching.on(),
                     vllm_note: vllm.note(),
                 },

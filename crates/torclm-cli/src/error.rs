@@ -85,6 +85,7 @@ impl From<ModelError> for CliError {
         match e {
             ModelError::Gpu(gpu) => gpu.into(),
             ModelError::Load(load) => load.into(),
+            precision @ ModelError::Precision(_) => CliError::Usage(precision.to_string()),
             other => CliError::Failed(other.to_string()),
         }
     }

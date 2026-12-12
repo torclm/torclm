@@ -13,9 +13,6 @@ use torclm_model::{PrecisionConfig, Yarn};
 
 use crate::EngineError;
 
-/// The KV cache's element type, as the root spells it: the pool is BF16 (`KvCache`).
-pub const KV_DTYPE: &str = "bf16";
-
 /// The RoPE settings of a checkpoint served as its configuration says (no YaRN), as the root
 /// spells them. A YaRN override gives another spelling, so its blocks never mix with these.
 pub const ROPE_AS_CONFIGURED: &str = "rope as configured";
@@ -55,8 +52,8 @@ pub fn checkpoint_name(dir: &Path) -> Result<String, EngineError> {
 }
 
 /// The chain root for `checkpoint` ([`checkpoint_name`]) served with the RoPE settings `rope`
-/// ([`rope_settings`]), BF16 KV, under `precision` (spelled as its start-up line spells it), in
-/// the reproducible mode or not.
+/// ([`rope_settings`]), under `precision` (spelled as its start-up line spells it; its KV cache
+/// type is also the root's element type), in the reproducible mode or not.
 pub fn prefix_root(
     checkpoint: &str,
     rope: &str,
@@ -66,7 +63,7 @@ pub fn prefix_root(
     BlockHash::root(&RootParts {
         checkpoint,
         rope,
-        dtype: KV_DTYPE,
+        dtype: precision.kv.as_str(),
         precision: &precision.to_string(),
         reproducible,
     })

@@ -20,7 +20,8 @@ use torclm_gpu::{Gpu, MemoryPlan, mem_total_bytes};
 use torclm_model::generation::{GenerationOverride, SamplingDefaults, eos_ids, sampling_defaults};
 use torclm_model::plan::serve_request;
 use torclm_model::{
-    Checkpoint, HfOverrides, LoadStats, ModelShape, PrecisionConfig, WeightFormat, Yarn,
+    Checkpoint, HfOverrides, LoadStats, ModelShape, PrecisionConfig, PrecisionRequest,
+    WeightFormat, Yarn,
 };
 use torclm_server::{AppState, ServerConfig, TextSide, served_name};
 use tracing::{info, warn};
@@ -30,7 +31,7 @@ use crate::error::CliError;
 use crate::fmt::size;
 use crate::inspect::check_model_len;
 use crate::logging::log_open;
-use crate::options::{output_cap_line, prefix_cache_line};
+use crate::options::{output_cap_line, prefix_cache_line, resolve_precision};
 use crate::pool::{kv_pool_tokens, pool_bytes};
 
 /// What the command line asked for.
@@ -65,8 +66,9 @@ pub struct Options {
     pub long_prefill_token_threshold: usize,
     /// Every projection on the tensor-core GEMM: a reply never depends on its companions.
     pub reproducible: bool,
-    /// The precision configuration: the default, or every field exact (`--exact`).
-    pub precision: PrecisionConfig,
+    /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved once the
+    /// checkpoint's weight format is known.
+    pub precision: PrecisionRequest,
     /// The prefix cache (`--enable-prefix-caching`, the default).
     pub prefix_caching: bool,
     /// The start-up line naming the vLLM-only options given, if any.
@@ -96,8 +98,9 @@ pub struct Started {
     pub weights: WeightFormat,
     /// Lines about what the checkpoint ships and the engine does not use (KV cache scales).
     pub weight_notes: Vec<String>,
-    /// The precision configuration the model is served with.
-    pub precision: PrecisionConfig,
+    /// The lines naming the precision the model is served with (`precision …`, what `auto`
+    /// chose, the KV cache's type).
+    pub precision_lines: Vec<String>,
     /// Seconds from the call to ready.
     pub seconds: f64,
 }
@@ -105,12 +108,13 @@ pub struct Started {
 /// Checks `context` against the model in `dir` with `overrides` (exit 64 when out of range),
 /// then starts the engine thread over that model: the device and the session are opened on the
 /// thread, the GPU's only owner. Blocks until the model is loaded: call it outside any async
-/// runtime.
+/// runtime. `precision_lines` name the session's precision at start-up.
 pub fn start_engine(
     dir: &Path,
     overrides: &HfOverrides,
     session: SessionOptions,
     config: EngineConfig,
+    precision_lines: Vec<String>,
 ) -> Result<Started, CliError> {
     let family = torclm_families::open_with(dir, overrides)?;
     let position_note = family.position_note();
@@ -126,7 +130,6 @@ pub fn start_engine(
     let weights = family.weight_format();
     let weight_notes = family.weight_notes(&Checkpoint::open(dir)?);
     let started = Instant::now();
-    let precision = session.precision;
     info!(folder = %dir.display(), "opening model");
     let dir: PathBuf = dir.to_path_buf();
     let overrides = *overrides;
@@ -159,7 +162,7 @@ pub fn start_engine(
         geometry,
         weights,
         weight_notes,
-        precision,
+        precision_lines,
         seconds,
     })
 }
@@ -199,7 +202,9 @@ pub fn print_started(started: &Started, context: usize) {
     for note in &started.weight_notes {
         println!("{note}");
     }
-    println!("{}", started.precision.line());
+    for line in &started.precision_lines {
+        println!("{line}");
+    }
     println!("ready in {:.1} s", started.seconds);
 }
 
@@ -284,8 +289,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         .unwrap_or(family.shape().max_positions);
     // The model's own limit first: the pool cannot help a length the model does not serve.
     check_model_len(&*family, max_model_len)?;
+    let precision = resolve_precision(options.precision, &*family)?;
     let yarn = family.yarn();
-    let spec = family.state_spec();
+    let spec = family.state_spec().with_kv(precision.config.kv);
     let bytes_per_token = spec.bytes_per_token();
     let pool = match (
         options.kv_cache_memory_bytes,
@@ -314,8 +320,12 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         step_rows: options.max_num_batched_tokens,
         reserve: config.host_reserve_bytes,
         reproducible: options.reproducible,
-        precision: options.precision,
+        precision: precision.config,
     };
+    // Refused here, before the port and the load, when this build cannot serve the precision.
+    session
+        .check()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
     // The cache root names the session's own precision and mode: one source for both.
     let engine_config = EngineConfig {
         max_running: options.max_num_seqs,
@@ -340,7 +350,13 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         .map_err(|e| CliError::failed(format!("cannot listen on {address}: {e}")))?;
     let address = listener.local_addr().unwrap_or(address);
 
-    let started = start_engine(dir, &options.hf_overrides, session, engine_config)?;
+    let started = start_engine(
+        dir,
+        &options.hf_overrides,
+        session,
+        engine_config,
+        precision.lines,
+    )?;
     print_started(&started, max_model_len);
     println!(
         "limits: context {} tokens per request, {} running, steps of {} rows, prompt chunks of \

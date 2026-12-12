@@ -21,7 +21,7 @@ use torclm_engine::bench::{
 use torclm_engine::{EngineConfig, Session, SessionOptions};
 use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
 use torclm_model::generation::sampling_defaults;
-use torclm_model::{HfOverrides, PrecisionConfig};
+use torclm_model::{HfOverrides, PrecisionRequest};
 use tracing::info;
 
 use crate::config::{Config, version};
@@ -30,6 +30,7 @@ use crate::fmt::{gib, size};
 use crate::hub::{self, cache_snapshot_id};
 use crate::inspect::check_model_len;
 use crate::logging::log_open;
+use crate::options::resolve_precision;
 use crate::pool::{kv_pool_tokens, pool_bytes};
 use crate::serve::{NO_KERNELS, prefix_cache};
 
@@ -53,8 +54,9 @@ pub struct Options {
     pub hf_overrides: HfOverrides,
     /// Every projection on the tensor-core GEMM.
     pub reproducible: bool,
-    /// The precision configuration: the default, or every field exact (`--exact`).
-    pub precision: PrecisionConfig,
+    /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved once the
+    /// checkpoint's weight format is known.
+    pub precision: PrecisionRequest,
     /// `--workloads` (`None`: all).
     pub workloads: Option<String>,
     /// Where to write the CSV, if anywhere.
@@ -240,7 +242,10 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     let long_context = yarn.is_some() && context >= long_context_needed();
     let workloads =
         parse_workloads(options.workloads.as_deref(), long_context).map_err(CliError::Usage)?;
-    let spec = family.state_spec();
+    let precision = resolve_precision(options.precision, &*family)?;
+    // The pool in its type, and the decode yardstick's KV bytes with it (prompt shares stay
+    // against the BF16 peak).
+    let spec = family.state_spec().with_kv(precision.config.kv);
     let pool = pool_bytes(options.kv_cache_memory_bytes, None, 0, 0)?;
     let kv_tokens = kv_pool_tokens(pool.bytes, spec.bytes_per_token(), context, pool.source)?;
     let weights = family.weight_format();
@@ -252,7 +257,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         step_rows: engine.step_rows,
         reserve: config.host_reserve_bytes,
         reproducible: options.reproducible,
-        precision: options.precision,
+        precision: precision.config,
     };
     session_options
         .check()
@@ -281,7 +286,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
             .as_ref()
             .map_or_else(|| "none".to_string(), |y| format!("factor {}", y.factor)),
         max_model_len: context,
-        precision: options.precision.to_string(),
+        precision: precision.config.to_string(),
         weights: weights.name().to_string(),
     };
     let prompts = prompts(dir, &workloads)?;
@@ -296,7 +301,9 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     println!("torclm bench {}", version());
     println!("date: {}", run.date);
     println!("{}", weights.line());
-    println!("{}", options.precision.line());
+    for line in &precision.lines {
+        println!("{line}");
+    }
     println!("{checkpoint}");
     println!("command: {}", command_line());
     println!(

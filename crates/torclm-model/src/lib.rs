@@ -36,9 +36,12 @@ pub use batch::{
 };
 pub use device_batch::{BatchLayout, DeviceBatch, PromptRun};
 pub use family::{Family, FamilyEntry, Forward, ModelShape, OpenFamily, Run, forward, read_config};
-pub use precision::{AttentionP, PrecisionConfig};
+pub use precision::{
+    AttentionP, AutoDefaults, GemmInput, GemmInputChoice, KvCacheChoice, PrecisionConfig,
+    PrecisionRequest, Projection,
+};
 pub use quant::WeightFormat;
-pub use state::{KvCache, LayerKv, LayerKvMut, LayerState, StateSpec};
+pub use state::{KvCache, KvDtype, LayerKv, LayerKvMut, LayerState, StateSpec};
 pub use workspace::{INDEX_WORDS_PER_ROW, Workspace};
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};

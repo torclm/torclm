@@ -7,11 +7,14 @@ use std::path::Path;
 
 use torclm_gpu::{ALIGNMENT, MemoryPlan, MemoryRequest, mem_available_bytes, plan};
 use torclm_model::plan::{check_context, run_request};
-use torclm_model::{Checkpoint, Family, HfOverrides, LoadError, ModelError};
+use torclm_model::{
+    Checkpoint, Family, HfOverrides, KvDtype, LoadError, ModelError, PrecisionRequest,
+};
 
 use crate::config::Config;
 use crate::error::CliError;
 use crate::fmt::size;
+use crate::options::resolve_precision;
 
 /// The context the commands plan for unless `--max-model-len` says otherwise.
 pub const DEFAULT_CONTEXT: usize = 4096;
@@ -26,19 +29,20 @@ pub struct RunSizing {
 }
 
 impl RunSizing {
-    /// Sizes a run of `context` tokens of `family` over the checkpoint `ckpt`: the context must be
-    /// one the model supports, and the checkpoint must match the family's configuration (both
-    /// refused here, before anything is allocated).
+    /// Sizes a run of `context` tokens of `family` over the checkpoint `ckpt`, with a KV cache of
+    /// type `kv`: the context must be one the model supports, and the checkpoint must match the
+    /// family's configuration (both refused here, before anything is allocated).
     pub fn of(
         family: &dyn Family,
         ckpt: &Checkpoint,
         context: usize,
+        kv: KvDtype,
     ) -> Result<RunSizing, CliError> {
         check_model_len(family, context)?;
         let ckpt = &family.loadable(ckpt)?;
         RunSizing::new(
             family.planned_weight_bytes(ckpt),
-            &family.state_spec(),
+            &family.state_spec().with_kv(kv),
             family.shape(),
             context,
         )
@@ -176,24 +180,30 @@ pub fn report(
     (text, fits)
 }
 
-/// Runs the command: prints the report; fails with exit code 2 if the run does not fit.
+/// Runs the command: prints the report, with the KV cache in the type `precision` resolves to
+/// when the family is known; fails with exit code 2 if the run does not fit.
 pub fn run(
     dir: &Path,
     context: usize,
     overrides: &HfOverrides,
+    precision: PrecisionRequest,
     config: &Config,
 ) -> Result<(), CliError> {
     let ckpt = Checkpoint::open(dir)?;
     let available = mem_available_bytes()?;
     let sizing = match known_family(dir, overrides)? {
         Ok(family) => {
-            let sizing = RunSizing::of(&*family, &ckpt, context)?;
+            let precision = resolve_precision(precision, &*family)?;
+            let sizing = RunSizing::of(&*family, &ckpt, context, precision.config.kv)?;
             if let Some(note) = family.position_note() {
                 println!("{note}");
             }
             println!("{}", family.weight_format().line());
             for note in family.weight_notes(&ckpt) {
                 println!("{note}");
+            }
+            for line in &precision.lines {
+                println!("{line}");
             }
             if family.tied_embeddings() {
                 println!("head: tied to the embedding table, loaded once");
@@ -276,7 +286,7 @@ mod tests {
                 LayerState::FullAttentionKv {
                     kv_heads: 8,
                     head_dim: 128,
-                    dtype: Dtype::BF16,
+                    dtype: torclm_model::KvDtype::Bf16,
                 };
                 36
             ],

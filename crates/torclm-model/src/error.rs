@@ -185,6 +185,11 @@ pub enum ModelError {
         detail: String,
     },
 
+    /// The precision options ask for something that cannot be served (`--exact` with an FP8
+    /// choice, FP8 activations on BF16 weights): refused before anything is allocated.
+    #[error("precision: {0}")]
+    Precision(String),
+
     /// The model's `config.json` asks for something this engine does not implement, or cannot
     /// be read: refused before anything is loaded, naming the field.
     #[error("config.json: `{field}`: {detail}")]

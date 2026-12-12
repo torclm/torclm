@@ -9,14 +9,16 @@
 //!   128 × 128 block, none for BF16) are read alongside them; the head stays BF16; the norms'
 //!   few thousand values and the `batch` embedding rows are left out, under 0.01 %. `KV bytes =
 //!   batch · KV bytes per token · mean positions attended` over the window, from the tokens each
-//!   request held when the window started. The share is `bytes read / step time` against the
+//!   request held when the window started; a token's bytes are the pool's type's (147,456 for
+//!   an 8B model in BF16, 76,032 in FP8 with its scales). The share is `bytes read / step time` against the
 //!   day's ceiling (`bandwidth::ceiling` by `CEILING_METHOD`, 256 MiB a run).
 //! - **Prompt processing: the share of the tensor cores' peak.** `FLOP = 2 · layer projection
 //!   parameters · rows computed + 2 · head parameters` (one logit row) `+ causal attention FLOP`,
 //!   with `causal attention FLOP = layers · heads · 4 · head_dim · Σ positions seen`: each query
 //!   row at position `p` (counting from 1) multiplies against `p` keys (`q·k`) and `p` values
 //!   (`p·v`), 2 FLOP a multiply-add each. Rows already in the prefix cache are not computed and
-//!   not counted. The share is `FLOP / time to first token` against `mma_probe_peak`.
+//!   not counted. The share is `FLOP / time to first token` against `mma_probe_peak`, the BF16
+//!   peak, whatever the precision configuration (FP8 activations are held to the same yardstick).
 
 use torclm_gpu::{Gpu, GpuError};
 use torclm_kernels::bandwidth::{CEILING_METHOD, LARGE_BUFFER_METHOD, ceiling, measure_streaming};
@@ -53,7 +55,8 @@ pub struct Costs {
 
 impl Costs {
     /// The costs of a model of `shape` whose KV pool holds `kv_bytes_per_token` bytes a token
-    /// (the family's state spec), with its projections stored in `format`.
+    /// (the family's state spec in the pool's type, `StateSpec::with_kv`), with its projections
+    /// stored in `format`.
     pub fn of(shape: &ModelShape, kv_bytes_per_token: u64, format: WeightFormat) -> Costs {
         let [hidden, heads, kv_heads, head_dim, inter] = [
             shape.hidden,
@@ -220,6 +223,50 @@ mod tests {
             c.decode_bytes_per_step(4, 4003.0, 128) - c.weight_bytes(),
             4.0 * 147_456.0 * 4066.5
         );
+    }
+
+    #[test]
+    fn kv_bytes_follow_the_pool_type() {
+        use torclm_model::{KvDtype, LayerState, StateSpec};
+        let spec = StateSpec {
+            layers: vec![
+                LayerState::FullAttentionKv {
+                    kv_heads: 8,
+                    head_dim: 128,
+                    dtype: KvDtype::Bf16,
+                };
+                36
+            ],
+        };
+        let shape = ModelShape {
+            hidden: 4096,
+            layers: 36,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 12_288,
+            vocab: 151_936,
+            max_positions: 40_960,
+        };
+        let bf16 = Costs::of(&shape, spec.bytes_per_token(), WeightFormat::Fp8Block128);
+        let fp8 = Costs::of(
+            &shape,
+            spec.clone().with_kv(KvDtype::Fp8E4m3).bytes_per_token(),
+            WeightFormat::Fp8Block128,
+        );
+        assert_eq!(bf16, eight_b_in(WeightFormat::Fp8Block128));
+        assert_eq!(
+            (bf16.kv_bytes_per_token, fp8.kv_bytes_per_token),
+            (147_456, 76_032)
+        );
+        // The weights read the same; the keys and values read their pool's bytes.
+        assert_eq!(fp8.weight_bytes(), bf16.weight_bytes());
+        assert_eq!(
+            fp8.decode_bytes_per_step(4, 4001.0, 128) - fp8.weight_bytes(),
+            4.0 * 76_032.0 * 4064.5
+        );
+        // Prompt FLOP do not depend on the pool.
+        assert_eq!(fp8.prompt_flop(0, 4000), bf16.prompt_flop(0, 4000));
     }
 
     #[test]
