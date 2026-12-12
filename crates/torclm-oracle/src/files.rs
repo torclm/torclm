@@ -61,9 +61,18 @@ pub struct Manifest {
     /// made before FP8 checkpoints, which are all BF16.
     #[serde(default)]
     pub weights: Option<String>,
-    /// The sensitivity run's nudge (`rope inv_freq[0] + 1 FP32 ulp`), absent for a reference.
+    /// The sensitivity run's nudge (`rope inv_freq[0] + 1 FP32 ulp`, or the route nudge `route:
+    /// decode rows on the GEMV order`), absent for a reference.
     #[serde(default)]
     pub nudge: Option<String>,
+    /// The KV cache's type the references reproduce (`fp8`: `oracle/generate.py
+    /// --kv-cache-dtype fp8`); absent for a BF16 cache, as in every manifest made before 0.4.0.
+    #[serde(default)]
+    pub kv_cache_dtype: Option<String>,
+    /// The GEMM route's activations the references reproduce, in the engine's spelling (`fp8`,
+    /// `fp8-except-<projection>`: `oracle/generate.py --gemm-a`); absent for BF16.
+    #[serde(default)]
+    pub gemm_a: Option<String>,
 }
 
 /// The `weights` of references computed from an FP8 checkpoint's dequantized BF16 copy.
@@ -73,6 +82,16 @@ impl Manifest {
     /// The weights the references were computed with; a manifest without the field is BF16.
     pub fn weights(&self) -> &str {
         self.weights.as_deref().unwrap_or("bf16")
+    }
+
+    /// The KV cache's type the references reproduce: `bf16` without the field.
+    pub fn kv_cache_dtype(&self) -> &str {
+        self.kv_cache_dtype.as_deref().unwrap_or("bf16")
+    }
+
+    /// The GEMM route's activations the references reproduce: `bf16` without the field.
+    pub fn gemm_a(&self) -> &str {
+        self.gemm_a.as_deref().unwrap_or("bf16")
     }
 }
 

@@ -565,6 +565,38 @@ fn a_second_reference_of_another_checkpoint_is_refused() {
 }
 
 #[test]
+fn a_second_reference_of_another_configuration_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, out) = (
+        tmp.path().join("ref"),
+        tmp.path().join("ref-sdpa"),
+        tmp.path().join("tol.json"),
+    );
+    write(&a, "eager", None);
+    write(&b, "sdpa", Some((0.0625, 0.0)));
+    let manifest = json!({"model": "m", "revision": "r", "eos_token_ids": [2], "new_tokens": 1,
+        "attention_implementation": "sdpa", "kv_cache_dtype": "fp8"});
+    std::fs::write(b.join("manifest.json"), manifest.to_string()).unwrap();
+    let options = Options {
+        reference: a,
+        second: b,
+        third: None,
+        widest_pair: false,
+        corpus_gap_floor: false,
+        out: out.clone(),
+        delta_from: None,
+        supersedes: None,
+    };
+    let err = derive(&options, "2026-12-12").unwrap_err();
+    assert!(
+        err.contains("kv_cache_dtype fp8 and gemm_a bf16")
+            && err.contains("first reference with bf16 and bf16"),
+        "{err}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
 fn a_nudged_first_or_a_run_forced_from_another_revision_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b, out) = (

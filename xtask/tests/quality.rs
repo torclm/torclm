@@ -206,7 +206,7 @@ fn writes_the_figures_and_checks_what_it_compares() {
     );
     let refused = derive(
         &Options {
-            reference: a,
+            reference: a.clone(),
             candidate: c3,
             out: out2.clone(),
         },
@@ -214,6 +214,40 @@ fn writes_the_figures_and_checks_what_it_compares() {
     );
     assert!(refused.unwrap_err().contains("teacher-forced from"));
     assert!(!out2.exists());
+    // 0.4.0: the BF16 model with an FP8 KV cache is a candidate too, and the file names its
+    // configuration; a reference with a lossy configuration is not a reference.
+    let kv8 = tmp.path().join("bf16-kv8-quality");
+    let mut m = manifest("o/m", "r1", None, Some("bf16-fp32r"));
+    m["kv_cache_dtype"] = json!("fp8");
+    write_folder(&kv8, &c, m);
+    let out3 = tmp.path().join("quality-r1-kv8.json");
+    derive(
+        &Options {
+            reference: a.clone(),
+            candidate: kv8.clone(),
+            out: out3.clone(),
+        },
+        "2026-12-12",
+    )
+    .unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out3).unwrap()).unwrap();
+    assert_eq!(
+        (&v["candidate"]["kv_cache_dtype"], &v["candidate"]["gemm_a"]),
+        (&json!("fp8"), &json!("bf16"))
+    );
+    let lossy_reference = derive(
+        &Options {
+            reference: kv8.clone(),
+            candidate: kv8,
+            out: tmp.path().join("q4.json"),
+        },
+        "2026-12-12",
+    );
+    assert!(
+        lossy_reference
+            .unwrap_err()
+            .contains("BF16 model's reference")
+    );
 }
 
 #[test]

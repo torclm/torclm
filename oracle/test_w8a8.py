@@ -1,0 +1,342 @@
+"""w8a8.py on the CPU (needs torch; the tiny-checkpoint case also transformers): the roundings
+against exact arithmetic, the accumulation models, the two orders, the engine's row rule, the
+kept projection, and a tiny synthetic FP8 checkpoint routed end to end.
+`python3 -m unittest discover -s oracle`.
+"""
+import math, random, tempfile, unittest
+from fractions import Fraction
+from pathlib import Path
+
+try:
+    import torch
+except ImportError:  # the argument tests run without torch; these need it
+    torch = None
+
+if torch is not None:
+    import fp8_rows, w8a8
+
+
+def rne(v, precision, emin):
+    """The exact value `v` (a Fraction) rounded to nearest, ties to even, in a binary format of
+    `precision` significant bits and smallest normal exponent `emin`; a float."""
+    if v == 0:
+        return 0.0
+    e = max(math.floor(math.log2(abs(v))), emin)
+    while Fraction(2) ** e > abs(v) and e > emin:  # log2 of a Fraction can be off by one
+        e -= 1
+    while Fraction(2) ** (e + 1) <= abs(v):
+        e += 1
+    ulp = Fraction(2) ** (e - precision + 1)
+    return float(round(v / ulp) * ulp)  # round() on a Fraction is to nearest, ties to even
+
+
+def rn32(v):
+    return rne(v, 24, -126)
+
+
+def rn_bf16(v):
+    return rne(v, 8, -126)
+
+
+def e4m3_values(seed, shape, low=-6, high=8):
+    """Random e4m3 values (as float32): 1.m x 2^e with three mantissa bits."""
+    g = torch.Generator().manual_seed(seed)
+    mant = 1 + torch.randint(0, 8, shape, generator=g).float() / 8
+    exp = torch.randint(low, high + 1, shape, generator=g).float()
+    sign = torch.randint(0, 2, shape, generator=g).float() * 2 - 1
+    return sign * mant * torch.exp2(exp)
+
+
+def exact_formula(x2, codes, grid, r, c):
+    """The W8A8 formula for output (r, c) in exact arithmetic."""
+    a, s = fp8_rows.quantize(x2[r:r + 1])
+    a, s = a[0].float().tolist(), s[0].tolist()
+    w = codes[c].float().tolist()
+    total = Fraction(0)
+    for kb in range(len(s)):
+        p = sum(Fraction(a[j]) * Fraction(w[j]) for j in range(kb * 128, kb * 128 + 128))
+        total += p * Fraction(s[kb]) * Fraction(grid[c // 128, kb].item())
+    return total
+
+
+def bf16_bits(t):
+    return t.view(torch.int16)
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class Roundings(unittest.TestCase):
+    def test_bf16_from_f64_is_one_rounding(self):
+        rng = random.Random(1)
+        values = [rng.uniform(-1, 1) * 2.0 ** rng.randint(-30, 30) for _ in range(3000)]
+        # Doubles just past a BF16 midpoint, where rounding through FP32 to nearest goes wrong.
+        for m in (1.0, 1.5, -3.25, 2.0 ** -20):
+            mid = m * (1 + 2.0 ** -8)
+            values += [mid + abs(mid) * 2.0 ** -40, mid - abs(mid) * 2.0 ** -40, mid]
+        got = w8a8.bf16_from_f64(torch.tensor(values, dtype=torch.float64)).float().tolist()
+        for v, g in zip(values, got):
+            self.assertEqual(g, rn_bf16(Fraction(v)), v)
+
+    def test_rn32_add_is_one_rounding(self):
+        rng = random.Random(2)
+        pairs = [(rng.uniform(-1, 1) * 2.0 ** rng.randint(-20, 20),
+                  float(torch.tensor(rng.uniform(-1, 1) * 2.0 ** rng.randint(-60, 20),
+                                     dtype=torch.float32)))
+                 for _ in range(3000)]
+        # FP32 midpoints with a tail beyond float64's reach: 1 + 2^-24 + 2^-80 and its mirror.
+        pairs += [(1.0 + 2.0 ** -24, 2.0 ** -80), (1.0 + 2.0 ** -24, -(2.0 ** -80)),
+                  (1.0 + 3 * 2.0 ** -24, -(2.0 ** -80)), (1.0 + 2.0 ** -24, 0.0)]
+        a = torch.tensor([p[0] for p in pairs], dtype=torch.float64)
+        b = torch.tensor([p[1] for p in pairs], dtype=torch.float64)
+        got = w8a8.rn32_add(a, b).tolist()
+        for (x, y), g in zip(pairs, got):
+            self.assertEqual(g, rn32(Fraction(x) + Fraction(y)), (x, y))
+
+    def test_accumulation_models_differ(self):
+        # One MMA: 256 x 256 = 2^16, then 2^-4 x 2^-4 = 2^-8 twice; FP32's step at 2^16 is 2^-7.
+        a = torch.zeros(1, 32, dtype=torch.float64)
+        w = torch.zeros(1, 32, dtype=torch.float64)
+        a[0, :3] = torch.tensor([256.0, 2.0 ** -4, 2.0 ** -4])
+        w[0, :3] = torch.tensor([256.0, 2.0 ** -4, 2.0 ** -4])
+        zero = torch.zeros(1, 1, dtype=torch.float64)
+        self.assertEqual(w8a8._mma(zero, a, w, "wider", None).item(), 2.0 ** 16 + 2.0 ** -7)
+        self.assertEqual(w8a8._mma(zero, a, w, "fp32-rn", None).item(), 2.0 ** 16)  # ties to even
+        self.assertEqual(w8a8._mma(zero, a, w, "narrower", 24).item(), 2.0 ** 16)  # truncated
+        self.assertEqual(w8a8._mma(zero, a, w, "narrower", 25).item(), 2.0 ** 16 + 2.0 ** -7)
+
+    def test_parse_accumulation(self):
+        self.assertEqual(w8a8.parse_accumulation("wider"), ("wider", None))
+        self.assertEqual(w8a8.parse_accumulation("fp32-rn"), ("fp32-rn", None))
+        self.assertEqual(w8a8.parse_accumulation("narrower:13"), ("narrower", 13))
+        for bad in ("narrow", "narrower:0", "narrower:24", "narrower:x", "fp32"):
+            with self.assertRaises(ValueError):
+                w8a8.parse_accumulation(bad)
+
+
+def exact_case(m, n, k, seed):
+    """Inputs on which every step of either order is exact, whatever the accumulation model:
+    each group's amax is 448 x 2^j (a power-of-two scale, so the codes are the values) and meets
+    a zero weight; the other values are e4m3 values from 1 to 7.5 (products multiples of 2^-6
+    below 2^6, block partials below 2^13: exact in FP32 and in a 12-bit MMA); scales and grid
+    cells are 1 or 2, so every scaled partial and their sum stay within FP32's 24 bits."""
+    g = torch.Generator().manual_seed(seed)
+    vals = e4m3_values(seed, (m, k), low=0, high=2).reshape(m, k // 128, 128)
+    vals[:, :, 0] = 448.0
+    scale = torch.exp2(torch.randint(0, 2, (m, k // 128), generator=g).float())
+    x2 = (vals * scale.unsqueeze(-1)).reshape(m, k).to(torch.bfloat16)
+    w = e4m3_values(seed + 1, (n, k), low=0, high=2)
+    w[:, ::128] = 0.0
+    grid = torch.exp2(torch.randint(0, 2, (n // 128, k // 128), generator=g).float())
+    return x2, w.to(torch.float8_e4m3fn), grid
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class Orders(unittest.TestCase):
+    def test_fake_is_the_formula(self):
+        x2 = (torch.randn(3, 256, generator=torch.Generator().manual_seed(3)) * 3).to(torch.bfloat16)
+        codes = e4m3_values(4, (256, 256)).to(torch.float8_e4m3fn)
+        grid = torch.rand(2, 2, generator=torch.Generator().manual_seed(5)) * 1e-3 + 1e-4
+        y = w8a8.w8a8_matmul(x2, codes, grid, "fake")
+        for r, c in [(0, 0), (1, 130), (2, 255), (2, 7)]:
+            self.assertEqual(y[r, c].item(), rn_bf16(exact_formula(x2, codes, grid, r, c)), (r, c))
+
+    def test_blocked_equals_fake_on_exact_inputs(self):
+        x2, codes, grid = exact_case(20, 256, 384, 7)
+        fake = w8a8.w8a8_matmul(x2, codes, grid, "fake")
+        for model in ("wider", "fp32-rn", "narrower:12"):
+            got = w8a8.w8a8_matmul(x2, codes, grid, "blocked", w8a8.parse_accumulation(model))
+            self.assertTrue(torch.equal(bf16_bits(got), bf16_bits(fake)), model)
+        self.assertGreater((fake.float() != 0).float().mean().item(), 0.9)
+
+    def test_blocked_follows_the_kernel_order(self):
+        # One output by hand in the kernel's order (wider: four chained MMAs a block), on
+        # general inputs where FP32 rounds along the way.
+        x2 = (torch.randn(2, 256, generator=torch.Generator().manual_seed(8)) * 5).to(torch.bfloat16)
+        codes = e4m3_values(9, (128, 256)).to(torch.float8_e4m3fn)
+        grid = torch.rand(1, 2, generator=torch.Generator().manual_seed(10)) * 1e-2 + 1e-3
+        y = w8a8.w8a8_matmul(x2, codes, grid, "blocked", ("wider", None))
+        a, s = fp8_rows.quantize(x2)
+        for r, c in [(0, 0), (1, 77)]:
+            acc = 0.0
+            for kb in range(2):
+                d = 0.0
+                for q in range(kb * 128, kb * 128 + 128, 32):
+                    d = rn32(Fraction(d) + sum(Fraction(a[r, j].item()) * Fraction(codes[c, j].float().item())
+                                               for j in range(q, q + 32)))
+                t = rn32(Fraction(d) * Fraction(s[r, kb].item()))
+                acc = rn32(Fraction(t) * Fraction(grid[0, kb].item()) + Fraction(acc))
+            self.assertEqual(y[r, c].item(), rn_bf16(Fraction(acc)), (r, c))
+
+    def test_blocked_narrower_follows_the_kernel_order(self):
+        # `narrower:<b>` by hand on general inputs where truncation and FP32 both round: each MMA
+        # from zero, its 32 products truncated toward zero to b bits below the largest one's
+        # leading bit, summed exactly, rounded to FP32; the four results added in FP32 (PerMma);
+        # then the epilogue of the `wider` case.
+        bits = 10
+        x2 = (torch.randn(2, 256, generator=torch.Generator().manual_seed(14)) * 5).to(torch.bfloat16)
+        codes = e4m3_values(15, (128, 256)).to(torch.float8_e4m3fn)
+        grid = torch.rand(1, 2, generator=torch.Generator().manual_seed(16)) * 1e-2 + 1e-3
+        y = w8a8.w8a8_matmul(x2, codes, grid, "blocked", ("narrower", bits))
+        wider = w8a8.w8a8_matmul(x2, codes, grid, "blocked", ("wider", None))
+        a, s = fp8_rows.quantize(x2)
+        truncated = 0
+        for r, c in [(0, 0), (0, 31), (1, 77), (1, 127)]:
+            acc = Fraction(0)
+            for kb in range(2):
+                partial = Fraction(0)
+                for q in range(kb * 128, kb * 128 + 128, 32):
+                    terms = [Fraction(a[r, j].float().item()) * Fraction(codes[c, j].float().item())
+                             for j in range(q, q + 32)]
+                    largest = max(abs(t) for t in terms)
+                    e = math.floor(math.log2(largest)) if largest else 0
+                    while largest and Fraction(2) ** e > largest:
+                        e -= 1
+                    while largest and Fraction(2) ** (e + 1) <= largest:
+                        e += 1
+                    quantum = Fraction(2) ** (e + 1 - bits)
+                    kept = [math.trunc(t / quantum) * quantum for t in terms]
+                    truncated += sum(k != t for k, t in zip(kept, terms))
+                    partial = Fraction(rn32(partial + Fraction(rn32(sum(kept)))))
+                t = rn32(partial * Fraction(s[r, kb].item()))
+                acc = Fraction(rn32(Fraction(t) * Fraction(grid[0, kb].item()) + acc))
+            self.assertEqual(y[r, c].item(), rn_bf16(acc), (r, c))
+        self.assertGreater(truncated, 0, "the inputs must make the MMA truncate")
+        self.assertFalse(torch.equal(bf16_bits(y), bf16_bits(wider)), "narrower must show")
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "needs a GPU")
+    def test_the_gpu_gives_the_cpu_bits(self):
+        # The references run on the GPU: each order and model gives the CPU's bits there, on
+        # general inputs (rounding at every step), rows past one slice of `narrower` included.
+        x2 = (torch.randn(40, 384, generator=torch.Generator().manual_seed(11)) * 4).to(torch.bfloat16)
+        codes = e4m3_values(12, (256, 384)).to(torch.float8_e4m3fn)
+        grid = torch.rand(2, 3, generator=torch.Generator().manual_seed(13)) * 1e-2 + 1e-3
+        cases = [("fake", None)] + [("blocked", w8a8.parse_accumulation(m))
+                                    for m in ("wider", "fp32-rn", "narrower:13")]
+        budget = w8a8.BUDGET
+        w8a8.BUDGET = 256 * 33 * 7  # seven rows a slice for `narrower`
+        try:
+            for order, model in cases:
+                cpu = w8a8.w8a8_matmul(x2, codes, grid, order, model)
+                gpu = w8a8.w8a8_matmul(x2.cuda(), codes.cuda(), grid.cuda(), order, model).cpu()
+                self.assertTrue(torch.equal(bf16_bits(cpu), bf16_bits(gpu)), (order, model))
+        finally:
+            w8a8.BUDGET = budget
+
+    def test_refusals(self):
+        x2, codes, grid = exact_case(2, 256, 256, 1)
+        with self.assertRaises(ValueError):
+            w8a8.w8a8_matmul(x2, codes, grid[:1], "fake")
+        with self.assertRaises(ValueError):
+            w8a8.w8a8_matmul(x2, codes, grid, "exact")
+
+
+class Layer(torch.nn.Module if torch is not None else object):
+    """Named as transformers names a decoder layer's projections."""
+
+    def __init__(self, fp8):
+        super().__init__()
+        self.self_attn = torch.nn.Module()
+        self.mlp = torch.nn.Module()
+        for name, (codes, grid) in fp8.items():
+            part, proj = name.split(".")[-3:-1]
+            n, k = codes.shape
+            lin = torch.nn.Linear(k, n, bias=False, dtype=torch.bfloat16)
+            cells = grid.repeat_interleave(128, 0).repeat_interleave(128, 1)
+            lin.weight.data = (codes.float() * cells).to(torch.bfloat16)
+            setattr(getattr(self, part), proj, lin)
+
+
+def layer_weights():
+    shapes = {"self_attn.q_proj": (256, 128), "self_attn.k_proj": (128, 128),
+              "self_attn.v_proj": (128, 128), "self_attn.o_proj": (128, 256),
+              "mlp.gate_proj": (256, 128), "mlp.up_proj": (256, 128), "mlp.down_proj": (128, 256)}
+    out = {}
+    for i, (name, (n, k)) in enumerate(shapes.items()):
+        codes = e4m3_values(20 + i, (n, k)).to(torch.float8_e4m3fn)
+        grid = torch.rand(n // 128, k // 128, generator=torch.Generator().manual_seed(40 + i)) * 1e-2
+        out[f"{name}.weight"] = (codes, grid + 1e-3)
+    return out
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class Routing(unittest.TestCase):
+    def setUp(self):
+        self.fp8 = layer_weights()
+        self.layer = Layer(self.fp8)
+        self.plain = {name: m.forward for name, m in self.layer.named_modules()}
+
+    def test_w8a8_row_rule_follows_the_engine(self):
+        # More than 16 rows: the W8A8 formula; 16 or fewer: the BF16 dequantized weight, as the
+        # engine's GEMV route computes them (W8A16).
+        self.assertEqual(w8a8.route_linears(self.layer, "fake", fp8=self.fp8), 7)
+        down = self.layer.mlp.down_proj
+        codes, grid = self.fp8["mlp.down_proj.weight"]
+        for rows in (17, 16, 1):
+            x = (torch.randn(1, rows, 256, generator=torch.Generator().manual_seed(rows))).to(torch.bfloat16)
+            got = down(x)
+            w8 = w8a8.w8a8_matmul(x.reshape(rows, 256), codes, grid, "fake").reshape(1, rows, 128)
+            bf16 = torch.nn.functional.linear(x, down.weight)
+            want = w8 if rows > 16 else bf16
+            self.assertTrue(torch.equal(bf16_bits(got), bf16_bits(want)), rows)
+            self.assertFalse(torch.equal(bf16_bits(w8), bf16_bits(bf16)), "the two must differ")
+
+    def test_keep_projection(self):
+        self.assertEqual(w8a8.route_linears(self.layer, "fake", fp8=self.fp8, keep="down"), 6)
+        x = torch.randn(1, 20, 256, generator=torch.Generator().manual_seed(1)).to(torch.bfloat16)
+        down = self.layer.mlp.down_proj
+        self.assertTrue(torch.equal(bf16_bits(down(x)),
+                                    bf16_bits(torch.nn.functional.linear(x, down.weight))))
+        up = self.layer.mlp.up_proj
+        xu = x[..., :128]
+        codes, grid = self.fp8["mlp.up_proj.weight"]
+        self.assertTrue(torch.equal(bf16_bits(up(xu)), bf16_bits(
+            w8a8.w8a8_matmul(xu.reshape(20, 128), codes, grid, "fake").reshape(1, 20, 256))))
+        with self.assertRaises(ValueError):
+            w8a8.route_linears(self.layer, "fake", fp8=self.fp8, keep="gate")
+        with self.assertRaises(ValueError):
+            w8a8.route_linears(self.layer, "blocked", fp8=self.fp8)  # no accumulation model
+
+
+def have_transformers():
+    try:
+        import transformers  # noqa: F401
+        return torch is not None
+    except ImportError:
+        return False
+
+
+@unittest.skipUnless(have_transformers(), "needs torch and transformers")
+class TinyCheckpoint(unittest.TestCase):
+    """A tiny synthetic FP8 checkpoint (`test_fp8_dequantize.write_snapshot`), loaded as
+    `generate.py --dequantize-fp8` loads it: its codes are the loaded weights, and every
+    projection of every layer is routed."""
+
+    def test_codes_and_routing(self):
+        import generate
+        from test_fp8_dequantize import write_snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            for kind in ("block", "tensor"):
+                folder = Path(tmp) / kind
+                write_snapshot(folder, kind, layers=2)
+                model, _ = generate.load_model(torch, folder, None, "eager", dequantize_fp8=True)
+                fp8 = w8a8.load_fp8(folder)
+                self.assertEqual(len(fp8), 14)
+                self.assertEqual(w8a8.check_codes(model, fp8), 14)
+                bad = dict(fp8)
+                name = "model.layers.1.mlp.up_proj.weight"
+                bad[name] = (fp8[name][0], fp8[name][1] * 2)
+                with self.assertRaises(ValueError):
+                    w8a8.check_codes(model, bad)
+                ids = torch.arange(3, 23).unsqueeze(0)
+                with torch.no_grad():
+                    before = model(input_ids=ids).logits
+                    short_before = model(input_ids=ids[:, :16]).logits
+                    self.assertEqual(w8a8.route_linears(model, "blocked", ("wider", None), fp8), 14)
+                    after = model(input_ids=ids).logits
+                    short = model(input_ids=ids[:, :16]).logits
+                self.assertFalse(torch.equal(before, after), kind)
+                # 16 rows or fewer: every projection on the BF16 weight, as before routing.
+                self.assertTrue(torch.equal(short_before, short), kind)
+
+
+if __name__ == "__main__":
+    unittest.main()

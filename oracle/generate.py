@@ -3,7 +3,9 @@
     python generate.py --model <snapshot folder> --out <new folder>
                        [--attention eager|sdpa|torclm_bf16p|torclm_gemm|torclm_gemm_bf16p]
                        [--teacher-forced-from <oracle folder>] [--reruns 2]
-                       [--dequantize-fp8] [--nudge-rope-freq]
+                       [--dequantize-fp8] [--nudge-rope-freq | --nudge-route]
+                       [--kv-cache-dtype bf16|fp8] [--gemm-a bf16|fp8[:keep=<projection>]]
+                       [--mma-accumulation wider|fp32-rn|narrower:<bits>]
                        [--dump-hidden <prompt id> --dump-dir <folder>]
                        [--hf-overrides <json>]
                        [--long-prompts <file> --sdpa-backend flash|efficient]
@@ -64,6 +66,35 @@ checkpoint's quality run (`cargo xtask oracle-quality`).
 the next FP32 value, nothing else changed, teacher-forced from the reference it nudges (same
 attention); the manifest records `nudge` and the two values (`cargo xtask oracle-sensitivity`).
 
+`--kv-cache-dtype fp8` and `--gemm-a fp8` (TorcLM 0.4.0's lossy options) make the references of
+those configurations, the default mode's rounding plus each option's own, reproduced where the
+engine rounds (both use the row rounding of `fp8_rows.py`, the engine's vectors):
+
+- `--kv-cache-dtype fp8`: every key and value row is rounded to e4m3 with its scale when it is
+  written to the cache, and every attention read, the prompt's own rows included, sees the
+  rounded values (`fp8_kv.py`). Any checkpoint.
+- `--gemm-a fp8` (an FP8 checkpoint, with `--dequantize-fp8`): the q, k, v, o, gate, up and down
+  projections of every call of more than 16 rows (the engine's GEMM route) take FP8 activations
+  with the checkpoint's own e4m3 weights and scales (`w8a8.py`); calls of 16 rows or fewer keep
+  the BF16 dequantized weight (the engine's GEMV route). `fp8:keep=<projection>` (`qkv`, `o`,
+  `gate_up`, `down`) leaves one projection on BF16 activations, the engine's
+  `fp8-except-<projection>`. The first and second references take the formula's value in float64
+  (`fake`); the third (`torclm_gemm_bf16p`) the kernel's order, which needs the FP8 MMA's
+  accumulation model, `--mma-accumulation` (`blocked`).
+
+The manifest records `kv_cache_dtype` and `gemm_a` (the engine's spelling) only when they are
+not BF16, with the SHA-256 of the files that computed them (`fp8_rows_py_sha256`,
+`fp8_kv_py_sha256`, `w8a8_py_sha256`) and `mma_accumulation`. A run teacher-forced from a
+reference must have its configuration, except the quality run (eager, from a reference with
+neither option). `--attention torclm_gemm` (the `--exact` sets') takes neither option.
+
+`--nudge-route` is the route nudge of the sensitivity method (the owner's decision of 11 December
+2026): a third reference (`torclm_gemm*`) again, every call of 16 rows or fewer (decode rows,
+`lm_head` included) on the engine's GEMV order (`gemv_route.py`) instead of the GEMM's, nothing
+else changed, teacher-forced from the same reference as the third. The manifest records `nudge`
+(`"route: decode rows on the GEMV order"`) and `gemv_route_py_sha256`; `cargo xtask
+oracle-sensitivity` measures it against the third reference.
+
 `--dump-hidden <prompt id> --dump-dir <folder>` writes `hidden-<id>.safetensors` with the
 embeddings and the output of each decoder layer over the prompt's tokens (BF16,
 `[tokens, hidden size]`), for finding the layer where an implementation departs. The dump is a
@@ -87,6 +118,12 @@ ATTENTIONS = ["eager", "sdpa", "torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p
 THIRD_REFERENCES = ("torclm_gemm", "torclm_gemm_bf16p")
 WEIGHTS_BF16, WEIGHTS_FP8 = "bf16", "fp8 e4m3 dequantized to bf16"
 NUDGE = "rope inv_freq[0] + 1 FP32 ulp"
+NUDGE_ROUTE = "route: decode rows on the GEMV order"
+KV_DTYPES = ("bf16", "fp8")
+# `--gemm-a fp8:keep=<p>`: the engine's projection names (`torclm_model::Projection`).
+KEEP_PROJECTIONS = ("qkv", "o", "gate_up", "down")
+# `--mma-accumulation`: the names `w8a8.parse_accumulation` reads (checked here without torch).
+ACCUMULATION = re.compile(r"wider|fp32-rn|narrower:([1-9]|1[0-9]|2[0-3])")
 
 
 def sha256(path):
@@ -214,6 +251,41 @@ def rope_facts(model, overrides):
     return facts
 
 
+def parse_gemm_a(text):
+    """`--gemm-a`: `bf16`, `fp8` or `fp8:keep=<projection>` to `(gemm_a, keep)`, `gemm_a` in the
+    engine's spelling (`bf16`, `fp8`, `fp8-except-<projection>`). Raises ValueError."""
+    if text in ("bf16", "fp8"):
+        return text, None
+    head, _, keep = text.partition(":keep=")
+    if head == "fp8" and keep in KEEP_PROJECTIONS:
+        return f"fp8-except-{keep}", keep
+    raise ValueError(f"{text!r}: bf16, fp8 or fp8:keep=<{'|'.join(KEEP_PROJECTIONS)}>")
+
+
+def configuration(manifest):
+    """`(kv_cache_dtype, gemm_a)` a manifest records (absent: `bf16`)."""
+    return manifest.get("kv_cache_dtype", "bf16"), manifest.get("gemm_a", "bf16")
+
+
+def option_fields(args, here):
+    """The manifest fields of `--kv-cache-dtype`, `--gemm-a` and `--nudge-route` (`here`: the
+    folder of the files they hash); empty without them, so other manifests keep their shape."""
+    fields = {}
+    if args.kv_cache_dtype != "bf16":
+        fields.update({"kv_cache_dtype": args.kv_cache_dtype,
+                       "fp8_rows_py_sha256": sha256(here / "fp8_rows.py"),
+                       "fp8_kv_py_sha256": sha256(here / "fp8_kv.py")})
+    if args.gemm_a != "bf16":
+        fields.update({"gemm_a": args.gemm_a,
+                       "fp8_rows_py_sha256": sha256(here / "fp8_rows.py"),
+                       "w8a8_py_sha256": sha256(here / "w8a8.py")})
+    if args.mma_accumulation:
+        fields["mma_accumulation"] = args.mma_accumulation
+    if args.nudge_route:
+        fields.update({"nudge": NUDGE_ROUTE, "gemv_route_py_sha256": sha256(here / "gemv_route.py")})
+    return fields
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True, help="snapshot folder: .../snapshots/<revision>")
@@ -239,7 +311,41 @@ def parse_args(argv=None):
                     help="an FP8 checkpoint: its weights dequantized to BF16 by fp8_dequantize.py")
     ap.add_argument("--nudge-rope-freq", action="store_true",
                     help="the sensitivity run: RoPE inv_freq[0] raised by one FP32 step")
+    ap.add_argument("--nudge-route", action="store_true",
+                    help="the route nudge: a third reference's calls of 16 rows or fewer on the "
+                         "GEMV order (gemv_route.py)")
+    ap.add_argument("--kv-cache-dtype", choices=KV_DTYPES, default="bf16",
+                    help="fp8: keys and values rounded as the engine's FP8 pool stores them")
+    ap.add_argument("--gemm-a", default="bf16", metavar="bf16|fp8[:keep=<projection>]",
+                    help="fp8: FP8 activations on the GEMM route's projections (W8A8)")
+    ap.add_argument("--mma-accumulation", metavar="MODEL",
+                    help="the FP8 MMA's accumulation (wider, fp32-rn, narrower:<bits>), for the "
+                         "third reference under --gemm-a fp8")
     args = ap.parse_args(argv)
+    try:
+        args.gemm_a, args.gemm_a_keep = parse_gemm_a(args.gemm_a)
+    except ValueError as e:
+        ap.error(f"--gemm-a: {e}")
+    lossy = args.kv_cache_dtype != "bf16" or args.gemm_a != "bf16"
+    if args.gemm_a != "bf16" and not args.dequantize_fp8:
+        ap.error("--gemm-a fp8 runs an FP8 checkpoint's own weights: it needs --dequantize-fp8")
+    if lossy and args.attention == "torclm_gemm":
+        ap.error("--attention torclm_gemm is the --exact sets' third reference, and --exact "
+                 "keeps a BF16 KV cache and BF16 activations")
+    blocked = args.gemm_a != "bf16" and args.attention in THIRD_REFERENCES
+    if blocked and not args.mma_accumulation:
+        ap.error("the third reference under --gemm-a fp8 computes in the kernel's order: it "
+                 "needs --mma-accumulation (the FP8 MMA's model, from the engine's probe)")
+    if args.mma_accumulation and not blocked:
+        ap.error("--mma-accumulation is for the third reference under --gemm-a fp8")
+    if args.mma_accumulation and not ACCUMULATION.fullmatch(args.mma_accumulation):
+        ap.error(f"--mma-accumulation {args.mma_accumulation!r}: wider, fp32-rn or "
+                 "narrower:<bits> (1 to 23; w8a8.py's models)")
+    if args.nudge_route and args.attention not in THIRD_REFERENCES:
+        ap.error("--nudge-route nudges a third reference: it needs --attention torclm_gemm or "
+                 "torclm_gemm_bf16p")
+    if args.nudge_route and args.nudge_rope_freq:
+        ap.error("one nudge a run: --nudge-route or --nudge-rope-freq")
     if args.reruns < 1:
         ap.error("--reruns must be at least 1")
     if bool(args.dump_hidden) != bool(args.dump_dir):
@@ -278,18 +384,25 @@ def top_k_rows(logprobs):
     return [[[i, v] for i, v in zip(ids, vs)] for ids, vs in zip(idx.tolist(), vals.tolist())]
 
 
-def free_run(torch, model, ids):
+def cache_kwargs(cache):
+    """`past_key_values` from the cache factory `cache` (`--kv-cache-dtype fp8`), or nothing: the
+    model then makes its own cache, as it always did."""
+    return {} if cache is None else {"past_key_values": cache()}
+
+
+def free_run(torch, model, ids, cache=None):
     """Greedy decoding of NEW_TOKENS from `ids` ([1, tokens]): the ids and the top-k rows."""
     with torch.no_grad():
         gen = model.generate(ids, do_sample=False, max_new_tokens=NEW_TOKENS,
-                             output_logits=True, return_dict_in_generate=True)
+                             output_logits=True, return_dict_in_generate=True,
+                             **cache_kwargs(cache))
     new = gen.sequences[0, ids.shape[1]:].tolist()
     # one [1, vocab] tensor per generated token
     lp = torch.stack([torch.log_softmax(step[0].float(), dim=-1) for step in gen.logits])
     return new, top_k_rows(lp)
 
 
-def teacher_forced(torch, model, ids, ref):
+def teacher_forced(torch, model, ids, ref, cache=None):
     """The reference's greedy ids fed back one at a time, in the same shape as the free run.
 
     The prompt is prefilled once, then each of the reference's ids goes in as a one-token step
@@ -300,7 +413,7 @@ def teacher_forced(torch, model, ids, ref):
     n = len(ref["greedy_ids"])
     rows = []
     with torch.no_grad():
-        out = model(input_ids=ids, use_cache=True, logits_to_keep=1)
+        out = model(input_ids=ids, use_cache=True, logits_to_keep=1, **cache_kwargs(cache))
         rows.append(out.logits[0, -1].float())
         for token in ref["greedy_ids"][:-1]:  # the last id's own next-token row is not needed
             step = torch.tensor([[token]], device=ids.device)
@@ -318,7 +431,7 @@ def teacher_forced(torch, model, ids, ref):
     }
 
 
-def run_all(torch, model, tok, prompts, refs, eos):
+def run_all(torch, model, tok, prompts, refs, eos, cache=None):
     results = []
     for p in prompts:
         o = p["options"]
@@ -329,7 +442,7 @@ def run_all(torch, model, tok, prompts, refs, eos):
         if ids.shape[1] + NEW_TOKENS > model.config.max_position_embeddings:
             sys.exit(f"{p['id']}: {ids.shape[1]} prompt tokens + {NEW_TOKENS} do not fit in the "
                      f"model's {model.config.max_position_embeddings} positions")
-        new, top = free_run(torch, model, ids)
+        new, top = free_run(torch, model, ids, cache)
         assert len(new) == NEW_TOKENS or new[-1] in eos, (p["id"], len(new))
         result = {"id": p["id"], "messages": p["messages"], "options": o, "text": text,
                   "input_ids": ids[0].tolist(), "greedy_ids": new,
@@ -338,14 +451,14 @@ def run_all(torch, model, tok, prompts, refs, eos):
             ref = refs[p["id"]]
             if ref["input_ids"] != result["input_ids"]:
                 sys.exit(f"{p['id']}: the prompt's token ids differ from the reference's")
-            result["teacher_forced"] = teacher_forced(torch, model, ids, ref)
+            result["teacher_forced"] = teacher_forced(torch, model, ids, ref, cache)
         results.append(result)
         print(p["id"], len(ids[0]), "prompt tokens,", len(new), "generated, peak",
               f"{torch.cuda.max_memory_allocated() / 2**30:.1f} GiB allocated", flush=True)
     return results
 
 
-def dump_hidden(torch, model, tok, prompt, dump_dir):
+def dump_hidden(torch, model, tok, prompt, dump_dir, cache=None):
     """Embeddings and each decoder layer's output over the prompt, BF16 [tokens, hidden]."""
     from safetensors.torch import save_file
     target = Path(dump_dir) / f"hidden-{prompt['id']}.safetensors"
@@ -370,7 +483,7 @@ def dump_hidden(torch, model, tok, prompt, dump_dir):
         hooks.append(layer.register_forward_hook(keep(f"layer.{i}")))
     try:
         with torch.no_grad():
-            model(input_ids=ids)
+            model(input_ids=ids, **cache_kwargs(cache))
     finally:
         for h in hooks:
             h.remove()
@@ -485,6 +598,18 @@ def main():
                          "same cache, to check it is this checkpoint's BF16 model")
         if args.nudge_rope_freq and ref_manifest["attention_implementation"] != args.attention:
             sys.exit("--nudge-rope-freq nudges its reference: the same --attention")
+        ours = (args.kv_cache_dtype, args.gemm_a)
+        # The quality run of a configuration: eager, from a reference with neither option. It
+        # is broad (any eager BF16-configuration reference of either revision); the later
+        # commands guard what it feeds: `cargo xtask oracle-tolerances` refuses a second or third
+        # reference of another configuration, `cargo xtask oracle-quality` a lossy reference.
+        lossy_quality = (args.attention == "eager" and not args.nudge_rope_freq
+                         and ref_manifest["attention_implementation"] == "eager"
+                         and configuration(ref_manifest) == ("bf16", "bf16"))
+        if configuration(ref_manifest) != ours and not lossy_quality:
+            sys.exit(f"--teacher-forced-from was made with kv_cache_dtype, gemm_a "
+                     f"{configuration(ref_manifest)}, this run {ours}: a set shares its "
+                     "configuration")
         if ref_manifest.get("hf_overrides") != args.hf_overrides:
             sys.exit("--teacher-forced-from was made with other --hf-overrides")
         if ref_manifest["prompts_json_sha256"] != sha256(prompts_path):
@@ -512,7 +637,9 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
-    if args.attention in ("torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p"):
+    lossy = args.kv_cache_dtype != "bf16" or args.gemm_a != "bf16"
+    if args.attention in ("torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p") or lossy \
+            or args.nudge_route:
         sys.path.insert(0, str(here))
     if args.attention == "torclm_bf16p":
         import bf16p_attention
@@ -538,12 +665,37 @@ def main():
         if differ:
             sys.exit(f"the quality run's reference model {ref_manifest['model']} is not this "
                      f"checkpoint's BF16 model: their configurations differ in {differ}")
+    fp8_weights = None
+    if args.gemm_a != "bf16":
+        import w8a8
+        fp8_weights = w8a8.load_fp8(model_dir)
+        w8a8.check_codes(model, fp8_weights)  # the codes are the loaded weights, bit for bit
     model = model.to("cuda").eval()
+    expected = 7 * model.config.num_hidden_layers + 1  # q, k, v, o, gate, up, down; lm_head
     if args.attention in THIRD_REFERENCES:
         routed = gemm_route.route_linears(model)
-        expected = 7 * model.config.num_hidden_layers + 1  # q, k, v, o, gate, up, down; lm_head
         if routed != expected:
             sys.exit(f"{args.attention} routed {routed} projections, expected {expected}")
+    if args.nudge_route:
+        import gemv_route
+        routed = gemv_route.route_small_calls(model)
+        if routed != expected:
+            sys.exit(f"--nudge-route routed {routed} projections, expected {expected}")
+    if args.gemm_a != "bf16":
+        order = "blocked" if args.attention in THIRD_REFERENCES else "fake"
+        accumulation = (w8a8.parse_accumulation(args.mma_accumulation)
+                        if order == "blocked" else None)
+        routed = w8a8.route_linears(model, order, accumulation, fp8_weights, keep=args.gemm_a_keep)
+        want = 7 * model.config.num_hidden_layers
+        want -= {None: 0, "qkv": 3, "o": 1, "gate_up": 2, "down": 1}[args.gemm_a_keep] * \
+            model.config.num_hidden_layers
+        if routed != want:
+            sys.exit(f"--gemm-a {args.gemm_a} routed {routed} projections, expected {want}")
+        del fp8_weights  # each routed projection holds its own codes on the device
+    cache = None
+    if args.kv_cache_dtype == "fp8":
+        import fp8_kv
+        cache = lambda: fp8_kv.Fp8RoundedCache(config=model.config)
     nudge = nudge_rope(torch, model) if args.nudge_rope_freq else {}
     rope = rope_facts(model, args.hf_overrides)
     attention = contextlib.nullcontext  # a new context for each run: sdpa_kernel's is single-use
@@ -566,14 +718,14 @@ def main():
         for k in range(args.reruns):
             print(f"run {k + 1} of {args.reruns}", flush=True)
             with attention():
-                runs.append(run_all(torch, model, tok, prompts, refs, eos))
+                runs.append(run_all(torch, model, tok, prompts, refs, eos, cache))
         for k, later in enumerate(runs[1:], start=2):
             for a, b in zip(runs[0], later):
                 if a != b:
                     sys.exit(f"run {k} differs from run 1 at {a['id']}: nothing written")
         if args.dump_hidden:
             dump_hidden(torch, model, tok, next(p for p in prompts if p["id"] == args.dump_hidden),
-                        args.dump_dir)
+                        args.dump_dir, cache)
         for result in runs[0]:
             (tmp / f"{result['id']}.json").write_text(
                 json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -606,6 +758,7 @@ def main():
             manifest["rope"] = rope
         manifest.update(weight_fields)
         manifest.update(nudge)
+        manifest.update(option_fields(args, here))
         if args.attention in ("torclm_bf16p", "torclm_gemm_bf16p"):
             manifest["bf16p_attention_py_sha256"] = sha256(here / "bf16p_attention.py")
             manifest["fp32_matmul"] = "TF32 off"

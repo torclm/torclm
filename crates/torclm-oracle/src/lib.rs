@@ -8,8 +8,9 @@
 //!   rule, and `docs/checks.md` repeats it;
 //! - [`tolerances`]: the tolerances, derived from the gap between two references and written
 //!   down before TorcLM runs a forward pass ([`spread`], [`tolerances()`]);
-//! - [`sensitivity`]: each prompt's sensitivity to a one-FP32-step nudge, measured when the
-//!   references are made, which the default mode's verdicts read;
+//! - [`sensitivity`]: each prompt's sensitivity to the nudges (a RoPE frequency by one FP32 step,
+//!   the kernel route), measured when the references are made, which the default mode's
+//!   verdicts read;
 //! - [`quality`]: a quantized checkpoint's top-1 agreement and KL against the BF16 model's
 //!   reference, informative;
 //! - [`rope_dump`]: the RoPE tables dumped from the reference implementation ([`RopeDump`]).

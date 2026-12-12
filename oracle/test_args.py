@@ -211,6 +211,97 @@ class Fp8AndSensitivity(unittest.TestCase):
         self.assertEqual(Rotary.inv_freq.tolist(), [1.0 + 2.0 ** -23, 0.5])
 
 
+class LossyOptions(unittest.TestCase):
+    """0.4.0's options: the FP8 KV cache, FP8 activations (W8A8), the route nudge; their
+    refusals and manifest fields."""
+
+    base = ["--model", "m", "--out", "o"]
+
+    def parse(self, extra):
+        return generate.parse_args(self.base + extra)
+
+    def rejected(self, extra, says):
+        err = StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit):
+            generate.parse_args(self.base + extra)
+        self.assertIn(says, err.getvalue())
+
+    def test_defaults_record_nothing(self):
+        a = self.parse([])
+        self.assertEqual((a.kv_cache_dtype, a.gemm_a, a.gemm_a_keep, a.mma_accumulation,
+                          a.nudge_route), ("bf16", "bf16", None, None, False))
+        self.assertEqual(generate.option_fields(a, Path(generate.__file__).parent), {})
+        self.assertEqual(generate.configuration({}), ("bf16", "bf16"))
+
+    def test_the_configurations(self):
+        here = Path(generate.__file__).parent
+        sha = lambda name: generate.sha256(here / name)
+        kv = self.parse(["--attention", "torclm_bf16p", "--kv-cache-dtype", "fp8"])
+        self.assertEqual(generate.option_fields(kv, here), {
+            "kv_cache_dtype": "fp8", "fp8_rows_py_sha256": sha("fp8_rows.py"),
+            "fp8_kv_py_sha256": sha("fp8_kv.py")})
+        a8 = self.parse(["--dequantize-fp8", "--attention", "torclm_bf16p", "--gemm-a", "fp8"])
+        self.assertEqual(generate.option_fields(a8, here), {
+            "gemm_a": "fp8", "fp8_rows_py_sha256": sha("fp8_rows.py"),
+            "w8a8_py_sha256": sha("w8a8.py")})
+        third = self.parse(["--dequantize-fp8", "--attention", "torclm_gemm_bf16p",
+                            "--teacher-forced-from", "r", "--gemm-a", "fp8:keep=down",
+                            "--kv-cache-dtype", "fp8", "--mma-accumulation", "narrower:13"])
+        fields = generate.option_fields(third, here)
+        self.assertEqual((fields["gemm_a"], fields["kv_cache_dtype"], fields["mma_accumulation"],
+                          third.gemm_a_keep), ("fp8-except-down", "fp8", "narrower:13", "down"))
+        self.assertEqual(generate.configuration(fields), ("fp8", "fp8-except-down"))
+        # Every option on the other attentions (the quality run is eager).
+        for attention in ("eager", "sdpa"):
+            self.parse(["--attention", attention, "--kv-cache-dtype", "fp8"])
+
+    def test_the_route_nudge(self):
+        here = Path(generate.__file__).parent
+        a = self.parse(["--attention", "torclm_gemm_bf16p", "--teacher-forced-from", "r",
+                        "--nudge-route"])
+        self.assertEqual(generate.option_fields(a, here), {
+            "nudge": "route: decode rows on the GEMV order",
+            "gemv_route_py_sha256": generate.sha256(here / "gemv_route.py")})
+        self.assertEqual(generate.NUDGE_ROUTE, "route: decode rows on the GEMV order")
+        self.parse(["--attention", "torclm_gemm", "--teacher-forced-from", "r", "--nudge-route"])
+
+    def test_refusals(self):
+        self.rejected(["--kv-cache-dtype", "fp16"], "invalid choice")
+        for bad in ("fp4", "fp8:keep=gate", "fp8:down", "bf16:keep=down"):
+            self.rejected(["--dequantize-fp8", "--gemm-a", bad], "--gemm-a")
+        self.rejected(["--gemm-a", "fp8"], "needs --dequantize-fp8")
+        for flag in (["--kv-cache-dtype", "fp8"], ["--dequantize-fp8", "--gemm-a", "fp8"]):
+            self.rejected(["--attention", "torclm_gemm", "--teacher-forced-from", "r"] + flag,
+                          "--exact")
+        third = ["--dequantize-fp8", "--attention", "torclm_gemm_bf16p", "--teacher-forced-from",
+                 "r", "--gemm-a", "fp8"]
+        self.rejected(third, "needs --mma-accumulation")
+        self.rejected(third + ["--mma-accumulation", "narrower:24"], "--mma-accumulation")
+        self.rejected(third + ["--mma-accumulation", "fp32"], "--mma-accumulation")
+        self.rejected(["--mma-accumulation", "wider"], "for the third reference")
+        self.rejected(["--dequantize-fp8", "--attention", "torclm_bf16p", "--gemm-a", "fp8",
+                       "--mma-accumulation", "wider"], "for the third reference")
+        self.rejected(["--attention", "torclm_bf16p", "--teacher-forced-from", "r",
+                       "--nudge-route"], "nudges a third reference")
+        self.rejected(["--attention", "torclm_gemm_bf16p", "--teacher-forced-from", "r",
+                       "--nudge-route", "--nudge-rope-freq"], "one nudge a run")
+        self.rejected(["--attention", "torclm_gemm_bf16p", "--nudge-route"], "third reference")
+
+    def test_accumulation_names_agree_with_w8a8(self):
+        try:
+            import w8a8
+        except ImportError:
+            return  # w8a8 needs torch
+        for text in ("wider", "fp32-rn", "narrower:1", "narrower:23", "narrower:24",
+                     "narrower:0", "narrower:07", "fp32", "narrower:x"):
+            try:
+                w8a8.parse_accumulation(text)
+                ok = True
+            except ValueError:
+                ok = False
+            self.assertEqual(bool(generate.ACCUMULATION.fullmatch(text)), ok, text)
+
+
 class HubId(unittest.TestCase):
     def test_from_cache_snapshot(self):
         rev = "0" * 40

@@ -89,9 +89,13 @@ oracle-tolerances`, see `docs/checks.md`).
   name their `generate.py` by its earlier hashes; the Qwen3-4B ones were made with this version.
 - `python3 -m unittest discover -s oracle` checks the argument rules (and `long_prompts.py`'s
   selection) without a GPU. With torch installed (the oracle image, or a local virtual
-  environment with `torch`, `safetensors` and `numpy`) it also checks `bf16p_attention.py` and
-  `fp8_dequantize.py` on the CPU, and with `transformers` the FP8 cross-check and the loading of
-  a dequantized checkpoint on a tiny synthetic one; without them those tests are skipped.
+  environment with `torch`, `safetensors` and `numpy`) it also checks `bf16p_attention.py`,
+  `fp8_dequantize.py` and 0.4.0's `fp8_rows.py`, `w8a8.py` and `gemv_route.py`'s plain model on
+  the CPU, and with `transformers` the FP8 cross-check, the loading of a dequantized checkpoint
+  and `fp8_kv.py` on a tiny synthetic one; without them those tests are skipped. With a GPU (the
+  oracle image) it also checks the rounding vectors there and `gemv_route.py`'s Triton kernel
+  against its plain model. Run it from the repository: `test_fp8_rows.py` reads the engine's
+  vectors in `crates/torclm-reference/tests/data/`.
 
 ## The default mode's references: `torclm_bf16p`
 
@@ -251,6 +255,125 @@ cargo xtask oracle-tolerances --reference <rev>-bf16p --second <rev>-bf16p-sdpa 
 cargo xtask oracle-sensitivity --reference <rev>-bf16p --nudged <rev>-bf16p-nudge --tolerances tolerances-<rev8>-bf16p.json --out tolerances-<rev8>-bf16p.sensitivity.json
 cargo xtask oracle-quality --reference <bf16 model's -fp32r folder> --candidate <rev>-quality --out quality-<rev8>.json
 ```
+
+## 0.4.0: an FP8 KV cache, FP8 activations and the route nudge
+
+TorcLM 0.4.0 adds two lossy options: an FP8 KV cache (`--kv-cache-dtype fp8`) and FP8
+activations on the GEMM route for FP8 checkpoints (`--gemm-a fp8`, W8A8). Each is held to its own
+references, made before the engine's first forward pass with the option, by the rule of the
+lossy modes (three references, one computing as the GPU does; limits from the widest gap;
+sensitivity measured when the references are made). The references are those of the default
+mode (`torclm_bf16p`, its sdpa second and `torclm_gemm_bf16p` third) with the option's rounding
+reproduced where the engine rounds. Both options share one row rounding, `fp8_rows.py`, the same
+as the engine's (`torclm_reference::fp8_rows`), checked bit for bit against the engine's committed
+vectors (`test_fp8_rows.py`, on the CPU and the GPU):
+
+- *a row of 128 values* (each a BF16 value widened to FP32): `amax = max |x|`, `s = amax / 448`
+  (an FP32 division; `s = 1` when `amax` is 0), each code `x / s` (a division per value) rounded
+  to the nearest e4m3 value, ties to even, saturated to ±448;
+- *a code read back*: `bf16_rne(e4m3(code) * s)`, the product in FP32.
+
+**`--kv-cache-dtype fp8`** (`fp8_kv.py`, any checkpoint). The engine stores each key and value
+row (one position, one KV head, the 128 values after the norm and RoPE) as codes with one scale,
+and every attention read, the prompt's own rows included, sees them read back.
+`Fp8RoundedCache` is transformers' `DynamicCache` whose `update` rounds each new row once and
+stores the read-back BF16 values: every attention call reads what the engine's pool returns, a
+row is never rounded twice, and a prompt prefilled whole stores the bits a chunked one stores
+(`test_fp8_kv.py`).
+
+**`--gemm-a fp8`** (`w8a8.py`, an FP8 checkpoint, with `--dequantize-fp8`). The engine runs a
+projection on its tensor-core GEMM when a step has more than 16 rows; there W8A8 quantizes the
+BF16 input per row and per 128 values and multiplies the codes with the checkpoint's own e4m3
+weights and FP32 scale grid (the block checkpoint's 128 × 128 cells, the per-tensor
+checkpoint's one value filling its grid; NVIDIA's static `input_scale` is not used). Calls of
+16 rows or fewer, decode rows and short prompts, run on the GEMV with the BF16 dequantized
+weight, as in 0.3.0. So the references route the q, k, v, o, gate, up and down projections of
+every call of more than 16 rows through the formula, and leave the others (and `lm_head`, BF16
+in every checkpoint) as they were. The codes are read from the snapshot as stored and checked
+against the loaded weights: dequantized by `fp8_dequantize.py`'s rule they give the model's BF16
+weights bit for bit. Two orders of the same formula, `y[r][c] = Σ_kb P · a_s[r][kb] ·
+g[c/128][kb]` with `P` the block's sum of 128 products:
+
+- `fake`, for the first and second references: the formula's value in float64 (each `P` exact,
+  since e4m3 products and their sums of 128 fit float64's 53 bits), rounded once to BF16;
+- `blocked`, for the third: the kernel's order. For each 128-wide block in ascending order, the
+  block's partial from four FP8 MMAs of 32 values as the hardware accumulates them, `t = p ×
+  a_s` in FP32, `acc = fma(t, g, acc)` in FP32 (one rounding), then `y = bf16_rne(acc)`.
+  `--mma-accumulation` names the model the engine's probe found (0.4.0's K5a): `wider` (each MMA
+  is `rn32(C + the exact sum)`, the four chained through `C`), `fp32-rn` (each product added to
+  `C` in `k` order, every sum rounded to FP32; chained the same way), or `narrower:<b>` (the
+  terms truncated toward zero to `b` bits below the largest term's leading bit, summed exactly,
+  rounded to FP32; each MMA from zero and the four results added in FP32, as the kernel then
+  promotes every MMA). A model the probe finds outside these three needs a new one here first.
+
+`--gemm-a fp8:keep=<projection>` (`qkv`, `o`, `gate_up`, `down`) leaves one projection on BF16
+activations: the engine's `fp8-except-<projection>`, the fallback the owner's decision of 12
+December 2026 allows should all-FP8 fail its references. `test_w8a8.py` checks the formula
+against exact arithmetic, `blocked` against `fake` on inputs where every step is exact (for each
+model) and against the kernel's order written out by hand, the 16-row rule, the kept projection,
+and a tiny synthetic checkpoint routed end to end.
+
+**The manifest** records `kv_cache_dtype` (`fp8`) and `gemm_a` (`fp8` or
+`fp8-except-<projection>`) only when they are not BF16, so other manifests keep their shape, with
+`fp8_rows_py_sha256`, `fp8_kv_py_sha256`, `w8a8_py_sha256` and, for the third reference,
+`mma_accumulation`. A run teacher-forced from a reference must have its configuration (the
+quality run excepted: eager, from a reference with neither option). `--attention torclm_gemm`
+(the `--exact` sets) takes neither option. The engine's verdicts refuse references of another
+configuration, naming both (`docs/checks.md`).
+
+**The configurations** (seven, default mode only): `kv8` on each of the three checkpoints, `a8`
+and `kv8a8` on each FP8 checkpoint. Each has the standard set and the YaRN standard set, blocking,
+in folders named `<revision>-bf16p-<cfg>` (first), `-sdpa`, `-gemm` (third), `-nudge` (RoPE
+nudge) and `-route` (route nudge), and `-yarn4` beside them for YaRN
+(`<revision>-bf16p-<cfg>-yarn4`, `…-yarn4-sdpa`, …); the tolerances
+`tolerances-<rev8>-bf16p-<cfg>[-yarn4].json` and their `.sensitivity.json`. The long sets are
+not made again: the FP8 KV configurations run against the existing long references, for
+information (`--cross-precision-info`, `docs/checks.md`).
+
+**The route nudge** (the owner's decision of 11 December 2026, for the reference sets made from
+0.4.0 on). The third reference takes every projection on the GEMM order; `--nudge-route` runs it
+again with every call of 16 rows or fewer (decode rows, `lm_head` included) on the engine's GEMV
+order instead (`gemv_route.py`: lane `l` of a warp takes the 8-value groups `l`, `l + 32`, …,
+adds their products in value order to its FP32 accumulator, then the butterfly `xor 16, 8, 4, 2,
+1` and one rounding: `gemv_reference`'s order, as a Triton kernel beside a plain PyTorch model of
+it). Nothing else changes. Its manifest records `nudge` (`"route: decode rows on the GEMV
+order"`) and `gemv_route_py_sha256`. `cargo xtask oracle-sensitivity` takes both nudged runs
+(`--nudged` twice) and measures the RoPE nudge against the first reference and the route nudge
+against the third (`--third`), on the first's positions and ids, so each measure is its nudge's
+alone. A prompt either nudge moves past half a limit is sensitive, and the file says which nudge
+did (`by`). The route run must share the third reference's `mma_accumulation` and file hashes,
+and a configuration's file must hold both nudges (`docs/checks.md`).
+
+**Quality and the noise floor** (informative). Each configuration's quality run is the eager
+reference with the configuration's roundings (`--exact` rules otherwise), teacher-forced from the
+BF16 model's `-fp32r` reference (`<revision>-<cfg>-quality`); `cargo xtask oracle-quality` gives
+its top-1 agreement and KL against BF16 (a BF16 checkpoint's run with an FP8 cache is accepted as
+a candidate, and the file names the candidate's configuration). The W8A8 ablation keeps each
+projection in turn (`<revision>-a8-keep-<p>-quality`). The KL between the two publishers' FP8
+copies of the same model, from their existing quality runs, is the noise floor the figures are
+read against: the size of a quantization difference two publishers already accept.
+
+The commands, for one FP8 checkpoint and the `kv8a8` configuration (in the container as above,
+with this folder mounted over the image's copy; `<A>` the accumulation model the probe found;
+`kv8` drops `--gemm-a fp8` and `--mma-accumulation`, `a8` drops `--kv-cache-dtype fp8`; a BF16
+checkpoint drops `--dequantize-fp8` and takes `kv8` only):
+
+```
+python generate.py --model <snapshot> --dequantize-fp8 --kv-cache-dtype fp8 --gemm-a fp8 --attention torclm_bf16p --out <rev>-bf16p-kv8a8
+python generate.py --model <snapshot> --dequantize-fp8 --kv-cache-dtype fp8 --gemm-a fp8 --attention sdpa --teacher-forced-from <rev>-bf16p-kv8a8 --out <rev>-bf16p-kv8a8-sdpa
+python generate.py --model <snapshot> --dequantize-fp8 --kv-cache-dtype fp8 --gemm-a fp8 --mma-accumulation <A> --attention torclm_gemm_bf16p --teacher-forced-from <rev>-bf16p-kv8a8 --out <rev>-bf16p-kv8a8-gemm
+python generate.py --model <snapshot> --dequantize-fp8 --kv-cache-dtype fp8 --gemm-a fp8 --attention torclm_bf16p --nudge-rope-freq --teacher-forced-from <rev>-bf16p-kv8a8 --out <rev>-bf16p-kv8a8-nudge
+python generate.py --model <snapshot> --dequantize-fp8 --kv-cache-dtype fp8 --gemm-a fp8 --mma-accumulation <A> --attention torclm_gemm_bf16p --nudge-route --teacher-forced-from <rev>-bf16p-kv8a8 --out <rev>-bf16p-kv8a8-route
+python generate.py --model <snapshot> --dequantize-fp8 --kv-cache-dtype fp8 --gemm-a fp8 --teacher-forced-from <bf16 model's -fp32r folder> --out <rev>-kv8a8-quality
+cargo xtask oracle-tolerances --reference <rev>-bf16p-kv8a8 --second <rev>-bf16p-kv8a8-sdpa --third <rev>-bf16p-kv8a8-gemm --widest-pair --corpus-gap-floor --out tolerances-<rev8>-bf16p-kv8a8.json
+cargo xtask oracle-sensitivity --reference <rev>-bf16p-kv8a8 --nudged <rev>-bf16p-kv8a8-nudge --nudged <rev>-bf16p-kv8a8-route --third <rev>-bf16p-kv8a8-gemm --tolerances tolerances-<rev8>-bf16p-kv8a8.json --out tolerances-<rev8>-bf16p-kv8a8.sensitivity.json
+cargo xtask oracle-quality --reference <bf16 model's -fp32r folder> --candidate <rev>-kv8a8-quality --out quality-<rev8>-kv8a8.json
+```
+
+Cost: `w8a8.py` computes in float64 on the GPU, the `blocked` order an MMA at a time, so a W8A8
+reference's prompts take longer than 0.3.0's; `narrower:<b>` holds every product of an MMA at
+once and goes through the rows in slices to bound its memory. Host memory adds the checkpoint's
+codes (one byte a weight) to the dequantized load's peak.
 
 ## Long contexts: YaRN
 
