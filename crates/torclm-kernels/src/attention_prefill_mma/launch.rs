@@ -12,20 +12,25 @@ use crate::Bf16;
 use crate::attention_prefill::{PrefillRows, check_launch};
 use crate::paged::PagedRows;
 
-/// The tensor-core prefill attention kernel, loaded on a device.
+/// The tensor-core prefill attention kernels, loaded on a device: over a BF16 pool, and over an
+/// FP8 one ([`AttentionPrefillMmaKernels::attention_fp8`]).
 pub struct AttentionPrefillMmaKernels {
     module: kernels::LoadedModule,
+    pub(super) fp8: super::fp8::Fp8Module,
 }
 
 impl AttentionPrefillMmaKernels {
-    /// Loads the kernel compiled into this program (`cargo oxide build`, never JIT).
+    /// Loads the kernels compiled into this program (`cargo oxide build`, never JIT).
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
         // SAFETY: the module is this crate's own `#[cuda_module]`, and the artifact that
         // `cargo oxide build` embeds is compiled from exactly this source.
         let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
             detail: e.to_string(),
         })?;
-        Ok(Self { module })
+        Ok(Self {
+            module,
+            fp8: super::fp8::Fp8Module::load(ctx)?,
+        })
     }
 
     /// Attention for the prompt rows of `rows`, written to their rows of `out` (the other rows

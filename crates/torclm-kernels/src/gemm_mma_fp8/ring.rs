@@ -122,15 +122,6 @@ pub(crate) unsafe fn issue_fp8<const ROWS_A: usize, const ROWS_B: usize, const S
     unsafe { cp_async_commit_group() };
 }
 
-/// The two FP8 values of `pair` dequantized by `fp8::dequant` and packed as an MMA operand
-/// register: two BF16 values, the low byte's in the low half. `dequant` returns BF16 values
-/// widened to FP32, so the top half of each is its bits.
-#[inline(always)]
-fn packed(pair: u16, scale: f32) -> u32 {
-    let (lo, hi) = fp8::dequant(pair, scale);
-    (lo.to_bits() >> 16) | (hi.to_bits() & 0xffff_0000)
-}
-
 /// Thread `tid`'s share of an FP8 stage of `ROWS` rows dequantized into a BF16 stage laid out as
 /// `gemm_mma`'s (rows of 32 values, its XOR swizzle), so `gemm_mma`'s `ldmatrix` reads give the
 /// `B` fragments: chunk `tid % 2` of rows `tid / 2 + 128 c` (16 FP8 values, values `16 (tid % 2)
@@ -162,16 +153,16 @@ pub(crate) unsafe fn dequantize_stage<const ROWS: usize>(
         unsafe {
             let w = (*fp8.add(b_chunk_word(row, q)).cast::<U32x4>()).to_array();
             *bf16.add(chunk_word(row, 2 * q)).cast::<U32x4>() = U32x4::new([
-                packed(w[0] as u16, scale),
-                packed((w[0] >> 16) as u16, scale),
-                packed(w[1] as u16, scale),
-                packed((w[1] >> 16) as u16, scale),
+                fp8::dequant_bf16x2(w[0] as u16, scale),
+                fp8::dequant_bf16x2((w[0] >> 16) as u16, scale),
+                fp8::dequant_bf16x2(w[1] as u16, scale),
+                fp8::dequant_bf16x2((w[1] >> 16) as u16, scale),
             ]);
             *bf16.add(chunk_word(row, 2 * q + 1)).cast::<U32x4>() = U32x4::new([
-                packed(w[2] as u16, scale),
-                packed((w[2] >> 16) as u16, scale),
-                packed(w[3] as u16, scale),
-                packed((w[3] >> 16) as u16, scale),
+                fp8::dequant_bf16x2(w[2] as u16, scale),
+                fp8::dequant_bf16x2((w[2] >> 16) as u16, scale),
+                fp8::dequant_bf16x2(w[3] as u16, scale),
+                fp8::dequant_bf16x2((w[3] >> 16) as u16, scale),
             ]);
         }
         c += 1;
@@ -205,7 +196,10 @@ pub(crate) unsafe fn b_fragment(
             *chunk.add(2 * t + 8).cast::<u16>(),
         )
     };
-    [packed(lo, scale), packed(hi, scale)]
+    [
+        fp8::dequant_bf16x2(lo, scale),
+        fp8::dequant_bf16x2(hi, scale),
+    ]
 }
 
 #[cfg(test)]
