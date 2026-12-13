@@ -1,0 +1,80 @@
+{
+  "reference": {
+    "folder": "b968826d9c46dd6066d109eabc6255188de91218-fp32r",
+    "model": "Qwen/Qwen3-8B",
+    "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "weights": "bf16"
+  },
+  "model": "nvidia/Qwen3-8B-FP8",
+  "revision": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5",
+  "all_fp8": {
+    "file": "quality-2cebc4c8-a8.json",
+    "sha256": "4ec7a432f1d26e5dbd825c9da231fe164b5a97ddd1346542d71051724e0e0bfe",
+    "folder": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-a8-quality",
+    "gemm_a": "fp8",
+    "corpus": {
+      "positions": 408,
+      "top1_agreement": 0.9950980392156863,
+      "kl": 0.006002569187881667
+    }
+  },
+  "kept": [
+    {
+      "file": "quality-2cebc4c8-a8-keep-qkv.json",
+      "sha256": "667dc3829ab31adcbefc3f3d05edfef7be159c9c2ffbe48dea034c293f153c8d",
+      "folder": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-a8-keep-qkv-quality",
+      "gemm_a": "fp8-except-qkv",
+      "corpus": {
+        "positions": 408,
+        "top1_agreement": 0.9950980392156863,
+        "kl": 0.004475523893350069
+      },
+      "projection": "qkv",
+      "kl_lowered_by": 0.0015270452945315982
+    },
+    {
+      "file": "quality-2cebc4c8-a8-keep-o.json",
+      "sha256": "7671359222814451b12bd0c125f30a19d7097e23e4b85f4be71e8d9abc325d96",
+      "folder": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-a8-keep-o-quality",
+      "gemm_a": "fp8-except-o",
+      "corpus": {
+        "positions": 408,
+        "top1_agreement": 0.9926470588235294,
+        "kl": 0.005285347008090084
+      },
+      "projection": "o",
+      "kl_lowered_by": 0.0007172221797915827
+    },
+    {
+      "file": "quality-2cebc4c8-a8-keep-gate_up.json",
+      "sha256": "a14ef8845e32d95d33699ae899df111ef145efa16dfb23a820bd17d87e3c8c7d",
+      "folder": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-a8-keep-gate_up-quality",
+      "gemm_a": "fp8-except-gate_up",
+      "corpus": {
+        "positions": 408,
+        "top1_agreement": 0.9975490196078431,
+        "kl": 0.004756137461399992
+      },
+      "projection": "gate_up",
+      "kl_lowered_by": 0.0012464317264816753
+    },
+    {
+      "file": "quality-2cebc4c8-a8-keep-down.json",
+      "sha256": "24a399150674e0a29efcf5ba1ee0e1e244a38473f6bbccb8c66b90a40b6fb991",
+      "folder": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-a8-keep-down-quality",
+      "gemm_a": "fp8-except-down",
+      "corpus": {
+        "positions": 408,
+        "top1_agreement": 0.9926470588235294,
+        "kl": 0.004707661605728846
+      },
+      "projection": "down",
+      "kl_lowered_by": 0.0012949075821528213
+    }
+  ],
+  "named": "qkv",
+  "named_lowers_the_kl": true,
+  "method": "each run teacher-forced from the BF16 reference (oracle-quality); kl_lowered_by: the all-FP8 run's corpus KL minus the run's; named: the projection whose run has the lowest corpus KL against BF16, that is whose BF16 activations lower it the most",
+  "date": "2026-12-13",
+  "rule": "the only projection the W8A8 default may keep on BF16 activations (the owner's decision of 12 December 2026), named from reference-side data before any engine run"
+}

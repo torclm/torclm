@@ -1,0 +1,80 @@
+{
+  "reference": {
+    "folder": "b968826d9c46dd6066d109eabc6255188de91218-fp32r",
+    "model": "Qwen/Qwen3-8B",
+    "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "weights": "bf16"
+  },
+  "model": "Qwen/Qwen3-8B-FP8",
+  "revision": "220b46e3b2180893580a4454f21f22d3ebb187d3",
+  "all_fp8": {
+    "file": "quality-220b46e3-a8.json",
+    "sha256": "18c2b6c2d95ce9fb1ab0c49e023bb35d80c8ebb843cb0726e182346656283664",
+    "folder": "220b46e3b2180893580a4454f21f22d3ebb187d3-a8-quality",
+    "gemm_a": "fp8",
+    "corpus": {
+      "positions": 408,
+      "top1_agreement": 0.9779411764705882,
+      "kl": 0.006466930934747697
+    }
+  },
+  "kept": [
+    {
+      "file": "quality-220b46e3-a8-keep-qkv.json",
+      "sha256": "2c89d35523c72464f65b2a84077032479adc6411def2dabff9af4d94bd1908d0",
+      "folder": "220b46e3b2180893580a4454f21f22d3ebb187d3-a8-keep-qkv-quality",
+      "gemm_a": "fp8-except-qkv",
+      "corpus": {
+        "positions": 408,
+        "top1_agreement": 0.9828431372549019,
+        "kl": 0.005256394431742388
+      },
+      "projection": "qkv",
+      "kl_lowered_by": 0.0012105365030053092
+    },
+    {
+      "file": "quality-220b46e3-a8-keep-o.json",
+      "sha256": "eeb868b0af1661b20771324d2744368a19e9603e7d8f46f7b7a67160efb9a593",
+      "folder": "220b46e3b2180893580a4454f21f22d3ebb187d3-a8-keep-o-quality",
+      "gemm_a": "fp8-except-o",
+      "corpus": {
+        "positions": 408,
+        "top1_agreement": 0.9877450980392157,
+        "kl": 0.004382280105152592
+      },
+      "projection": "o",
+      "kl_lowered_by": 0.002084650829595105
+    },
+    {
+      "file": "quality-220b46e3-a8-keep-gate_up.json",
+      "sha256": "41763c80491efa8b95db123d8fd9c8e02571bb051e6bfc0df0b3b366f1ea955d",
+      "folder": "220b46e3b2180893580a4454f21f22d3ebb187d3-a8-keep-gate_up-quality",
+      "gemm_a": "fp8-except-gate_up",
+      "corpus": {
+        "positions": 408,
+        "top1_agreement": 0.9828431372549019,
+        "kl": 0.004971908683002299
+      },
+      "projection": "gate_up",
+      "kl_lowered_by": 0.0014950222517453975
+    },
+    {
+      "file": "quality-220b46e3-a8-keep-down.json",
+      "sha256": "a75df4c3ce4b0f7c14ece62f75f72c2599d1ebcf68d1c20fd9b267088080d898",
+      "folder": "220b46e3b2180893580a4454f21f22d3ebb187d3-a8-keep-down-quality",
+      "gemm_a": "fp8-except-down",
+      "corpus": {
+        "positions": 408,
+        "top1_agreement": 0.9852941176470589,
+        "kl": 0.005281653411567876
+      },
+      "projection": "down",
+      "kl_lowered_by": 0.0011852775231798209
+    }
+  ],
+  "named": "o",
+  "named_lowers_the_kl": true,
+  "method": "each run teacher-forced from the BF16 reference (oracle-quality); kl_lowered_by: the all-FP8 run's corpus KL minus the run's; named: the projection whose run has the lowest corpus KL against BF16, that is whose BF16 activations lower it the most",
+  "date": "2026-12-13",
+  "rule": "the only projection the W8A8 default may keep on BF16 activations (the owner's decision of 12 December 2026), named from reference-side data before any engine run"
+}

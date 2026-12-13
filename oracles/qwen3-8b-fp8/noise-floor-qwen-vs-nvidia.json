@@ -1,0 +1,79 @@
+{
+  "reference": {
+    "folder": "b968826d9c46dd6066d109eabc6255188de91218-fp32r",
+    "model": "Qwen/Qwen3-8B",
+    "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "weights": "bf16"
+  },
+  "candidate": {
+    "folder": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5-quality",
+    "model": "nvidia/Qwen3-8B-FP8",
+    "revision": "2cebc4c89e25abc17668c81b01dceaf3d8b914d5",
+    "weights": "fp8 e4m3 dequantized to bf16"
+  },
+  "baseline": {
+    "folder": "220b46e3b2180893580a4454f21f22d3ebb187d3-quality",
+    "model": "Qwen/Qwen3-8B-FP8",
+    "revision": "220b46e3b2180893580a4454f21f22d3ebb187d3",
+    "weights": "fp8 e4m3 dequantized to bf16"
+  },
+  "method": "the baseline and the candidate both teacher-forced from the reference; top1_agreement: the share of positions where the candidate's own top-1 id is the baseline's own top-1 id; kl: the mean over positions of KL(baseline || candidate) over the reference's top-20 ids (each run's log-probabilities of those ids) plus one bucket for the rest of the mass (1 - sum of the twenty probabilities, each side floored at rest_floor)",
+  "rest_floor": 1e-6,
+  "corpus": {
+    "positions": 408,
+    "top1_agreement": 0.9877450980392157,
+    "kl": 0.009607739339545427
+  },
+  "prompts": [
+    {
+      "prompt": "01-one-line",
+      "positions": 11,
+      "top1_agreement": 1.0,
+      "kl": 0.0011390145982858506
+    },
+    {
+      "prompt": "02-long-text",
+      "positions": 64,
+      "top1_agreement": 0.984375,
+      "kl": 0.021639065213651967
+    },
+    {
+      "prompt": "03-three-turns",
+      "positions": 16,
+      "top1_agreement": 0.9375,
+      "kl": 0.010962290376725081
+    },
+    {
+      "prompt": "04-tools",
+      "positions": 62,
+      "top1_agreement": 1.0,
+      "kl": 1.552461526484386e-7
+    },
+    {
+      "prompt": "05-thinking-on",
+      "positions": 64,
+      "top1_agreement": 0.984375,
+      "kl": 0.003454323968421129
+    },
+    {
+      "prompt": "06-thinking-off",
+      "positions": 64,
+      "top1_agreement": 0.984375,
+      "kl": 0.00344263613760293
+    },
+    {
+      "prompt": "07-french-chinese",
+      "positions": 63,
+      "top1_agreement": 0.9841269841269841,
+      "kl": 0.026348867145238212
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "positions": 64,
+      "top1_agreement": 1.0,
+      "kl": 0.0038396557508601813
+    }
+  ],
+  "date": "2026-12-12",
+  "rule": "informative: the noise floor, the difference between two quantized copies of the same model, never a gate"
+}
