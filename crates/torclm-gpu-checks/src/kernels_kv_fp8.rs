@@ -30,7 +30,7 @@ mod bench;
 mod decode;
 mod planted;
 mod refusals;
-mod rows;
+pub(crate) mod rows;
 mod small;
 mod store;
 

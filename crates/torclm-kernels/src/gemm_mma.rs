@@ -58,6 +58,7 @@ pub const INFO: ModuleInfo = ModuleInfo {
 
 pub(crate) mod ring;
 pub(crate) mod tiling;
+pub(crate) use tiling::tile_in_groups;
 
 use ring::{Operands, copy_chunk, issue_ring, x4_address};
 

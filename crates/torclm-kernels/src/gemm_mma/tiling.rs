@@ -153,7 +153,7 @@ pub const fn deep_tile(block: usize, m: usize, n: usize) -> (usize, usize) {
 
 /// Block `block`'s `(row tile, column tile)` of a `tiles_m x tiles_n` grid, in groups of
 /// [`GROUP_M`] row tiles, the row tile moving fastest within a group.
-const fn tile_in_groups(block: usize, tiles_m: usize, tiles_n: usize) -> (usize, usize) {
+pub(crate) const fn tile_in_groups(block: usize, tiles_m: usize, tiles_n: usize) -> (usize, usize) {
     let group_blocks = GROUP_M * tiles_n;
     let group = block / group_blocks;
     let first = group * GROUP_M;
