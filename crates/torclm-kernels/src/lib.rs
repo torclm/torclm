@@ -25,6 +25,7 @@ pub mod gemm_mma;
 pub mod gemm_mma_fp8;
 pub mod gemv;
 pub mod gemv_fp8;
+pub mod kv_fp8;
 pub mod launches;
 pub mod mma_probe;
 pub mod mma_tile;

@@ -313,8 +313,6 @@ pub(crate) enum KvView<'a> {
         k: &'a DeviceBuffer<Bf16>,
         v: &'a DeviceBuffer<Bf16>,
     },
-    // Read by the FP8 attention kernels (0.4.0 K3, K4).
-    #[allow(dead_code)]
     Fp8 {
         k: &'a DeviceBuffer<u8>,
         k_scales: &'a DeviceBuffer<f32>,
@@ -329,8 +327,6 @@ pub(crate) enum KvViewMut<'a> {
         k: &'a mut DeviceBuffer<Bf16>,
         v: &'a mut DeviceBuffer<Bf16>,
     },
-    // Written by the FP8 store (0.4.0 K3).
-    #[allow(dead_code)]
     Fp8 {
         k: &'a mut DeviceBuffer<u8>,
         k_scales: &'a mut DeviceBuffer<f32>,

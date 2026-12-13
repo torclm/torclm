@@ -35,6 +35,7 @@ use crate::attention::HEAD_DIM;
 use crate::paged::BLOCK_SIZE;
 use crate::registry::ModuleInfo;
 
+mod fp8;
 mod launch;
 
 pub use launch::{AttentionDecodeKernels, ONE_HEAD_WORK, heads_per_block};

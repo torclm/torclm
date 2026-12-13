@@ -60,7 +60,7 @@ mod tiles;
 use rows::{store_row, tile_row};
 
 pub use launch::AttentionPrefillKernels;
-pub(crate) use launch::check_launch;
+pub(crate) use launch::{check_launch, check_rows};
 pub use tiles::{PrefillRows, plan_tiles};
 
 /// Rows of a tile: the most consecutive prompt rows of one request a block takes.

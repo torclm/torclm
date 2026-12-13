@@ -18,6 +18,7 @@ mod kernels_gemm_mma_fp8;
 mod kernels_gemv;
 mod kernels_gemv_fp8;
 mod kernels_gemv_rows;
+mod kernels_kv_fp8;
 mod kernels_mma;
 mod kernels_rows;
 mod kit;
@@ -38,8 +39,10 @@ use torclm_model::{
 };
 
 fn main() -> ExitCode {
-    // The first line names the precision of the checks that open the model, or refuses it.
-    match resolved_precision() {
+    // The first line names the precision of the checks that open the model, or refuses it. A
+    // refusal (a bad `--model-dir` among them) fails the run and skips the checks that open the
+    // model, but the checks that need none still run.
+    let precision_refused = match resolved_precision() {
         Ok((config, auto)) => {
             println!(
                 "INFO {} for the checks that open the model{}",
@@ -49,12 +52,13 @@ fn main() -> ExitCode {
             if let Some(auto) = auto {
                 println!("INFO {auto}");
             }
+            false
         }
         Err(e) => {
             println!("FAIL precision: {e}");
-            return ExitCode::FAILURE;
+            true
         }
-    }
+    };
     let scratch = scratch_dir();
     let gpu = match Gpu::open(0) {
         Ok(gpu) => gpu,
@@ -89,7 +93,7 @@ fn main() -> ExitCode {
         only.as_deref()
             .is_none_or(|prefix| name.starts_with(prefix))
     };
-    let mut failed = false;
+    let mut failed = precision_refused;
     // The gate runs whatever the selection: a kernel that is not registered or pinned must never
     // be hidden by `--only`.
     for (name, check) in checks::all()
@@ -103,6 +107,10 @@ fn main() -> ExitCode {
                 println!("FAIL {name}: {detail}");
             }
         }
+    }
+    if precision_refused {
+        println!("INFO the checks that open the model skipped: the precision was refused");
+        return ExitCode::FAILURE;
     }
     match arg_value("--model-dir").filter(|_| selected(LOAD_CHECK)) {
         Some(dir) => match load_check::load_checkpoint_round_trip(&gpu, Path::new(&dir)) {
