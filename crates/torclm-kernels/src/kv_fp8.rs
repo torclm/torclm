@@ -23,11 +23,17 @@
 //! row) and `kv_fp8_dequantize` (one thread for 4 codes). They are the checks' way to build and
 //! read an FP8 pool, off the serving path.
 
-use cuda_core::{CudaStream, DeviceBuffer};
-use torclm_gpu::{GpuError, KernelResources};
+use std::sync::Arc;
+
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::convert::cvt_rn_satfinite_e4m3x2_f32;
+use cuda_device::vector::U32x2;
+use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread, warp};
+use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
 use crate::attention::HEAD_DIM;
+use crate::fp8::dequant;
 use crate::gemv::{ALIGNMENT, misaligned};
 use crate::registry::ModuleInfo;
 
@@ -46,8 +52,170 @@ pub const BLOCK_THREADS: u32 = 256;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "kv_fp8",
-    kernels: &[],
+    kernels: &["kv_fp8_quantize", "kv_fp8_dequantize"],
 };
+
+/// Rows a block of `kv_fp8_quantize` takes, one a warp; `kv_fp8_dequantize`'s blocks take as
+/// many (32 threads a row, 4 codes a thread).
+const ROWS_PER_BLOCK: usize = BLOCK_THREADS as usize / 32;
+
+/// `|x|`: the sign bit cleared (exact, a NaN stays a NaN).
+#[inline(always)]
+pub fn magnitude(x: f32) -> f32 {
+    f32::from_bits(x.to_bits() & 0x7fff_ffff)
+}
+
+/// The largest of the 32 lanes' `m` (each a magnitude, or 0), on every lane: a butterfly of
+/// maxima (xor 16, 8, 4, 2, 1). A NaN is never taken (a comparison with it is false), as
+/// `f32::max` in the CPU rounding skips one. Every lane of the warp must call it.
+#[inline(always)]
+pub fn warp_max(mut m: f32) -> f32 {
+    let mut lanes = 16u32;
+    while lanes > 0 {
+        let other = warp::shuffle_xor_f32(m, lanes);
+        if other > m {
+            m = other;
+        }
+        lanes /= 2;
+    }
+    m
+}
+
+/// The scale of a row whose largest magnitude is `amax`: `amax / 448`, one FP32 division
+/// (`div.rn`: a subnormal result is kept), or 1 when `amax` is 0.
+#[inline(always)]
+pub fn row_scale(amax: f32) -> f32 {
+    if amax == 0.0 { 1.0 } else { amax / E4M3_MAX }
+}
+
+/// The codes of two values of a row of scale `scale`, `lo`'s in the low byte:
+/// `cvt.rn.satfinite.e4m3x2` of `lo / scale` and `hi / scale` (a division each, never a product
+/// with `1 / scale`).
+#[inline(always)]
+pub fn encode_pair(lo: f32, hi: f32, scale: f32) -> u16 {
+    cvt_rn_satfinite_e4m3x2_f32(lo / scale, hi / scale)
+}
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    /// The first BF16 value of a word (the lower half, little endian), as `f32`.
+    #[inline(always)]
+    fn lo(w: u32) -> f32 {
+        f32::from_bits(w << 16)
+    }
+
+    /// The second BF16 value of a word, as `f32`.
+    #[inline(always)]
+    fn hi(w: u32) -> f32 {
+        f32::from_bits(w & 0xffff_0000)
+    }
+
+    /// Warp `w` of block `b` quantizes row `r = 8 b + w` of `x` (`rows` rows of 128 values):
+    /// lane `l` reads values `4 l .. 4 l + 4` (8 bytes), the warp takes the row's largest
+    /// magnitude ([`warp_max`]), and lane `l` writes the four codes of its values to
+    /// `codes[128 r + 4 l ..]`, lane 0 the scale to `scales[r]`.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (x.len() >= rows * 128, codes.len() >= rows * 128, scales.len() >= rows)
+    )]
+    pub fn kv_fp8_quantize(
+        x: &[Bf16],
+        rows: u64,
+        mut codes: DisjointSlice<u8>,
+        mut scales: DisjointSlice<f32>,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let row = thread::blockIdx_x() as usize * ROWS_PER_BLOCK + tid / 32;
+        // The return depends on the warp only: a warp that reaches the butterfly has 32 lanes.
+        if row >= rows as usize {
+            return;
+        }
+        let lane = tid % 32;
+        let at = row * ROW + 4 * lane;
+        // SAFETY: row < rows, so at + 4 <= rows * 128 <= x.len() (launch contract); `x` starts
+        // on a 16-byte boundary (host check) and `at` is a multiple of 4 values, so the 8 bytes
+        // are aligned.
+        let w = unsafe { (*x.as_ptr().add(at).cast::<U32x2>()).to_array() };
+        let v = [lo(w[0]), hi(w[0]), lo(w[1]), hi(w[1])];
+        let mut m = 0.0f32;
+        let mut j = 0usize;
+        #[unroll]
+        while j < 4 {
+            let a = magnitude(v[j]);
+            if a > m {
+                m = a;
+            }
+            j += 1;
+        }
+        let scale = row_scale(warp_max(m));
+        let (p0, p1) = (
+            encode_pair(v[0], v[1], scale),
+            encode_pair(v[2], v[3], scale),
+        );
+        // SAFETY: at + 3 < rows * 128 <= codes.len() and row < rows <= scales.len() (launch
+        // contract); each code has one writer (its lane), the scale one (lane 0 of the row's
+        // warp).
+        unsafe {
+            *codes.get_unchecked_mut(at) = p0 as u8;
+            *codes.get_unchecked_mut(at + 1) = (p0 >> 8) as u8;
+            *codes.get_unchecked_mut(at + 2) = p1 as u8;
+            *codes.get_unchecked_mut(at + 3) = (p1 >> 8) as u8;
+            if lane == 0 {
+                *scales.get_unchecked_mut(row) = scale;
+            }
+        }
+    }
+
+    /// Thread `t` reads codes `4 t .. 4 t + 4` (one 32-bit word, of row `r = t / 32` of `rows`)
+    /// and writes their values, [`fp8::dequant`](crate::fp8::dequant) with `scales[r]`, to
+    /// `out[4 t ..]`.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (codes.len() >= rows * 128, scales.len() >= rows, out.len() >= rows * 128)
+    )]
+    pub fn kv_fp8_dequantize(
+        codes: &[u8],
+        scales: &[f32],
+        rows: u64,
+        mut out: DisjointSlice<Bf16>,
+    ) {
+        let t =
+            thread::blockIdx_x() as usize * BLOCK_THREADS as usize + thread::threadIdx_x() as usize;
+        if t >= rows as usize * (ROW / 4) {
+            return;
+        }
+        let row = t / (ROW / 4);
+        // SAFETY: t < rows * 32, so the word's 4 bytes are below rows * 128 <= codes.len(), and
+        // row < rows <= scales.len() (launch contract); `codes` starts on a 16-byte boundary
+        // (host check), so word t is aligned.
+        let (w, scale) = unsafe {
+            (
+                *codes.as_ptr().cast::<u32>().add(t),
+                *scales.get_unchecked(row),
+            )
+        };
+        let (a, b) = dequant(w as u16, scale);
+        let (c, d) = dequant((w >> 16) as u16, scale);
+        let values = [a, b, c, d];
+        let mut j = 0usize;
+        #[unroll]
+        while j < 4 {
+            // SAFETY: 4 t + j < rows * 128 <= out.len() (launch contract); one writer a value.
+            // The values are BF16 already, so the top half of each is its bits.
+            unsafe {
+                *out.get_unchecked_mut(4 * t + j) =
+                    Bf16::from_bits((values[j].to_bits() >> 16) as u16);
+            }
+            j += 1;
+        }
+    }
+}
 
 /// One layer's FP8 pool, to read: key and value codes `[slot][kv_head][128]` and their scales
 /// `[slot][kv_head]`.
@@ -143,13 +311,18 @@ pub fn check_pool(
 
 /// The FP8 row kernels, loaded on a device.
 pub struct KvFp8Kernels {
-    _private: (),
+    module: kernels::LoadedModule,
 }
 
 impl KvFp8Kernels {
     /// Loads the kernels compiled into this program (`cargo oxide build`, never JIT).
-    pub fn load(_ctx: &std::sync::Arc<cuda_core::CudaContext>) -> Result<Self, GpuError> {
-        Ok(Self { _private: () })
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
+        // SAFETY: the module is this crate's own `#[cuda_module]`, and the artifact that
+        // `cargo oxide build` embeds is compiled from exactly this source.
+        let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
+            detail: e.to_string(),
+        })?;
+        Ok(Self { module })
     }
 
     /// `rows` rows of 128 values of `x` quantized: row `r`'s codes to `codes[128 r ..]`, its scale
@@ -161,7 +334,7 @@ impl KvFp8Kernels {
     /// a 16-byte boundary, or `scales` holds fewer than `rows`.
     pub fn quantize(
         &self,
-        _stream: &CudaStream,
+        stream: &CudaStream,
         x: &DeviceBuffer<Bf16>,
         rows: usize,
         codes: &mut DeviceBuffer<u8>,
@@ -180,7 +353,16 @@ impl KvFp8Kernels {
         if blocks == 0 {
             return Ok(());
         }
-        Err(not_written(KERNEL))
+        let fail = |e: &dyn std::fmt::Display| launch_error(KERNEL, e);
+        let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
+        let prepared = self
+            .module
+            .prepare_kv_fp8_quantize(config)
+            .map_err(|e| fail(&e))?;
+        crate::launches::record();
+        self.module
+            .kv_fp8_quantize(stream, &prepared, x, rows as u64, codes, scales)
+            .map_err(|e| fail(&e))
     }
 
     /// `rows` rows of 128 codes read back as BF16, row `r` with `scales[r]`, by the module's second
@@ -191,7 +373,7 @@ impl KvFp8Kernels {
     /// start on a 16-byte boundary, or `scales` holds fewer than `rows`.
     pub fn dequantize(
         &self,
-        _stream: &CudaStream,
+        stream: &CudaStream,
         codes: &DeviceBuffer<u8>,
         scales: &DeviceBuffer<f32>,
         rows: usize,
@@ -210,25 +392,37 @@ impl KvFp8Kernels {
         if blocks == 0 {
             return Ok(());
         }
-        Err(not_written(KERNEL))
+        let fail = |e: &dyn std::fmt::Display| launch_error(KERNEL, e);
+        let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
+        let prepared = self
+            .module
+            .prepare_kv_fp8_dequantize(config)
+            .map_err(|e| fail(&e))?;
+        crate::launches::record();
+        self.module
+            .kv_fp8_dequantize(stream, &prepared, codes, scales, rows as u64, out)
+            .map_err(|e| fail(&e))
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
-        Ok(Vec::new())
+        INFO.kernels
+            .iter()
+            .copied()
+            .map(|name| Ok((name, kernel_resources(self.module.as_cuda_module(), name)?)))
+            .collect()
     }
 }
 
-/// A launcher whose kernel is not written yet (Step 1 of 0.4.0's K3: the checks come first).
-fn not_written(kernel: &'static str) -> GpuError {
+fn launch_error(kernel: &'static str, detail: &dyn std::fmt::Display) -> GpuError {
     GpuError::KernelLaunch {
         kernel,
-        detail: "not written yet".to_string(),
+        detail: detail.to_string(),
     }
 }
 
-/// Checks a launch over `rows` rows for `kernel` and returns its blocks (one row a warp, eight a
-/// block; zero for no row). `buffers` are the row buffers (name, values, device address when it
+/// Checks a launch over `rows` rows for `kernel` and returns its blocks (eight rows a block, for
+/// both kernels; zero for no row). `buffers` are the row buffers (name, values, device address when it
 /// must be on a 16-byte boundary), each needing `128 · rows` values; `scales` needs `rows`.
 fn check_rows(
     kernel: &'static str,

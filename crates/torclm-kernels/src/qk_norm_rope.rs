@@ -52,7 +52,7 @@ const LANE_PAIRS: usize = HEAD_DIM / 64;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "qk_norm_rope",
-    kernels: &["qk_norm_rope_store"],
+    kernels: &["qk_norm_rope_store", "qk_norm_rope_store_fp8"],
 };
 
 /// Where a token's queries, keys and values are in the rows of one buffer: row `r` of each starts

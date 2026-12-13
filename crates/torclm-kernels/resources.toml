@@ -184,3 +184,23 @@ shared_bytes = 0
 registers = 172
 local_bytes = 0
 shared_bytes = 0
+
+[kv_fp8_quantize]
+registers = 25
+local_bytes = 0
+shared_bytes = 0
+
+[kv_fp8_dequantize]
+registers = 18
+local_bytes = 0
+shared_bytes = 0
+
+[qk_norm_rope_store_fp8]
+registers = 39
+local_bytes = 0
+shared_bytes = 0
+
+[attention_decode_split_fp8]
+registers = 48
+local_bytes = 0
+shared_bytes = 16560
