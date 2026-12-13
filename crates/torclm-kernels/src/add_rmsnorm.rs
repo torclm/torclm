@@ -20,6 +20,7 @@
 //! same BF16 values (`add_rmsnorm_a8_equals_standalone_quantize`). It writes `sum` (the residual
 //! stream), `out` (BF16, what the plain kernel writes) and the codes and scales.
 
+use cuda_device::vector::U32x2;
 
 use std::sync::Arc;
 
@@ -29,6 +30,7 @@ use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
 use crate::fp8::BLOCK;
+use crate::gemm_w8a8::{quantize_four, widen_four};
 use crate::gemv::{ALIGNMENT, misaligned};
 use crate::registry::ModuleInfo;
 
@@ -42,7 +44,7 @@ const WARPS: usize = BLOCK_THREADS as usize / 32;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "add_rmsnorm",
-    kernels: &["add_rmsnorm_rows"],
+    kernels: &["add_rmsnorm_rows", "add_rmsnorm_rows_a8"],
 };
 
 #[cuda_module]
@@ -130,6 +132,124 @@ mod kernels {
             // SAFETY: base + j < rows * width <= out.len() (launch contract); one thread a value.
             unsafe { *out.get_unchecked_mut(base + j) = Bf16::from_f32(normalized * wt) };
             j += BLOCK_THREADS as usize;
+        }
+    }
+
+    /// `add_rmsnorm_rows`, then the quantization of `out` (the module documentation): block `r`
+    /// also writes the e4m3 codes of `out[r]` to `codes[r]` and the scale of its block `q` of 128
+    /// values to `scales[r · width / 128 + q]`. `width` is a multiple of 128 and `out` starts on a
+    /// 16-byte boundary (host checks).
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            a.len() >= rows * width,
+            b.len() >= rows * width,
+            weight.len() >= width,
+            sum.len() >= rows * width,
+            out.len() >= rows * width,
+            codes.len() >= rows * width,
+            scales.len() * 128 >= rows * width
+        )
+    )]
+    pub fn add_rmsnorm_rows_a8(
+        a: &[Bf16],
+        b: &[Bf16],
+        weight: &[Bf16],
+        width: u64,
+        rows: u64,
+        eps: f32,
+        mut sum: DisjointSlice<Bf16>,
+        mut out: DisjointSlice<Bf16>,
+        mut codes: DisjointSlice<u8>,
+        mut scales: DisjointSlice<f32>,
+    ) {
+        /// One partial sum per warp.
+        static mut WARP_SUMS_A8: SharedArray<f32, WARPS> = SharedArray::UNINIT;
+
+        let row = thread::blockIdx_x() as u64;
+        // The same for every thread of the block, so the barriers below are reached by all.
+        if row >= rows {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let width = width as usize;
+        let base = (row * width as u64) as usize;
+
+        // The first two passes: `add_rmsnorm_rows`' own, line for line.
+        let mut acc = 0.0f32;
+        let mut j = tid;
+        while j < width {
+            // SAFETY: as in `add_rmsnorm_rows`: base + j < rows * width <= the lengths of a, b
+            // and sum (launch contract); one thread a value of the row, one block a row.
+            let v = unsafe {
+                let s = added(a.get_unchecked(base + j), b.get_unchecked(base + j));
+                *sum.get_unchecked_mut(base + j) = s;
+                s.to_f32()
+            };
+            acc += v * v;
+            j += BLOCK_THREADS as usize;
+        }
+        let warp_sum = warp::reduce_sum_f32(acc);
+        if warp::lane_id() == 0 {
+            // SAFETY: tid < 256, so tid / 32 < WARPS; one lane per warp writes its own slot, and
+            // the barrier below orders it before any read.
+            unsafe { WARP_SUMS_A8[tid / 32] = warp_sum };
+        }
+        thread::sync_threads();
+        let mut total = 0.0f32;
+        let mut w = 0usize;
+        while w < WARPS {
+            // SAFETY: w < WARPS; every slot was written before the barrier, and none after.
+            total += unsafe { WARP_SUMS_A8[w] };
+            w += 1;
+        }
+        let inv = 1.0 / (total / width as f32 + eps).sqrt();
+
+        let mut j = tid;
+        while j < width {
+            // SAFETY: as for the first pass; and j < width <= weight.len() (launch contract).
+            let (v, wt) = unsafe {
+                (
+                    added(a.get_unchecked(base + j), b.get_unchecked(base + j)).to_f32(),
+                    weight.get_unchecked(j).to_f32(),
+                )
+            };
+            let normalized = Bf16::from_f32(v * inv).to_f32();
+            // SAFETY: base + j < rows * width <= out.len() (launch contract); one thread a value.
+            unsafe { *out.get_unchecked_mut(base + j) = Bf16::from_f32(normalized * wt) };
+            j += BLOCK_THREADS as usize;
+        }
+
+        // The third pass: the row's blocks of 128 values of `out`, one warp a block.
+        thread::sync_threads();
+        let (lane, blocks) = (tid % 32, width / BLOCK);
+        let out_ptr = out.as_mut_ptr() as *const Bf16;
+        let mut q = tid / 32;
+        // `q` depends on the warp only: every lane of a warp runs the same blocks.
+        while q < blocks {
+            let at = base + q * BLOCK + 4 * lane;
+            // SAFETY: at + 4 <= base + width <= rows * width <= out.len() (launch contract); the
+            // block wrote these values before the barrier above, which makes them visible to it;
+            // `out` starts on a 16-byte boundary (host check), `at` is a multiple of 4 values, so
+            // the 8 bytes are aligned.
+            let words = unsafe { (*out_ptr.add(at).cast::<U32x2>()).to_array() };
+            let (pairs, scale) = quantize_four(widen_four(words));
+            // SAFETY: at + 3 < rows * width <= codes.len(), and the scale's index
+            // row * blocks + q < rows * width / 128 <= scales.len() (launch contract); each code
+            // has one writer (its lane), the scale one (lane 0 of the block's warp).
+            unsafe {
+                *codes.get_unchecked_mut(at) = pairs[0] as u8;
+                *codes.get_unchecked_mut(at + 1) = (pairs[0] >> 8) as u8;
+                *codes.get_unchecked_mut(at + 2) = pairs[1] as u8;
+                *codes.get_unchecked_mut(at + 3) = (pairs[1] >> 8) as u8;
+                if lane == 0 {
+                    *scales.get_unchecked_mut(row as usize * blocks + q) = scale;
+                }
+            }
+            q += WARPS;
         }
     }
 
@@ -264,8 +384,28 @@ impl AddRmsnormKernels {
         let Some(blocks) = blocks else {
             return Ok(());
         };
-        let _ = (blocks, stream, a, b, weight, sum, out, codes, scales, eps);
-        Err(launch_error("not written yet".to_string()))
+        let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
+        let prepared = self
+            .module
+            .prepare_add_rmsnorm_rows_a8(config)
+            .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
+        self.module
+            .add_rmsnorm_rows_a8(
+                stream,
+                &prepared,
+                a,
+                b,
+                weight,
+                width as u64,
+                rows as u64,
+                eps,
+                sum,
+                out,
+                codes,
+                scales,
+            )
+            .map_err(|e| launch_error(e.to_string()))
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].

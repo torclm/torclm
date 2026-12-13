@@ -165,6 +165,46 @@ const _: () = assert!(
         && SMALL_TILE_N * ROW_CHUNKS == 2 * SMALL_THREADS as usize
 );
 
+/// The four BF16 values of two words (the lower half of each first, little endian), widened
+/// exactly to `f32`.
+#[inline(always)]
+pub fn widen_four(w: [u32; 2]) -> [f32; 4] {
+    [
+        f32::from_bits(w[0] << 16),
+        f32::from_bits(w[0] & 0xffff_0000),
+        f32::from_bits(w[1] << 16),
+        f32::from_bits(w[1] & 0xffff_0000),
+    ]
+}
+
+/// One block of 128 activations quantized by `gemm_w8a8_quantize`'s rule, lane `l` of the warp
+/// holding values `4 l .. 4 l + 4` (BF16 values widened exactly): the block's largest magnitude
+/// over the warp ([`warp_max`]), its scale ([`row_scale`]), and the lane's four codes as two
+/// pairs, the lower value in the low byte ([`encode_pair`]). The kernels that write a
+/// projection's input and quantize it as they go (`add_rmsnorm_rows_a8`, `swiglu_apply_a8`) call
+/// it, so their codes and scales are bit for bit the quantizer's. Every lane of the warp must call
+/// it (the butterfly).
+#[inline(always)]
+pub fn quantize_four(v: [f32; 4]) -> ([u16; 2], f32) {
+    let mut largest = 0.0f32;
+    let mut j = 0usize;
+    while j < 4 {
+        let a = magnitude(v[j]);
+        if a > largest {
+            largest = a;
+        }
+        j += 1;
+    }
+    let scale = row_scale(warp_max(largest));
+    (
+        [
+            encode_pair(v[0], v[1], scale),
+            encode_pair(v[2], v[3], scale),
+        ],
+        scale,
+    )
+}
+
 mod launch;
 mod prompt;
 mod ring;

@@ -19,11 +19,13 @@
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::vector::U32x2;
 use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
 use crate::fp8::BLOCK;
+use crate::gemm_w8a8::{quantize_four, widen_four};
 use crate::gemv::{ALIGNMENT, misaligned};
 use crate::registry::ModuleInfo;
 
@@ -33,7 +35,7 @@ pub const BLOCK_THREADS: u32 = 256;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "swiglu",
-    kernels: &["swiglu_apply"],
+    kernels: &["swiglu_apply", "swiglu_apply_a8"],
 };
 
 /// Blocks of 128 values a block of `swiglu_apply_a8` quantizes, one a warp.
@@ -72,6 +74,75 @@ mod kernels {
         // Each thread writes only the slot of its own index.
         if let Some(slot) = out.get_mut(idx) {
             *slot = Bf16::from_f32(silu * u);
+        }
+    }
+
+    /// Warp `v` of block `b` makes block `q = 8 b + v` of the activation, flattened (row
+    /// `q / (inter / 128)`, values `128 (q % (inter / 128)) ..` of it): lane `l` its values
+    /// `4 l .. 4 l + 4`, each `round(round(silu(g)) * u)` as `swiglu_apply` makes it, then their
+    /// codes to `codes[128 q + 4 l ..]` and lane 0 the block's scale to `scales[q]`. `inter` is a
+    /// multiple of 128 and `gate_up` starts on a 16-byte boundary (host checks).
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            gate_up.len() >= rows * inter * 2,
+            codes.len() >= rows * inter,
+            scales.len() * 128 >= rows * inter
+        )
+    )]
+    pub fn swiglu_apply_a8(
+        gate_up: &[Bf16],
+        rows: u64,
+        inter: u64,
+        mut codes: DisjointSlice<u8>,
+        mut scales: DisjointSlice<f32>,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let (rows, inter) = (rows as usize, inter as usize);
+        let row_blocks = inter / BLOCK;
+        let q = thread::blockIdx_x() as usize * A8_BLOCKS_PER_BLOCK + tid / 32;
+        // The return depends on the warp only: a warp that reaches the butterfly has 32 lanes.
+        if row_blocks == 0 || q >= rows * row_blocks {
+            return;
+        }
+        let lane = tid % 32;
+        let (row, c) = (q / row_blocks, (q % row_blocks) * BLOCK + 4 * lane);
+        let gate_at = row * 2 * inter + c;
+        // SAFETY: row < rows and c + 4 <= inter, so gate_at + inter + 4 <= rows * 2 * inter <=
+        // gate_up.len() (launch contract); `gate_up` starts on a 16-byte boundary (host check) and
+        // both indices are multiples of 4 values (inter a multiple of 128), so the 8 bytes are
+        // aligned.
+        let (g, u) = unsafe {
+            let at = gate_up.as_ptr();
+            (
+                widen_four((*at.add(gate_at).cast::<U32x2>()).to_array()),
+                widen_four((*at.add(gate_at + inter).cast::<U32x2>()).to_array()),
+            )
+        };
+        let mut v = [0.0f32; 4];
+        let mut j = 0usize;
+        #[unroll]
+        while j < 4 {
+            // `swiglu_apply`'s two roundings, the same operations in the same order.
+            let silu = Bf16::from_f32(g[j] / (1.0 + (-g[j]).exp())).to_f32();
+            v[j] = Bf16::from_f32(silu * u[j]).to_f32();
+            j += 1;
+        }
+        let (pairs, scale) = quantize_four(v);
+        let at = q * BLOCK + 4 * lane;
+        // SAFETY: at + 3 < rows * inter <= codes.len() and q < rows * inter / 128 <=
+        // scales.len() (launch contract); each code has one writer (its lane), the scale one
+        // (lane 0 of the block's warp).
+        unsafe {
+            *codes.get_unchecked_mut(at) = pairs[0] as u8;
+            *codes.get_unchecked_mut(at + 1) = (pairs[0] >> 8) as u8;
+            *codes.get_unchecked_mut(at + 2) = pairs[1] as u8;
+            *codes.get_unchecked_mut(at + 3) = (pairs[1] >> 8) as u8;
+            if lane == 0 {
+                *scales.get_unchecked_mut(q) = scale;
+            }
         }
     }
 }
@@ -160,8 +231,23 @@ impl SwigluKernels {
         let Some(blocks) = blocks else {
             return Ok(());
         };
-        let _ = (blocks, stream, gate_up, codes, scales);
-        Err(launch_error("not written yet".to_string()))
+        let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
+        let prepared = self
+            .module
+            .prepare_swiglu_apply_a8(config)
+            .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
+        self.module
+            .swiglu_apply_a8(
+                stream,
+                &prepared,
+                gate_up,
+                rows as u64,
+                inter as u64,
+                codes,
+                scales,
+            )
+            .map_err(|e| launch_error(e.to_string()))
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].

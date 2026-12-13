@@ -54,8 +54,10 @@ impl GemmW8a8Kernels {
     ///
     /// Refused ([`GpuError::KernelLaunch`]), with nothing launched, when `k` is zero or not a
     /// multiple of 128, a size overflows or the grid does not fit 32 bits, `x` or `codes` holds
-    /// fewer than `m · k` values, `scales` fewer than `m · k / 128`, or `x` does not start on a
-    /// 16-byte boundary.
+    /// fewer than `m · k` values, `scales` not exactly `m · k / 128` (the product's contract for
+    /// the same buffer, so a buffer sized for another `m` or `k` is refused by both: pass a view
+    /// of the exact length, `torclm_gpu::prefix_mut`), or `x` does not start on a 16-byte
+    /// boundary.
     pub fn quantize(
         &self,
         stream: &CudaStream,
@@ -327,14 +329,15 @@ fn quantize_grid(
     }
     let values = product(m, k)?;
     let blocks_k = values / BLOCK;
-    for (name, have, need) in [
-        ("x", x_len, values),
-        ("codes", codes_len, values),
-        ("scales", scales_len, blocks_k),
-    ] {
+    for (name, have, need) in [("x", x_len, values), ("codes", codes_len, values)] {
         if have < need {
             return Err(format!("{name} holds {have} values; it needs {need}"));
         }
+    }
+    if scales_len != blocks_k {
+        return Err(format!(
+            "scales holds {scales_len} values; [{m}][{k}] has exactly {blocks_k}"
+        ));
     }
     if m == 0 {
         return Ok(None);
@@ -487,6 +490,7 @@ mod tests {
             (256, (ok.0 - 1, ok.1, ok.2), 1 << 20, "x holds"),
             (256, (ok.0, ok.1 - 1, ok.2), 1 << 20, "codes holds"),
             (256, (ok.0, ok.1, ok.2 - 1), 1 << 20, "scales holds"),
+            (256, (ok.0, ok.1, ok.2 + 1), 1 << 20, "exactly 8"),
             (256, ok, (1 << 20) + 8, "x starts"),
         ] {
             let err = quantize_grid(4, k, l, address).unwrap_err();

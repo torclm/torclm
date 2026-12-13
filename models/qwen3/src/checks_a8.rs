@@ -66,7 +66,6 @@ use reference::{
     rms_norm_candidates, swiglu_candidates,
 };
 
-
 /// The tiny FP8 model (block scales) under W8A8 against its float64 model.
 pub fn tiny_a8_forward_matches_cpu(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
     tiny_a8(gpu, scratch, false, WeightFormat::Fp8Block128)

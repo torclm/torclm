@@ -36,6 +36,11 @@ registers = 18
 local_bytes = 0
 shared_bytes = 0
 
+[swiglu_apply_a8]
+registers = 30
+local_bytes = 0
+shared_bytes = 0
+
 [rmsnorm_rows]
 registers = 22
 local_bytes = 0
@@ -48,6 +53,11 @@ shared_bytes = 0
 
 [add_rmsnorm_rows]
 registers = 20
+local_bytes = 0
+shared_bytes = 32
+
+[add_rmsnorm_rows_a8]
+registers = 38
 local_bytes = 0
 shared_bytes = 32
 

@@ -147,13 +147,13 @@ impl LinearLaunch {
 /// route only, whatever the row count: every [`LinearKernel::Mma`] step, the reproducible mode's
 /// single rows included, and no GEMV step.
 pub fn linear_launch(rows: usize, route: LinearRoute, fp8: bool, a8: bool) -> LinearLaunch {
-    let _ = a8; // not written yet
     match (linear_kernel(rows, route), fp8) {
         (LinearKernel::Gemv, false) => LinearLaunch::GemvReference,
         (LinearKernel::GemvRows, false) => LinearLaunch::GemvRows,
         (LinearKernel::Mma, false) => LinearLaunch::GemmMma,
         (LinearKernel::Gemv, true) => LinearLaunch::GemvFp8Reference,
         (LinearKernel::GemvRows, true) => LinearLaunch::GemvFp8Rows,
+        (LinearKernel::Mma, true) if a8 => LinearLaunch::GemmW8a8,
         (LinearKernel::Mma, true) => LinearLaunch::GemmMmaFp8,
     }
 }

@@ -81,8 +81,8 @@ impl SessionOptions {
 
     /// Refuses options that cannot describe a run: a pool that is not whole blocks or smaller
     /// than one request's context, a step of no rows, or a precision this build has no kernels
-    /// for (an FP8 KV cache, FP8 activations: 0.4.0's later tasks bring them). (The context
-    /// itself is judged against the model when the session opens.)
+    /// for (an FP8 KV cache: 0.4.0's K7 brings it). (The context itself is judged against the
+    /// model when the session opens, and FP8 activations against its weights.)
     pub fn check(&self) -> Result<(), EngineError> {
         let SessionOptions {
             context,
@@ -98,13 +98,6 @@ impl SessionOptions {
                     .to_string(),
             ));
         }
-        if precision.gemm_a != GemmInput::Bf16 {
-            return Err(EngineError::Options(format!(
-                "FP8 activations (`--gemm-a fp8`, gemm_a={}) arrive with 0.4.0; this build has no \
-                 W8A8 GEMM kernels yet",
-                precision.gemm_a.as_str()
-            )));
-        }
         if !kv_tokens.is_multiple_of(BLOCK_SIZE) || kv_tokens < context {
             return Err(EngineError::Options(format!(
                 "a KV pool of {kv_tokens} tokens; it must be a multiple of {BLOCK_SIZE} and at \
@@ -117,6 +110,28 @@ impl SessionOptions {
             ));
         }
         Ok(())
+    }
+}
+
+/// Refuses FP8 activations (`gemm_a=fp8`) for a family whose projections are not FP8: the W8A8
+/// product multiplies FP8 weights (the precision configuration refuses the pair first, from the
+/// command line).
+fn check_gemm_a(family: &dyn Family, precision: &PrecisionConfig) -> Result<(), EngineError> {
+    if precision.gemm_a != GemmInput::Bf16 && !family.weight_format().is_fp8() {
+        return Err(EngineError::Options(format!(
+            "FP8 activations (gemm_a={}) need FP8 weights; this model's are BF16",
+            precision.gemm_a.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// The bytes of the W8A8 scratch a session of `options` allocates for `family`: the workspace's
+/// [`Workspace::a8_bytes`] under `gemm_a=fp8`, none otherwise.
+fn a8_bytes(family: &dyn Family, options: &SessionOptions) -> u64 {
+    match options.precision.gemm_a {
+        GemmInput::Bf16 => 0,
+        GemmInput::Fp8 { .. } => Workspace::a8_bytes(family.shape(), options.step_rows),
     }
 }
 
@@ -138,9 +153,10 @@ pub struct Session<'g> {
 }
 
 impl<'g> Session<'g> {
-    /// Opens the checkpoint in `dir` as `family`: checks the options (an FP8 KV cache or FP8
-    /// activations are refused here until their kernels exist) and the checkpoint's tensors
-    /// against the family's configuration, plans weights, KV pool and workspace against
+    /// Opens the checkpoint in `dir` as `family`: checks the options (an FP8 KV cache is refused
+    /// here until its kernels exist, FP8 activations on BF16 weights always) and the checkpoint's
+    /// tensors against the family's configuration, plans weights, KV pool and workspace (with the
+    /// W8A8 scratch under `gemm_a=fp8`) against
     /// `MemAvailable` minus `options.reserve`, then asks the CUDA driver for those bytes (a probe,
     /// in chunks of [`PROBE_CHUNK_BYTES`], all freed) and plans again with the smaller of the two
     /// figures; a refusal names every figure, before anything is loaded. Then loads the weights,
@@ -165,6 +181,7 @@ impl<'g> Session<'g> {
     ) -> Result<Session<'g>, EngineError> {
         check_context(family.shape(), options.context)?;
         options.check()?;
+        check_gemm_a(family.as_ref(), &options.precision)?;
         let ckpt = Checkpoint::open(dir).map_err(torclm_model::ModelError::from)?;
         let ckpt = family.loadable(&ckpt)?;
         let spec = family.state_spec().with_kv(options.precision.kv);
@@ -175,7 +192,7 @@ impl<'g> Session<'g> {
             family.shape(),
             options.kv_tokens,
             options.step_rows,
-            0,
+            a8_bytes(family.as_ref(), options),
         );
         let available = mem_available_bytes()?;
         // The host's figure first: a run it refuses is not worth a probe.
@@ -217,13 +234,14 @@ impl<'g> Session<'g> {
     ) -> Result<Session<'g>, EngineError> {
         check_context(family.shape(), options.context)?;
         options.check()?;
+        check_gemm_a(family.as_ref(), &options.precision)?;
         let request = serve_request(
             family.bound_bytes(),
             &family.state_spec().with_kv(options.precision.kv),
             family.shape(),
             options.kv_tokens,
             options.step_rows,
-            0,
+            a8_bytes(family.as_ref(), options),
         );
         let plan = plan(mem_available_bytes()?, options.reserve, request)?;
         let load = LoadStats {
@@ -253,7 +271,7 @@ impl<'g> Session<'g> {
 
     /// The end of [`Session::open_with`] and [`Session::from_weights`]: binds the forward pass
     /// over the loaded `weights`, loads the kernels for the options' route and precision, and
-    /// allocates the pool and the workspace.
+    /// allocates the pool and the workspace (and its W8A8 scratch under `gemm_a=fp8`).
     #[allow(clippy::too_many_arguments)]
     fn bind(
         gpu: &'g Gpu,
@@ -279,7 +297,10 @@ impl<'g> Session<'g> {
         let allocating = Instant::now();
         let spec = family.state_spec().with_kv(options.precision.kv);
         let kv = KvCache::new(gpu, &spec, options.kv_tokens)?;
-        let ws = Workspace::new(gpu, family.shape(), options.step_rows)?;
+        let mut ws = Workspace::new(gpu, family.shape(), options.step_rows)?;
+        if options.precision.gemm_a != GemmInput::Bf16 {
+            ws.enable_a8(gpu, Workspace::a8_width(family.shape()))?;
+        }
         observe(OpenEvent::Stage {
             name: "KV pool and workspace allocated",
             seconds: allocating.elapsed().as_secs_f64(),
