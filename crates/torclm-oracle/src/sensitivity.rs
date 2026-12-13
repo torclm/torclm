@@ -394,12 +394,13 @@ impl Sensitivity {
 mod tests {
     use super::*;
 
-    /// The committed files (one nudge each, made before the route nudge) read as they always did
-    /// and write back byte for byte: the one-nudge shape is unchanged.
+    /// The committed files read as they always did and write back byte for byte: those of one
+    /// nudge (made before the route nudge) keep the one-nudge shape; those of both nudges (0.4.0's
+    /// configurations) round-trip too.
     #[test]
     fn committed_one_nudge_files_keep_their_shape() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracles");
-        let mut seen = 0;
+        let (mut seen, mut both) = (0, 0);
         for model in std::fs::read_dir(&root).unwrap() {
             for entry in std::fs::read_dir(model.unwrap().path()).unwrap() {
                 let path = entry.unwrap().path();
@@ -411,8 +412,13 @@ mod tests {
                     continue;
                 }
                 let s = Sensitivity::read(&path).unwrap();
-                assert_eq!(s.nudge, NUDGE, "{}", path.display());
-                assert!(s.nudges.is_empty() && s.prompts.iter().all(|p| p.by.is_empty()));
+                if s.nudges.is_empty() {
+                    assert_eq!(s.nudge, NUDGE, "{}", path.display());
+                    assert!(s.prompts.iter().all(|p| p.by.is_empty()));
+                    seen += 1;
+                } else {
+                    both += 1;
+                }
                 let text = serde_json::to_string_pretty(&s).unwrap() + "\n";
                 assert_eq!(
                     text,
@@ -420,9 +426,9 @@ mod tests {
                     "{}",
                     path.display()
                 );
-                seen += 1;
             }
         }
-        assert!(seen >= 6, "{seen} committed sensitivity files");
+        assert!(seen >= 6, "{seen} committed one-nudge sensitivity files");
+        assert!(both >= 14, "{both} committed two-nudge sensitivity files");
     }
 }

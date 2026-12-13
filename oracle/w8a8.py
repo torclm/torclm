@@ -44,6 +44,18 @@ products` (each product of two e4m3 values is exact in FP32):
   `2^(E + 1 - b)`, `E` that largest exponent, the terms summed exactly, the sum truncated toward
   zero to FP32. Chained as `wider` (the kernel's `PerBlock`).
 
+**A fast path for `truncated:<b>`** (`FAST`, on by default, CUDA only): `_mma` above is the
+readable model, and computes each MMA by materialising its terms in float64 (`[rows, n, 33]`),
+which on the GPU takes over an hour a prompt. `_truncated_block_fast` computes the same model
+with other arithmetic, in a Triton kernel: each e4m3 value is an integer `M x 2^s` (`|M| <= 15`),
+so each product is `Ma Mw x 2^(sa + sw)` with its alignment exponent `ea + ew`; each term
+truncated to the quantum `2^(E + 1 - b)` is an exact integer count of quanta (below 2^27), their
+sum is exact in int64, and the sum times the quantum is truncated toward zero to FP32 by
+integer shifts. Nothing else changes (`t`, `acc` and the output are computed as above).
+`test_w8a8.py` checks the two give the same bits (the probe's kinds of cases, and random inputs
+of Qwen3-8B's projection shapes with zeros, negatives, subnormal e4m3 values and wide exponent
+spreads).
+
 The weights are the checkpoint's codes and scales as stored (`load_fp8`), never the dequantized
 BF16 copy, which rounds `code x scale` to BF16. `check_codes` ties them to the loaded model: the
 codes, dequantized by `fp8_dequantize.py`'s rule, give the model's BF16 weights bit for bit.
@@ -51,6 +63,12 @@ codes, dequantized by `fp8_dequantize.py`'s rule, give the model's BF16 weights 
 import torch
 
 import fp8_rows
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # the CPU tests use the readable model only
+    triton = None
 
 BLOCK = 128
 MMA_K = 32
@@ -62,6 +80,15 @@ PROJECTIONS = {"q_proj": "qkv", "k_proj": "qkv", "v_proj": "qkv", "o_proj": "o",
 KEEP = ("qkv", "o", "gate_up", "down")
 # Elements of the largest intermediate tensor (rows x outputs x terms) computed at once.
 BUDGET = 1 << 25
+
+
+# Whether `truncated:<b>` takes the fast path on CUDA (`_truncated_block_fast`).
+FAST = True
+# The alignment exponent given to a zero e4m3 value: below any real product's or C's.
+ZERO_EXP = -1000
+# Outputs (rows x columns) a Triton program computes in the fast path (8 x 8: 2.5 times faster
+# than 16 x 16 on GB10, wider tiles spill; the tile does not change the arithmetic).
+FAST_BM, FAST_BN = 8, 8
 
 
 # The bits each kind with a parameter takes.
@@ -162,6 +189,97 @@ def _block_partial(a, w, kind, bits):
     return d
 
 
+def _e4m3_parts(v):
+    """e4m3 values `v` (float64) as `(M, s, e)`, int32 each: `v = M x 2^s` with `M` an integer
+    (`|M| <= 15`, the sign in `M`), and `e = floor(log2 |v|)` (`ZERO_EXP` for zero), the exponent
+    `truncated` aligns on."""
+    av = v.abs()
+    _, fe = torch.frexp(av)
+    e = torch.where(av != 0, fe - 1, torch.full_like(fe, ZERO_EXP))
+    s = torch.clamp(e - 3, min=-9)  # normal: 1.mmm x 2^e = M x 2^(e - 3); subnormal: m x 2^-9
+    mant = (av * torch.exp2(-s.double())).to(torch.int32)
+    return (torch.where(v < 0, -mant, mant).contiguous(), s.to(torch.int32).contiguous(),
+            e.to(torch.int32).contiguous())
+
+
+if triton is not None:
+    @triton.jit
+    def _quanta(mag, shift):
+        """`mag x 2^shift` truncated toward zero, for `mag >= 0` (int32) and any int32 `shift`."""
+        left = tl.minimum(tl.maximum(shift, 0), 30)
+        right = tl.minimum(tl.maximum(-shift, 0), 31)
+        return (mag << left) >> right
+
+    @triton.jit
+    def _truncated_block_kernel(am, asx, ae, wm, wsx, we, c0, out, m, n, k, kb,
+                                BITS: tl.constexpr, HAS_C0: tl.constexpr, BM: tl.constexpr,
+                                BN: tl.constexpr):
+        rows = tl.program_id(0) * BM + tl.arange(0, BM)
+        cols = tl.program_id(1) * BN + tl.arange(0, BN)
+        rmask, cmask = rows < m, cols < n
+        if HAS_C0:
+            c = tl.load(c0 + rows[:, None] * n + cols[None, :],
+                        mask=rmask[:, None] & cmask[None, :], other=0.0)
+        else:
+            c = tl.zeros((BM, BN), dtype=tl.float32)
+        for q in tl.static_range(4):
+            j = kb * 128 + q * 32 + tl.arange(0, 32)
+            ai = rows[:, None] * k + j[None, :]
+            wi = cols[:, None] * k + j[None, :]
+            a_m = tl.load(am + ai, mask=rmask[:, None], other=0)
+            a_s = tl.load(asx + ai, mask=rmask[:, None], other=0)
+            a_e = tl.load(ae + ai, mask=rmask[:, None], other=-1000)
+            w_m = tl.load(wm + wi, mask=cmask[:, None], other=0)
+            w_s = tl.load(wsx + wi, mask=cmask[:, None], other=0)
+            w_e = tl.load(we + wi, mask=cmask[:, None], other=-1000)
+            prod = a_m[:, None, :] * w_m[None, :, :]  # exact, |prod| <= 225
+            p_s = a_s[:, None, :] + w_s[None, :, :]
+            p_e = a_e[:, None, :] + w_e[None, :, :]
+            # C (an FP32 value) as Mc x 2^cs, and its exponent.
+            cb = c.to(tl.int32, bitcast=True)
+            c_neg = cb < 0
+            c_exp = (cb >> 23) & 0xFF
+            c_frac = cb & 0x7FFFFF
+            sub = c_exp == 0
+            c_mag = tl.where(sub, c_frac, c_frac | 0x800000)
+            c_s = tl.where(sub, -149, c_exp - 150)
+            frac_log = ((c_frac.to(tl.float32).to(tl.int32, bitcast=True) >> 23) & 0xFF) - 127
+            c_e = tl.where(sub, tl.where(c_frac == 0, -1000, frac_log - 149), c_exp - 127)
+            big_e = tl.maximum(tl.max(p_e, axis=2), c_e)
+            big_e = tl.where(big_e < -500, 0, big_e)  # every term zero
+            base = big_e + 1 - BITS  # the quantum is 2^base
+            t_p = _quanta(tl.abs(prod), p_s - base[:, :, None])
+            t_p = tl.where(prod < 0, -t_p, t_p)
+            t_c = _quanta(c_mag, c_s - base)
+            t_c = tl.where(c_neg, -t_c, t_c)
+            total = tl.sum(t_p.to(tl.int64), axis=2) + t_c.to(tl.int64)
+            # total x 2^base truncated toward zero to FP32 (24 bits, or 2^-149 below 2^-126).
+            mag = tl.abs(total)
+            bits64 = mag.to(tl.float64).to(tl.int64, bitcast=True)  # exact: mag < 2^34
+            length = tl.where(mag == 0, 0, ((bits64 >> 52) & 0x7FF) - 1022).to(tl.int32)
+            drop = tl.maximum(tl.maximum(length - 24, -149 - base), 0)
+            drop64 = tl.minimum(drop, 62).to(tl.int64)
+            kept = (mag >> drop64) << drop64
+            scale = ((base + 1023).to(tl.int64) << 52).to(tl.float64, bitcast=True)
+            value = (kept.to(tl.float64) * scale).to(tl.float32)  # exact
+            value = tl.where(length - 1 + base >= 128, 3.4028234663852886e38, value)
+            c = tl.where(total < 0, -value, value)
+        tl.store(out + rows[:, None] * n + cols[None, :], c,
+                 mask=rmask[:, None] & cmask[None, :])
+
+
+def _truncated_block_fast(a_parts, w_parts, kb, bits, m, n, k, c0=None):
+    """The block partial of `_block_partial(..., "truncated", bits)` for block `kb` of every row
+    and output, from `_e4m3_parts` of the activations and the weights; [m, n] float64. `c0`
+    (FP32 [m, n], for the tests) is the first MMA's C instead of zero."""
+    out = torch.empty(m, n, dtype=torch.float32, device=a_parts[0].device)
+    grid = (triton.cdiv(m, FAST_BM), triton.cdiv(n, FAST_BN))
+    _truncated_block_kernel[grid](*a_parts, *w_parts, out if c0 is None else c0.contiguous(),
+                                  out, m, n, k, kb, BITS=bits, HAS_C0=c0 is not None,
+                                  BM=FAST_BM, BN=FAST_BN)
+    return out.double()
+
+
 def _rows_at_once(m, n, terms):
     return max(1, min(m, BUDGET // max(1, n * terms)))
 
@@ -184,9 +302,15 @@ def w8a8_matmul(x2, codes, grid, order, accumulation=None):
     kind, bits = accumulation if order == "blocked" else (None, None)
     terms = MMA_K + 1 if kind in ("narrower", "truncated") else 1
     out = torch.empty(m, n, dtype=torch.bfloat16, device=x2.device)
+    fast = (FAST and kind == "truncated" and triton is not None and x2.is_cuda)
+    if fast:
+        w_parts = _e4m3_parts(codes.double())
+        terms = 1  # no [rows, n, 33] tensor
     step = _rows_at_once(m, n, terms)
     for r0 in range(0, m, step):
         a_rows, s_rows = a_all[r0:r0 + step], s_all[r0:r0 + step]
+        if fast:
+            a_parts = _e4m3_parts(a_rows)
         acc = torch.zeros(a_rows.shape[0], n, dtype=torch.float64, device=x2.device)
         for kb in range(k // BLOCK):
             cols = slice(kb * BLOCK, (kb + 1) * BLOCK)
@@ -194,7 +318,10 @@ def w8a8_matmul(x2, codes, grid, order, accumulation=None):
             if order == "fake":
                 acc += (a_rows[:, cols] @ w.T) * (s_rows[:, kb:kb + 1] * g[None, :, kb])
                 continue
-            p = _block_partial(a_rows[:, cols], w, kind, bits)
+            if fast:
+                p = _truncated_block_fast(a_parts, w_parts, kb, bits, a_rows.shape[0], n, k)
+            else:
+                p = _block_partial(a_rows[:, cols], w, kind, bits)
             t = (p * s_rows[:, kb:kb + 1]).float().double()  # an exact product, rounded to FP32
             acc = rn32_add(t * g[None, :, kb], acc)  # fma: t x g is exact in float64
         out[r0:r0 + step] = bf16_from_f64(acc) if order == "fake" else acc.float().to(torch.bfloat16)

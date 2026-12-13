@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use serde_json::{Value, json};
-use torclm_oracle::quality::{kl_top_k, measure};
+use torclm_oracle::quality::{kl_top_k, measure, measure_between};
 use torclm_oracle::{OracleFile, PositionScores, TeacherForced};
 use xtask::quality::{Options, derive, parse_args};
 
@@ -167,6 +167,7 @@ fn writes_the_figures_and_checks_what_it_compares() {
     let options = Options {
         reference: a.clone(),
         candidate: b.clone(),
+        baseline: None,
         out: tmp.path().join("quality-r2.json"),
     };
     derive(&options, "2026-12-10").unwrap();
@@ -188,6 +189,7 @@ fn writes_the_figures_and_checks_what_it_compares() {
         &Options {
             reference: a.clone(),
             candidate: c2,
+            baseline: None,
             out: out2.clone(),
         },
         "2026-12-10",
@@ -208,6 +210,7 @@ fn writes_the_figures_and_checks_what_it_compares() {
         &Options {
             reference: a.clone(),
             candidate: c3,
+            baseline: None,
             out: out2.clone(),
         },
         "2026-12-10",
@@ -225,6 +228,7 @@ fn writes_the_figures_and_checks_what_it_compares() {
         &Options {
             reference: a.clone(),
             candidate: kv8.clone(),
+            baseline: None,
             out: out3.clone(),
         },
         "2026-12-12",
@@ -239,6 +243,7 @@ fn writes_the_figures_and_checks_what_it_compares() {
         &Options {
             reference: kv8.clone(),
             candidate: kv8,
+            baseline: None,
             out: tmp.path().join("q4.json"),
         },
         "2026-12-12",
@@ -263,5 +268,97 @@ fn arguments() {
     ]))
     .unwrap();
     assert_eq!(o.candidate, Path::new("c"));
+    assert_eq!(o.baseline, None);
     assert!(parse_args(&a(&["--reference", "r", "--out", "q.json"])).is_err());
+    let o = parse_args(&a(&[
+        "--reference",
+        "r",
+        "--candidate",
+        "c",
+        "--baseline",
+        "b",
+        "--out",
+        "q.json",
+    ]))
+    .unwrap();
+    assert_eq!(o.baseline.as_deref(), Some(Path::new("b")));
+}
+
+#[test]
+fn the_noise_floor_measures_two_runs_against_each_other() {
+    // Both runs teacher-forced from the reference. Position 0: the baseline has (1/2, 1/4) on
+    // the reference's ids 10, 11, rest 1/4, top-1 10; the candidate (1/4, 1/2), rest 1/4, top-1
+    // 11: KL(baseline || candidate) = ln 2 / 4, the top-1 ids differ. Position 1: both the same
+    // (top-1 12 for both, though the reference's own row differs): KL 0, agreement.
+    let (half, quarter) = (0.5f64.ln(), 0.25f64.ln());
+    let rows = vec![
+        top20(&[(10, -0.1), (11, -2.5)]),
+        top20(&[(12, -0.3), (13, -1.5)]),
+    ];
+    let r = reference(&rows);
+    let own_b = vec![top20(&[(10, half), (11, quarter)]), rows[1].clone()];
+    let own_c = vec![top20(&[(11, half), (10, quarter)]), rows[1].clone()];
+    let mut of_b0 = lps(&rows[0]);
+    (of_b0[0], of_b0[1]) = (half, quarter);
+    let mut of_c0 = of_b0.clone();
+    (of_c0[0], of_c0[1]) = (quarter, half);
+    let other = vec![-0.7; 20];
+    let b = candidate(&r, &own_b, &[of_b0.clone(), other.clone()]);
+    let c = candidate(&r, &own_c, &[of_c0.clone(), other]);
+    let q = measure_between(
+        std::slice::from_ref(&r),
+        std::slice::from_ref(&b),
+        std::slice::from_ref(&c),
+    )
+    .unwrap();
+    let want = kl_top_k(&of_b0, &of_c0) / 2.0;
+    assert!((want - 2f64.ln() / 8.0).abs() < 1e-15);
+    assert_eq!(q.corpus.kl, want);
+    assert_eq!(q.corpus.top1_agreement, 0.5);
+    // Against itself: zero, full agreement.
+    let same = measure_between(
+        std::slice::from_ref(&r),
+        std::slice::from_ref(&b),
+        std::slice::from_ref(&b),
+    )
+    .unwrap();
+    assert_eq!((same.corpus.kl, same.corpus.top1_agreement), (0.0, 1.0));
+    // A baseline not teacher-forced from the reference is refused.
+    assert!(measure_between(std::slice::from_ref(&r), std::slice::from_ref(&r), &[c]).is_err());
+
+    // The file: both runs quantized and teacher-forced from the reference folder.
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, bd, cd) = (
+        tmp.path().join("bf16-fp32r"),
+        tmp.path().join("q-quality"),
+        tmp.path().join("n-quality"),
+    );
+    let fp8 = Some("fp8 e4m3 dequantized to bf16");
+    write_folder(&a, &r, manifest("o/m", "r1", None, None));
+    write_folder(&bd, &b, manifest("o/m-fp8", "r2", fp8, Some("bf16-fp32r")));
+    write_folder(&cd, &b, manifest("p/m-fp8", "r3", fp8, Some("bf16-fp32r")));
+    let options = Options {
+        reference: a.clone(),
+        candidate: cd.clone(),
+        baseline: Some(bd.clone()),
+        out: tmp.path().join("noise.json"),
+    };
+    derive(&options, "2026-12-12").unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&options.out).unwrap()).unwrap();
+    assert_eq!(v["baseline"]["revision"], "r2");
+    assert_eq!(v["candidate"]["revision"], "r3");
+    assert_eq!(v["corpus"]["kl"], 0.0);
+    assert!(v["rule"].as_str().unwrap().contains("noise floor"));
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys[..3], ["reference", "candidate", "baseline"]);
+    // A BF16 baseline is refused.
+    let refused = derive(
+        &Options {
+            baseline: Some(a.clone()),
+            out: tmp.path().join("n2.json"),
+            ..options
+        },
+        "2026-12-12",
+    );
+    assert!(refused.unwrap_err().contains("baseline's weights"));
 }

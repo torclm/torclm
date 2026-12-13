@@ -1,7 +1,8 @@
 //! `cargo xtask rules` checks the repository's structural rules; `cargo xtask gpu-checks` runs
 //! the GPU checks on the GPU machine; `cargo xtask oracle-tolerances` derives the oracle tolerances,
-//! `oracle-sensitivity` classes each prompt's sensitivity and `oracle-quality` measures a quantized
-//! checkpoint against the BF16 model.
+//! `oracle-sensitivity` classes each prompt's sensitivity, `oracle-quality` measures a quantized
+//! checkpoint against the BF16 model (or two against each other) and `oracle-ablation` names the
+//! W8A8 fallback projection.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,12 +15,14 @@ fn main() -> ExitCode {
         Some("oracle-tolerances") => xtask::tolerances::run(&args[1..]),
         Some("oracle-sensitivity") => xtask::sensitivity::run(&args[1..]),
         Some("oracle-quality") => xtask::quality::run(&args[1..]),
+        Some("oracle-ablation") => xtask::ablation::run(&args[1..]),
         _ => {
             eprintln!(
                 "usage: cargo xtask rules | gpu-checks --host <ssh target> [...] | \
                  oracle-tolerances --reference <dir> --second <dir> [--third <dir>] --out <file> | \
                  oracle-sensitivity --reference <dir> --nudged <dir> [--nudged <dir>] [--third <dir>] --tolerances <file> --out <file> | \
-                 oracle-quality --reference <dir> --candidate <dir> --out <file>"
+                 oracle-quality --reference <dir> --candidate <dir> [--baseline <dir>] --out <file> | \
+                 oracle-ablation --all-fp8 <file> --kept <file> ... --out <file>"
             );
             ExitCode::from(2)
         }
