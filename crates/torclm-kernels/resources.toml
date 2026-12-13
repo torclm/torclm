@@ -192,6 +192,31 @@ registers = 172
 local_bytes = 0
 shared_bytes = 0
 
+[gemm_w8a8_quantize]
+registers = 25
+local_bytes = 0
+shared_bytes = 0
+
+[gemm_w8a8_reference]
+registers = 54
+local_bytes = 0
+shared_bytes = 0
+
+[gemm_w8a8_small]
+registers = 96
+local_bytes = 0
+shared_bytes = 24576
+
+[gemm_w8a8_large]
+registers = 222
+local_bytes = 0
+shared_bytes = 0
+
+[gemm_w8a8_deep]
+registers = 226
+local_bytes = 0
+shared_bytes = 0
+
 [kv_fp8_quantize]
 registers = 25
 local_bytes = 0

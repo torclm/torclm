@@ -3,12 +3,14 @@
 
 use std::sync::Arc;
 
-use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
-use torclm_gpu::{GpuError, KernelResources};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
+use super::prompt::PromptModule;
 use super::{
-    BLOCK, Config, MAX_ROWS, QUANTIZE_THREADS, REFERENCE_TILE_N, SMALL_TILE_N, TILE_M, TILE_N,
-    config,
+    BLOCK, Config, DEEP_SHARED_BYTES, DEEP_TILE_M, INFO, LARGE_SHARED_BYTES, LARGE_TILE_M,
+    MAX_ROWS, QUANTIZE_THREADS, REFERENCE_THREADS, REFERENCE_TILE_N, SMALL_THREADS, SMALL_TILE_N,
+    TILE_N, TILE_THREADS, config, kernels,
 };
 use crate::Bf16;
 use crate::fp8::grid_cells;
@@ -25,13 +27,24 @@ pub fn kernel_name(m: usize, n: usize, k: usize) -> &'static str {
 
 /// The W8A8 kernels, loaded on a device.
 pub struct GemmW8a8Kernels {
-    _private: (),
+    /// `gemm_w8a8_quantize`, `gemm_w8a8_reference`, `gemm_w8a8_small`.
+    module: kernels::LoadedModule,
+    /// `gemm_w8a8_large`, `gemm_w8a8_deep`.
+    prompt: PromptModule,
 }
 
 impl GemmW8a8Kernels {
     /// Loads the kernels compiled into this program (`cargo oxide build`, never JIT).
-    pub fn load(_ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
-        Ok(Self { _private: () })
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
+        // SAFETY: the module is this crate's own `#[cuda_module]`, and the artifact that
+        // `cargo oxide build` embeds is compiled from exactly this source.
+        let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
+            detail: e.to_string(),
+        })?;
+        Ok(Self {
+            module,
+            prompt: PromptModule::load(ctx)?,
+        })
     }
 
     /// The BF16 input `x` (`m x k`, row-major) quantized for the W8A8 product: each row's every
@@ -45,7 +58,7 @@ impl GemmW8a8Kernels {
     /// 16-byte boundary.
     pub fn quantize(
         &self,
-        _stream: &CudaStream,
+        stream: &CudaStream,
         x: &DeviceBuffer<Bf16>,
         m: usize,
         k: usize,
@@ -54,11 +67,19 @@ impl GemmW8a8Kernels {
     ) -> Result<(), GpuError> {
         const KERNEL: &str = "gemm_w8a8_quantize";
         let lens = (x.len(), codes.len(), scales.len());
-        let Some(_blocks) = quantize_grid(m, k, lens, x.cu_deviceptr()).map_err(fail(KERNEL))?
+        let Some(blocks) = quantize_grid(m, k, lens, x.cu_deviceptr()).map_err(fail(KERNEL))?
         else {
             return Ok(());
         };
-        Err(fail(KERNEL)("not written yet".to_string()))
+        let prepared = self
+            .module
+            .prepare_gemm_w8a8_quantize(LaunchConfig1D::new(blocks, QUANTIZE_THREADS, 0))
+            .map_err(text(KERNEL))?;
+        crate::launches::record();
+        let values = (m * k / BLOCK) as u64;
+        self.module
+            .gemm_w8a8_quantize(stream, &prepared, x, values, codes, scales)
+            .map_err(text(KERNEL))
     }
 
     /// `y = a · w^T` by the W8A8 rule (the module documentation): `a` the `[m][k]` e4m3 codes of
@@ -77,7 +98,7 @@ impl GemmW8a8Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_t(
         &self,
-        _stream: &CudaStream,
+        stream: &CudaStream,
         (a, a_scales): (&DeviceBuffer<u8>, &DeviceBuffer<f32>),
         (w, grid): (&DeviceBuffer<u8>, &DeviceBuffer<f32>),
         m: usize,
@@ -86,12 +107,43 @@ impl GemmW8a8Kernels {
         y: &mut DeviceBuffer<Bf16>,
     ) -> Result<(), GpuError> {
         let kernel = kernel_name(m, n, k);
-        let Some(_blocks) =
+        let Some(blocks) =
             checks(Launch::Mma, (a, a_scales), (w, grid), (m, n, k), y).map_err(fail(kernel))?
         else {
             return Ok(());
         };
-        Err(fail(kernel)("not written yet".to_string()))
+        let (m, n, k, s) = (m as u64, n as u64, k as u64, stream);
+        match config(m as usize, n as usize, k as usize) {
+            Config::Small => {
+                let launch = LaunchConfig1D::new(blocks, SMALL_THREADS, 0);
+                let prepared = self
+                    .module
+                    .prepare_gemm_w8a8_small(launch)
+                    .map_err(text(kernel))?;
+                crate::launches::record();
+                self.module
+                    .gemm_w8a8_small(s, &prepared, a, a_scales, w, grid, m, n, k, y)
+            }
+            Config::Large => {
+                let launch = LaunchConfig1D::new(blocks, TILE_THREADS, LARGE_SHARED_BYTES as u32);
+                let module = &self.prompt.module;
+                let prepared = module
+                    .prepare_gemm_w8a8_large(launch)
+                    .map_err(text(kernel))?;
+                crate::launches::record();
+                module.gemm_w8a8_large(s, &prepared, a, a_scales, w, grid, m, n, k, y)
+            }
+            Config::Deep => {
+                let launch = LaunchConfig1D::new(blocks, TILE_THREADS, DEEP_SHARED_BYTES as u32);
+                let module = &self.prompt.module;
+                let prepared = module
+                    .prepare_gemm_w8a8_deep(launch)
+                    .map_err(text(kernel))?;
+                crate::launches::record();
+                module.gemm_w8a8_deep(s, &prepared, a, a_scales, w, grid, m, n, k, y)
+            }
+        }
+        .map_err(text(kernel))
     }
 
     /// [`GemmW8a8Kernels::matmul_t`] on `gemm_w8a8_reference`, the readable kernel, whatever the
@@ -99,7 +151,7 @@ impl GemmW8a8Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn reference(
         &self,
-        _stream: &CudaStream,
+        stream: &CudaStream,
         (a, a_scales): (&DeviceBuffer<u8>, &DeviceBuffer<f32>),
         (w, grid): (&DeviceBuffer<u8>, &DeviceBuffer<f32>),
         m: usize,
@@ -108,17 +160,44 @@ impl GemmW8a8Kernels {
         y: &mut DeviceBuffer<Bf16>,
     ) -> Result<(), GpuError> {
         const KERNEL: &str = "gemm_w8a8_reference";
-        let Some(_blocks) = checks(Launch::Reference, (a, a_scales), (w, grid), (m, n, k), y)
+        let Some(blocks) = checks(Launch::Reference, (a, a_scales), (w, grid), (m, n, k), y)
             .map_err(fail(KERNEL))?
         else {
             return Ok(());
         };
-        Err(fail(KERNEL)("not written yet".to_string()))
+        let launch = LaunchConfig1D::new(blocks, REFERENCE_THREADS, 0);
+        let prepared = self
+            .module
+            .prepare_gemm_w8a8_reference(launch)
+            .map_err(text(KERNEL))?;
+        crate::launches::record();
+        let (m, n, k) = (m as u64, n as u64, k as u64);
+        self.module
+            .gemm_w8a8_reference(stream, &prepared, a, a_scales, w, grid, m, n, k, y)
+            .map_err(text(KERNEL))
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`super::INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
-        Ok(Vec::new())
+        INFO.kernels
+            .iter()
+            .copied()
+            .map(|name| {
+                let module = match name {
+                    "gemm_w8a8_large" | "gemm_w8a8_deep" => self.prompt.module.as_cuda_module(),
+                    _ => self.module.as_cuda_module(),
+                };
+                Ok((name, kernel_resources(module, name)?))
+            })
+            .collect()
+    }
+}
+
+/// A launch error of `kernel` from anything printable.
+fn text<E: ToString>(kernel: &'static str) -> impl Fn(E) -> GpuError {
+    move |e| GpuError::KernelLaunch {
+        kernel,
+        detail: e.to_string(),
     }
 }
 
@@ -224,9 +303,8 @@ fn product_grid(
     let blocks = match (launch, config(m, n, k)) {
         (Launch::Reference, _) => m.div_ceil(16).saturating_mul(n / REFERENCE_TILE_N),
         (Launch::Mma, Config::Small) => n / SMALL_TILE_N,
-        (Launch::Mma, Config::Large | Config::Deep) => {
-            m.div_ceil(TILE_M).saturating_mul(n / TILE_N)
-        }
+        (Launch::Mma, Config::Large) => m.div_ceil(LARGE_TILE_M).saturating_mul(n / TILE_N),
+        (Launch::Mma, Config::Deep) => m.div_ceil(DEEP_TILE_M).saturating_mul(n / TILE_N),
     };
     u32::try_from(blocks)
         .map(Some)
@@ -368,6 +446,10 @@ mod tests {
         assert_eq!(run(16, 4096, 4096, lens(16, 4096, 4096)), Ok(Some(128)));
         assert_eq!(run(17, 4096, 4096, lens(17, 4096, 4096)), Ok(Some(32)));
         assert_eq!(
+            run(300, 4096, 4096, lens(300, 4096, 4096)),
+            Ok(Some(3 * 32))
+        );
+        assert_eq!(
             run(1143, 4096, 12_288, lens(1143, 4096, 12_288)),
             Ok(Some(9 * 32))
         );
@@ -418,7 +500,7 @@ mod tests {
         assert_eq!(SMALL_SHARED_BYTES, 4 * (16 + 32) * 128);
         assert_eq!(SMALL_SHARED_BYTES, 24_576);
         // The prompt configurations' `dynamic_shared`: stages of 128 + 128 rows of 128 bytes.
-        assert_eq!(LARGE_SHARED_BYTES, 2 * 256 * 128);
+        assert_eq!(LARGE_SHARED_BYTES, 2 * (128 + 128) * 128);
         assert_eq!(LARGE_SHARED_BYTES, 65_536);
         assert_eq!(DEEP_SHARED_BYTES, 3 * 256 * 128);
         assert_eq!(DEEP_SHARED_BYTES, 98_304);
