@@ -654,7 +654,7 @@ With the kept ways the prompt shapes take 0.94 to 1.10 of BF16's time here, and 
 
 ### W8A8: `gemm_w8a8_quantize` and the FP8-activation GEMM
 
-What it is (0.4.0 K5b, `crates/torclm-kernels/src/gemm_w8a8.rs`, `gemm_w8a8/{ring,prompt,launch}.rs`): the GEMM route's projections with their activations in FP8 as well as their weights, so the tensor cores run the e4m3 `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` at twice the BF16 rate. No engine path uses it yet: K6 routes it and gives its verdict.
+What it is (0.4.0 K5b, `crates/torclm-kernels/src/gemm_w8a8.rs`, `gemm_w8a8/{ring,prompt,launch}.rs`): the GEMM route's projections with their activations in FP8 as well as their weights, so the tensor cores run the e4m3 `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` at twice the BF16 rate. The engine runs it under `gemm_a=fp8` from 0.4.0 K6 ([below](#w8a8-in-the-model-the-quantization-in-the-producer-kernels)).
 
 **The activations.** `gemm_w8a8_quantize` turns the BF16 input `[m][k]` into e4m3 codes `[m][k]` and FP32 scales `[m][k / 128]`, one per row and 128-wide block of `k`, by the FP8 KV cache's rounding (`amax / 448`, a division per value, `cvt.rn.satfinite.e4m3`): one warp a block, `kv_fp8_quantize`'s code. The scale layout is the flattened order of the blocks, so the kernel is the KV quantizer over `m · k / 128` rows.
 
@@ -704,7 +704,39 @@ Tried and not kept: a 64 x 128 tile (warps of 32 x 32, 128 registers, two blocks
 | down 4,096 x 12,288 | 2,048 | 2118.6 (338.3 + 1797.4) | 97.3 (41.4%) | 3120.8 | 1.473 | 1.74 |
 | down 4,096 x 12,288 | 4,096 | 4141.9 (681.4 + 3579.7) | 99.5 (42.4%) | 5834.5 | 1.409 | 1.63 |
 
-The target was 1.5 times `gemm_mma_fp8` from 1,024 rows, the quantizer included. It is met on gate/up (1.53 to 1.55) and missed on q/k/v (1.40 to 1.42), `o` (1.37 to 1.41) and `down` (1.41 to 1.47). The product alone is 1.51 to 1.81 times faster everywhere. The quantizer is the difference: it streams its input at the memory's rate (about 220 GB/s once the input no longer fits the L2), up to 16% of the time on `down` and `o`, and folding it into the product would quantize each block again for every column tile. Folding it into the kernel that writes the projection's input (the RMSNorm before q/k/v and gate/up, SwiGLU before `down`) is the remaining lever, for K6.
+The target was 1.5 times `gemm_mma_fp8` from 1,024 rows, the quantizer included. It is met on gate/up (1.53 to 1.55) and missed on q/k/v (1.40 to 1.42), `o` (1.37 to 1.41) and `down` (1.41 to 1.47). The product alone is 1.51 to 1.81 times faster everywhere. The quantizer is the difference: it streams its input at the memory's rate (about 220 GB/s once the input no longer fits the L2), up to 16% of the time on `down` and `o`, and folding it into the product would quantize each block again for every column tile. In the model, most inputs are quantized by the kernel that writes them instead (next section).
+
+### W8A8 in the model: the quantization in the producer kernels
+
+What it is (0.4.0 K6): `blocks::linear` takes `gemm_w8a8` for a projection when its kernel is the GEMM (`LinearKernel::Mma`: more than 16 rows by default, every row under `--reproducible`), the weight is FP8 and `gemm_a` names the projection. The FP8 codes and scales of its input live in the workspace's `A8Scratch` (one buffer for the step's most rows of the widest input, exact-length views for each launch). Two kernels write a projection's input and quantize it as they go, so no separate pass reads it again from memory:
+
+- **`add_rmsnorm_rows_a8`** (`add_rmsnorm.rs`): `add_rmsnorm_rows`' two passes unchanged, then, after a barrier that makes the block's writes visible to it, one warp a block of 128 values of the row: the values read back from `out` (still in the L1 or L2 cache), quantized. It writes `sum` (the residual stream), `out` (BF16, the plain kernel's bits) and the codes and scales. It makes the input of `gate_up`, and of the next layer's `q/k/v`. 38 registers, 32 bytes of shared memory, no local memory.
+- **`swiglu_apply_a8`** (`swiglu.rs`): one warp a block of 128 activations; each lane makes four values by `swiglu_apply`'s two roundings, then the block is quantized. It writes the codes and scales only: under W8A8 nothing but `down` reads the activation. 30 registers, no shared or local memory.
+
+Both quantize by `gemm_w8a8::quantize_four`, the rule of `gemm_w8a8_quantize` (`amax / 448`, a division per value, `cvt.rn.satfinite.e4m3`), which stays as written as the readable reference. Two inputs keep the standalone quantizer: the first `q/k/v` input of a layer range (from `rms_norm`, once per forward) and `o`'s, the attention output. The attention kernels were not given a variant: the tensor-core prompt kernel is at 247 registers (where 0.4.0 K4 measured every arrangement that kept more values live as slower, and one spilled), and in a mixed step `o`'s input comes from the prompt kernels (BF16 and FP8 KV) and the decode merge alike, so the fusion would touch four kernels. The standalone quantizer costs `o` 4% of its W8A8 time at 1,024 rows and 16% at 4,096 (16.3 and 221.6 µs, `gemm_w8a8_bench`).
+
+**The kit** (`kernels_fused_a8.rs`, committed before the kernels first ran):
+
+- **The bound is zero.** `add_rmsnorm_a8_equals_standalone_quantize` and `swiglu_a8_equals_standalone_quantize`: at 1, 16, 17, 512, 1,024 and 4,096 rows of the served widths (4,096 and 12,288), and 24 rows of the tiny model's (512 and 1,024), the codes and scale bits equal the plain kernel then `gemm_w8a8_quantize` (and `fp8_rows::quantize_activations` on the CPU), and `sum` and `out` equal the plain kernel's bits; nothing is written past the outputs. So the W8A8 references (K2b), which model the standalone rule, hold for the fused path. The existing invariants of both producers (`add_rmsnorm_equals_chain`, the SwiGLU bounds) are unchanged.
+- **Planted:** a row's scales written for its neighbour row; the comparison fails at that row's first block (`fused_a8_planted`).
+- **Refusals**, nothing launched (`fused_a8_refuses_bad_shapes`): a width not a multiple of 128, short codes, scales one short or one long (the product's exact contract, which `gemm_w8a8_quantize` now has too), an output or input off a 16-byte boundary (the host checks' CPU tests).
+- **Sanitizer:** `fused_a8_small` under memcheck, racecheck and synccheck, capped.
+- **Speed** (`fused_a8_bench`, information): each projection's producer and GEMM together, three ways.
+
+| Projection (producer) | `m` | fused W8A8, µs | unfused W8A8, µs | W8A16, µs | unfused / fused | W8A16 / fused |
+| --- | --- | --- | --- | --- | --- | --- |
+| q/k/v (add and norm) | 1,024 | 662.7 | 671.8 | 896.4 | 1.014 | 1.353 |
+| q/k/v (add and norm) | 2,048 | 1294.1 | 1337.0 | 1711.3 | 1.033 | 1.322 |
+| q/k/v (add and norm) | 4,096 | 2623.6 | 2771.7 | 3430.4 | 1.056 | 1.307 |
+| gate/up (add and norm) | 1,024 | 2003.4 | 2003.6 | 3084.3 | 1.000 | 1.540 |
+| gate/up (add and norm) | 2,048 | 4010.0 | 4051.3 | 5929.9 | 1.010 | 1.479 |
+| gate/up (add and norm) | 4,096 | 8000.5 | 8181.1 | 11947.9 | 1.023 | 1.493 |
+| down (SwiGLU) | 1,024 | 1168.8 | 1400.5 | 1843.2 | 1.198 | 1.577 |
+| down (SwiGLU) | 2,048 | 2295.2 | 2709.8 | 3700.7 | 1.181 | 1.612 |
+| down (SwiGLU) | 4,096 | 4579.9 | 5217.9 | 6915.1 | 1.139 | 1.510 |
+| o (standalone quantizer) | 1,024 / 2,048 / 4,096 | 379.8 / 712.1 / 1419.8 | | 533.8 / 982.8 / 1910.2 | | 1.405 / 1.380 / 1.345 |
+
+"Fused" is the producer that quantizes, then `gemm_w8a8`; "unfused" the plain producer, `gemm_w8a8_quantize`, then `gemm_w8a8`; W8A16 the plain producer then `gemm_mma_fp8` (0.3.0). The fusion pays most on `down`, whose input (12,288 values a row) the standalone quantizer read from memory, and whose fused producer writes half the bytes the plain one did; on the norm's output (4,096 values a row, still in the L2) the standalone pass cost little.
 
 ### FP8 in 0.3.0: what fell short
 
