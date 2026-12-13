@@ -100,6 +100,7 @@ Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of
 | `mma_probe_fp8_accumulation` | How the plain FP8 MMA accumulates: crafted tiles, one MMA or four chained through `C` (0.4.0 K5a; not on any engine path) | 44 | 0 | zero (integer inputs); every output explained bit for bit by one model (`truncated:26`) | — (one warp a case) |
 | `gemm_mma_small`, `gemm_mma_large`, `gemm_mma_deep` | Every projection of more than 16 rows (`lm_head`: more than 16 rows wanting logits); every one in the reproducible mode (tensor cores); `deep` for `down` from 1,024 rows | 54, 116, 170 | 12 KiB, 48 KiB dynamic, 96 KiB dynamic | `dot_mma_output`, depth `k`; zero on exact inputs; rows bit-invariant across the three | `m` 4,096, fused gate/up 24,576 x 4,096: 77.1 TFLOP/s (66.3% of the 116.2 TFLOP/s peak, M4a S4); `m` 2 to 16: 59 to 82% of the ceiling (since Task 13b the small configuration serves only the reproducible mode) |
 | `gemm_mma_fp8_small`, `gemm_mma_fp8_large`, `gemm_mma_fp8_deep`, `gemm_fp8_reference` | `gemm_mma` and `gemm_reference` on FP8 weights (W8A16): each weight dequantized to BF16 before the tensor cores (fragments in `small` and `large`, once per stage in `deep`); every FP8 projection of a prompt (every row, reproducible) since M4b F5 | 39, 122, 172, 37 | 8 KiB, 36 KiB dynamic, 88 KiB dynamic, 2,176 B | `dot_mma_output` (`dot_output` for the reference) on the dequantized weights; bit-identical to `gemm_mma` / `gemm_reference` on the dequantized matrix | prompts 0.92 to 1.11 of `gemm_mma`'s time; `m` 4,096, gate/up: 72.9 TFLOP/s (62.7%) (M4b F4) |
+| `gemm_w8a8_quantize`, `gemm_w8a8_small`, `gemm_w8a8_large`, `gemm_w8a8_deep`, `gemm_w8a8_reference` | W8A8 (0.4.0 K5b; no engine path until K6): FP8 activations, quantized per row and 128 values, times FP8 weights on the e4m3 tensor cores, the checkpoint's scales as shipped | 25, 96, 222, 226, 54 | 0, 24 KiB, 64 KiB dynamic, 96 KiB dynamic, 0 | quantizer zero; `dot_w8a8_output` (`dot_mma_output` at depth `128 + 1 + k / 128`); the configurations bit-identical to the reference, the reference to the CPU model (`truncated:26`, `PerBlock`) | `m` 4,096, gate/up: 110 TFLOP/s with the quantizer (46.7% of the 235 TFLOP/s e4m3 peak); 1.37 to 1.59 times faster than `gemm_mma_fp8` from 512 rows |
 
 No kernel uses local memory (`local_bytes = 0` for all).
 
@@ -650,6 +651,60 @@ Resources: `gemm_mma_fp8_small` 39 registers, 8,192 bytes of static shared memor
 | down 4,096 x 12,288 (large at 512, then deep) | **0.981** / 0.981 | 1.191 / **1.100** | 1.199 / **1.096** | 1.158 / **1.083** |
 
 With the kept ways the prompt shapes take 0.94 to 1.10 of BF16's time here, and 0.92 to 1.11 in the full check run's single pass (first pass, 10 December 2026). The design's target is 10 %: every shape is within it but `down` at 1,024 rows, at 1.10 and 1.11, on the edge. The tensor-core share falls by 3 to 6 points from 1,024 rows (gate/up at 4,096 rows: 72.9 TFLOP/s, 62.7 % of the peak, against 66.1 % for `gemm_mma`). At 512 rows FP8 is faster: its smaller rings and half the weight bytes help where the grid is short. Decode batches of 2 to 16 rows on `gemm_mma_fp8_small` (the reproducible mode only) take 0.86 to 1.03 of `gemm_mma_small`'s time, but stream at only about 37 to 44 % of the ceiling, against 71 to 79 % for BF16: the same 4-stage ring of 32-deep stages holds half the bytes in flight. More stages would be a tiling change, left out of this task.
+
+### W8A8: `gemm_w8a8_quantize` and the FP8-activation GEMM
+
+What it is (0.4.0 K5b, `crates/torclm-kernels/src/gemm_w8a8.rs`, `gemm_w8a8/{ring,prompt,launch}.rs`): the GEMM route's projections with their activations in FP8 as well as their weights, so the tensor cores run the e4m3 `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` at twice the BF16 rate. No engine path uses it yet: K6 routes it and gives its verdict.
+
+**The activations.** `gemm_w8a8_quantize` turns the BF16 input `[m][k]` into e4m3 codes `[m][k]` and FP32 scales `[m][k / 128]`, one per row and 128-wide block of `k`, by the FP8 KV cache's rounding (`amax / 448`, a division per value, `cvt.rn.satfinite.e4m3`): one warp a block, `kv_fp8_quantize`'s code. The scale layout is the flattened order of the blocks, so the kernel is the KV quantizer over `m · k / 128` rows.
+
+**The output rule** (the plan's). For each output and each 128-wide block of `k` in ascending order: the block's partial `p` is four FP8 MMAs of 32 chained through `C` from zero, in the tensor core; `t = p · a_scale` in FP32; `acc = fma(t, cell, acc)`, one rounding, from 0; then `y = bf16_rne(acc)`. `cell` is the weight's FP32 grid cell, as shipped (Qwen's block scales, NVIDIA's per-tensor scalars repeated over the grid).
+
+**How the GB10 accumulates, and the promotion.** K5a's probe found the FP8 MMA accumulates as `truncated:26`: its 33 terms (32 exact products and `C`) aligned to the largest exponent, a product's exponent being the sum of its operands' (`floor(log2 |a|) + floor(log2 |b|)`), each term cut toward zero 26 bits below it, the terms summed exactly, the sum truncated to FP32. The kernels keep the four MMAs of a block in the tensor core (`Promote::PerBlock`) and promote the partial once a block. `gemm_w8a8_promotion_matches_probe` shows they do: on blocks built so that the other way (each MMA from zero, added in FP32: `PerMma`) differs on most outputs, every output is the `PerBlock` model's. The convention for a subnormal e4m3 operand's exponent (`floor(log2 |a|)`, or the format's `-6`) cannot be observed while `C` is a multiple of `2^-18`, which holds in the probe and in these kernels (every partial starts from zero and products are multiples of `2^-18`): a product with a subnormal operand has an operand exponent sum of at most 2, never the largest of a term set it could change.
+
+**The CPU model and the oracle.** `torclm_reference::w8a8` computes the rule with any of the references' accumulation models; with `PerBlock` and `truncated:26` it is the model `oracle/w8a8.py`'s `blocked` order made the W8A8 references with. The two cannot drift: `oracle/w8a8_vectors.py` (which imports `w8a8.py` and changes nothing in it) wrote `crates/torclm-reference/tests/data/w8a8_vectors.json`, four cases under `truncated:26`, `wider`, `fp32-rn` and `narrower:12`, and both the Rust test `w8a8_vectors` and `oracle/test_w8a8_vectors.py` must give its bits.
+
+**Fragments.** For 8-bit types the `m16n8k32` fragments are the BF16 `m16n8k16` ones with four e4m3 bytes in each register instead of two BF16 values. So `ldmatrix` reads them from rows of K-major bytes as it reads BF16 rows: no transpose and no conversion. A stage row is one 128-wide block of `k`, 128 bytes, chunk `q` stored at chunk `q ^ (row % 8)` so the eight rows of an `ldmatrix` phase fall on the eight 16-byte bank groups.
+
+**The kernels**, picked by `gemm_mma::config`, so W8A8 applies to every row the GEMM route takes, the reproducible mode's small steps included:
+
+- `gemm_w8a8_small` (at most 16 rows): 4 warps, one `16 x 8` MMA tile each, 32 columns a block, 4 stages of 16 + 32 rows (24 KiB static).
+- `gemm_w8a8_large`: a 128 x 128 tile of `y` (`gemm_mma`'s grouped block order), 8 warps of 64 x 32, 2 stages (64 KiB). Each thread holds 64 partials beside its 64 accumulators: 222 registers, one block a multiprocessor. `gemm_mma_deep`'s 256 x 128 tile would need 256 registers a thread for them.
+- `gemm_w8a8_deep` (`down` from 1,024 rows): the same tile with 3 stages (96 KiB).
+- `gemm_w8a8_reference`: one warp a `16 x 8` tile, fragments read from global memory, the same instruction and rule.
+
+Tried and not kept: a 64 x 128 tile (warps of 32 x 32, 128 registers, two blocks a multiprocessor with 48 KiB each) measured the same within 2% on every served shape. The deep configuration's third stage gains about as little, so the prompt kernels are not held by their copies; without hardware counters (they need a host change) the limit was not found.
+
+**The bounds**, committed before the kernels first ran (step 1, `kernels_gemm_w8a8.rs`), never loosened:
+
+- The quantizer: zero, against `fp8_rows::quantize_activations` on K1's 520 vectors as `[m][k]` rows of 4 blocks and of one, 2^20 random blocks (19,009 with a subnormal scale) and a short odd case; nothing written past the outputs.
+- The reference against the CPU model: zero (sampled outputs of the served shapes at 1, 17 and 1,143 rows, and edges). Every configuration against the reference: zero, every output, at 1, 16, 17, 512, 1,024, 2,048 and 4,096 rows on the four served shapes.
+- Against float64: `bounds::dot_w8a8_output(want, k, sum_abs)`, which is `dot_mma_output` at depth `128 + 1 + k / 128` over the products of the dequantized operands: 128 for the block's chained MMAs (at least 24 bits kept at their alignment, the argument of `dot_mma`), 1 for `t`, `k / 128` for the FMAs (derived in `torclm_reference::compare`). The exact-input case (integer codes from -8 to 8, power-of-two scales, `k` 12,288): zero, in each configuration and the reference.
+- `gemm_w8a8_rows_are_invariant`: seven fixed rows quantized on the device and multiplied in batches of 1 to 4,096 rows and at offsets: the same bits everywhere (Review Focus 5). `gemm_w8a8_fused_bands`: the fused q/k/v weight with NVIDIA's three FP32 scalars equals the three products, band edges included.
+- `gemm_w8a8_planted` (Review Focus 1): the neighbour row's activation scales, the neighbour block's, the weight grid shifted one block in `k`, one weight code and one activation code flipped; each fails the float64 comparator at its row or columns only, in each configuration and the reference. `gemm_w8a8_refuses_bad_shapes`: `n` or `k` zero or not a multiple of 128, an overflow, `a_scales` not exactly `m · k / 128`, a grid of another length, short buffers, `m` above `MAX_ROWS`, `a`, `w` or `x` off a 16-byte boundary; refused with the launch count unchanged. `gemm_w8a8_small` is the sanitizer's case (memcheck, racecheck, synccheck: no error).
+
+**Speed** (`gemm_w8a8_bench`, the run on `d96bc9b` with CI idle, 13 December 2026): the W8A8 time is the quantizer and the product launched one after the other (the two in brackets are each timed alone); the e4m3 peak is the probe's 235 TFLOP/s; "product alone" is `gemm_mma_fp8`'s time over the product's.
+
+| Shape (`n x k`) | `m` | W8A8, µs (quantizer + product) | TFLOP/s (% of peak) | `gemm_mma_fp8`, µs | speed-up | product alone |
+| --- | --- | --- | --- | --- | --- | --- |
+| q/k/v 6,144 x 4,096 | 512 | 271.7 (10.1 + 248.6) | 94.9 (40.4%) | 379.0 | 1.395 | 1.52 |
+| q/k/v 6,144 x 4,096 | 1,024 | 523.1 (16.3 + 483.5) | 98.5 (41.9%) | 732.1 | 1.400 | 1.51 |
+| q/k/v 6,144 x 4,096 | 2,048 | 1039.9 (73.2 + 945.1) | 99.1 (42.2%) | 1470.9 | 1.414 | 1.56 |
+| q/k/v 6,144 x 4,096 | 4,096 | 2048.0 (229.2 + 1847.7) | 100.7 (42.8%) | 2897.2 | 1.415 | 1.57 |
+| o 4,096 x 4,096 | 512 | 192.8 (10.1 + 176.4) | 89.1 (37.9%) | 278.1 | 1.443 | 1.58 |
+| o 4,096 x 4,096 | 1,024 | 379.7 (16.5 + 334.5) | 90.5 (38.5%) | 534.3 | 1.407 | 1.60 |
+| o 4,096 x 4,096 | 2,048 | 714.5 (64.4 + 627.2) | 96.2 (40.9%) | 995.5 | 1.393 | 1.59 |
+| o 4,096 x 4,096 | 4,096 | 1416.4 (221.9 + 1218.7) | 97.0 (41.3%) | 1936.6 | 1.367 | 1.59 |
+| gate/up 24,576 x 4,096 | 512 | 975.3 (10.2 + 986.7) | 105.7 (45.0%) | 1501.7 | 1.540 | 1.52 |
+| gate/up 24,576 x 4,096 | 1,024 | 1899.0 (16.5 + 1861.0) | 108.6 (46.2%) | 2942.5 | 1.549 | 1.58 |
+| gate/up 24,576 x 4,096 | 2,048 | 3775.8 (68.5 + 3683.1) | 109.2 (46.5%) | 5784.3 | 1.532 | 1.57 |
+| gate/up 24,576 x 4,096 | 4,096 | 7517.1 (220.2 + 7328.8) | 109.7 (46.7%) | 11547.2 | 1.536 | 1.58 |
+| down 4,096 x 12,288 | 512 | 528.8 (23.0 + 464.0) | 97.5 (41.5%) | 837.9 | 1.585 | 1.81 |
+| down 4,096 x 12,288 | 1,024 | 1078.3 (164.5 + 949.8) | 95.6 (40.7%) | 1541.9 | 1.430 | 1.62 |
+| down 4,096 x 12,288 | 2,048 | 2118.6 (338.3 + 1797.4) | 97.3 (41.4%) | 3120.8 | 1.473 | 1.74 |
+| down 4,096 x 12,288 | 4,096 | 4141.9 (681.4 + 3579.7) | 99.5 (42.4%) | 5834.5 | 1.409 | 1.63 |
+
+The target was 1.5 times `gemm_mma_fp8` from 1,024 rows, the quantizer included. It is met on gate/up (1.53 to 1.55) and missed on q/k/v (1.40 to 1.42), `o` (1.37 to 1.41) and `down` (1.41 to 1.47). The product alone is 1.51 to 1.81 times faster everywhere. The quantizer is the difference: it streams its input at the memory's rate (about 220 GB/s once the input no longer fits the L2), up to 16% of the time on `down` and `o`, and folding it into the product would quantize each block again for every column tile. Folding it into the kernel that writes the projection's input (the RMSNorm before q/k/v and gate/up, SwiGLU before `down`) is the remaining lever, for K6.
 
 ### FP8 in 0.3.0: what fell short
 
