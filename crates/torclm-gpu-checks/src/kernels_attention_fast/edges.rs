@@ -122,7 +122,7 @@ pub(super) fn attention_fast_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<
 }
 
 /// The exact mean of the visible values of each (row, head): every score is equal.
-fn exact_reference(pool: &Pool, requests: &[Request]) -> Vec<f64> {
+pub(super) fn exact_reference(pool: &Pool, requests: &[Request]) -> Vec<f64> {
     let mut want = Vec::new();
     for r in requests {
         let (_, v) = pool.gather(
@@ -144,7 +144,7 @@ fn exact_reference(pool: &Pool, requests: &[Request]) -> Vec<f64> {
 }
 
 /// [`run`] with another scale (the exact case's one half).
-fn run_with_scale(
+pub(super) fn run_with_scale(
     gpu: &Gpu,
     kind: Kind,
     pool: &Pool,

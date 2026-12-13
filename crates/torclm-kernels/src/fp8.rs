@@ -144,6 +144,15 @@ pub fn dequant(pair: u16, scale: f32) -> (f32, f32) {
     }
 }
 
+/// The two e4m3 bytes of `pair` dequantized by [`dequant`] and packed as one word of two BF16
+/// values, the low byte's in the low half (an MMA operand register, or two values of a BF16 row).
+/// `dequant` returns BF16 values widened to FP32, so the top half of each is its bits.
+#[inline(always)]
+pub fn dequant_bf16x2(pair: u16, scale: f32) -> u32 {
+    let (lo, hi) = dequant(pair, scale);
+    (lo.to_bits() >> 16) | (hi.to_bits() & 0xffff_0000)
+}
+
 /// The eight values of a group (8 bytes, value `j` in byte `j % 4` of word `j / 4`, little
 /// endian) dequantized with `scale` by [`dequant`], in value order.
 #[inline(always)]

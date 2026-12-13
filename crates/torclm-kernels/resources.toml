@@ -141,6 +141,13 @@ registers = 247
 local_bytes = 0
 shared_bytes = 0
 
+# The BF16 kernel's arrays and the two tiles' scales: dynamic shared memory (99,360 bytes, the
+# launch contract's), none static.
+[attention_prefill_mma_flash_fp8]
+registers = 252
+local_bytes = 0
+shared_bytes = 0
+
 # 16,548 bytes of arrays (the scores, the quarters' sums, m and l, and the split's 32 table
 # entries), rounded up to 16 by ptxas since the module declares dynamic shared
 # memory (aligned to 16) for attention_prefill_mma_flash: the dynamic pool starts after the

@@ -1,5 +1,6 @@
-//! The block of `attention_prefill_mma_flash`: its threads, its dynamic shared memory (where
-//! each array starts and how a row's 16-byte chunks are swizzled), and the size of its grid, all
+//! The block of `attention_prefill_mma_flash` and `attention_prefill_mma_flash_fp8`: its
+//! threads, its dynamic shared memory (where each array starts and how a row's 16-byte chunks are
+//! swizzled; the FP8 kernel's staging of the codes and its scales), and the size of its grid, all
 //! plain functions the CPU tests reach.
 
 use crate::attention::HEAD_DIM;
@@ -42,6 +43,30 @@ pub const SHARED_BYTES: usize = FLAGS_AT + 4 * WARPS;
 // More than a block gets without opting in, within the GB10's opt-in limit (101,376 bytes).
 const _: () = assert!(SHARED_BYTES > 48 * 1024 && SHARED_BYTES <= 101_376);
 
+/// Bytes of one FP8 row of the pool's codes (one key or value of one head), and its 16-byte
+/// chunks.
+pub(super) const FP8_ROW_BYTES: usize = HEAD_DIM;
+pub(super) const FP8_ROW_CHUNKS: usize = FP8_ROW_BYTES / 16;
+
+/// Where the FP8 kernel stages a tile's codes, from the start of the tile's BF16 array: its
+/// second half (BF16 rows 32 to 63), the 64 rows of 128 codes one after the other. The BF16
+/// arrays and the query rows fill all but 2.5 KiB of what a block may have, so the codes have no
+/// room of their own; the conversion reads every code of the tile into registers, writes BF16
+/// rows 0 to 31 (below the staging), waits for the block, then writes rows 32 to 63 over it.
+pub(super) const STAGE_AT: usize = KEY_TILE * ROW_BYTES / 2;
+
+/// Where the FP8 kernel keeps the scales of its key tile and of its value tile (64 each, FP32),
+/// after the arrays both kernels share.
+pub(super) const K_SCALES_AT: usize = SHARED_BYTES;
+pub(super) const V_SCALES_AT: usize = K_SCALES_AT + 4 * KEY_TILE;
+
+/// Bytes of dynamic shared memory a block of the FP8 kernel takes (its `dynamic_shared`, a
+/// literal there, kept equal by a test): the BF16 kernel's, then the two tiles' scales.
+pub const SHARED_BYTES_FP8: usize = V_SCALES_AT + 4 * KEY_TILE;
+
+const _: () = assert!(SHARED_BYTES_FP8 <= 101_376);
+const _: () = assert!(STAGE_AT + KEY_TILE * FP8_ROW_BYTES == KEY_TILE * ROW_BYTES);
+
 /// The byte where chunk `chunk` (`0..16`) of row `row` of a query, key or value array starts:
 /// the XOR swizzle `chunk ^ (row % 8)`, so the eight rows one `ldmatrix` phase reads at one
 /// chunk fall in eight different groups of four banks.
@@ -74,6 +99,27 @@ mod tests {
         }
         assert_eq!(WARPS * 32, THREADS as usize);
         assert_eq!(WARPS * 32, Q_ROWS, "two MMA tiles of 16 rows a warp");
+    }
+
+    #[test]
+    fn the_fp8_kernel_stages_in_place_and_fits() {
+        // The FP8 kernel's launch contract says `dynamic_shared = 99360`.
+        assert_eq!(SHARED_BYTES_FP8, 99_360);
+        assert_eq!(K_SCALES_AT % 16, 0);
+        assert_eq!(V_SCALES_AT % 16, 0);
+        // The staged codes fill the second half of a BF16 array exactly; BF16 rows 0 to 31 lie
+        // below them, so the first half of the conversion's writes never touches a code.
+        assert_eq!(STAGE_AT, 32 * ROW_BYTES);
+        for row in 0..32 {
+            for chunk in 0..ROW_CHUNKS {
+                assert!(chunk_at(row, chunk) + 16 <= STAGE_AT);
+            }
+        }
+        assert_eq!(
+            FP8_ROW_CHUNKS * 32,
+            THREADS as usize,
+            "a pass of the block stages 32 rows"
+        );
     }
 
     #[test]
