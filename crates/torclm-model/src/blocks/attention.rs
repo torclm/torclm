@@ -13,16 +13,24 @@ use super::{holds, product, shape_error};
 use crate::state::{KvView, KvViewMut};
 use crate::{DeviceBatch, LayerKv, LayerKvMut, ModelError, ModelShape};
 
-/// The refusal of prompt rows on an FP8 pool, whose prompt attention comes with 0.4.0's K4: nothing
-/// is launched, the decode rows of the step included.
-fn no_fp8_prompt_attention(prompt_rows: usize) -> ModelError {
-    shape_error(
-        "attention",
-        format!(
-            "{prompt_rows} prompt rows on an FP8 KV cache; this build has no FP8 prompt attention \
-             yet"
-        ),
-    )
+/// Whether prompt rows may run on an FP8 pool under `attention_p`: they take the tensor-core
+/// kernel's FP8 variant under [`AttentionP::Bf16`]; under [`AttentionP::F32`] there is none, since
+/// `attention_p=f32` comes only with `--exact`, which keeps the KV cache in BF16 (the precision
+/// configuration refuses the pair first). [`attention`] checks it before it launches anything.
+pub fn check_fp8_prompt_attention(
+    attention_p: AttentionP,
+    prompt_rows: usize,
+) -> Result<(), ModelError> {
+    if prompt_rows > 0 && attention_p == AttentionP::F32 {
+        return Err(shape_error(
+            "attention",
+            format!(
+                "{prompt_rows} prompt rows on an FP8 KV cache under attention_p=f32; FP32 prompt \
+                 attention reads only a BF16 cache (--exact keeps it)"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 // ---- qk_norm_rope_and_store ----------------------------------------------------------------
@@ -230,10 +238,12 @@ pub fn check_attention(
 /// positions), so a row gets the same bits whatever chunk or batch it came in. The reference
 /// kernel (`attention_reference`) is off the serving path.
 ///
-/// **On an FP8 pool** decode rows go to `attention_decode_split_fp8` (then the same merge), which
-/// gives the BF16 kernel's bits on the dequantized pool. Prompt rows are refused until the FP8
-/// prompt attention exists (0.4.0 K4), before anything is launched, the step's decode rows
-/// included.
+/// **On an FP8 pool** decode rows go to `attention_decode_split_fp8` (then the same merge) and
+/// prompt rows to `attention_prefill_mma_flash_fp8`; each gives its BF16 kernel's bits on the
+/// dequantized pool. Since the rows are stored before they are read, a chunk's prompt rows read
+/// their own keys and values rounded, as a later chunk or a prefix hit reads them, so chunking
+/// gives the same bits. Prompt rows under [`AttentionP::F32`] are refused
+/// ([`check_fp8_prompt_attention`]) before either attention kernel launches.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     gpu: &Gpu,
@@ -318,18 +328,17 @@ pub fn attention(
             v,
             v_scales,
         } => {
-            // Refused before the decode rows launch, so a refused step changes nothing.
-            if !prompt.is_empty() {
-                return Err(no_fp8_prompt_attention(prompt.len()));
-            }
+            // Refused before either attention kernel launches: the step's attention writes
+            // nothing (its store has already written the rows' keys and values).
+            check_fp8_prompt_attention(kernels.attention_p, prompt.len())?;
+            let cache = KvFp8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            };
             if !decode.is_empty() {
                 let mut scratch = batch.decode_scratch()?;
-                let cache = KvFp8 {
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                };
                 kernels.attention_decode.attention_fp8(
                     s,
                     q,
@@ -344,7 +353,27 @@ pub fn attention(
                     out,
                 )?;
             }
+            if !prompt.is_empty() {
+                kernels
+                    .attention_prefill_mma
+                    .attention_fp8(s, q, cache, paged, prompt, heads, kv_heads, hd, scale, out)?;
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fp8_pool_under_f32_attention_is_refused() {
+        let refused = check_fp8_prompt_attention(AttentionP::F32, 3).unwrap_err();
+        assert!(refused.to_string().contains("attention_p=f32"), "{refused}");
+        // Decode rows alone need no prompt kernel; under the default every prompt row has one.
+        assert!(check_fp8_prompt_attention(AttentionP::F32, 0).is_ok());
+        assert!(check_fp8_prompt_attention(AttentionP::Bf16, 3).is_ok());
+        assert!(check_fp8_prompt_attention(AttentionP::Bf16, 0).is_ok());
+    }
 }

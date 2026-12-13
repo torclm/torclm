@@ -10,10 +10,13 @@
 //! comparator at the planted place. Two checks hold the kernels' reason to exist bit for bit: a
 //! prompt row gets the same output whatever chunk of the prompt it came in, and a decode row the
 //! same alone or in a batch.
+//!
+//! The tensor-core prefill over an FP8 pool (0.4.0) has its own checks, `fp8.rs`.
 
 mod bench;
 mod decode;
 mod edges;
+mod fp8;
 mod grid;
 mod heads;
 mod long;
@@ -35,7 +38,7 @@ use crate::kit::{download, random_bf16, splitmix, upload};
 
 /// Every check of the fast attention kernels, in the order they run.
 pub fn all() -> Vec<Check> {
-    vec![
+    let mut checks: Vec<Check> = vec![
         (
             "attention_prefill_matches_cpu",
             prefill::attention_prefill_matches_cpu,
@@ -99,7 +102,9 @@ pub fn all() -> Vec<Check> {
         ),
         ("attention_fast_bench", bench::attention_fast_bench),
         ("attention_decode_grid", grid::attention_decode_grid),
-    ]
+    ];
+    checks.extend(fp8::all());
+    checks
 }
 
 /// Which fast kernel a launch runs.

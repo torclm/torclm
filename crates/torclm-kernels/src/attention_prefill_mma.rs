@@ -50,6 +50,7 @@ use crate::mma_tile;
 use crate::paged::BLOCK_SIZE;
 use crate::registry::ModuleInfo;
 
+mod fp8;
 mod launch;
 mod layout;
 

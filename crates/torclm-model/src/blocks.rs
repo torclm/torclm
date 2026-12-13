@@ -34,7 +34,8 @@ use crate::{MAX_LOGIT_ROWS, ModelError};
 mod attention;
 
 pub use attention::{
-    RopeLens, attention, check_attention, check_qk_norm_rope_and_store, qk_norm_rope_and_store,
+    RopeLens, attention, check_attention, check_fp8_prompt_attention, check_qk_norm_rope_and_store,
+    qk_norm_rope_and_store,
 };
 
 fn shape_error(block: &'static str, detail: String) -> ModelError {
