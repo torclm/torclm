@@ -37,11 +37,11 @@ struct VectorRow {
 }
 
 /// A row of the vectors, decoded.
-struct Vector {
-    name: String,
-    bf16: Vec<u16>,
-    scale: f32,
-    codes: Vec<u8>,
+pub(crate) struct Vector {
+    pub(crate) name: String,
+    pub(crate) bf16: Vec<u16>,
+    pub(crate) scale: f32,
+    pub(crate) codes: Vec<u8>,
     read_back: Vec<u16>,
 }
 
@@ -57,7 +57,7 @@ fn hex_values(text: &str, digits: usize) -> Result<Vec<u32>, String> {
         .collect()
 }
 
-fn vectors() -> Result<Vec<Vector>, String> {
+pub(crate) fn vectors() -> Result<Vec<Vector>, String> {
     let file: Vectors =
         serde_json::from_str(VECTORS).map_err(|e| format!("fp8_rows_vectors.json: {e}"))?;
     file.rows
@@ -99,7 +99,7 @@ fn vectors() -> Result<Vec<Vector>, String> {
 /// two from `2^-133` to `2^120` (so every scale range, subnormal scales included), rows that are
 /// zero but for a few values (signed zeros among them), and uniform values in `[-448, 448]` whose
 /// codes land on ties and near 448.
-fn random_rows(seed: u64, rows: usize) -> Vec<u16> {
+pub(crate) fn random_rows(seed: u64, rows: usize) -> Vec<u16> {
     let mut state = seed;
     let mut out = Vec::with_capacity(rows * ROW);
     let finite = |state: &mut u64| -> u16 {
@@ -179,7 +179,7 @@ fn dequantize(gpu: &Gpu, codes: &[u8], scales: &[f32], rows: usize) -> Result<Ve
 }
 
 /// The first row whose codes or scale bits differ from the CPU's, as text.
-fn first_quantize_difference(
+pub(crate) fn first_quantize_difference(
     x: &[u16],
     (codes, scales): (&[u8], &[f32]),
     name: &dyn Fn(usize) -> String,

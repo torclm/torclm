@@ -163,6 +163,41 @@ pub mod bounds {
         ulp(want.abs() + d) + d
     }
 
+    /// The values of `k` one W8A8 block partial sums, and that share one pair of scales.
+    pub const W8A8_BLOCK: usize = 128;
+
+    /// The depth of a W8A8 output of `k` terms (0.4.0 K5b): `128 + 1 + k / 128`.
+    pub fn w8a8_depth(k: usize) -> usize {
+        W8A8_BLOCK + 1 + k / W8A8_BLOCK
+    }
+
+    /// A W8A8 output (FP8 activations times FP8 weights, `gemm_w8a8`) rounded to BF16:
+    /// [`dot_mma_output`] at depth [`w8a8_depth`]`(k)`, `sum_abs` the sum of the magnitudes of
+    /// the products of the dequantized operands (`a · a_scale` times `w · grid`, exactly), `want`
+    /// the exact output.
+    ///
+    /// Derivation, with `u' = 2^-23` and `gamma'` = [`gamma_truncating`]. Each block `kb` of 128
+    /// values has the exact partial `P` of its code products and `S` = the sum of their
+    /// magnitudes; `s = a_scale · grid`, so the output is `sum s P` and `sum_abs = sum s S`.
+    /// 1. The partial `p` is four FP8 MMAs chained through `C` from zero: 128 exact products added
+    ///    by the tensor core, which truncates at least 24 bits below its alignment (the GB10 keeps
+    ///    26 below the largest operand-exponent sum, which is at most the largest term's leading
+    ///    bit): [`dot_mma`]'s argument at `k = 128` gives `|p - P| <= gamma'(128) S`.
+    /// 2. `t = fl(p · a_scale)`, one rounding: `|t - P a_scale| <= a_scale ((1 + u') |p - P| +
+    ///    u' |P|)`, so `|t grid - s P| <= s S ((1 + gamma'(128)) (1 + u') - 1)`.
+    /// 3. `acc` is the `k / 128` terms `t grid` added by FMAs, one rounding each, the first
+    ///    included: recursive summation, at most `gamma'(k / 128)` times the sum of the terms'
+    ///    magnitudes, each at most `s S (1 + gamma'(128)) (1 + u')`.
+    ///
+    /// Together, with `(1 + gamma'(a)) (1 + gamma'(b)) <= 1 + gamma'(a + b)`:
+    /// `|acc - sum s P| <= gamma'(128 + 1 + k / 128) sum_abs`, which is [`dot_mma`] at that depth;
+    /// the BF16 rounding of the result adds the step of [`dot_mma_output`]. Not covered (as for
+    /// [`dot_mma`]): a partial, `t` or `acc` below the FP32 normal range (a subnormal activation
+    /// scale); the checks keep their scales far above it.
+    pub fn dot_w8a8_output(want: f64, k: usize, sum_abs: f64) -> f64 {
+        dot_mma_output(want, w8a8_depth(k), sum_abs)
+    }
+
     /// An operation that must not change a value (a gather, a copy): exactly zero.
     pub fn exact() -> f64 {
         0.0

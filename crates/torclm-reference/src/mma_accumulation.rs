@@ -97,6 +97,30 @@ impl Accumulation {
         }
     }
 
+    /// One FP8 MMA under this model, for one output: `c` plus the products of the e4m3 codes
+    /// `a[j] · b[j]` (the same number of each, [`MMA_K`] for a whole MMA), in `k` order. This is
+    /// what [`AccumulationCase::predict`] computes for each MMA of a chain, and what the W8A8
+    /// reference ([`crate::w8a8`]) computes for each of a block's four MMAs.
+    ///
+    /// # Panics
+    /// If a code is a NaN code (`0x7f`, `0xff`), if `a` and `b` differ in length or hold more than
+    /// [`MMA_K`] codes, or (for the aligned models) if `c` is not a multiple of `2^-18` below
+    /// `2^30` (see `exact_sum`): the callers check their codes first, and every `C` of a chain
+    /// from zero is such a multiple.
+    pub fn mma(self, c: f32, a: &[u8], b: &[u8]) -> f32 {
+        assert!(
+            a.len() == b.len() && a.len() <= MMA_K,
+            "an MMA of {} and {} codes",
+            a.len(),
+            b.len()
+        );
+        let mut products = [Product::ZERO; MMA_K];
+        for (slot, (&x, &y)) in products.iter_mut().zip(a.iter().zip(b)) {
+            *slot = Product::of(value(x), value(y));
+        }
+        self.model().mma(c, &products[..a.len()])
+    }
+
     fn model(self) -> Model {
         match self {
             Self::Fp32Rn => Model::Sequential,
@@ -187,11 +211,15 @@ impl Model {
                 by_operands,
             } => products.chunks(block).fold(c, |d, part| {
                 let d = f64::from(d);
-                let terms: Vec<f64> = std::iter::once(d)
-                    .chain(part.iter().map(|p| p.value))
-                    .collect();
+                // On the stack: a block holds at most MMA_K products (W8A8 calls this per MMA).
+                let mut buffer = [0.0f64; MMA_K + 1];
+                buffer[0] = d;
+                for (slot, p) in buffer[1..].iter_mut().zip(part) {
+                    *slot = p.value;
+                }
+                let terms = &mut buffer[..=part.len()];
                 let sum = match kept {
-                    None => exact_sum(&terms),
+                    None => exact_sum(terms),
                     Some(bits) => {
                         let lead = if by_operands {
                             part.iter()
@@ -208,7 +236,10 @@ impl Model {
                         };
                         match lead {
                             None => 0.0,
-                            Some(e) => exact_sum(&aligned(&terms, e, bits)),
+                            Some(e) => {
+                                align(terms, e, bits);
+                                exact_sum(terms)
+                            }
                         }
                     }
                 };
@@ -228,14 +259,13 @@ fn exponent(x: f64) -> i32 {
     ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023
 }
 
-/// The terms truncated toward zero to multiples of `2^(e + 1 - bits)`, `e` the leading exponent
-/// (a power of two: every division and product here is exact).
-fn aligned(terms: &[f64], e: i32, bits: u32) -> Vec<f64> {
+/// The terms truncated toward zero to multiples of `2^(e + 1 - bits)`, in place, `e` the leading
+/// exponent (a power of two: every division and product here is exact).
+fn align(terms: &mut [f64], e: i32, bits: u32) {
     let quantum = 2f64.powi(e + 1 - bits as i32);
-    terms
-        .iter()
-        .map(|t| (t / quantum).trunc() * quantum)
-        .collect()
+    for t in terms {
+        *t = (*t / quantum).trunc() * quantum;
+    }
 }
 
 /// The sum of `terms`, which must be exact in float64 (the cases keep every value a multiple of
@@ -319,17 +349,7 @@ impl AccumulationCase {
     fn products(&self, r: usize, c: usize) -> Vec<Product> {
         let k = self.k();
         (0..k)
-            .map(|j| {
-                let (a, b) = (value(self.a[r * k + j]), value(self.b[c * k + j]));
-                Product {
-                    value: a * b,
-                    exponents: if a == 0.0 || b == 0.0 {
-                        i32::MIN
-                    } else {
-                        exponent(a) + exponent(b)
-                    },
-                }
-            })
+            .map(|j| Product::of(value(self.a[r * k + j]), value(self.b[c * k + j])))
             .collect()
     }
 }
@@ -340,6 +360,26 @@ impl AccumulationCase {
 struct Product {
     value: f64,
     exponents: i32,
+}
+
+impl Product {
+    /// A zero product (no term).
+    const ZERO: Self = Self {
+        value: 0.0,
+        exponents: i32::MIN,
+    };
+
+    /// The product of two e4m3 values (exact in float64), and their exponents' sum.
+    fn of(a: f64, b: f64) -> Self {
+        Self {
+            value: a * b,
+            exponents: if a == 0.0 || b == 0.0 {
+                i32::MIN
+            } else {
+                exponent(a) + exponent(b)
+            },
+        }
+    }
 }
 
 /// The value of an e4m3 code the cases hold (never a NaN code).
