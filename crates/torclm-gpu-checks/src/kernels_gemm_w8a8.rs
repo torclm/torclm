@@ -30,15 +30,16 @@
 //!   `gemm_w8a8_equals_reference` (here).
 //! - `gemm_w8a8_rows_are_invariant` (in `invariant`).
 //! - `gemm_w8a8_fused_bands`, `gemm_w8a8_promotion_matches_probe`, `gemm_w8a8_planted` (in
-//!   `faults`).
+//!   `faults`); `gemm_w8a8_subnormal_products` (in `subnormal`, 0.4.0 K6).
 //! - `gemm_w8a8_refuses_bad_shapes` (in `refusals`), `gemm_w8a8_small` (the sanitizer's reduced
 //!   case, in `refusals`), `gemm_w8a8_bench` (in `bench`).
 
-mod bench;
+pub(crate) mod bench;
 mod faults;
 mod invariant;
 mod quantize;
 mod refusals;
+mod subnormal;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -89,6 +90,10 @@ pub fn all() -> Vec<Check> {
             faults::gemm_w8a8_promotion_matches_probe,
         ),
         ("gemm_w8a8_planted", faults::gemm_w8a8_planted),
+        (
+            "gemm_w8a8_subnormal_products",
+            subnormal::gemm_w8a8_subnormal_products,
+        ),
         (
             "gemm_w8a8_refuses_bad_shapes",
             refusals::gemm_w8a8_refuses_bad_shapes,

@@ -9,20 +9,22 @@ use crate::rope::rope_table_bytes;
 use crate::{MAX_LOGIT_ROWS, ModelError, ModelShape, StateSpec, Workspace};
 
 /// What a run of `context` tokens needs beside the `weights` bytes: [`serve_request`] with a
-/// pool of `context` tokens and a workspace of `context` rows (a prompt is prefilled in one
-/// step).
+/// pool of `context` tokens, a workspace of `context` rows (a prompt is prefilled in one step)
+/// and no W8A8 scratch (a run with `gemm_a=fp8` adds [`Workspace::a8_bytes`] itself).
 pub fn run_request(
     weights: u64,
     spec: &StateSpec,
     shape: &ModelShape,
     context: usize,
 ) -> MemoryRequest {
-    serve_request(weights, spec, shape, context, context)
+    serve_request(weights, spec, shape, context, context, 0)
 }
 
 /// What a run needs beside the `weights` bytes: a KV pool of `kv_tokens` token slots, rounded up
 /// to whole blocks of [`BLOCK_SIZE`] (the pool allocates whole blocks, so the plan counts what is
-/// allocated), and a workspace of `step_rows` rows and [`MAX_LOGIT_ROWS`] of logits per step.
+/// allocated), and a workspace of `step_rows` rows and [`MAX_LOGIT_ROWS`] of logits per step,
+/// with `a8_bytes` more under `gemm_a=fp8` (the W8A8 scratch, [`Workspace::a8_bytes`] of
+/// `step_rows`; 0 otherwise).
 /// An overflow saturates to `u64::MAX`, which no plan accepts. The KV cache and the workspace
 /// are their own device buffers, not part of the weight arena, but they are counted here all
 /// the same, and so is the RoPE table the family uploads at bind time, for all the model's
@@ -38,13 +40,15 @@ pub fn serve_request(
     shape: &ModelShape,
     kv_tokens: usize,
     step_rows: usize,
+    a8_bytes: u64,
 ) -> MemoryRequest {
     let pool_tokens = blocks_for(kv_tokens).saturating_mul(BLOCK_SIZE);
     MemoryRequest {
         weights,
         state: spec.bytes_per_token().saturating_mul(pool_tokens as u64),
         workspace: Workspace::bytes(shape, step_rows, MAX_LOGIT_ROWS)
-            .saturating_add(rope_table_bytes(shape.head_dim, shape.max_positions)),
+            .saturating_add(rope_table_bytes(shape.head_dim, shape.max_positions))
+            .saturating_add(a8_bytes),
     }
 }
 

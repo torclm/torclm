@@ -175,6 +175,7 @@ impl<'g> Session<'g> {
             family.shape(),
             options.kv_tokens,
             options.step_rows,
+            0,
         );
         let available = mem_available_bytes()?;
         // The host's figure first: a run it refuses is not worth a probe.
@@ -222,6 +223,7 @@ impl<'g> Session<'g> {
             family.shape(),
             options.kv_tokens,
             options.step_rows,
+            0,
         );
         let plan = plan(mem_available_bytes()?, options.reserve, request)?;
         let load = LoadStats {

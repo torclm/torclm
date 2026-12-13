@@ -4,9 +4,9 @@ use torclm_kernels::Bf16;
 use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_kernels::registry::LinearRoute;
 use torclm_model::blocks::{
-    LinearKernel, RopeLens, check_add, check_add_rms_norm, check_attention, check_embed,
-    check_gather_logit_rows, check_linear, check_lm_head, check_qk_norm_rope_and_store,
-    check_rms_norm, check_swiglu, linear_kernel, linear_launch,
+    LinearKernel, LinearLaunch, RopeLens, check_add, check_add_rms_norm, check_attention,
+    check_embed, check_gather_logit_rows, check_linear, check_lm_head,
+    check_qk_norm_rope_and_store, check_rms_norm, check_swiglu, linear_kernel, linear_launch,
 };
 use torclm_model::rope::rope_table;
 use torclm_model::{ModelError, ModelShape};
@@ -52,12 +52,59 @@ fn linear_routes_fp8_weights_to_fp8_kernels() {
     for (rows, route, bf16, fp8) in want {
         let at = format!("{rows} rows, {route:?}");
         assert_eq!(
-            linear_launch(rows, route, false).kernel_name(),
+            linear_launch(rows, route, false, false).kernel_name(),
             bf16,
             "{at}"
         );
-        assert_eq!(linear_launch(rows, route, true).kernel_name(), fp8, "{at}");
+        assert_eq!(
+            linear_launch(rows, route, true, false).kernel_name(),
+            fp8,
+            "{at}"
+        );
     }
+}
+
+/// Review Focus 5 (0.4.0 K6): FP8 activations follow the route, never the row count. On FP8
+/// weights with W8A8 asked for, every row count the GEMM route takes is W8A8 under both routes
+/// (the reproducible mode's single rows included), and no GEMV step is; without the request, or
+/// on BF16 weights, nothing is.
+#[test]
+fn linear_launch_w8a8_follows_the_route() {
+    use LinearLaunch::{GemmMmaFp8, GemmW8a8};
+    use LinearRoute::{GemvForSmallBatches, MmaAlways};
+    let rows = (0..=64).chain([127, 128, 129, 1024, 2048, 4095, 4096, 4097, 65_536]);
+    let mut w8a8 = 0;
+    for rows in rows {
+        for route in [GemvForSmallBatches, MmaAlways] {
+            let at = format!("{rows} rows, {route:?}");
+            let mma = linear_kernel(rows, route) == LinearKernel::Mma;
+            let launch = linear_launch(rows, route, true, true);
+            assert_eq!(launch == GemmW8a8, mma, "{at}: {launch:?}");
+            if !mma {
+                assert!(launch.kernel_name().starts_with("gemv"), "{at}: {launch:?}");
+            }
+            w8a8 += usize::from(launch == GemmW8a8);
+            // Not asked for: W8A16 on the same route.
+            let w8a16 = linear_launch(rows, route, true, false);
+            assert_ne!(w8a16, GemmW8a8, "{at}");
+            assert_eq!(w8a16 == GemmMmaFp8, mma, "{at}");
+            // BF16 weights never take it, asked for or not.
+            assert_ne!(linear_launch(rows, route, false, true), GemmW8a8, "{at}");
+        }
+    }
+    // Every row count under the reproducible route, rows 0 and 17.. under the default one.
+    assert_eq!(w8a8, 74 + 1 + (74 - 17), "W8A8 launches counted");
+    assert_eq!(linear_launch(1, MmaAlways, true, true), GemmW8a8);
+    assert_eq!(linear_launch(16, MmaAlways, true, true), GemmW8a8);
+    assert_eq!(linear_launch(17, GemvForSmallBatches, true, true), GemmW8a8);
+    assert_eq!(
+        linear_launch(16, GemvForSmallBatches, true, true).kernel_name(),
+        "gemv_fp8_rows"
+    );
+    assert_eq!(
+        linear_launch(1, GemvForSmallBatches, true, true).kernel_name(),
+        "gemv_fp8_reference"
+    );
 }
 
 #[test]

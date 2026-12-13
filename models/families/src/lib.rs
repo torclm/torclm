@@ -116,6 +116,15 @@ pub fn self_checks() -> Vec<FamilyCheck> {
             "qwen3_tiny_fp8_per_tensor_forward_matches_cpu",
             qwen3_tiny_fp8_per_tensor_forward,
         ),
+        ("qwen3_tiny_a8_forward_matches_cpu", qwen3_tiny_a8_forward),
+        (
+            "qwen3_tiny_a8_forward_tied_matches_cpu",
+            qwen3_tiny_a8_forward_tied,
+        ),
+        (
+            "qwen3_tiny_a8_per_tensor_forward_matches_cpu",
+            qwen3_tiny_a8_per_tensor_forward,
+        ),
         ("qwen3_fp8_fused_bands_nvidia", qwen3_fp8_fused_bands),
         ("qwen3_layer_matches_cpu", qwen3_layer),
         ("qwen3_layer_matches_cpu_yarn", qwen3_layer_yarn),
@@ -185,6 +194,24 @@ fn qwen3_tiny_fp8_per_tensor_forward(
     inputs: &CheckInputs,
 ) -> Result<CheckOutcome, String> {
     torclm_qwen3::checks_fp8::tiny_fp8_per_tensor_forward_matches_cpu(gpu, inputs.scratch)?;
+    Ok(CheckOutcome::Pass)
+}
+
+fn qwen3_tiny_a8_forward(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {
+    torclm_qwen3::checks_a8::tiny_a8_forward_matches_cpu(gpu, inputs.scratch)?;
+    Ok(CheckOutcome::Pass)
+}
+
+fn qwen3_tiny_a8_forward_tied(gpu: &Gpu, inputs: &CheckInputs) -> Result<CheckOutcome, String> {
+    torclm_qwen3::checks_a8::tiny_a8_forward_tied_matches_cpu(gpu, inputs.scratch)?;
+    Ok(CheckOutcome::Pass)
+}
+
+fn qwen3_tiny_a8_per_tensor_forward(
+    gpu: &Gpu,
+    inputs: &CheckInputs,
+) -> Result<CheckOutcome, String> {
+    torclm_qwen3::checks_a8::tiny_a8_per_tensor_forward_matches_cpu(gpu, inputs.scratch)?;
     Ok(CheckOutcome::Pass)
 }
 

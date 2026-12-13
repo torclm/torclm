@@ -53,6 +53,7 @@ pub(super) fn sessions_bytes(family: &dyn Family) -> u64 {
         family.shape(),
         KV_TOKENS,
         STEP_ROWS,
+        0,
     );
     request.total().saturating_mul(2)
 }

@@ -179,6 +179,9 @@ pub(super) fn gemm_w8a8_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result
     let mut scales = device(gpu, &vec![-7.0f32; 17 * k / 128])?;
     let mut short_codes = device(gpu, &vec![0u8; 17 * k - 1])?;
     let mut short_scales = device(gpu, &vec![0f32; 17 * k / 128 - 1])?;
+    // One exact contract with the product (K5b's Minor 1, in K6): a longer buffer is refused too.
+    let mut long_scales = device(gpu, &vec![0f32; 17 * k / 128 + 1])?;
+    let mut no_scales = device::<f32>(gpu, &[])?;
     let short_x = upload_bf16(gpu, &scattered_bf16(6209, 17 * k - 1))?;
     let q = |x, m, k, codes: &mut DeviceBuffer<u8>, scales: &mut DeviceBuffer<f32>| {
         kernels.w8a8.quantize(gpu.stream(), x, m, k, codes, scales)
@@ -206,6 +209,11 @@ pub(super) fn gemm_w8a8_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result
             "scales holds",
             q(&x, 17, k, &mut codes, &mut short_scales),
         ),
+        (
+            "long scales",
+            "has exactly",
+            q(&x, 17, k, &mut codes, &mut long_scales),
+        ),
     ] {
         outcomes.push((format!("{name}: {what}"), reason, result));
     }
@@ -224,7 +232,7 @@ pub(super) fn gemm_w8a8_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result
         )
         .map_err(text)?;
     }
-    q(&x, 0, k, &mut codes, &mut scales).map_err(text)?;
+    q(&x, 0, k, &mut codes, &mut no_scales).map_err(text)?;
     expect_refused(&[], before)?;
     let count = outcomes.len() + misaligned(gpu, &kernels)?;
     gpu.stream().synchronize().map_err(text)?;

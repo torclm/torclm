@@ -55,7 +55,7 @@ fn bytes_per_token_by_kv_type() {
     );
     // The plan counts the pool in its type.
     assert_eq!(
-        serve_request(0, &fp8, &SHAPE, 4096, 64).state,
+        serve_request(0, &fp8, &SHAPE, 4096, 64, 0).state,
         76_032 * 4096
     );
     assert_eq!(
@@ -150,14 +150,14 @@ fn sizes_that_overflow_are_never_planned() {
 
 #[test]
 fn serve_request_counts_the_pool() {
-    let big = serve_request(0, &spec(), &SHAPE, 131_072, 2_048);
+    let big = serve_request(0, &spec(), &SHAPE, 131_072, 2_048, 0);
     assert_eq!(big.state, 19_327_352_832);
     assert_eq!(
         big.workspace,
         Workspace::bytes(&SHAPE, 2_048, MAX_LOGIT_ROWS) + rope_table_bytes(128, 40_960)
     );
     assert_eq!(
-        serve_request(0, &spec(), &SHAPE, 32_768, 2_048).state,
+        serve_request(0, &spec(), &SHAPE, 32_768, 2_048, 0).state,
         4_831_838_208
     );
 }
@@ -166,9 +166,12 @@ fn serve_request_counts_the_pool() {
 fn the_pool_is_counted_in_whole_blocks() {
     // A context of 4001 is allocated as 251 blocks of 16 = 4016 slots; M2's `--context 4001`
     // keeps working and the plan counts what is allocated.
-    let odd = serve_request(0, &spec(), &SHAPE, 4001, 4001);
+    let odd = serve_request(0, &spec(), &SHAPE, 4001, 4001, 0);
     assert_eq!(odd.state, 4016 * 147_456);
     assert_eq!(odd, run_request(0, &spec(), &SHAPE, 4001));
-    assert_eq!(serve_request(0, &spec(), &SHAPE, 4016, 1).state, odd.state);
-    assert_eq!(serve_request(0, &spec(), &SHAPE, 0, 1).state, 0);
+    assert_eq!(
+        serve_request(0, &spec(), &SHAPE, 4016, 1, 0).state,
+        odd.state
+    );
+    assert_eq!(serve_request(0, &spec(), &SHAPE, 0, 1, 0).state, 0);
 }

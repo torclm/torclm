@@ -14,7 +14,10 @@
 //! to the GEMV kernels, which stream the weight at about 95% of the ceiling (one row to the
 //! reference GEMV, 2 to 16 to `gemv_rows`, which gives each row the reference's bits), more rows
 //! to the tensor-core GEMM; under `LinearRoute::MmaAlways` (the reproducible mode) every row goes
-//! to the GEMM. The other blocks do not care how many rows they get.
+//! to the GEMM. The other blocks do not care how many rows they get. On FP8 weights under
+//! `gemm_a=fp8`, the GEMM route multiplies FP8 activations (W8A8, the `linear` submodule's
+//! documentation); [`add_rms_norm`] and [`swiglu`] can quantize the input of the projection
+//! after them as they write it.
 //!
 //! **What a family's shapes must allow:** the tensor-core GEMM takes `k` (the input width of a
 //! projection) only as a multiple of 32, and the GEMV as a multiple of 8. [`check_linear`] checks
@@ -26,16 +29,21 @@
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
-use torclm_kernels::gemv::MAX_ROWS as GEMV_MAX_ROWS;
-use torclm_kernels::registry::{Kernels, LinearRoute};
+use torclm_kernels::registry::Kernels;
 
 use crate::{MAX_LOGIT_ROWS, ModelError};
 
 mod attention;
+mod linear;
 
 pub use attention::{
     RopeLens, attention, check_attention, check_fp8_prompt_attention, check_qk_norm_rope_and_store,
     qk_norm_rope_and_store,
+};
+use linear::linear_with;
+pub use linear::{
+    A8Scratch, LinearKernel, LinearLaunch, LinearWeight, check_linear, linear, linear_kernel,
+    linear_launch, takes_a8,
 };
 
 fn shape_error(block: &'static str, detail: String) -> ModelError {
@@ -136,182 +144,6 @@ pub fn rms_norm(
         .rmsnorm(gpu.stream(), x, weight, out, rows, width, eps)?)
 }
 
-// ---- linear --------------------------------------------------------------------------------
-
-/// `y = x . w^T` for `rows` rows of `k` values and a `[n][k]` weight; `k` a multiple of 8 (the
-/// kernels read 16-byte words).
-pub fn check_linear(
-    rows: usize,
-    n: usize,
-    k: usize,
-    x_len: usize,
-    w_len: usize,
-    y_len: usize,
-) -> Result<(), ModelError> {
-    if k == 0 || !k.is_multiple_of(8) {
-        return Err(shape_error(
-            "linear",
-            format!("k is {k}; it must be a non-zero multiple of 8"),
-        ));
-    }
-    holds("linear", "x", x_len, product("linear", rows, k)?)?;
-    holds("linear", "w", w_len, product("linear", n, k)?)?;
-    holds("linear", "y", y_len, product("linear", rows, n)?)
-}
-
-/// The kernel [`linear`] runs for `rows` rows under `route`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinearKernel {
-    /// The decode GEMV (`gemv_reference`), for one row.
-    Gemv,
-    /// The decode GEMV over a small batch (`gemv_rows`), for 2 to `gemv::MAX_ROWS` rows.
-    GemvRows,
-    /// The tensor-core GEMM (`gemm_mma`), which needs `k` a multiple of 32.
-    Mma,
-}
-
-/// Under [`LinearRoute::GemvForSmallBatches`], one row runs on the decode GEMV, 2 to
-/// `gemv::MAX_ROWS` (16) on `gemv_rows`, more on the tensor-core GEMM; under
-/// [`LinearRoute::MmaAlways`], every row count on the GEMM.
-pub fn linear_kernel(rows: usize, route: LinearRoute) -> LinearKernel {
-    match (rows, route) {
-        (1, LinearRoute::GemvForSmallBatches) => LinearKernel::Gemv,
-        (2..=GEMV_MAX_ROWS, LinearRoute::GemvForSmallBatches) => LinearKernel::GemvRows,
-        _ => LinearKernel::Mma,
-    }
-}
-
-/// A projection's weight as the checkpoint stores it: BF16, or FP8 e4m3 (one byte a value) with
-/// its FP32 scale grid (one scale per 128 × 128 block, `[n / 128][k / 128]`, row-major; a fused
-/// weight's grid is its members' grids stacked).
-#[derive(Clone, Copy)]
-pub enum LinearWeight<'a> {
-    /// A BF16 `[n][k]` matrix.
-    Bf16(&'a DeviceBuffer<Bf16>),
-    /// An FP8 `[n][k]` matrix and its grid. The FP8 kernels dequantize each weight to BF16 as
-    /// `fp8_dequantize` does, then compute as the BF16 kernel of the same [`LinearKernel`]: the
-    /// bits of the BF16 path on the dequantized matrix.
-    Fp8 {
-        /// The e4m3 values, row-major.
-        w: &'a DeviceBuffer<u8>,
-        /// The FP32 scale grid.
-        scales: &'a DeviceBuffer<f32>,
-    },
-}
-
-impl LinearWeight<'_> {
-    /// Values in the weight buffer (BF16 values or FP8 bytes: one each).
-    pub fn len(&self) -> usize {
-        match self {
-            LinearWeight::Bf16(w) => w.len(),
-            LinearWeight::Fp8 { w, .. } => w.len(),
-        }
-    }
-
-    /// True when the buffer holds no value.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// True for FP8 weights.
-    pub fn is_fp8(&self) -> bool {
-        matches!(self, LinearWeight::Fp8 { .. })
-    }
-}
-
-/// The kernel [`linear`] launches: [`LinearKernel`]'s route, in the weight's format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinearLaunch {
-    /// `gemv_reference`.
-    GemvReference,
-    /// `gemv_rows`.
-    GemvRows,
-    /// `gemm_mma`.
-    GemmMma,
-    /// `gemv_fp8_reference`.
-    GemvFp8Reference,
-    /// `gemv_fp8_rows`.
-    GemvFp8Rows,
-    /// `gemm_mma_fp8`.
-    GemmMmaFp8,
-}
-
-impl LinearLaunch {
-    /// The kernel's name.
-    pub fn kernel_name(self) -> &'static str {
-        match self {
-            LinearLaunch::GemvReference => "gemv_reference",
-            LinearLaunch::GemvRows => "gemv_rows",
-            LinearLaunch::GemmMma => "gemm_mma",
-            LinearLaunch::GemvFp8Reference => "gemv_fp8_reference",
-            LinearLaunch::GemvFp8Rows => "gemv_fp8_rows",
-            LinearLaunch::GemmMmaFp8 => "gemm_mma_fp8",
-        }
-    }
-}
-
-/// What [`linear`] launches for `rows` rows under `route` on a weight that is FP8 (`fp8`) or
-/// not: the one decision `linear` dispatches on. The format picks the kernel family, never the
-/// route ([`linear_kernel`] is the same for both).
-pub fn linear_launch(rows: usize, route: LinearRoute, fp8: bool) -> LinearLaunch {
-    match (linear_kernel(rows, route), fp8) {
-        (LinearKernel::Gemv, false) => LinearLaunch::GemvReference,
-        (LinearKernel::GemvRows, false) => LinearLaunch::GemvRows,
-        (LinearKernel::Mma, false) => LinearLaunch::GemmMma,
-        (LinearKernel::Gemv, true) => LinearLaunch::GemvFp8Reference,
-        (LinearKernel::GemvRows, true) => LinearLaunch::GemvFp8Rows,
-        (LinearKernel::Mma, true) => LinearLaunch::GemmMmaFp8,
-    }
-}
-
-/// `y[r][j] = sum_i x[r][i] * w[j][i]`, rounded once to BF16, for each of `rows` rows, on the
-/// kernel [`linear_launch`] picks for `kernels.linear_route` and the weight's format: this is
-/// where prefill and decode part. FP8 weights take the FP8 kernel of the same route, which gives
-/// the bits the BF16 kernel gives on the dequantized weights; the FP8 kernels also refuse an `n`
-/// or `k` that is not a multiple of 128, or a grid of another shape (`KernelLaunch`). The
-/// tensor-core GEMM refuses a `k` that is not a multiple of 32 (`KernelLaunch`).
-#[allow(clippy::too_many_arguments)]
-pub fn linear(
-    gpu: &Gpu,
-    kernels: &Kernels,
-    x: &DeviceBuffer<Bf16>,
-    w: LinearWeight<'_>,
-    rows: usize,
-    n: usize,
-    k: usize,
-    y: &mut DeviceBuffer<Bf16>,
-) -> Result<(), ModelError> {
-    use LinearLaunch as L;
-    use LinearWeight::{Bf16 as B, Fp8};
-    check_linear(rows, n, k, x.len(), w.len(), y.len())?;
-    let s = gpu.stream();
-    match (linear_launch(rows, kernels.linear_route, w.is_fp8()), w) {
-        (L::GemvReference, B(w)) => kernels.gemv.reference(s, x, w, n, k, y)?,
-        (L::GemvRows, B(w)) => kernels.gemv.rows(s, x, w, rows, n, k, y)?,
-        (L::GemmMma, B(w)) => kernels.gemm_mma.matmul_t(s, x, w, rows, n, k, y)?,
-        (L::GemvFp8Reference, Fp8 { w, scales }) => {
-            kernels.gemv_fp8.reference(s, x, w, scales, n, k, y)?
-        }
-        (L::GemvFp8Rows, Fp8 { w, scales }) => {
-            kernels.gemv_fp8.rows(s, x, w, scales, rows, n, k, y)?
-        }
-        (L::GemmMmaFp8, Fp8 { w, scales }) => kernels
-            .gemm_mma_fp8
-            .matmul_t(s, x, w, scales, rows, n, k, y)?,
-        // `linear_launch` was given the weight's own format: no other pair is reached.
-        (launch, _) => {
-            return Err(shape_error(
-                "linear",
-                format!(
-                    "{} does not read this weight's format",
-                    launch.kernel_name()
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
 // ---- swiglu, add, add_rms_norm ----------------------------------------------------------------
 
 /// `n` values from each of two inputs into an output.
@@ -342,6 +174,11 @@ pub fn check_swiglu(
 /// `out[r][c] = round(round(silu(gate)) * up)` for `rows` rows of `inter` values, from the fused
 /// gate/up projection's output: row `r` of `gate_up` holds the gate's `inter` values, then the
 /// up projection's.
+///
+/// With `a8` (the `down` projection takes W8A8, [`takes_a8`]): the values are quantized as they
+/// are made, into the scratch, which is marked ready for `out` (`swiglu_apply_a8`, the codes and
+/// scales `gemm_w8a8_quantize` gives on `out`); `out` itself is not written, since under W8A8
+/// nothing but `down` reads it.
 pub fn swiglu(
     gpu: &Gpu,
     kernels: &Kernels,
@@ -349,11 +186,26 @@ pub fn swiglu(
     rows: usize,
     inter: usize,
     out: &mut DeviceBuffer<Bf16>,
+    a8: Option<&mut A8Scratch>,
 ) -> Result<(), ModelError> {
     check_swiglu(rows, inter, gate_up.len(), out.len())?;
-    Ok(kernels
-        .swiglu
-        .swiglu(gpu.stream(), gate_up, out, rows, inter)?)
+    let Some(a8) = a8 else {
+        return Ok(kernels
+            .swiglu
+            .swiglu(gpu.stream(), gate_up, out, rows, inter)?);
+    };
+    {
+        let (mut codes, mut scales) = a8.views(rows, inter)?;
+        kernels.swiglu.swiglu_a8(
+            gpu.stream(),
+            gate_up,
+            (&mut codes, &mut scales),
+            rows,
+            inter,
+        )?;
+    }
+    a8.mark_ready(out, rows, inter);
+    Ok(())
 }
 
 /// The sizes `add` needs.
@@ -395,6 +247,10 @@ pub fn check_add_rms_norm(
 /// A residual add and the RMSNorm of its result, in one kernel: `sum = round(a + b)` (`sum` is
 /// the other stream) and `out` the RMSNorm of `sum` scaled by `weight`, for `rows` rows of
 /// `width` values; the bits of [`add`] then [`rms_norm`].
+///
+/// With `a8` (the projection that reads `out` takes W8A8, [`takes_a8`]): `out` is also quantized
+/// into the scratch, which is marked ready for it (`add_rmsnorm_rows_a8`: `sum` and `out` the same
+/// bits, the codes and scales `gemm_w8a8_quantize` gives on `out`).
 #[allow(clippy::too_many_arguments)]
 pub fn add_rms_norm(
     gpu: &Gpu,
@@ -406,6 +262,7 @@ pub fn add_rms_norm(
     eps: f32,
     sum: &mut DeviceBuffer<Bf16>,
     out: &mut DeviceBuffer<Bf16>,
+    a8: Option<&mut A8Scratch>,
 ) -> Result<(), ModelError> {
     check_add_rms_norm(
         rows,
@@ -414,9 +271,34 @@ pub fn add_rms_norm(
         weight.len(),
         (sum.len(), out.len()),
     )?;
-    Ok(kernels
-        .add_rmsnorm
-        .add_rmsnorm(gpu.stream(), (a, b), weight, sum, out, rows, width, eps)?)
+    let s = gpu.stream();
+    let Some(a8) = a8 else {
+        return Ok(kernels.add_rmsnorm.add_rmsnorm(
+            s,
+            (a, b),
+            weight,
+            sum,
+            out,
+            rows,
+            width,
+            eps,
+        )?);
+    };
+    {
+        let (mut codes, mut scales) = a8.views(rows, width)?;
+        kernels.add_rmsnorm.add_rmsnorm_a8(
+            s,
+            (a, b),
+            weight,
+            (sum, out),
+            (&mut codes, &mut scales),
+            rows,
+            width,
+            eps,
+        )?;
+    }
+    a8.mark_ready(out, rows, width);
+    Ok(())
 }
 
 // ---- logits --------------------------------------------------------------------------------
@@ -515,12 +397,13 @@ pub fn lm_head(
     if rows == 0 {
         return Ok(());
     }
-    // The head is BF16 in every checkpoint this engine reads, FP8 ones included.
-    linear(
+    // The head is BF16 in every checkpoint this engine reads, FP8 ones included: never W8A8.
+    linear_with(
         gpu,
         kernels,
         x,
         LinearWeight::Bf16(w),
+        None,
         rows,
         vocab,
         hidden,

@@ -78,13 +78,14 @@ pub struct Kernels {
     pub embed: EmbedKernels,
     /// The residual add.
     pub add: AddKernels,
-    /// SwiGLU.
+    /// SwiGLU, and SwiGLU quantized for a W8A8 `down` projection.
     pub swiglu: SwigluKernels,
     /// RMSNorm.
     pub rmsnorm: RmsnormKernels,
     /// RoPE with the KV-cache write.
     pub rope: RopeKernels,
-    /// The residual add and RMSNorm, fused (`add` then `rmsnorm`, the same bits).
+    /// The residual add and RMSNorm, fused (`add` then `rmsnorm`, the same bits), and the same
+    /// with its output quantized for a W8A8 projection.
     pub add_rmsnorm: AddRmsnormKernels,
     /// The per-head norms of the queries and keys, RoPE and the KV-cache write, fused (two
     /// `rmsnorm` and `rope`, the same bits).
@@ -115,8 +116,8 @@ pub struct Kernels {
     /// `gemm_mma` on the dequantized weights.
     pub gemm_mma_fp8: GemmMmaFp8Kernels,
     /// The W8A8 GEMM: FP8 activations (quantized per row and 128 values) times FP8 weights on
-    /// the FP8 tensor cores, the checkpoint's scales as shipped (0.4.0; used by the engine from
-    /// K6).
+    /// the FP8 tensor cores, the checkpoint's scales as shipped (0.4.0): the GEMM route of FP8
+    /// weights under [`GemmInput::Fp8`].
     pub gemm_w8a8: GemmW8a8Kernels,
     /// FP8 KV rows quantized and read back (the checks' way to build and read an FP8 pool).
     pub kv_fp8: KvFp8Kernels,
@@ -125,7 +126,9 @@ pub struct Kernels {
     /// The precision of prompt attention's weights, which picks its kernel
     /// (`blocks::attention`).
     pub attention_p: AttentionP,
-    /// The type of the GEMM route's activations ([`GemmInput::Bf16`] until the W8A8 kernels exist).
+    /// The type of the GEMM route's activations on FP8 weights: [`GemmInput::Bf16`] (W8A16,
+    /// `gemm_mma_fp8`), or [`GemmInput::Fp8`] (W8A8, `gemm_w8a8`) for the projections it names
+    /// (`blocks::linear`).
     pub gemm_a: GemmInput,
 }
 

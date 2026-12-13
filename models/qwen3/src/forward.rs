@@ -37,6 +37,16 @@
 //! BF16. Each FP8 kernel gives the bits its BF16 kernel gives on the dequantized weights, so the
 //! listing above, and every bit of the result, is that of the checkpoint's dequantized BF16 copy
 //! (the `fp8_model_equals_dequantized_copy` check).
+//!
+//! **FP8 activations** (W8A8, `gemm_a=fp8`, 0.4.0): each product names its projection
+//! (`Projection::Qkv`, `O`, `GateUp`, `Down`), and `blocks::linear` multiplies FP8 activations on
+//! the GEMM route of the projections `gemm_a` names. The kernel that writes a projection's input
+//! quantizes it as it writes when that projection takes W8A8 (`blocks::takes_a8`): the residual
+//! add and norm before `qkv` (the previous layer's last add) and before `gate_up`
+//! (`add_rms_norm` with the scratch), and SwiGLU before `down` (`swiglu` with the scratch, which
+//! then writes no BF16 activation). The `o` projection's input, the attention output, and the
+//! first layer of a range's `qkv` input (`rms_norm`) are quantized by `linear` itself. Either way
+//! the codes and scales are `gemm_w8a8_quantize`'s bits on the same BF16 values.
 
 use std::ops::Range;
 
@@ -44,9 +54,10 @@ use cuda_core::DeviceBuffer;
 use torclm_gpu::{Arena, Gpu, Region, RegionView};
 use torclm_kernels::Bf16;
 use torclm_kernels::qk_norm_rope::QkvAt;
+use torclm_kernels::registry::Projection::{Down, GateUp, O, Qkv};
 use torclm_model::blocks::{
     LinearWeight, add, add_rms_norm, attention, embed, gather_logit_rows, linear, lm_head,
-    qk_norm_rope_and_store, rms_norm, swiglu,
+    qk_norm_rope_and_store, rms_norm, swiglu, takes_a8,
 };
 use torclm_model::rope::{upload_rope_table, upload_rope_table_from_pos_freqs};
 use torclm_model::{Dtype, Forward, ModelError, ModelShape, Run, StepBatch, WeightMap};
@@ -227,29 +238,34 @@ impl Qwen3Forward {
         let p = self.products(gpu, arena, i)?;
         // Where the queries, keys and values are in each row of `ws.qkv`.
         let at = QkvAt::fused(q_width, kv_width);
+        // Whether a projection takes W8A8, so its input's producer quantizes as it writes.
+        let a8 = |projection| takes_a8(kern, rows, self.grids.is_some(), projection);
+        let (a8_gate_up, a8_down, a8_next_qkv) = (a8(GateUp), a8(Down), a8(Qkv));
 
         // Attention: x + o_proj(attention(rope(q_norm(q)), rope(k_norm(k)), v)).
         if !normed_in {
             rms_norm(gpu, kern, &ws.stream_a, &input_norm, rows, hidden, eps, &mut ws.normed)?;
         }
-        linear(gpu, kern, &ws.normed, p.get(0), rows, qkv_width, hidden, &mut ws.qkv)?;
+        linear(gpu, kern, &ws.normed, p.get(0), Qkv, &mut ws.a8, rows, qkv_width, hidden,
+            &mut ws.qkv)?;
         qk_norm_rope_and_store(gpu, kern, s, rows, (&ws.qkv, at), (&q_norm, &k_norm), eps,
             &ws.batch, &self.rope_table, &mut ws.q, kv.layer_mut(i))?;
         attention(gpu, kern, s, rows, &ws.q, kv.layer(i), &ws.batch, &mut ws.attn)?;
-        linear(gpu, kern, &ws.attn, p.get(1), rows, hidden, q_width, &mut ws.proj)?;
+        linear(gpu, kern, &ws.attn, p.get(1), O, &mut ws.a8, rows, hidden, q_width, &mut ws.proj)?;
         add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &post_norm, rows, hidden, eps,
-            &mut ws.stream_b, &mut ws.normed)?;
+            &mut ws.stream_b, &mut ws.normed, a8_gate_up.then_some(&mut ws.a8))?;
         ws.swap_streams();
 
         // Feed-forward: x + down_proj(silu(gate_proj(n)) * up_proj(n)), n = post_norm(x).
-        linear(gpu, kern, &ws.normed, p.get(2), rows, gate_up_width, hidden, &mut ws.gate_up)?;
-        swiglu(gpu, kern, &ws.gate_up, rows, inter, &mut ws.act)?;
-        linear(gpu, kern, &ws.act, p.get(3), rows, hidden, inter, &mut ws.proj)?;
+        linear(gpu, kern, &ws.normed, p.get(2), GateUp, &mut ws.a8, rows, gate_up_width, hidden,
+            &mut ws.gate_up)?;
+        swiglu(gpu, kern, &ws.gate_up, rows, inter, &mut ws.act, a8_down.then_some(&mut ws.a8))?;
+        linear(gpu, kern, &ws.act, p.get(3), Down, &mut ws.a8, rows, hidden, inter, &mut ws.proj)?;
         match next {
             Some(n) => {
                 let next_norm = arena.view_as::<Bf16>(gpu, &self.layers[n].input_norm)?;
                 add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &next_norm, rows, hidden, eps,
-                    &mut ws.stream_b, &mut ws.normed)?;
+                    &mut ws.stream_b, &mut ws.normed, a8_next_qkv.then_some(&mut ws.a8))?;
             }
             None => add(gpu, kern, &ws.stream_a, &ws.proj, rows * hidden, &mut ws.stream_b)?,
         }

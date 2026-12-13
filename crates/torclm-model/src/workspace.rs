@@ -10,6 +10,7 @@
 //! [`hidden`](Workspace::hidden) and writes the other one, then
 //! [`swap_streams`](Workspace::swap_streams) makes the result the hidden state.
 
+use crate::blocks::A8Scratch;
 use crate::{DeviceBatch, MAX_LOGIT_ROWS, ModelError, ModelShape, StepBatch};
 use cuda_core::DeviceBuffer;
 use torclm_gpu::copy::buffer_prefix_to_host;
@@ -51,6 +52,9 @@ pub struct Workspace {
     /// The batch on the device. Its own field, so a layer reads the positions and tables while
     /// it writes the activation buffers. Validated by [`upload_batch`](Workspace::upload_batch).
     pub batch: DeviceBatch,
+    /// The FP8 activations of the W8A8 product (`gemm_a=fp8`): empty until
+    /// [`enable_a8`](Workspace::enable_a8), then `rows` rows of the widest projection input.
+    pub a8: A8Scratch,
     shape: ModelShape,
     rows: usize,
 }
@@ -143,9 +147,35 @@ impl Workspace {
             logit_in: bf16(sizes.logit_in)?,
             logits: bf16(sizes.logits)?,
             batch: DeviceBatch::empty(gpu, scratch)?,
+            a8: A8Scratch::empty(gpu)?,
             shape: *shape,
             rows,
         })
+    }
+
+    /// The widest input of a layer's projections, `max(hidden, heads · head_dim, intermediate)`:
+    /// what the W8A8 scratch holds a row of.
+    pub fn a8_width(shape: &ModelShape) -> usize {
+        shape
+            .hidden
+            .max(shape.heads * shape.head_dim)
+            .max(shape.intermediate)
+    }
+
+    /// The bytes [`enable_a8`](Workspace::enable_a8) allocates for `rows` rows of `shape`: the
+    /// codes and scales of `rows` rows of [`a8_width`](Workspace::a8_width) values
+    /// ([`A8Scratch::bytes`]); `u64::MAX` when it overflows, which no plan accepts. The memory
+    /// plan counts them under `gemm_a=fp8` (`plan::serve_request`'s `a8_bytes`).
+    pub fn a8_bytes(shape: &ModelShape, rows: usize) -> u64 {
+        A8Scratch::bytes(rows, Self::a8_width(shape)).unwrap_or(u64::MAX)
+    }
+
+    /// Makes room for FP8 activations (W8A8, `gemm_a=fp8`): a scratch of the workspace's rows of
+    /// up to `max_k` values (a multiple of 128, normally [`a8_width`](Workspace::a8_width)),
+    /// allocated once. Called at bind when the precision configuration's `gemm_a` is FP8.
+    pub fn enable_a8(&mut self, gpu: &Gpu, max_k: usize) -> Result<(), ModelError> {
+        self.a8 = A8Scratch::new(gpu, self.rows, max_k)?;
+        Ok(())
     }
 
     /// Checks `batch` (positions below `capacity`, the slots of the KV pool, and blocks inside

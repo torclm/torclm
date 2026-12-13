@@ -9,6 +9,17 @@
 //! sum again (the same operation on the same two values, so the same BF16 value: cheaper than
 //! reading back what the block wrote) and writes `round(round(sum * inv) * weight)`. Every value
 //! written has the bits of the chain (checked bit for bit by `add_rmsnorm_equals_chain`).
+//!
+//! **`add_rmsnorm_rows_a8`** (0.4.0 K6, W8A8): the same two passes, the same `sum` and `out`, and
+//! a third pass that quantizes `out` for the projection that reads it (`gate_up`, or the next
+//! layer's `qkv`), so no separate quantizer launch reads it again from memory. After a barrier
+//! (which makes the block's writes of `out` visible to the whole block), warp `w` takes blocks
+//! `w`, `w + 8`, ... of 128 values of its row, reads them back from `out` (lane `l` values
+//! `4 l .. 4 l + 4`, still in the L1 or L2 cache) and writes their e4m3 codes and the block's
+//! scale by `gemm_w8a8_quantize`'s rule ([`quantize_four`]): bit for bit the quantizer's on the
+//! same BF16 values (`add_rmsnorm_a8_equals_standalone_quantize`). It writes `sum` (the residual
+//! stream), `out` (BF16, what the plain kernel writes) and the codes and scales.
+
 
 use std::sync::Arc;
 
@@ -17,6 +28,8 @@ use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contra
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
+use crate::fp8::BLOCK;
+use crate::gemv::{ALIGNMENT, misaligned};
 use crate::registry::ModuleInfo;
 
 /// Threads in a block: the kernel's `block = (256, 1, 1)`, kept equal by hand. Eight warps, as
@@ -216,6 +229,45 @@ impl AddRmsnormKernels {
             .map_err(|e| launch_error(e.to_string()))
     }
 
+    /// [`add_rmsnorm`](Self::add_rmsnorm), and `out` quantized for the W8A8 product that reads
+    /// it (`add_rmsnorm_rows_a8`): each row's every block of 128 values of `out` to e4m3 `codes`
+    /// (`rows x width`) with one FP32 scale in `scales` (`[rows][width / 128]`), bit for bit
+    /// `gemm_w8a8_quantize` on `out`. `sum` and `out` get the bits the plain kernel writes.
+    ///
+    /// Refused ([`GpuError::KernelLaunch`]), with nothing launched, as the plain kernel, and when
+    /// `width` is not a multiple of 128, `codes` holds fewer than `rows · width` values, `scales`
+    /// not exactly `rows · width / 128` (the W8A8 product's contract), or `out` does not start on
+    /// a 16-byte boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rmsnorm_a8(
+        &self,
+        stream: &CudaStream,
+        (a, b): (&DeviceBuffer<Bf16>, &DeviceBuffer<Bf16>),
+        weight: &DeviceBuffer<Bf16>,
+        (sum, out): (&mut DeviceBuffer<Bf16>, &mut DeviceBuffer<Bf16>),
+        (codes, scales): (&mut DeviceBuffer<u8>, &mut DeviceBuffer<f32>),
+        rows: usize,
+        width: usize,
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        let launch_error = |detail: String| GpuError::KernelLaunch {
+            kernel: "add_rmsnorm_rows_a8",
+            detail,
+        };
+        let blocks = a8_grid(
+            (rows, width, eps),
+            [a.len(), b.len(), sum.len(), out.len(), weight.len()],
+            (codes.len(), scales.len()),
+            out.cu_deviceptr(),
+        )
+        .map_err(launch_error)?;
+        let Some(blocks) = blocks else {
+            return Ok(());
+        };
+        let _ = (blocks, stream, a, b, weight, sum, out, codes, scales, eps);
+        Err(launch_error("not written yet".to_string()))
+    }
+
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
         INFO.kernels
@@ -223,5 +275,99 @@ impl AddRmsnormKernels {
             .copied()
             .map(|name| Ok((name, kernel_resources(self.module.as_cuda_module(), name)?)))
             .collect()
+    }
+}
+
+/// The host checks of `add_rmsnorm_rows_a8`, in order: `width`, `eps`, the sizes, the lengths
+/// (`[a, b, sum, out, weight]`, then the codes and the scales), `out`'s address, the grid.
+/// Returns the number of blocks (one a row), `None` when `rows` is zero.
+fn a8_grid(
+    (rows, width, eps): (usize, usize, f32),
+    [a, b, sum, out, weight]: [usize; 5],
+    (codes, scales): (usize, usize),
+    out_address: u64,
+) -> Result<Option<u32>, String> {
+    if width == 0 || !width.is_multiple_of(BLOCK) {
+        return Err(format!(
+            "rows of {width} values; the width must be a non-zero multiple of {BLOCK}"
+        ));
+    }
+    if !(eps.is_finite() && eps >= 0.0) {
+        return Err(format!("eps {eps} is not a finite value >= 0"));
+    }
+    let values = rows
+        .checked_mul(width)
+        .ok_or_else(|| format!("{rows} rows of {width} overflow"))?;
+    for (what, have, need) in [
+        ("a", a, values),
+        ("b", b, values),
+        ("sum", sum, values),
+        ("out", out, values),
+        ("weight", weight, width),
+        ("codes", codes, values),
+    ] {
+        if have < need {
+            return Err(format!("{what} holds {have} values, {need} are needed"));
+        }
+    }
+    if scales != values / BLOCK {
+        return Err(format!(
+            "scales holds {scales} values; [{rows}][{width}] has exactly {}",
+            values / BLOCK
+        ));
+    }
+    if rows == 0 {
+        return Ok(None);
+    }
+    if misaligned(out_address) {
+        return Err(format!(
+            "out starts at an address that is not a multiple of {ALIGNMENT}"
+        ));
+    }
+    u32::try_from(rows)
+        .map(Some)
+        .map_err(|_| format!("{rows} rows do not fit one grid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a8_launches_are_refused_or_sized() {
+        let (rows, width) = (3usize, 256usize);
+        let values = rows * width;
+        let lens = [values, values, values, values, width];
+        let ok = (values, values / 128);
+        let at = 1u64 << 20;
+        assert_eq!(a8_grid((rows, width, 1e-6), lens, ok, at), Ok(Some(3)));
+        assert_eq!(
+            a8_grid((0, width, 1e-6), [0, 0, 0, 0, width], (0, 0), at),
+            Ok(None)
+        );
+        let refused = |r: Result<Option<u32>, String>, why: &str| {
+            let err = r.unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+        };
+        refused(a8_grid((rows, 192, 1e-6), lens, ok, at), "multiple of 128");
+        refused(a8_grid((rows, 0, 1e-6), lens, ok, at), "multiple of 128");
+        refused(a8_grid((rows, width, -1.0), lens, ok, at), "eps");
+        refused(a8_grid((usize::MAX, width, 1e-6), lens, ok, at), "overflow");
+        for i in 0..5 {
+            let mut short = lens;
+            short[i] -= 1;
+            refused(a8_grid((rows, width, 1e-6), short, ok, at), "are needed");
+        }
+        refused(
+            a8_grid((rows, width, 1e-6), lens, (ok.0 - 1, ok.1), at),
+            "codes holds",
+        );
+        for scales in [ok.1 - 1, ok.1 + 1] {
+            refused(
+                a8_grid((rows, width, 1e-6), lens, (ok.0, scales), at),
+                "exactly 6",
+            );
+        }
+        refused(a8_grid((rows, width, 1e-6), lens, ok, at + 8), "out starts");
     }
 }

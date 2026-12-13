@@ -75,7 +75,7 @@ pub(crate) fn text(e: impl std::fmt::Display) -> String {
 /// A model loaded on the GPU with its KV cache and workspace, ready for steps.
 pub(crate) struct Loaded {
     pub(crate) family: Qwen3,
-    ckpt: Checkpoint,
+    pub(crate) ckpt: Checkpoint,
     pub(crate) arena: Arena,
     pub(crate) model: Box<dyn Forward>,
     pub(crate) kernels: Kernels,
