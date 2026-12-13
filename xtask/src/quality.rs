@@ -9,6 +9,11 @@
 //! candidate's `kv_cache_dtype` and `gemm_a`. Informative: it measures the makers'
 //! quantization and the configurations' rounding, not the engine, and gates nothing. `--out` is
 //! never overwritten.
+//!
+//! `--baseline <dir>` measures the noise floor instead: the candidate against the baseline, both
+//! quantized runs teacher-forced from the reference (`torclm_oracle::quality::measure_between`),
+//! KL(baseline ‖ candidate) over the reference's top-20 ids plus the rest: for 0.4.0, two
+//! publishers' FP8 copies of one model, from their existing quality runs (`oracle/README.md`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,12 +21,12 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use torclm_oracle::quality::{REST_FLOOR, measure};
+use torclm_oracle::quality::{REST_FLOOR, measure, measure_between};
 use torclm_oracle::{WEIGHTS_FP8_DEQUANTIZED, read_dir};
 
 use crate::tolerances::civil_date;
 
-const USAGE: &str = "usage: cargo xtask oracle-quality --reference <bf16 dir> --candidate <fp8 teacher-forced dir> --out <file>";
+const USAGE: &str = "usage: cargo xtask oracle-quality --reference <bf16 dir> --candidate <fp8 teacher-forced dir> [--baseline <fp8 teacher-forced dir>] --out <file>";
 
 /// The command line, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,13 +35,16 @@ pub struct Options {
     pub reference: PathBuf,
     /// The FP8 checkpoint's run teacher-forced from it.
     pub candidate: PathBuf,
+    /// For the noise floor: another quantized run teacher-forced from the reference, measured
+    /// against the candidate instead of the reference.
+    pub baseline: Option<PathBuf>,
     /// The file to write; it must not exist.
     pub out: PathBuf,
 }
 
 /// Parses the arguments after `oracle-quality`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
-    let (mut reference, mut candidate, mut out) = (None, None, None);
+    let (mut reference, mut candidate, mut baseline, mut out) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it
@@ -45,6 +53,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         let slot = match flag.as_str() {
             "--reference" => &mut reference,
             "--candidate" => &mut candidate,
+            "--baseline" => &mut baseline,
             "--out" => &mut out,
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         };
@@ -54,6 +63,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         (Some(reference), Some(candidate), Some(out)) => Ok(Options {
             reference,
             candidate,
+            baseline,
             out,
         }),
         _ => Err(USAGE.to_string()),
@@ -103,6 +113,51 @@ fn forced_from(dir: &Path) -> Result<Option<String>, String> {
         .map(str::to_string))
 }
 
+/// Refuses a run that is not quantized (FP8 weights or a lossy configuration), is nudged, or is
+/// not teacher-forced from the reference folder `reference_name`.
+fn check_quantized(
+    dir: &Path,
+    manifest: &torclm_oracle::Manifest,
+    reference_name: &str,
+    what: &str,
+) -> Result<(), String> {
+    let quantized = manifest.weights() == WEIGHTS_FP8_DEQUANTIZED || lossy(manifest);
+    if !quantized || manifest.nudge.is_some() {
+        return Err(format!(
+            "{}: the {what}'s weights are `{}`, not `{WEIGHTS_FP8_DEQUANTIZED}`, and it has \
+             no lossy configuration (kv_cache_dtype {}, gemm_a {}), or it is a nudged run",
+            dir.display(),
+            manifest.weights(),
+            manifest.kv_cache_dtype(),
+            manifest.gemm_a()
+        ));
+    }
+    let from = forced_from(dir)?;
+    if from.as_deref() != Some(reference_name) {
+        return Err(format!(
+            "{}: teacher-forced from {from:?}, not from {reference_name}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a manifest has a lossy configuration (an FP8 KV cache or FP8 activations).
+fn lossy(m: &torclm_oracle::Manifest) -> bool {
+    (m.kv_cache_dtype(), m.gemm_a()) != ("bf16", "bf16")
+}
+
+/// A run's folder, model, revision and weights, and its configuration when lossy.
+fn run_doc(dir: &Path, manifest: &torclm_oracle::Manifest) -> Value {
+    let mut doc = json!({"folder": name(dir), "model": manifest.model,
+                         "revision": manifest.revision, "weights": manifest.weights()});
+    if lossy(manifest) {
+        doc["kv_cache_dtype"] = json!(manifest.kv_cache_dtype());
+        doc["gemm_a"] = json!(manifest.gemm_a());
+    }
+    doc
+}
+
 /// Measures and writes the quality file; returns what to print.
 pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     if options.out.exists() {
@@ -113,7 +168,6 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
     }
     let (ref_manifest, reference) = read_dir(&options.reference).map_err(|e| e.to_string())?;
     let (cand_manifest, candidate) = read_dir(&options.candidate).map_err(|e| e.to_string())?;
-    let lossy = |m: &torclm_oracle::Manifest| (m.kv_cache_dtype(), m.gemm_a()) != ("bf16", "bf16");
     if ref_manifest.weights() != "bf16" || ref_manifest.nudge.is_some() || lossy(&ref_manifest) {
         return Err(format!(
             "{}: the reference must be a BF16 model's reference (weights {}, nudge {:?}, \
@@ -125,26 +179,26 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
             ref_manifest.gemm_a()
         ));
     }
-    let quantized = cand_manifest.weights() == WEIGHTS_FP8_DEQUANTIZED || lossy(&cand_manifest);
-    if !quantized || cand_manifest.nudge.is_some() {
-        return Err(format!(
-            "{}: the candidate's weights are `{}`, not `{WEIGHTS_FP8_DEQUANTIZED}`, and it has \
-             no lossy configuration (kv_cache_dtype {}, gemm_a {}), or it is a nudged run",
-            options.candidate.display(),
-            cand_manifest.weights(),
-            cand_manifest.kv_cache_dtype(),
-            cand_manifest.gemm_a()
-        ));
-    }
     let reference_name = name(&options.reference);
-    let from = forced_from(&options.candidate)?;
-    if from.as_deref() != Some(reference_name.as_str()) {
-        return Err(format!(
-            "{}: teacher-forced from {from:?}, not from {reference_name}",
-            options.candidate.display()
-        ));
+    check_quantized(
+        &options.candidate,
+        &cand_manifest,
+        &reference_name,
+        "candidate",
+    )?;
+    let baseline = match &options.baseline {
+        Some(dir) => {
+            let (manifest, files) = read_dir(dir).map_err(|e| e.to_string())?;
+            check_quantized(dir, &manifest, &reference_name, "baseline")?;
+            Some((dir, manifest, files))
+        }
+        None => None,
+    };
+    let quality = match &baseline {
+        Some((_, _, files)) => measure_between(&reference, files, &candidate),
+        None => measure(&reference, &candidate),
     }
-    let quality = measure(&reference, &candidate).map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?;
     let mut lines: Vec<String> = quality
         .prompts
         .iter()
@@ -159,23 +213,35 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         "corpus: top-1 agreement {:.4}, KL {:.6} over {} positions",
         quality.corpus.top1_agreement, quality.corpus.kl, quality.corpus.positions
     ));
-    let mut candidate_doc = json!({"folder": name(&options.candidate), "model": cand_manifest.model,
-                      "revision": cand_manifest.revision, "weights": cand_manifest.weights()});
-    if lossy(&cand_manifest) {
-        candidate_doc["kv_cache_dtype"] = json!(cand_manifest.kv_cache_dtype());
-        candidate_doc["gemm_a"] = json!(cand_manifest.gemm_a());
+    let (method, rule) = match &baseline {
+        None => (
+            "the candidate teacher-forced from the reference; top1_agreement: the share of positions where the candidate's top-1 id is the reference's; kl: the mean over positions of KL(reference || candidate) over the reference's top-20 ids plus one bucket for the rest of the mass (1 - sum of the twenty probabilities, each side floored at rest_floor)",
+            "informative: the checkpoint's quantization against the original BF16 model, never a gate",
+        ),
+        Some(_) => (
+            "the baseline and the candidate both teacher-forced from the reference; top1_agreement: the share of positions where the candidate's own top-1 id is the baseline's own top-1 id; kl: the mean over positions of KL(baseline || candidate) over the reference's top-20 ids (each run's log-probabilities of those ids) plus one bucket for the rest of the mass (1 - sum of the twenty probabilities, each side floored at rest_floor)",
+            "informative: the noise floor, the difference between two quantized copies of the same model, never a gate",
+        ),
+    };
+    let mut doc = serde_json::Map::new();
+    doc.insert(
+        "reference".into(),
+        json!({"folder": reference_name, "model": ref_manifest.model,
+               "revision": ref_manifest.revision, "weights": ref_manifest.weights()}),
+    );
+    doc.insert(
+        "candidate".into(),
+        run_doc(&options.candidate, &cand_manifest),
+    );
+    if let Some((dir, manifest, _)) = &baseline {
+        doc.insert("baseline".into(), run_doc(dir, manifest));
     }
-    let doc = json!({
-        "reference": {"folder": reference_name, "model": ref_manifest.model,
-                      "revision": ref_manifest.revision, "weights": ref_manifest.weights()},
-        "candidate": candidate_doc,
-        "method": "the candidate teacher-forced from the reference; top1_agreement: the share of positions where the candidate's top-1 id is the reference's; kl: the mean over positions of KL(reference || candidate) over the reference's top-20 ids plus one bucket for the rest of the mass (1 - sum of the twenty probabilities, each side floored at rest_floor)",
-        "rest_floor": REST_FLOOR,
-        "corpus": quality.corpus,
-        "prompts": quality.prompts,
-        "date": date,
-        "rule": "informative: the checkpoint's quantization against the original BF16 model, never a gate",
-    });
+    doc.insert("method".into(), json!(method));
+    doc.insert("rest_floor".into(), json!(REST_FLOOR));
+    doc.insert("corpus".into(), json!(quality.corpus));
+    doc.insert("prompts".into(), json!(quality.prompts));
+    doc.insert("date".into(), json!(date));
+    doc.insert("rule".into(), json!(rule));
     let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
     let mut file = std::fs::OpenOptions::new()
         .write(true)

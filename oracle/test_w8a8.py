@@ -164,6 +164,132 @@ def exact_case(m, n, k, seed):
     return x2, w.to(torch.float8_e4m3fn), grid
 
 
+def all_codes():
+    """The 254 finite e4m3 values (every byte but the two NaNs), as float64."""
+    b = torch.arange(256, dtype=torch.uint8)
+    b = b[(b & 0x7F) != 0x7F]
+    return b.view(torch.float8_e4m3fn).double()
+
+
+def random_codes(seed, shape, device="cpu"):
+    """Random e4m3 values over every finite code: zeros, both signs, subnormals, all exponents."""
+    codes = all_codes()
+    g = torch.Generator().manual_seed(seed)
+    return codes[torch.randint(0, codes.numel(), shape, generator=g)].to(device)
+
+
+def probe_like_cases():
+    """(a [16, 128], w [8, 128], c0 [16, 8] FP32 values as float64) of the kinds K5a's probe
+    (`mma_probe_fp8_accumulation`) measured: a large term with one small term 1 to 33 bits below
+    (both signs, two significant bits), many equal small terms before or after a large one,
+    cancellation of the large terms, a large C and a C near 2^24, chained MMAs with the large term
+    in the first or the last, exact integers, and random values with a random C."""
+    cases = []
+    z = lambda: (torch.zeros(16, 128, dtype=torch.float64), torch.zeros(8, 128, dtype=torch.float64),
+                 torch.zeros(16, 8, dtype=torch.float64))
+    a, w, c = z()  # the ladder: 2^8 = 16 x 16, and (1.5 x 2^-i) x 1 in the same MMA
+    for r in range(16):
+        for col in range(8):
+            i = 2 * r + col % 2 + 1  # 1 to 33 bits below
+            a[r, 0], w[col, 0] = 16.0, 16.0
+            a[r, 1] = (1.5 if col < 4 else -1.25) * 2.0 ** (8 - i) if 8 - i >= -9 else 2.0 ** -9
+            w[col, 1] = 1.0 if col % 4 < 2 else 2.0 ** -(r % 8)
+    cases.append((a, w, c))
+    a, w, c = z()  # 2^8 then 31 equal small terms, and the reverse order, in each MMA
+    a[:, 0::32], w[:, 0::32] = 16.0, 16.0
+    a[:, 1:32], w[:, 1:32] = 2.0 ** -6, 2.0 ** -3
+    a[8:] = a[8:].flip(1)
+    cases.append((a, w, c))
+    a, w, c = z()  # cancellation: 2^8 - 2^8, small terms of both signs
+    a[:, 0], a[:, 31], w[:, 0], w[:, 31] = 16.0, -16.0, 16.0, 16.0
+    a[:, 1:31] = random_codes(5, (16, 30)).clamp(-0.5, 0.5)
+    w[:, 1:31] = random_codes(6, (8, 30)).clamp(-0.5, 0.5)
+    cases.append((a, w, c))
+    for cval in (2.0 ** 20, -(2.0 ** 24 - 1), 2.0 ** 24 - 8, 1.5 * 2.0 ** -140):  # large, near 2^24, subnormal C
+        a, w, c = z()
+        a[:, :32] = random_codes(7, (16, 32)).clamp(-2, 2)
+        w[:, :32] = torch.ones(8, 32, dtype=torch.float64)
+        c[:] = cval
+        cases.append((a, w, c))
+    a, w, c = z()  # chained: 2^8 in the first MMA, one small term in each of the others
+    a[:, 0], w[:, 0] = 16.0, 16.0
+    for q in (1, 2, 3):
+        a[:, 32 * q], w[:, 32 * q] = 2.0 ** -9 * 3, 2.0 ** -(q + 2)
+    cases.append((a, w, c))
+    a, w, c = z()  # chained: small terms in three MMAs, 2^8 in the last
+    a[:, 0:96], w[:, 0:96] = 2.0 ** -7, 2.0 ** -5
+    a[:, 96], w[:, 96] = 16.0, -16.0
+    cases.append((a, w, c))
+    a, w, c = z()  # exact: integers
+    a[:] = torch.randint(-8, 9, (16, 128), generator=torch.Generator().manual_seed(8)).double()
+    w[:] = torch.randint(-8, 9, (8, 128), generator=torch.Generator().manual_seed(9)).double()
+    cases.append((a, w, c))
+    for seed in range(4):  # random, with a random C of any exponent and sign
+        g = torch.Generator().manual_seed(100 + seed)
+        c = (torch.randn(16, 8, generator=g) * torch.exp2(torch.randint(-30, 30, (16, 8), generator=g).float()))
+        cases.append((random_codes(200 + seed, (16, 128)), random_codes(300 + seed, (8, 128)),
+                      c.double()))
+    e4m3 = lambda t: t.float().to(torch.float8_e4m3fn).double()  # the operands are e4m3 values
+    return [(e4m3(a), e4m3(w), c) for a, w, c in cases]
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class FastTruncated(unittest.TestCase):
+    """The fast path of `truncated:<b>` (a Triton kernel, integer arithmetic) against the
+    readable model `_mma`: the same bits."""
+
+    def test_e4m3_parts(self):
+        v = all_codes()
+        m, s, e = w8a8._e4m3_parts(v)
+        self.assertTrue(torch.equal(m.double() * torch.exp2(s.double()), v))
+        self.assertTrue(int(m.abs().max()) <= 15)
+        nz = v != 0
+        self.assertTrue(torch.equal(e[nz].double(), w8a8._exponent(v[nz])))
+        self.assertTrue(bool((e[~nz] == w8a8.ZERO_EXP).all()))
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available() and w8a8.triton is not None,
+                         "needs a GPU and Triton")
+    def test_fast_equals_the_model_on_probe_like_cases(self):
+        for bits in (26, 24, 12, 2):
+            for i, (a, w, c0) in enumerate(probe_like_cases()):
+                c32 = c0.float()
+                want = c32.double()
+                for q in range(0, 128, 32):
+                    want = w8a8._mma(want, a[:, q:q + 32], w[:, q:q + 32], "truncated", bits)
+                got = w8a8._truncated_block_fast(
+                    w8a8._e4m3_parts(a.cuda()), w8a8._e4m3_parts(w.cuda()), 0, bits, 16, 8, 128,
+                    c0=c32.cuda()).cpu()
+                self.assertTrue(torch.equal(got.float().view(torch.int32),
+                                            want.float().view(torch.int32)), (bits, i))
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available() and w8a8.triton is not None,
+                         "needs a GPU and Triton")
+    def test_fast_equals_the_model_on_qwen3_8b_shapes(self):
+        # w8a8_matmul with and without the fast path, on the GPU, at 17 to 64 rows of every
+        # projection shape of Qwen3-8B: activations of widely spread exponents with zero rows and
+        # zero values, codes over every finite e4m3 value (subnormals and both signs), random grid.
+        shapes = [(4096, 4096), (1024, 4096), (12288, 4096), (4096, 12288)]
+        model = w8a8.parse_accumulation("truncated:26")
+        for i, (n, k) in enumerate(shapes):
+            for m in (17, 33, 64):
+                g = torch.Generator().manual_seed(1000 + 10 * i + m)
+                x = torch.randn(m, k, generator=g) * torch.exp2(
+                    torch.randint(-24, 24, (m, k), generator=g).float())
+                x[torch.rand(m, k, generator=g) < 0.05] = 0.0
+                x[m // 2] = 0.0
+                x[:, :128] *= 2.0 ** 40  # one block dominated by huge values
+                x2 = x.to(torch.bfloat16).cuda()
+                codes = random_codes(2000 + i, (n, k)).to(torch.float8_e4m3fn).cuda()
+                grid = (torch.rand(n // 128, k // 128, generator=g) * 2.0 ** -6 + 2.0 ** -12).cuda()
+                w8a8.FAST = False
+                try:
+                    want = w8a8.w8a8_matmul(x2, codes, grid, "blocked", model)
+                finally:
+                    w8a8.FAST = True
+                got = w8a8.w8a8_matmul(x2, codes, grid, "blocked", model)
+                self.assertTrue(torch.equal(bf16_bits(got), bf16_bits(want)), (n, k, m))
+
+
 @unittest.skipIf(torch is None, "needs torch")
 class Orders(unittest.TestCase):
     def test_fake_is_the_formula(self):

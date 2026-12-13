@@ -14,6 +14,9 @@
 //!   `p_rest = 1 − Σ p` and `q_rest = 1 − Σ q`. The rest masses are floored at [`REST_FLOOR`]:
 //!   the log-probabilities are FP32 values, so a sum of twenty probabilities is good to about
 //!   1e-7 and a smaller rest is rounding, not mass.
+//!
+//! [`measure_between`] gives the same two figures between two quantized runs teacher-forced from
+//! the same BF16 reference (the noise floor: two publishers' FP8 copies of one model).
 
 use serde::Serialize;
 
@@ -71,6 +74,62 @@ pub fn kl_top_k(reference: &[f64], candidate: &[f64]) -> f64 {
 /// and over the corpus. The slices must hold the same prompts in the same order; a NaN figure is
 /// refused.
 pub fn measure(reference: &[OracleFile], candidate: &[OracleFile]) -> Result<Quality, OracleError> {
+    figures(reference, candidate, |r, c| {
+        let tf = forced_from(r, c, "the candidate")?;
+        Ok(r.top_logprobs
+            .iter()
+            .zip(&tf.scores)
+            .map(|(top, scores)| {
+                let lp: Vec<f64> = top.iter().map(|e| e.1).collect();
+                let agree = scores.top.first().map(|e| e.0) == Some(top[0].0);
+                (agree, kl_top_k(&lp, &scores.of_reference_top))
+            })
+            .collect())
+    })
+}
+
+/// The noise floor between two quantized runs: `baseline` and `candidate`, both teacher-forced
+/// from `reference`, measured against each other on the reference's ids. Top-1 agreement is the
+/// share of positions where their own top-1 ids are the same; the KL is KL(baseline ‖
+/// candidate) over the reference's top-20 ids plus the rest of the mass (each side's
+/// log-probabilities of those ids, as [`kl_top_k`] takes them). Same slices and refusals as
+/// [`measure`].
+pub fn measure_between(
+    reference: &[OracleFile],
+    baseline: &[OracleFile],
+    candidate: &[OracleFile],
+) -> Result<Quality, OracleError> {
+    if reference.len() != baseline.len() {
+        return Err(OracleError::Inconsistent(format!(
+            "{} reference files, {} baseline files",
+            reference.len(),
+            baseline.len()
+        )));
+    }
+    let mut baselines = baseline.iter();
+    figures(reference, candidate, |r, c| {
+        let b = baselines.next().expect("lengths checked");
+        let tb = forced_from(r, b, "the baseline")?;
+        let tc = forced_from(r, c, "the candidate")?;
+        Ok(tb
+            .scores
+            .iter()
+            .zip(&tc.scores)
+            .map(|(sb, sc)| {
+                let agree = sb.top.first().map(|e| e.0) == sc.top.first().map(|e| e.0);
+                (agree, kl_top_k(&sb.of_reference_top, &sc.of_reference_top))
+            })
+            .collect())
+    })
+}
+
+/// Per prompt, `positions` gives each position's (top-1 agreement, KL); summed per prompt and
+/// over the corpus.
+fn figures(
+    reference: &[OracleFile],
+    candidate: &[OracleFile],
+    mut positions: impl FnMut(&OracleFile, &OracleFile) -> Result<Vec<(bool, f64)>, OracleError>,
+) -> Result<Quality, OracleError> {
     if reference.len() != candidate.len() {
         return Err(OracleError::Inconsistent(format!(
             "{} reference files, {} candidate files",
@@ -80,7 +139,6 @@ pub fn measure(reference: &[OracleFile], candidate: &[OracleFile]) -> Result<Qua
     }
     let (mut prompts, mut all_agree, mut all_kl, mut all_n) = (Vec::new(), 0_usize, 0.0, 0_usize);
     for (r, c) in reference.iter().zip(candidate) {
-        let tf = forced_from(r, c, "the candidate")?;
         let n = r.top_logprobs.len();
         if n == 0 {
             return Err(OracleError::Inconsistent(format!(
@@ -88,15 +146,9 @@ pub fn measure(reference: &[OracleFile], candidate: &[OracleFile]) -> Result<Qua
                 r.id
             )));
         }
-        let (mut agree, mut kl) = (0_usize, 0.0_f64);
-        for (top, scores) in r.top_logprobs.iter().zip(&tf.scores) {
-            let own_top1 = scores.top.first().map(|e| e.0);
-            if own_top1 == Some(top[0].0) {
-                agree += 1;
-            }
-            let lp: Vec<f64> = top.iter().map(|e| e.1).collect();
-            kl += kl_top_k(&lp, &scores.of_reference_top);
-        }
+        let each = positions(r, c)?;
+        let agree = each.iter().filter(|e| e.0).count();
+        let kl: f64 = each.iter().map(|e| e.1).sum();
         if kl.is_nan() {
             return Err(OracleError::Inconsistent(format!(
                 "{}: the KL is NaN",

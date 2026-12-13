@@ -375,10 +375,29 @@ cargo xtask oracle-sensitivity --reference <rev>-bf16p-kv8a8 --nudged <rev>-bf16
 cargo xtask oracle-quality --reference <bf16 model's -fp32r folder> --candidate <rev>-kv8a8-quality --out quality-<rev8>-kv8a8.json
 ```
 
+The W8A8 ablation and the noise floor (`<p>` each of `qkv`, `o`, `gate_up`, `down`):
+
+```
+python generate.py --model <snapshot> --dequantize-fp8 --gemm-a fp8:keep=<p> --teacher-forced-from <bf16 model's -fp32r folder> --out <rev>-a8-keep-<p>-quality
+cargo xtask oracle-quality --reference <bf16 model's -fp32r folder> --candidate <rev>-a8-keep-<p>-quality --out quality-<rev8>-a8-keep-<p>.json
+cargo xtask oracle-ablation --all-fp8 quality-<rev8>-a8.json --kept quality-<rev8>-a8-keep-qkv.json --kept quality-<rev8>-a8-keep-o.json --kept quality-<rev8>-a8-keep-gate_up.json --kept quality-<rev8>-a8-keep-down.json --out a8-ablation-<rev8>.json
+cargo xtask oracle-quality --reference <bf16 model's -fp32r folder> --baseline <Qwen FP8 rev>-quality --candidate <NVIDIA FP8 rev>-quality --out noise-floor-qwen-vs-nvidia.json
+```
+
+`oracle-ablation` names the projection whose run has the lowest corpus KL against BF16 (the one
+whose BF16 activations lower it the most); it refuses a tie, a projection missing or given
+twice, and quality files of another reference, checkpoint or KV cache type. `oracle-quality
+--baseline` measures two quantized runs teacher-forced from the same BF16 reference against each
+other: top-1 agreement between their own top-1 ids, and KL(baseline ‖ candidate) over the
+reference's top-20 ids plus the rest of the mass.
+
 Cost: `w8a8.py` computes in float64 on the GPU, the `blocked` order an MMA at a time, so a W8A8
 reference's prompts take longer than 0.3.0's; `narrower:<b>` and `truncated:<b>` hold every product of an MMA at
-once and goes through the rows in slices to bound its memory. Host memory adds the checkpoint's
-codes (one byte a weight) to the dequantized load's peak.
+once and goes through the rows in slices to bound its memory; on CUDA, `truncated:<b>` takes the
+fast path instead (`w8a8.py`). Host memory adds the checkpoint's codes (one byte a weight) to the
+dequantized load's peak. Measured for 0.4.0 on GB10 (`--reruns 2`, the standard 8 prompts): a
+`fake` reference about 5 to 10 minutes, a `blocked` one (`truncated:26`, fast path) about 38
+minutes.
 
 ## Long contexts: YaRN
 
