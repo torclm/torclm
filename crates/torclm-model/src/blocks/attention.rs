@@ -5,6 +5,7 @@
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
+use torclm_kernels::kv_fp8::{KvFp8, KvFp8Mut};
 use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_kernels::registry::{AttentionP, Kernels};
 
@@ -12,12 +13,15 @@ use super::{holds, product, shape_error};
 use crate::state::{KvView, KvViewMut};
 use crate::{DeviceBatch, LayerKv, LayerKvMut, ModelError, ModelShape};
 
-/// The refusal of an FP8 pool, whose store and attention kernels come with 0.4.0's later tasks:
-/// nothing is launched.
-fn no_fp8_kernels(block: &'static str) -> ModelError {
+/// The refusal of prompt rows on an FP8 pool, whose prompt attention comes with 0.4.0's K4: nothing
+/// is launched, the decode rows of the step included.
+fn no_fp8_prompt_attention(prompt_rows: usize) -> ModelError {
     shape_error(
-        block,
-        "an FP8 KV cache; this build has no FP8 KV kernels yet".to_string(),
+        "attention",
+        format!(
+            "{prompt_rows} prompt rows on an FP8 KV cache; this build has no FP8 prompt attention \
+             yet"
+        ),
     )
 }
 
@@ -100,9 +104,11 @@ fn same_pool(block: &'static str, uploaded: usize, capacity: usize) -> Result<()
 /// the fused q/k/v output (`at`), their rotation by the rows' positions, and the write of the keys
 /// (rotated) and values into the layer's cache, each row at its slot of the pool (its request's
 /// block table); the rotated queries go to `q_out`, where attention reads them. One kernel
-/// (`qk_norm_rope_store`), with the bits of the two norms and the rotation it replaces. The batch
-/// is the step's [`DeviceBatch`]: its checked `RopeRows` are the only way positions and slots
-/// reach the kernel, and what is inside the batch is no concern of the model family.
+/// (`qk_norm_rope_store`), with the bits of the two norms and the rotation it replaces; on an FP8
+/// pool, `qk_norm_rope_store_fp8`, which stores each key and value head as the codes and scale of
+/// the BF16 row the other would store. The batch is the step's [`DeviceBatch`]: its checked
+/// `RopeRows` are the only way positions and slots reach the kernel, and what is inside the batch
+/// is no concern of the model family.
 #[allow(clippy::too_many_arguments)]
 pub fn qk_norm_rope_and_store(
     gpu: &Gpu,
@@ -118,20 +124,17 @@ pub fn qk_norm_rope_and_store(
     cache: LayerKvMut<'_>,
 ) -> Result<(), ModelError> {
     let LayerKvMut { view, capacity } = cache;
-    let KvViewMut::Bf16 {
-        k: k_cache,
-        v: v_cache,
-    } = view
-    else {
-        return Err(no_fp8_kernels("qk_norm_rope_and_store"));
-    };
     let rope_rows = batch.rope_rows()?;
+    let cache_len = match &view {
+        KvViewMut::Bf16 { k, v } => k.len().min(v.len()),
+        KvViewMut::Fp8 { k, v, .. } => k.len().min(v.len()),
+    };
     let lens = RopeLens {
         positions: rope_rows.len(),
         qkv: qkv.len(),
         norm_weight: q_norm.len().min(k_norm.len()),
         q_out: q_out.len(),
-        cache: k_cache.len().min(v_cache.len()),
+        cache: cache_len,
         table: table.len(),
     };
     check_qk_norm_rope_and_store(shape, rows, capacity, lens, at)?;
@@ -140,19 +143,46 @@ pub fn qk_norm_rope_and_store(
         rope_rows.slot_capacity(),
         capacity,
     )?;
-    Ok(kernels.qk_norm_rope.norm_rope_and_store(
-        gpu.stream(),
-        (qkv, at),
-        (q_norm, k_norm),
-        rope_rows,
-        table,
-        rows,
-        (shape.heads, shape.kv_heads, shape.head_dim),
-        eps,
-        q_out,
-        k_cache,
-        v_cache,
-    )?)
+    let s = gpu.stream();
+    let dims = (shape.heads, shape.kv_heads, shape.head_dim);
+    let qk = &kernels.qk_norm_rope;
+    match view {
+        KvViewMut::Bf16 { k, v } => Ok(qk.norm_rope_and_store(
+            s,
+            (qkv, at),
+            (q_norm, k_norm),
+            rope_rows,
+            table,
+            rows,
+            dims,
+            eps,
+            q_out,
+            k,
+            v,
+        )?),
+        KvViewMut::Fp8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+        } => Ok(qk.norm_rope_and_store_fp8(
+            s,
+            (qkv, at),
+            (q_norm, k_norm),
+            rope_rows,
+            table,
+            rows,
+            dims,
+            eps,
+            q_out,
+            KvFp8Mut {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            },
+        )?),
+    }
 }
 
 // ---- attention -----------------------------------------------------------------------------
@@ -199,6 +229,11 @@ pub fn check_attention(
 /// depends only on the row's position and keys (tiles and splits are aligned to absolute
 /// positions), so a row gets the same bits whatever chunk or batch it came in. The reference
 /// kernel (`attention_reference`) is off the serving path.
+///
+/// **On an FP8 pool** decode rows go to `attention_decode_split_fp8` (then the same merge), which
+/// gives the BF16 kernel's bits on the dequantized pool. Prompt rows are refused until the FP8
+/// prompt attention exists (0.4.0 K4), before anything is launched, the step's decode rows
+/// included.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     gpu: &Gpu,
@@ -211,12 +246,9 @@ pub fn attention(
     out: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
     let LayerKv { view, capacity } = cache;
-    let KvView::Bf16 {
-        k: k_cache,
-        v: v_cache,
-    } = view
-    else {
-        return Err(no_fp8_kernels("attention"));
+    let cache_len = match &view {
+        KvView::Bf16 { k, v } => k.len().min(v.len()),
+        KvView::Fp8 { k, v, .. } => k.len().min(v.len()),
     };
     let paged = batch.paged_rows()?;
     check_attention(
@@ -224,7 +256,7 @@ pub fn attention(
         rows,
         capacity,
         q.len(),
-        k_cache.len().min(v_cache.len()),
+        cache_len,
         paged.len(),
         out.len(),
     )?;
@@ -245,33 +277,73 @@ pub fn attention(
             ),
         ));
     }
-    if !decode.is_empty() {
-        let mut scratch = batch.decode_scratch()?;
-        kernels.attention_decode.attention(
-            gpu.stream(),
-            q,
-            k_cache,
-            v_cache,
-            paged,
-            decode,
-            shape.heads,
-            shape.kv_heads,
-            shape.head_dim,
-            scale,
-            &mut scratch,
-            out,
-        )?;
-    }
-    if !prompt.is_empty() {
-        let s = gpu.stream();
-        let (heads, kv_heads, hd) = (shape.heads, shape.kv_heads, shape.head_dim);
-        match kernels.attention_p {
-            AttentionP::Bf16 => kernels.attention_prefill_mma.attention(
-                s, q, k_cache, v_cache, paged, prompt, heads, kv_heads, hd, scale, out,
-            )?,
-            AttentionP::F32 => kernels.attention_prefill.attention(
-                s, q, k_cache, v_cache, paged, prompt, heads, kv_heads, hd, scale, out,
-            )?,
+    let (heads, kv_heads, hd) = (shape.heads, shape.kv_heads, shape.head_dim);
+    let s = gpu.stream();
+    match view {
+        KvView::Bf16 {
+            k: k_cache,
+            v: v_cache,
+        } => {
+            if !decode.is_empty() {
+                let mut scratch = batch.decode_scratch()?;
+                kernels.attention_decode.attention(
+                    s,
+                    q,
+                    k_cache,
+                    v_cache,
+                    paged,
+                    decode,
+                    heads,
+                    kv_heads,
+                    hd,
+                    scale,
+                    &mut scratch,
+                    out,
+                )?;
+            }
+            if !prompt.is_empty() {
+                match kernels.attention_p {
+                    AttentionP::Bf16 => kernels.attention_prefill_mma.attention(
+                        s, q, k_cache, v_cache, paged, prompt, heads, kv_heads, hd, scale, out,
+                    )?,
+                    AttentionP::F32 => kernels.attention_prefill.attention(
+                        s, q, k_cache, v_cache, paged, prompt, heads, kv_heads, hd, scale, out,
+                    )?,
+                }
+            }
+        }
+        KvView::Fp8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+        } => {
+            // Refused before the decode rows launch, so a refused step changes nothing.
+            if !prompt.is_empty() {
+                return Err(no_fp8_prompt_attention(prompt.len()));
+            }
+            if !decode.is_empty() {
+                let mut scratch = batch.decode_scratch()?;
+                let cache = KvFp8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                };
+                kernels.attention_decode.attention_fp8(
+                    s,
+                    q,
+                    cache,
+                    paged,
+                    decode,
+                    heads,
+                    kv_heads,
+                    hd,
+                    scale,
+                    &mut scratch,
+                    out,
+                )?;
+            }
         }
     }
     Ok(())

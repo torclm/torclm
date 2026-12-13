@@ -125,6 +125,37 @@ pub(crate) fn check_launch(
     rows: &RowSet,
     (heads, kv_heads, head_dim, scale): (usize, usize, usize, f32),
 ) -> Result<(), String> {
+    let slots = check_rows((q, out), paged, rows, (heads, kv_heads, head_dim, scale))?;
+    let need_cache = slots
+        .checked_mul(kv_heads)
+        .and_then(|x| x.checked_mul(head_dim))
+        .ok_or_else(|| format!("{slots} x {kv_heads} x {head_dim} overflows"))?;
+    for (what, buffer) in [("k_cache", k_cache), ("v_cache", v_cache)] {
+        if buffer.len() < need_cache {
+            return Err(format!(
+                "{what} holds {} values, {need_cache} are needed",
+                buffer.len()
+            ));
+        }
+        if misaligned(buffer.cu_deviceptr()) {
+            return Err(format!(
+                "{what} starts at an address that is not a multiple of {ALIGNMENT}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [`check_launch`] without the caches, for a launcher whose pool is of another type (the FP8
+/// pool, `kv_fp8`): the shapes the kernels serve, a finite scale, a row set of `paged`'s rows,
+/// `q` and `out` long enough and `q` on a 16-byte boundary. Returns the slots of the pool `paged`
+/// addresses (`pool_blocks · 16`).
+pub(crate) fn check_rows(
+    (q, out): (&DeviceBuffer<Bf16>, &DeviceBuffer<Bf16>),
+    paged: &PagedRows,
+    rows: &RowSet,
+    (heads, kv_heads, head_dim, scale): (usize, usize, usize, f32),
+) -> Result<usize, String> {
     if head_dim != HEAD_DIM {
         return Err(format!("head_dim {head_dim}: only {HEAD_DIM} is supported"));
     }
@@ -143,36 +174,27 @@ pub(crate) fn check_launch(
             paged.len()
         ));
     }
-    let size = |a: usize, b: usize| {
-        a.checked_mul(b)
-            .and_then(|x| x.checked_mul(head_dim))
-            .ok_or_else(|| format!("{a} x {b} x {head_dim} overflows"))
-    };
     let slots = paged
         .pool_blocks()
         .checked_mul(BLOCK_SIZE)
         .ok_or_else(|| format!("{} blocks overflow", paged.pool_blocks()))?;
-    let need_q = size(paged.len(), heads)?;
-    let need_cache = size(slots, kv_heads)?;
-    for (what, buffer, need) in [
-        ("q", q, need_q),
-        ("out", out, need_q),
-        ("k_cache", k_cache, need_cache),
-        ("v_cache", v_cache, need_cache),
-    ] {
-        if buffer.len() < need {
+    let need_q = paged
+        .len()
+        .checked_mul(heads)
+        .and_then(|x| x.checked_mul(head_dim))
+        .ok_or_else(|| format!("{} x {heads} x {head_dim} overflows", paged.len()))?;
+    for (what, buffer) in [("q", q), ("out", out)] {
+        if buffer.len() < need_q {
             return Err(format!(
-                "{what} holds {} values, {need} are needed",
+                "{what} holds {} values, {need_q} are needed",
                 buffer.len()
             ));
         }
     }
-    for (what, buffer) in [("q", q), ("k_cache", k_cache), ("v_cache", v_cache)] {
-        if misaligned(buffer.cu_deviceptr()) {
-            return Err(format!(
-                "{what} starts at an address that is not a multiple of {ALIGNMENT}"
-            ));
-        }
+    if misaligned(q.cu_deviceptr()) {
+        return Err(format!(
+            "q starts at an address that is not a multiple of {ALIGNMENT}"
+        ));
     }
-    Ok(())
+    Ok(slots)
 }

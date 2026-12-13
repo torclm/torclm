@@ -37,6 +37,8 @@ use crate::registry::ModuleInfo;
 use crate::rope::{RopeRows, rotate_first, rotate_second};
 use crate::{Bf16, Strided};
 
+mod fp8;
+
 /// Threads in a block: the kernel's `block = (256, 1, 1)`, kept equal by hand. Eight warps, one
 /// head each.
 pub const BLOCK_THREADS: u32 = 256;
@@ -50,7 +52,7 @@ const LANE_PAIRS: usize = HEAD_DIM / 64;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "qk_norm_rope",
-    kernels: &["qk_norm_rope_store"],
+    kernels: &["qk_norm_rope_store", "qk_norm_rope_store_fp8"],
 };
 
 /// Where a token's queries, keys and values are in the rows of one buffer: row `r` of each starts
@@ -237,19 +239,96 @@ mod kernels {
             e += 1;
         }
     }
-
-    /// `round(round(x * inv) * weight)` as `rmsnorm_rows` writes it, returned as FP32 (the BF16
-    /// value `rope_apply_and_store` reads back).
-    #[inline(always)]
-    fn normalized(x: f32, weight: &Bf16, inv: f32) -> f32 {
-        let n = Bf16::from_f32(x * inv).to_f32();
-        Bf16::from_f32(n * weight.to_f32()).to_f32()
-    }
 }
 
-/// The fused per-head norm, RoPE and KV store, loaded on a device.
+/// `round(round(x * inv) * weight)` as `rmsnorm_rows` writes it, returned as FP32 (the BF16 value
+/// `rope_apply_and_store` reads back). Shared with the FP8 store ([`fp8`]).
+#[inline(always)]
+fn normalized(x: f32, weight: &Bf16, inv: f32) -> f32 {
+    let n = Bf16::from_f32(x * inv).to_f32();
+    Bf16::from_f32(n * weight.to_f32()).to_f32()
+}
+
+/// The lengths, in values, of the buffers a store reads and the queries' output: what
+/// [`check_store`] checks besides the cache, whose type differs between the two stores.
+#[derive(Debug, Clone, Copy)]
+struct StoreLens {
+    qkv: usize,
+    norm_weights: (usize, usize),
+    table: usize,
+    q_out: usize,
+}
+
+/// Checks a store's launch, everything but the cache, for `kernel`, and returns its blocks (zero
+/// for no row). Refused ([`GpuError::KernelLaunch`]) when `head_dim` is not 128, `heads` or
+/// `kv_heads` is zero, `eps` is negative or not finite, `rope_rows` does not hold `rows` rows, a
+/// view of `at` would run into the next row, a size overflows, the grid would be too large, or a
+/// buffer is shorter than the sizes need.
+fn check_store(
+    kernel: &'static str,
+    lens: StoreLens,
+    at: QkvAt,
+    rope_rows: &RopeRows,
+    rows: usize,
+    (heads, kv_heads, head_dim): (usize, usize, usize),
+    eps: f32,
+) -> Result<u32, GpuError> {
+    let launch_error = |detail: String| GpuError::KernelLaunch { kernel, detail };
+    if head_dim != HEAD_DIM || heads == 0 || kv_heads == 0 {
+        return Err(launch_error(format!(
+            "heads {heads}, kv_heads {kv_heads}, head_dim {head_dim}: the heads must be \
+             positive and head_dim {HEAD_DIM}"
+        )));
+    }
+    if !(eps.is_finite() && eps >= 0.0) {
+        return Err(launch_error(format!(
+            "eps {eps} is not a finite value >= 0"
+        )));
+    }
+    if rope_rows.len() != rows {
+        return Err(launch_error(format!(
+            "{} RoPE rows for {rows} rows",
+            rope_rows.len()
+        )));
+    }
+    let size = |a: usize, b: usize, c: usize| {
+        a.checked_mul(b)
+            .and_then(|x| x.checked_mul(c))
+            .ok_or_else(|| launch_error(format!("{a} x {b} x {c} overflows")))
+    };
+    let (q_width, kv_width) = (size(heads, head_dim, 1)?, size(kv_heads, head_dim, 1)?);
+    let mut need_qkv = 0;
+    for (view, width) in at.views().into_iter().zip([q_width, kv_width, kv_width]) {
+        view.check(width).map_err(launch_error)?;
+        let need = view
+            .needed(rows, width)
+            .ok_or_else(|| launch_error(format!("{rows} rows at {at:?} overflow")))?;
+        need_qkv = need_qkv.max(need);
+    }
+    let table_positions = rope_rows.table_positions();
+    for (what, have, need) in [
+        ("qkv", lens.qkv, need_qkv),
+        ("q_weight", lens.norm_weights.0, head_dim),
+        ("k_weight", lens.norm_weights.1, head_dim),
+        ("q_out", lens.q_out, size(rows, heads, head_dim)?),
+        ("table", lens.table, size(table_positions, head_dim, 1)?),
+    ] {
+        if have < need {
+            return Err(launch_error(format!(
+                "{what} holds {have} values, {need} are needed"
+            )));
+        }
+    }
+    let heads_total = size(rows, heads + kv_heads, 1)?;
+    u32::try_from(heads_total.div_ceil(HEADS_PER_BLOCK))
+        .map_err(|_| launch_error(format!("{heads_total} heads do not fit one grid")))
+}
+
+/// The fused per-head norm, RoPE and KV store, loaded on a device: into a BF16 pool, and into an
+/// FP8 one ([`QkNormRopeKernels::norm_rope_and_store_fp8`]).
 pub struct QkNormRopeKernels {
     module: kernels::LoadedModule,
+    fp8: fp8::Fp8Module,
 }
 
 impl QkNormRopeKernels {
@@ -260,7 +339,10 @@ impl QkNormRopeKernels {
         let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
             detail: e.to_string(),
         })?;
-        Ok(Self { module })
+        Ok(Self {
+            module,
+            fp8: fp8::Fp8Module::load(ctx)?,
+        })
     }
 
     /// Normalizes each of the `heads` query heads (by `q_weight`) and `kv_heads` key heads (by
@@ -291,65 +373,43 @@ impl QkNormRopeKernels {
         k_cache: &mut DeviceBuffer<Bf16>,
         v_cache: &mut DeviceBuffer<Bf16>,
     ) -> Result<(), GpuError> {
+        const KERNEL: &str = "qk_norm_rope_store";
         let launch_error = |detail: String| GpuError::KernelLaunch {
-            kernel: "qk_norm_rope_store",
+            kernel: KERNEL,
             detail,
         };
-        if head_dim != HEAD_DIM || heads == 0 || kv_heads == 0 {
-            return Err(launch_error(format!(
-                "heads {heads}, kv_heads {kv_heads}, head_dim {head_dim}: the heads must be \
-                 positive and head_dim {HEAD_DIM}"
-            )));
-        }
-        if !(eps.is_finite() && eps >= 0.0) {
-            return Err(launch_error(format!(
-                "eps {eps} is not a finite value >= 0"
-            )));
-        }
-        if rope_rows.len() != rows {
-            return Err(launch_error(format!(
-                "{} RoPE rows for {rows} rows",
-                rope_rows.len()
-            )));
-        }
-        let (table_positions, slot_capacity) =
-            (rope_rows.table_positions(), rope_rows.slot_capacity());
-        let size = |a: usize, b: usize, c: usize| {
-            a.checked_mul(b)
-                .and_then(|x| x.checked_mul(c))
-                .ok_or_else(|| launch_error(format!("{a} x {b} x {c} overflows")))
+        let lens = StoreLens {
+            qkv: qkv.len(),
+            norm_weights: (q_weight.len(), k_weight.len()),
+            table: table.len(),
+            q_out: q_out.len(),
         };
-        let (q_width, kv_width) = (size(heads, head_dim, 1)?, size(kv_heads, head_dim, 1)?);
-        let mut need_qkv = 0;
-        for (view, width) in at.views().into_iter().zip([q_width, kv_width, kv_width]) {
-            view.check(width).map_err(launch_error)?;
-            let need = view
-                .needed(rows, width)
-                .ok_or_else(|| launch_error(format!("{rows} rows at {at:?} overflow")))?;
-            need_qkv = need_qkv.max(need);
-        }
-        let need_cache = size(slot_capacity, kv_heads, head_dim)?;
-        for (what, have, need) in [
-            ("qkv", qkv.len(), need_qkv),
-            ("q_weight", q_weight.len(), head_dim),
-            ("k_weight", k_weight.len(), head_dim),
-            ("q_out", q_out.len(), size(rows, heads, head_dim)?),
-            ("k_cache", k_cache.len(), need_cache),
-            ("v_cache", v_cache.len(), need_cache),
-            ("table", table.len(), size(table_positions, head_dim, 1)?),
-        ] {
-            if have < need {
+        let blocks = check_store(
+            KERNEL,
+            lens,
+            at,
+            rope_rows,
+            rows,
+            (heads, kv_heads, head_dim),
+            eps,
+        )?;
+        let need_cache = rope_rows
+            .slot_capacity()
+            .checked_mul(kv_heads)
+            .and_then(|x| x.checked_mul(head_dim))
+            .ok_or_else(|| launch_error("the cache size overflows".to_string()))?;
+        for (what, have) in [("k_cache", k_cache.len()), ("v_cache", v_cache.len())] {
+            if have < need_cache {
                 return Err(launch_error(format!(
-                    "{what} holds {have} values, {need} are needed"
+                    "{what} holds {have} values, {need_cache} are needed"
                 )));
             }
         }
-        let heads_total = size(rows, heads + kv_heads, 1)?;
-        let blocks = u32::try_from(heads_total.div_ceil(HEADS_PER_BLOCK))
-            .map_err(|_| launch_error(format!("{heads_total} heads do not fit one grid")))?;
         if blocks == 0 {
             return Ok(());
         }
+        let (table_positions, slot_capacity) =
+            (rope_rows.table_positions(), rope_rows.slot_capacity());
         let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
         let prepared = self
             .module

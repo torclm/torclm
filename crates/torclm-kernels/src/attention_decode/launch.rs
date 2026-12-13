@@ -31,9 +31,33 @@ pub fn heads_per_block(group_rows: usize, splits: usize) -> usize {
     }
 }
 
-/// The split-K decode attention kernels, loaded on a device.
+/// The split-K decode attention kernels, loaded on a device: over a BF16 pool, and over an FP8
+/// one ([`AttentionDecodeKernels::attention_fp8`]).
 pub struct AttentionDecodeKernels {
     module: kernels::LoadedModule,
+    pub(super) fp8: super::fp8::Fp8Module,
+}
+
+/// The launch of one group's split kernel, BF16 or FP8: it writes the group's partial results
+/// to the scratch it is given.
+pub(super) type SplitLaunch<'a> =
+    dyn FnMut(&SplitGroup, &mut DeviceBuffer<f32>) -> Result<(), GpuError> + 'a;
+
+/// One group's split launch, as [`AttentionDecodeKernels::groups`] hands it to the split kernel's
+/// launcher.
+pub(super) struct SplitGroup {
+    /// The launch's blocks: `group_rows · kv_heads · ceil(group / hpb) · splits`.
+    pub(super) blocks: u32,
+    /// The group's first entry of the row set.
+    pub(super) first: usize,
+    /// The group's rows, at most [`DECODE_GROUP`].
+    pub(super) group_rows: usize,
+    /// Splits of the longest context of the launch.
+    pub(super) splits: usize,
+    /// Splits the scratch holds a row.
+    pub(super) max_splits: usize,
+    /// Query heads a split block takes ([`heads_per_block`]).
+    pub(super) hpb: usize,
 }
 
 impl AttentionDecodeKernels {
@@ -44,7 +68,10 @@ impl AttentionDecodeKernels {
         let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
             detail: e.to_string(),
         })?;
-        Ok(Self { module })
+        Ok(Self {
+            module,
+            fp8: super::fp8::Fp8Module::load(ctx)?,
+        })
     }
 
     /// Attention for the decode rows of `rows`, written to their rows of `out` (the other rows
@@ -83,6 +110,69 @@ impl AttentionDecodeKernels {
             (heads, kv_heads, head_dim, scale),
         )
         .map_err(fail)?;
+        self.groups(
+            "attention_decode_split",
+            stream,
+            paged,
+            rows,
+            (heads, kv_heads, head_dim),
+            scratch,
+            out,
+            &mut |group, scratch| {
+                let config = LaunchConfig1D::new(group.blocks, SPLIT_THREADS, 0);
+                let prepared = self
+                    .module
+                    .prepare_attention_decode_split(config)
+                    .map_err(|e| fail(e.to_string()))?;
+                crate::launches::record();
+                self.module
+                    .attention_decode_split(
+                        stream,
+                        &prepared,
+                        q,
+                        k_cache,
+                        v_cache,
+                        paged.positions(),
+                        paged.seq(),
+                        paged.tables(),
+                        rows.rows(),
+                        group.first as u64,
+                        group.group_rows as u64,
+                        paged.len() as u64,
+                        heads as u64,
+                        kv_heads as u64,
+                        head_dim as u64,
+                        paged.table_width() as u64,
+                        paged.pool_blocks() as u64,
+                        group.splits as u64,
+                        group.max_splits as u64,
+                        group.hpb as u64,
+                        scale,
+                        scratch,
+                    )
+                    .map_err(|e| fail(e.to_string()))
+            },
+        )
+    }
+
+    /// The groups of a launch whose sizes are checked, `kernel` its split kernel: refuses a scratch too short for the
+    /// longest context of `paged` or a grid that does not fit, then for each group of up to
+    /// [`DECODE_GROUP`] rows calls `split` (the split launch, BF16 or FP8, which writes the
+    /// group's partial results to the scratch) and launches `attention_decode_merge` over them.
+    /// Nothing is launched when a refusal comes first.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn groups(
+        &self,
+        kernel: &'static str,
+        stream: &CudaStream,
+        paged: &PagedRows,
+        rows: &RowSet,
+        (heads, kv_heads, head_dim): (usize, usize, usize),
+        scratch: &mut DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<Bf16>,
+        split: &mut SplitLaunch<'_>,
+    ) -> Result<(), GpuError> {
+        let fail = |detail: String| GpuError::KernelLaunch { kernel, detail };
         if rows.is_empty() {
             return Ok(());
         }
@@ -113,38 +203,15 @@ impl AttentionDecodeKernels {
                 group_rows * kv_heads * (heads / kv_heads).div_ceil(hpb),
                 splits,
             )?;
-            let config = LaunchConfig1D::new(blocks, SPLIT_THREADS, 0);
-            let prepared = self
-                .module
-                .prepare_attention_decode_split(config)
-                .map_err(|e| fail(e.to_string()))?;
-            crate::launches::record();
-            self.module
-                .attention_decode_split(
-                    stream,
-                    &prepared,
-                    q,
-                    k_cache,
-                    v_cache,
-                    paged.positions(),
-                    paged.seq(),
-                    paged.tables(),
-                    rows.rows(),
-                    first as u64,
-                    group_rows as u64,
-                    paged.len() as u64,
-                    heads as u64,
-                    kv_heads as u64,
-                    head_dim as u64,
-                    paged.table_width() as u64,
-                    paged.pool_blocks() as u64,
-                    splits as u64,
-                    max_splits as u64,
-                    hpb as u64,
-                    scale,
-                    &mut *scratch,
-                )
-                .map_err(|e| fail(e.to_string()))?;
+            let group = SplitGroup {
+                blocks,
+                first,
+                group_rows,
+                splits,
+                max_splits,
+                hpb,
+            };
+            split(&group, &mut *scratch)?;
             let config = LaunchConfig1D::new((group_rows * heads) as u32, MERGE_THREADS, 0);
             let merge_fail = |detail: String| GpuError::KernelLaunch {
                 kernel: "attention_decode_merge",

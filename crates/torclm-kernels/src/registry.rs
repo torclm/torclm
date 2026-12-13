@@ -23,6 +23,7 @@ use crate::gemm_mma::{self, GemmMmaKernels};
 use crate::gemm_mma_fp8::{self, GemmMmaFp8Kernels};
 use crate::gemv::{self, GemvKernels};
 use crate::gemv_fp8::{self, GemvFp8Kernels};
+use crate::kv_fp8::{self, KvFp8Kernels};
 use crate::mma_probe::{self, MmaProbeKernels};
 use crate::probe::{self, ProbeKernels};
 use crate::qk_norm_rope::{self, QkNormRopeKernels};
@@ -62,6 +63,7 @@ pub const MODULES: &[ModuleInfo] = &[
     fp8::INFO,
     gemv_fp8::INFO,
     gemm_mma_fp8::INFO,
+    kv_fp8::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -110,6 +112,8 @@ pub struct Kernels {
     /// The tensor-core GEMM on FP8 weights: `gemm_mma`'s configurations, the same bits as
     /// `gemm_mma` on the dequantized weights.
     pub gemm_mma_fp8: GemmMmaFp8Kernels,
+    /// FP8 KV rows quantized and read back (the checks' way to build and read an FP8 pool).
+    pub kv_fp8: KvFp8Kernels,
     /// Which kernel a projection of up to 16 rows runs on (`blocks::linear`).
     pub linear_route: LinearRoute,
     /// The precision of prompt attention's weights, which picks its kernel
@@ -256,6 +260,7 @@ impl Kernels {
             fp8: Fp8Kernels::load(ctx)?,
             gemv_fp8: GemvFp8Kernels::load(ctx)?,
             gemm_mma_fp8: GemmMmaFp8Kernels::load(ctx)?,
+            kv_fp8: KvFp8Kernels::load(ctx)?,
             linear_route: LinearRoute::GemvForSmallBatches,
             attention_p: AttentionP::Bf16,
             gemm_a: GemmInput::Bf16,
@@ -284,6 +289,7 @@ impl Kernels {
         all.extend(self.fp8.resources()?);
         all.extend(self.gemv_fp8.resources()?);
         all.extend(self.gemm_mma_fp8.resources()?);
+        all.extend(self.kv_fp8.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }

@@ -35,6 +35,7 @@ use crate::attention::HEAD_DIM;
 use crate::paged::BLOCK_SIZE;
 use crate::registry::ModuleInfo;
 
+mod fp8;
 mod launch;
 
 pub use launch::{AttentionDecodeKernels, ONE_HEAD_WORK, heads_per_block};
@@ -100,50 +101,54 @@ const ML_LEN: usize = 2 * HEADS_PER_BLOCK + 1;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "attention_decode",
-    kernels: &["attention_decode_split", "attention_decode_merge"],
+    kernels: &[
+        "attention_decode_split",
+        "attention_decode_merge",
+        "attention_decode_split_fp8",
+    ],
 };
+
+/// The first BF16 value of a word (the lower half, little endian), as `f32`.
+#[inline(always)]
+fn lo(w: u32) -> f32 {
+    f32::from_bits(w << 16)
+}
+
+/// The second BF16 value of a word, as `f32`.
+#[inline(always)]
+fn hi(w: u32) -> f32 {
+    f32::from_bits(w & 0xffff_0000)
+}
+
+/// Group entry `g` (entry `first + g` of `rows`), if it is a row of the launch whose sequence
+/// has a table and whose position is inside it: its index in the launch, its position and
+/// its table's first entry.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn group_row(
+    rows: &[u32],
+    positions: &[u32],
+    seq: &[u32],
+    tables_len: usize,
+    n_rows: usize,
+    first: usize,
+    g: usize,
+    width: usize,
+) -> Option<(usize, usize, usize)> {
+    let row = *rows.get(first + g)? as usize;
+    if row >= n_rows || width == 0 {
+        return None;
+    }
+    let (position, s) = (*positions.get(row)? as usize, *seq.get(row)? as usize);
+    if s >= tables_len / width || position / BLOCK_SIZE >= width {
+        return None;
+    }
+    Some((row, position, s * width))
+}
 
 #[cuda_module]
 mod kernels {
     use super::*;
-
-    /// The first BF16 value of a word (the lower half, little endian), as `f32`.
-    #[inline(always)]
-    fn lo(w: u32) -> f32 {
-        f32::from_bits(w << 16)
-    }
-
-    /// The second BF16 value of a word, as `f32`.
-    #[inline(always)]
-    fn hi(w: u32) -> f32 {
-        f32::from_bits(w & 0xffff_0000)
-    }
-
-    /// Group entry `g` (entry `first + g` of `rows`), if it is a row of the launch whose sequence
-    /// has a table and whose position is inside it: its index in the launch, its position and
-    /// its table's first entry.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn group_row(
-        rows: &[u32],
-        positions: &[u32],
-        seq: &[u32],
-        tables_len: usize,
-        n_rows: usize,
-        first: usize,
-        g: usize,
-        width: usize,
-    ) -> Option<(usize, usize, usize)> {
-        let row = *rows.get(first + g)? as usize;
-        if row >= n_rows || width == 0 {
-            return None;
-        }
-        let (position, s) = (*positions.get(row)? as usize, *seq.get(row)? as usize);
-        if s >= tables_len / width || position / BLOCK_SIZE >= width {
-            return None;
-        }
-        Some((row, position, s * width))
-    }
 
     /// Block `b` is split `b % splits` of query heads `n c .. n c + n` (`n = heads_per_block`:
     /// the host sends 1 or 4, the kernel takes 1 to 4; `c` the next index, below
