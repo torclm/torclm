@@ -33,7 +33,7 @@ pub struct PrecisionConfig {
     /// `docs/kernels.md` ("Tensor-core prompt attention"). Exact: [`AttentionP::F32`].
     pub attention_p: AttentionP,
     /// The KV cache's element type. Default and exact [`KvDtype::Bf16`]; [`KvDtype::Fp8E4m3`]
-    /// with `--kv-cache-dtype fp8`, or by `auto` for FP8 checkpoints once its references pass.
+    /// with `--kv-cache-dtype fp8`, and by `auto` for FP8 weights ([`PrecisionConfig::auto_for`]).
     pub kv: KvDtype,
     /// The GEMM route's activations for FP8 weights. Exact [`GemmInput::Bf16`]; [`GemmInput::Fp8`]
     /// with `--gemm-a fp8` or `fp8:keep=<p>` (FP8 weights only), and by `auto` per weight format
@@ -214,8 +214,11 @@ impl PrecisionConfig {
     }
 
     /// What `auto` chooses for `weights`: by the weight format, never by a checkpoint's name
-    /// (0.4.0 K6b). The KV cache stays BF16 for every format until its own verdict.
-    /// - BF16 weights: BF16 activations (FP8 activations need FP8 weights).
+    /// (0.4.0 K6b, K7).
+    /// - BF16 weights: a BF16 KV cache (FP8 is an opt-in there) and BF16 activations (FP8
+    ///   activations need FP8 weights).
+    /// - FP8 weights, either format: an FP8 KV cache, which passed its references alone (`kv8`)
+    ///   and with that format's FP8 activations below (K7's receipts).
     /// - FP8 with 128 x 128 block scales: FP8 activations on every
     ///   projection, which passed their references and the speed bar (K6's receipts).
     /// - FP8 with per-tensor scales (ModelOpt's): FP8 activations except
@@ -229,10 +232,11 @@ impl PrecisionConfig {
                 keep_bf16: Some(Projection::Qkv),
             },
         };
-        AutoDefaults {
-            kv: KvDtype::Bf16,
-            gemm_a,
-        }
+        let kv = match weights {
+            WeightFormat::Bf16 => KvDtype::Bf16,
+            WeightFormat::Fp8Block128 | WeightFormat::Fp8PerTensor => KvDtype::Fp8E4m3,
+        };
+        AutoDefaults { kv, gemm_a }
     }
 
     /// The start-up line saying what `auto` chose and why, when it chose anything (`None` under
@@ -254,11 +258,9 @@ impl PrecisionConfig {
         }
         let why = if !weights.is_fp8() {
             "BF16 weights: an FP8 KV cache is an opt-in, --kv-cache-dtype fp8"
-        } else if auto.kv == KvDtype::Bf16 {
-            "FP8 weights: FP8 activations passed their references for this weight format; FP8 \
-             KV stays off until its references pass"
         } else {
-            "FP8 weights: the FP8 choices that passed their references"
+            "FP8 weights: the FP8 KV cache and FP8 activations passed their references for this \
+             weight format"
         };
         Some(format!("auto chose {} ({why})", chose.join(" ")))
     }
