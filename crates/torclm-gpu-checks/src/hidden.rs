@@ -4,7 +4,8 @@
 //!
 //! The dump is `hidden-<prompt id>.safetensors`: `embeddings` and `layer.<i>` for each decoder
 //! layer, BF16 `[tokens, hidden]`, over the prompt's tokens. The engine runs the same tokens
-//! (the oracle file's `input_ids`) through the same layers, and each line gives the largest
+//! (the oracle file's `input_ids`) through the same layers, with the references' `--hf-overrides`
+//! (YaRN) and the run's precision configuration, and each line gives the largest
 //! `|engine − reference|` relative to the reference row's RMS, and where.
 
 use std::path::Path;
@@ -74,7 +75,7 @@ pub fn report(
             reference.display()
         )
     })?;
-    let (_, prompts) = torclm_oracle::read_dir(oracle_dir).map_err(text)?;
+    let (manifest, prompts) = torclm_oracle::read_dir(oracle_dir).map_err(text)?;
     let prompt = prompts
         .iter()
         .find(|p| p.id == id)
@@ -83,9 +84,20 @@ pub fn report(
     let bytes = std::fs::read(reference).map_err(|e| format!("{}: {e}", reference.display()))?;
     let dump = SafeTensors::deserialize(&bytes).map_err(text)?;
 
-    let family = torclm_families::open(model_dir).map_err(text)?;
+    // The references' configuration: a YaRN set's dump is made with its `--hf-overrides`.
+    let overrides = crate::oracle_match::overrides_of(&manifest)?;
+    if let Some(yarn) = overrides.yarn {
+        println!(
+            "INFO hidden {id}: with the references' --hf-overrides: YaRN factor {}, {} original \
+             positions",
+            yarn.factor, yarn.original_positions
+        );
+    }
+    let family = torclm_families::open_with(model_dir, &overrides).map_err(text)?;
+    let precision = crate::precision();
+    println!("INFO hidden {id}: {}", precision.line());
     let options = SessionOptions {
-        precision: crate::precision(),
+        precision,
         ..SessionOptions::single_request(tokens.len(), DEFAULT_HOST_RESERVE_BYTES)
     };
     let mut session = Session::open(gpu, model_dir, family, &options).map_err(text)?;

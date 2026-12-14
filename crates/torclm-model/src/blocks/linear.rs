@@ -8,10 +8,12 @@
 //! by default) keeps BF16 activations (W8A16).
 //!
 //! The activations' codes and scales live in the workspace's [`A8Scratch`]. The kernel that
-//! writes a projection's input can write them too ([`add_rms_norm`](super::add_rms_norm) and
-//! [`swiglu`](super::swiglu) given the scratch: the fused quantization), and marks the scratch
-//! ready for that input; [`linear`] then multiplies them as they are, and otherwise quantizes its
-//! input itself (`gemm_w8a8_quantize`). Either way the codes and scales are the same bits.
+//! writes a projection's input can write them too (the fused quantization):
+//! [`add_rms_norm`](super::add_rms_norm) given the scratch writes its BF16 output and the codes,
+//! and marks the scratch ready for that output, which [`linear`] then multiplies as it is (it
+//! otherwise quantizes its input itself, `gemm_w8a8_quantize`); [`swiglu_a8`](super::swiglu_a8)
+//! writes only the codes, which [`linear_from_a8`] multiplies. Either way the codes and scales are
+//! the same bits.
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{Gpu, GpuError, PrefixMut, prefix_mut};
@@ -166,14 +168,57 @@ pub fn takes_a8(kernels: &Kernels, rows: usize, fp8: bool, projection: Projectio
     linear_launch(rows, kernels.linear_route, fp8, a8) == LinearLaunch::GemmW8a8
 }
 
-/// The input of a W8A8 product, as a producer wrote it: which buffer, how many rows of how many
-/// values.
+/// What a producer's codes stand for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum A8Source {
+    /// The BF16 buffer at this device address, which the producer also wrote.
+    Buffer(u64),
+    /// No BF16 copy: the producer wrote only the codes and scales ([`linear_from_a8`] reads them).
+    CodesOnly,
+}
+
+/// The input of a W8A8 product, as a producer wrote it: what it stands for, how many rows of how
+/// many values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct A8Ready {
-    /// The device address of the BF16 buffer the codes stand for.
-    source: u64,
+    source: A8Source,
     rows: usize,
     k: usize,
+}
+
+/// Takes `mark` for a product that reads `want` (`rows x k`): `Ok(true)` when the scratch holds
+/// exactly that input, `Ok(false)` when it holds nothing for it (the product quantizes its input
+/// itself), refused when it holds codes with no BF16 copy for a product that reads a BF16 buffer,
+/// or when a product from the codes finds none (`want` [`A8Source::CodesOnly`]).
+fn take_mark(
+    mark: Option<A8Ready>,
+    want: A8Source,
+    rows: usize,
+    k: usize,
+) -> Result<bool, ModelError> {
+    let want = A8Ready {
+        source: want,
+        rows,
+        k,
+    };
+    match (mark, want.source) {
+        (Some(mark), _) if mark == want => Ok(true),
+        (Some(mark), A8Source::Buffer(_)) if mark.source == A8Source::CodesOnly => {
+            Err(shape_error(
+                "a8",
+                format!(
+                    "the scratch holds the codes of {} x {} values with no BF16 copy, and the next \
+                 product reads a BF16 input; only `linear_from_a8` reads such codes",
+                    mark.rows, mark.k
+                ),
+            ))
+        }
+        (_, A8Source::Buffer(_)) => Ok(false),
+        (_, A8Source::CodesOnly) => Err(shape_error(
+            "a8",
+            format!("no producer wrote the codes of {rows} x {k} values for `linear_from_a8`"),
+        )),
+    }
 }
 
 /// FP8 activations for the W8A8 product: the e4m3 codes (`rows x k`) and the FP32 scales
@@ -246,24 +291,42 @@ impl A8Scratch {
         ))
     }
 
-    /// Records that the codes and scales now hold `rows x k` values of `source`, quantized: what
-    /// a producer that quantizes as it writes calls after its launch.
+    /// Records that the codes and scales now hold `rows x k` values of `source`, quantized, and
+    /// that `source` holds the same values in BF16: what a producer that quantizes as it writes
+    /// both calls after its launch.
     pub fn mark_ready(&mut self, source: &DeviceBuffer<Bf16>, rows: usize, k: usize) {
         self.ready = Some(A8Ready {
-            source: source.cu_deviceptr(),
+            source: A8Source::Buffer(source.cu_deviceptr()),
             rows,
             k,
         });
     }
 
-    /// True (once: the mark is taken) when the scratch holds `x`'s `rows x k` values, quantized.
-    fn take_ready_for(&mut self, x: &DeviceBuffer<Bf16>, rows: usize, k: usize) -> bool {
-        let want = A8Ready {
-            source: x.cu_deviceptr(),
+    /// Records that the codes and scales now hold `rows x k` quantized values that no BF16 buffer
+    /// holds: what a producer that writes only the codes calls after its launch. Only
+    /// [`linear_from_a8`] takes this mark; any other product refuses it.
+    pub fn mark_codes_only(&mut self, rows: usize, k: usize) {
+        self.ready = Some(A8Ready {
+            source: A8Source::CodesOnly,
             rows,
             k,
-        };
-        self.ready.take() == Some(want)
+        });
+    }
+
+    /// True (once: the mark is taken) when the scratch holds `x`'s `rows x k` values, quantized;
+    /// refused when it holds codes with no BF16 copy.
+    fn take_ready_for(
+        &mut self,
+        x: &DeviceBuffer<Bf16>,
+        rows: usize,
+        k: usize,
+    ) -> Result<bool, ModelError> {
+        take_mark(
+            self.ready.take(),
+            A8Source::Buffer(x.cu_deviceptr()),
+            rows,
+            k,
+        )
     }
 }
 
@@ -315,9 +378,10 @@ pub(super) fn linear_with(
         .as_ref()
         .is_some_and(|(p, _)| kernels.gemm_a.applies_to(*p));
     // The mark is taken whatever the route, so it never outlives the product it was made for.
-    let ready = a8
-        .as_mut()
-        .is_some_and(|(_, scratch)| scratch.take_ready_for(x, rows, k));
+    let ready = match a8.as_mut() {
+        Some((_, scratch)) => scratch.take_ready_for(x, rows, k)?,
+        None => false,
+    };
     match (
         linear_launch(rows, kernels.linear_route, w.is_fp8(), applies),
         w,
@@ -364,4 +428,93 @@ pub(super) fn linear_with(
         }
     }
     Ok(())
+}
+
+/// [`linear`] for `projection` whose input exists only as the scratch's codes and scales, written
+/// by a producer that wrote no BF16 copy ([`A8Scratch::mark_codes_only`]: SwiGLU before `down`,
+/// [`swiglu_a8`](super::swiglu_a8)): the W8A8 product of those codes. Refused, with nothing
+/// launched, unless the scratch is marked for exactly `rows x k` codes and the product is a W8A8
+/// one ([`takes_a8`]); the mark is taken either way.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_from_a8(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    w: LinearWeight<'_>,
+    projection: Projection,
+    a8: &mut A8Scratch,
+    rows: usize,
+    n: usize,
+    k: usize,
+    y: &mut DeviceBuffer<Bf16>,
+) -> Result<(), ModelError> {
+    take_mark(a8.ready.take(), A8Source::CodesOnly, rows, k)?;
+    check_linear(rows, n, k, product("linear", rows, k)?, w.len(), y.len())?;
+    let LinearWeight::Fp8 { w, scales: grid } = w else {
+        return Err(shape_error(
+            "linear",
+            "the codes of a W8A8 input need FP8 weights".to_string(),
+        ));
+    };
+    if !takes_a8(kernels, rows, true, projection) {
+        return Err(shape_error(
+            "linear",
+            format!(
+                "{} of {rows} rows does not take W8A8 here; its input needs a BF16 copy",
+                projection.as_str()
+            ),
+        ));
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    let (codes, a_scales) = a8.views(rows, k)?;
+    Ok(kernels
+        .gemm_w8a8
+        .matmul_t(gpu.stream(), (&codes, &a_scales), (w, grid), rows, n, k, y)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROWS: usize = 17;
+    const K: usize = 256;
+
+    fn mark(source: A8Source, rows: usize, k: usize) -> Option<A8Ready> {
+        Some(A8Ready { source, rows, k })
+    }
+
+    #[test]
+    fn a_bf16_mark_is_taken_by_its_own_input_only() {
+        let x = A8Source::Buffer(0x1000);
+        assert!(take_mark(mark(x, ROWS, K), x, ROWS, K).unwrap());
+        // Another buffer, row count or width: the product quantizes its input itself.
+        assert!(!take_mark(mark(x, ROWS, K), A8Source::Buffer(0x2000), ROWS, K).unwrap());
+        assert!(!take_mark(mark(x, ROWS, K), x, ROWS + 1, K).unwrap());
+        assert!(!take_mark(mark(x, ROWS, K), x, ROWS, K + 128).unwrap());
+        assert!(!take_mark(None, x, ROWS, K).unwrap());
+    }
+
+    #[test]
+    fn codes_with_no_bf16_copy_are_read_only_from_the_codes() {
+        // K6 review M-1: SwiGLU under W8A8 writes only the codes. A product reading a BF16
+        // buffer after it (the unwritten activation, say) is refused, never fed stale values.
+        let codes = mark(A8Source::CodesOnly, ROWS, K);
+        let refused = take_mark(codes, A8Source::Buffer(0x1000), ROWS, K).unwrap_err();
+        assert!(refused.to_string().contains("no BF16 copy"), "{refused}");
+        assert!(take_mark(codes, A8Source::CodesOnly, ROWS, K).unwrap());
+        // The product from the codes needs codes of its own shape, and a producer's mark.
+        for other in [
+            mark(A8Source::CodesOnly, ROWS + 1, K),
+            mark(A8Source::CodesOnly, ROWS, K + 128),
+            mark(A8Source::Buffer(0x1000), ROWS, K),
+            None,
+        ] {
+            let refused = take_mark(other, A8Source::CodesOnly, ROWS, K).unwrap_err();
+            assert!(
+                refused.to_string().contains("no producer wrote"),
+                "{refused}"
+            );
+        }
+    }
 }

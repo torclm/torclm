@@ -179,3 +179,73 @@ fn the_line_names_every_field() {
     assert_eq!(fp8.as_str(), "fp8");
     assert_eq!(GemmInput::default(), GemmInput::Bf16);
 }
+
+#[test]
+fn fp8_keep_names_one_projection() {
+    // `--gemm-a fp8:keep=<projection>`: the plan's fallback, the engine's `fp8-except-<p>`.
+    for (name, p) in [
+        ("qkv", Projection::Qkv),
+        ("o", Projection::O),
+        ("gate_up", Projection::GateUp),
+        ("down", Projection::Down),
+    ] {
+        let text = format!("fp8:keep={name}");
+        assert_eq!(
+            text.parse::<GemmInputChoice>(),
+            Ok(GemmInputChoice::Fp8 { keep_bf16: Some(p) }),
+            "{text}"
+        );
+        for weights in [WeightFormat::Fp8Block128, WeightFormat::Fp8PerTensor] {
+            let config = PrecisionConfig::resolve(request(false, "auto", &text), weights).unwrap();
+            assert_eq!(config.gemm_a, GemmInput::Fp8 { keep_bf16: Some(p) });
+            assert_eq!(
+                config.line(),
+                format!("precision attention_p=bf16 kv=bf16 gemm_a=fp8-except-{name}")
+            );
+            // `--gemm-a` was forced: `auto` chose only the KV cache.
+            let line = PrecisionConfig::auto_line(request(false, "auto", &text), weights).unwrap();
+            assert!(line.starts_with("auto chose kv=bf16 ("), "{line}");
+        }
+    }
+    assert_eq!(
+        "fp8".parse::<GemmInputChoice>(),
+        Ok(GemmInputChoice::Fp8 { keep_bf16: None })
+    );
+    // Refused spellings name the flag and what it accepts.
+    for text in [
+        "fp8:keep=",
+        "fp8:keep=gate",
+        "fp8:keep=QKV",
+        "fp8:keep=qkv,o",
+        "fp8:qkv",
+        "bf16:keep=qkv",
+        "fp8:keep=qkv ",
+    ] {
+        let refusal = text.parse::<GemmInputChoice>().unwrap_err();
+        assert!(
+            refusal.contains("--gemm-a") && refusal.contains(&format!("`{text}`")),
+            "{text}: {refusal}"
+        );
+        assert!(refusal.contains("gate_up"), "{text}: {refusal}");
+    }
+    // Refused like `fp8`: with `--exact`, and on BF16 weights.
+    let keep = request(true, "auto", "fp8:keep=qkv");
+    let text = keep.check().unwrap_err().to_string();
+    assert!(
+        text.contains("`--exact` keeps") && text.contains("--gemm-a"),
+        "{text}"
+    );
+    for weights in FORMATS {
+        assert!(
+            PrecisionConfig::resolve(keep, weights).is_err(),
+            "{weights:?}"
+        );
+    }
+    let text =
+        match PrecisionConfig::resolve(request(false, "auto", "fp8:keep=down"), WeightFormat::Bf16)
+        {
+            Err(ModelError::Precision(text)) => text,
+            other => panic!("{other:?}"),
+        };
+    assert!(text.contains("FP8 activations need FP8 weights"), "{text}");
+}

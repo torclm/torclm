@@ -42,8 +42,8 @@ pub use attention::{
 };
 use linear::linear_with;
 pub use linear::{
-    A8Scratch, LinearKernel, LinearLaunch, LinearWeight, check_linear, linear, linear_kernel,
-    linear_launch, takes_a8,
+    A8Scratch, LinearKernel, LinearLaunch, LinearWeight, check_linear, linear, linear_from_a8,
+    linear_kernel, linear_launch, takes_a8,
 };
 
 fn shape_error(block: &'static str, detail: String) -> ModelError {
@@ -174,11 +174,6 @@ pub fn check_swiglu(
 /// `out[r][c] = round(round(silu(gate)) * up)` for `rows` rows of `inter` values, from the fused
 /// gate/up projection's output: row `r` of `gate_up` holds the gate's `inter` values, then the
 /// up projection's.
-///
-/// With `a8` (the `down` projection takes W8A8, [`takes_a8`]): the values are quantized as they
-/// are made, into the scratch, which is marked ready for `out` (`swiglu_apply_a8`, the codes and
-/// scales `gemm_w8a8_quantize` gives on `out`); `out` itself is not written, since under W8A8
-/// nothing but `down` reads it.
 pub fn swiglu(
     gpu: &Gpu,
     kernels: &Kernels,
@@ -186,14 +181,29 @@ pub fn swiglu(
     rows: usize,
     inter: usize,
     out: &mut DeviceBuffer<Bf16>,
-    a8: Option<&mut A8Scratch>,
 ) -> Result<(), ModelError> {
     check_swiglu(rows, inter, gate_up.len(), out.len())?;
-    let Some(a8) = a8 else {
-        return Ok(kernels
-            .swiglu
-            .swiglu(gpu.stream(), gate_up, out, rows, inter)?);
-    };
+    Ok(kernels
+        .swiglu
+        .swiglu(gpu.stream(), gate_up, out, rows, inter)?)
+}
+
+/// [`swiglu`] for a `down` projection that takes W8A8 ([`takes_a8`]): the values are quantized as
+/// they are made, into the scratch (`swiglu_apply_a8`: the codes and scales `gemm_w8a8_quantize`
+/// gives on [`swiglu`]'s output), and no BF16 activation is written, since nothing but `down`
+/// reads it. The scratch is marked as holding codes with no BF16 copy
+/// ([`A8Scratch::mark_codes_only`]): [`linear_from_a8`] multiplies them, and a product that reads
+/// a BF16 input refuses them.
+pub fn swiglu_a8(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    gate_up: &DeviceBuffer<Bf16>,
+    rows: usize,
+    inter: usize,
+    a8: &mut A8Scratch,
+) -> Result<(), ModelError> {
+    let n = product("swiglu", rows, inter)?;
+    check_swiglu(rows, inter, gate_up.len(), n)?;
     {
         let (mut codes, mut scales) = a8.views(rows, inter)?;
         kernels.swiglu.swiglu_a8(
@@ -204,7 +214,7 @@ pub fn swiglu(
             inter,
         )?;
     }
-    a8.mark_ready(out, rows, inter);
+    a8.mark_codes_only(rows, inter);
     Ok(())
 }
 
