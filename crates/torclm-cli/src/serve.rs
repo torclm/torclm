@@ -20,8 +20,8 @@ use torclm_gpu::{Gpu, MemoryPlan, mem_total_bytes};
 use torclm_model::generation::{GenerationOverride, SamplingDefaults, eos_ids, sampling_defaults};
 use torclm_model::plan::serve_request;
 use torclm_model::{
-    Checkpoint, HfOverrides, LoadStats, ModelShape, PrecisionConfig, PrecisionRequest,
-    WeightFormat, Yarn,
+    Checkpoint, GemmInput, HfOverrides, LoadStats, ModelShape, PrecisionConfig, PrecisionRequest,
+    WeightFormat, Workspace, Yarn,
 };
 use torclm_server::{AppState, ServerConfig, TextSide, served_name};
 use tracing::{info, warn};
@@ -300,12 +300,19 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         (None, Some(fraction)) => {
             // Weights and workspace are counted as the memory plan counts them, with no pool.
             let weights = family.planned_weight_bytes(&family.loadable(&Checkpoint::open(dir)?)?);
+            let a8 = match precision.config.gemm_a {
+                GemmInput::Bf16 => 0,
+                GemmInput::Fp8 { .. } => {
+                    Workspace::a8_bytes(family.shape(), options.max_num_batched_tokens)
+                }
+            };
             let fixed = serve_request(
                 weights,
                 &spec,
                 family.shape(),
                 0,
                 options.max_num_batched_tokens,
+                a8,
             )
             .total();
             pool_bytes(None, Some(fraction), mem_total_bytes()?, fixed)?

@@ -37,6 +37,8 @@ use torclm_oracle::{
 use torclm_reference::rope_match::{OtherTable, reference_pos_freqs};
 
 mod configuration;
+#[cfg(test)]
+mod one_step;
 mod sets;
 mod verdict;
 

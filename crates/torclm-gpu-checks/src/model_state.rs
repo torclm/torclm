@@ -189,7 +189,7 @@ fn rows(request: u64, positions: std::ops::Range<u32>, kind: RowKind) -> Vec<Row
 
 fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let spec = spec();
-    let request = serve_request(0, &spec, &SHAPE, KV_TOKENS, 64);
+    let request = serve_request(0, &spec, &SHAPE, KV_TOKENS, 64, 0);
     let kv = KvCache::new(gpu, &spec, KV_TOKENS).map_err(text)?;
     if kv.allocated_bytes() != request.state || kv.blocks() != 2048 || kv.capacity() != KV_TOKENS {
         return Err(format!(
@@ -207,7 +207,7 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     );
     // The FP8 pool of the same slots: codes and a scale per slot and KV head, as planned.
     let fp8_spec = spec.clone().with_kv(KvDtype::Fp8E4m3);
-    let fp8_request = serve_request(0, &fp8_spec, &SHAPE, KV_TOKENS, 64);
+    let fp8_request = serve_request(0, &fp8_spec, &SHAPE, KV_TOKENS, 64, 0);
     let fp8 = KvCache::new(gpu, &fp8_spec, KV_TOKENS).map_err(text)?;
     if fp8.allocated_bytes() != fp8_request.state || fp8.dtype() != KvDtype::Fp8E4m3 {
         return Err(format!(

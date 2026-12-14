@@ -20,7 +20,8 @@ const CODE_SENTINEL: u8 = 0x5a;
 const SCALE_SENTINEL: f32 = -7.0;
 
 /// Quantizes `x` (`m x k` BF16 bits) on the device into outputs [`TAIL`] values longer than
-/// needed, filled with sentinels; returns the codes and scales, the tails checked untouched.
+/// needed, filled with sentinels (the scales through a view of exactly `m · k / 128` values, the
+/// launch's contract); returns the codes and scales, the tails checked untouched.
 fn quantize(gpu: &Gpu, x: &[u16], m: usize, k: usize) -> Result<(Vec<u8>, Vec<f32>), String> {
     let kernels = load(gpu)?;
     let s = gpu.stream();
@@ -31,10 +32,13 @@ fn quantize(gpu: &Gpu, x: &[u16], m: usize, k: usize) -> Result<(Vec<u8>, Vec<f3
     let mut scales =
         DeviceBuffer::from_host(s, &vec![SCALE_SENTINEL; blocks + TAIL]).map_err(text)?;
     s.synchronize().map_err(text)?;
-    kernels
-        .w8a8
-        .quantize(s, &x, m, k, &mut codes, &mut scales)
-        .map_err(text)?;
+    {
+        let mut exact = torclm_gpu::prefix_mut(&mut scales, blocks).map_err(text)?;
+        kernels
+            .w8a8
+            .quantize(s, &x, m, k, &mut codes, &mut exact)
+            .map_err(text)?;
+    }
     let (mut codes, mut scales) = (to_host(gpu, &codes)?, to_host(gpu, &scales)?);
     if codes[m * k..].iter().any(|&c| c != CODE_SENTINEL)
         || scales[blocks..].iter().any(|&v| v != SCALE_SENTINEL)

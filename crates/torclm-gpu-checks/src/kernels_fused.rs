@@ -16,10 +16,10 @@ use std::path::Path;
 
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
-use torclm_kernels::registry::{Kernels, LinearRoute};
+use torclm_kernels::registry::{Kernels, LinearRoute, Projection};
 use torclm_kernels::rmsnorm::RmsnormKernels;
 use torclm_kernels::{Bf16, Strided};
-use torclm_model::blocks::{LinearWeight, linear};
+use torclm_model::blocks::{A8Scratch, LinearWeight, linear};
 
 use crate::checks::Check;
 use crate::gemm_inputs::CHUNK_VALUES;
@@ -117,11 +117,15 @@ fn product(
     n: usize,
 ) -> Result<Vec<u16>, String> {
     let mut y = zeroed(gpu, rows * n)?;
+    // BF16 weights: never W8A8, so the scratch stays empty (and the projection's name is moot).
+    let mut a8 = A8Scratch::empty(gpu).map_err(text)?;
     linear(
         gpu,
         kernels,
         x,
         LinearWeight::Bf16(w),
+        Projection::Qkv,
+        &mut a8,
         rows,
         n,
         HIDDEN,

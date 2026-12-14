@@ -24,8 +24,8 @@ use torclm_gpu::{
     Arena, DEFAULT_HOST_RESERVE_BYTES, Gpu, MemoryRequest, mem_available_bytes, plan,
 };
 use torclm_kernels::Bf16;
-use torclm_kernels::registry::Kernels;
-use torclm_model::blocks::{LinearWeight, linear, linear_launch};
+use torclm_kernels::registry::{Kernels, Projection};
+use torclm_model::blocks::{A8Scratch, LinearWeight, linear, linear_launch};
 use torclm_model::fp8::{grid_cells, scale_grid};
 use torclm_model::{Checkpoint, Dtype, Family, HfOverrides, WeightFormat, WeightMap, load};
 
@@ -76,7 +76,7 @@ pub fn fused_bands_match(gpu: &Gpu, model_dir: &Path) -> Result<Option<String>, 
         forward: &forward,
     };
     for rows in ROWS {
-        let route = linear_launch(rows, kernels.linear_route, true).kernel_name();
+        let route = linear_launch(rows, kernels.linear_route, true, false).kernel_name();
         let qkv = fused.equals_members(&c, rows, FusedProduct::Qkv)?;
         let gate_up = fused.equals_members(&c, rows, FusedProduct::GateUp)?;
         lines.push(format!(
@@ -220,7 +220,22 @@ impl Fused<'_> {
             w: &w,
             scales: grid,
         };
-        linear(self.gpu, self.kernels, x, weight, rows, n, k, &mut y).map_err(text)?;
+        // BF16 activations (the kernels' default `gemm_a`): the scratch stays empty.
+        let mut a8 = A8Scratch::empty(self.gpu).map_err(text)?;
+        let p = Projection::Qkv;
+        linear(
+            self.gpu,
+            self.kernels,
+            x,
+            weight,
+            p,
+            &mut a8,
+            rows,
+            n,
+            k,
+            &mut y,
+        )
+        .map_err(text)?;
         let host = y.to_host_vec(self.gpu.stream()).map_err(text)?;
         self.gpu.stream().synchronize().map_err(text)?;
         Ok(host.into_iter().map(Bf16::to_bits).collect())

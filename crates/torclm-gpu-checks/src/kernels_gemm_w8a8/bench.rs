@@ -30,7 +30,7 @@ const TIMED_BATCHES: usize = 20;
 
 /// `values` copies of one block of values, on the device (content does not change the speed of a
 /// dense kernel).
-fn repeated<T: Copy + cuda_core::DeviceCopy>(
+pub(crate) fn repeated<T: Copy + cuda_core::DeviceCopy>(
     gpu: &Gpu,
     block: &[T],
     values: usize,
@@ -45,7 +45,10 @@ fn repeated<T: Copy + cuda_core::DeviceCopy>(
 }
 
 /// The median time of one call of `launch` in microseconds, over timed batches of [`BATCH`].
-fn time(gpu: &Gpu, launch: &mut dyn FnMut() -> Result<(), GpuError>) -> Result<f64, String> {
+pub(crate) fn time(
+    gpu: &Gpu,
+    launch: &mut dyn FnMut() -> Result<(), GpuError>,
+) -> Result<f64, String> {
     let s = gpu.stream();
     let start = gpu.context().new_event().map_err(text)?;
     let stop = gpu.context().new_event().map_err(text)?;

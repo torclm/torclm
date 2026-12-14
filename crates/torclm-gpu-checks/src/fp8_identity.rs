@@ -32,7 +32,9 @@ use torclm_kernels::Bf16;
 use torclm_kernels::fp8::KERNEL_ROUTE;
 use torclm_kernels::registry::Kernels;
 use torclm_model::fp8::scale_grid;
-use torclm_model::{Checkpoint, Dtype, Family, TensorInfo, WeightFormat, WeightMap, load};
+use torclm_model::{
+    Checkpoint, Dtype, Family, GemmInput, TensorInfo, WeightFormat, WeightMap, load,
+};
 
 /// The FP8 checks' names (for `--only`), in the order they run.
 pub const NAMES: [&str; 3] = [NAN_BYTES, HASHES, IDENTITY];
@@ -85,7 +87,20 @@ pub fn run(
     if selected(NAN_BYTES) {
         report(NAN_BYTES, no_nan_bytes(model_dir));
     }
-    let on_device: Vec<&str> = wanted.into_iter().filter(|n| *n != NAN_BYTES).collect();
+    let mut on_device: Vec<&str> = wanted.into_iter().filter(|n| *n != NAN_BYTES).collect();
+    // The identity is W8A16's (0.3.0's): with FP8 activations the model multiplies other
+    // operands, and is held to its own references (the oracle verdict) instead.
+    if on_device.contains(&IDENTITY) && crate::precision().gemm_a != GemmInput::Bf16 {
+        report(
+            IDENTITY,
+            Ok(CheckOutcome::Skip(format!(
+                "gemm_a={}: FP8 activations are held to their own references, not to the \
+                 dequantized copy (which is the model with BF16 activations)",
+                crate::precision().gemm_a.as_str()
+            ))),
+        );
+        on_device.retain(|n| *n != IDENTITY);
+    }
     if on_device.is_empty() {
         return;
     }

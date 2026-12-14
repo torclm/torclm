@@ -1,0 +1,117 @@
+//! The first values of a device buffer as a buffer of exactly that length.
+//!
+//! The launchers take `&DeviceBuffer<T>` (or `&mut` for an output) and read its length as part of
+//! their contract: a launch whose scale buffer must hold exactly `m · k / 128` values refuses a
+//! longer one, so a buffer sized once for the largest step cannot be passed whole to a smaller
+//! one. [`prefix`] and [`prefix_mut`] give its first `len` values as a `DeviceBuffer<T>` of exactly
+//! `len` that shares the allocation (cuda-core's storage views, as [`Arena::view_as`] and
+//! [`UploadBuffer`] make them): no copy, no second owner, and dropping the view frees nothing.
+//!
+//! [`Arena::view_as`]: crate::Arena::view_as
+//! [`UploadBuffer`]: crate::UploadBuffer
+
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+
+use bytemuck::AnyBitPattern;
+use cuda_core::{DeviceBuffer, DeviceCopy};
+
+use crate::GpuError;
+
+/// The first values of a buffer, read-only: made by [`prefix`]; it borrows the buffer.
+pub struct Prefix<'a, T: DeviceCopy> {
+    buffer: DeviceBuffer<T>,
+    _parent: PhantomData<&'a DeviceBuffer<T>>,
+}
+
+impl<T: DeviceCopy> Deref for Prefix<'_, T> {
+    type Target = DeviceBuffer<T>;
+
+    fn deref(&self) -> &DeviceBuffer<T> {
+        &self.buffer
+    }
+}
+
+/// The first values of a buffer, to write: made by [`prefix_mut`]; it borrows the buffer
+/// mutably, so nothing else reads or writes the buffer while it is alive.
+pub struct PrefixMut<'a, T: DeviceCopy> {
+    buffer: DeviceBuffer<T>,
+    _parent: PhantomData<&'a mut DeviceBuffer<T>>,
+}
+
+impl<T: DeviceCopy> Deref for PrefixMut<'_, T> {
+    type Target = DeviceBuffer<T>;
+
+    fn deref(&self) -> &DeviceBuffer<T> {
+        &self.buffer
+    }
+}
+
+impl<T: DeviceCopy> DerefMut for PrefixMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut DeviceBuffer<T> {
+        &mut self.buffer
+    }
+}
+
+/// The view of the first `len` values of `buffer`, or the refusal when it holds fewer.
+fn view<T: DeviceCopy + AnyBitPattern>(
+    buffer: &DeviceBuffer<T>,
+    len: usize,
+) -> Result<DeviceBuffer<T>, GpuError> {
+    if len > buffer.len() {
+        return Err(GpuError::KernelLaunch {
+            kernel: "prefix",
+            detail: format!(
+                "the first {len} values of a buffer of {} were asked for",
+                buffer.len()
+            ),
+        });
+    }
+    let driver = || GpuError::driver("viewing the start of a buffer");
+    // `len <= buffer.len()`, whose bytes fit `usize` (it was allocated).
+    let storage = buffer
+        .storage()
+        .slice_bytes(0, len * size_of::<T>())
+        .map_err(driver())?;
+    // SAFETY: the contract of `from_storage_copy` (that of `from_storage`, plus `T: DeviceCopy`
+    // for no interior mutability), point by point.
+    // - Initialization and validity: `T: AnyBitPattern` makes every byte pattern of the
+    //   allocation a valid `T`, written or not, so a read yields an arbitrary but valid value,
+    //   never undefined behaviour.
+    // - Validity across aliases: the only handles are `buffer` and its views, all typed `T`.
+    // - `storage` is the first `len · size_of::<T>()` bytes of `buffer`'s allocation
+    //   (`slice_bytes` checks the range), `len` values of `T`, starting where `buffer` starts, so
+    //   aligned for `T` (the constructor checks both again).
+    // - Raw accesses obey the access-exclusion contract: the view shares the allocation's access
+    //   tracker, so a launch through it is ordered with any other cuda-core access to the buffer.
+    // Ownership: the view holds a reference-counted handle to the allocation, so dropping it frees
+    // nothing; the allocation is freed once, when its last handle is gone. A handle moved out of
+    // a `PrefixMut` (by `std::mem::swap`) can outlive the borrow: that delays the free and
+    // aliases the bytes, both safe for device memory read and written only through tracked
+    // launches and copies.
+    unsafe { DeviceBuffer::<T>::from_storage_copy(storage, len) }.map_err(driver())
+}
+
+/// The first `len` values of `buffer`, as a buffer of exactly `len` values sharing its memory,
+/// to pass to a launcher that reads the length. Refused when `buffer` holds fewer than `len`.
+pub fn prefix<T: DeviceCopy + AnyBitPattern>(
+    buffer: &DeviceBuffer<T>,
+    len: usize,
+) -> Result<Prefix<'_, T>, GpuError> {
+    Ok(Prefix {
+        buffer: view(buffer, len)?,
+        _parent: PhantomData,
+    })
+}
+
+/// [`prefix`], to write through: a launcher's output of exactly `len` values that lands in the
+/// first `len` values of `buffer`.
+pub fn prefix_mut<T: DeviceCopy + AnyBitPattern>(
+    buffer: &mut DeviceBuffer<T>,
+    len: usize,
+) -> Result<PrefixMut<'_, T>, GpuError> {
+    Ok(PrefixMut {
+        buffer: view(buffer, len)?,
+        _parent: PhantomData,
+    })
+}

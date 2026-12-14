@@ -54,6 +54,9 @@ fn options_are_read() {
             rope_reference: None,
             exact: false,
             cross_checkpoint_info: false,
+            kv_cache_dtype: None,
+            gemm_a: None,
+            cross_precision_info: false,
         }
     );
 }
@@ -396,6 +399,9 @@ fn quoting_survives_a_single_quote() {
         rope_reference: None,
         exact: false,
         cross_checkpoint_info: false,
+        kv_cache_dtype: None,
+        gemm_a: None,
+        cross_precision_info: false,
     };
     assert!(lock_script(&o).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
@@ -527,6 +533,9 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         rope_reference: None,
         exact: false,
         cross_checkpoint_info: false,
+        kv_cache_dtype: None,
+        gemm_a: None,
+        cross_precision_info: false,
     };
     let script = remote_script(&o, &manifest());
     assert_eq!(
@@ -682,6 +691,9 @@ fn options() -> Options {
         rope_reference: None,
         exact: false,
         cross_checkpoint_info: false,
+        kv_cache_dtype: None,
+        gemm_a: None,
+        cross_precision_info: false,
     }
 }
 
@@ -1300,4 +1312,50 @@ fn cross_checkpoint_info_is_passed_to_both_passes() {
     );
     let plain = parse_args(&args(&["--host", "h"])).unwrap();
     assert!(!remote_script(&plain, &manifest()).contains("--cross-checkpoint-info"));
+}
+
+#[test]
+fn precision_flags_are_passed_to_both_passes() {
+    let o = parse_args(&args(&[
+        "--host",
+        "h",
+        "--kv-cache-dtype",
+        "bf16",
+        "--gemm-a",
+        "fp8:keep=o",
+        "--cross-precision-info",
+    ]))
+    .unwrap();
+    assert_eq!(o.kv_cache_dtype.as_deref(), Some("bf16"));
+    assert_eq!(o.gemm_a.as_deref(), Some("fp8:keep=o"));
+    assert!(o.cross_precision_info);
+    let script = remote_script(&o, &manifest());
+    for pass in script
+        .lines()
+        .filter(|l| l.contains("torclm-gpu-checks --scratch-dir"))
+    {
+        assert!(
+            pass.contains(" --kv-cache-dtype 'bf16' --gemm-a 'fp8:keep=o' --cross-precision-info"),
+            "{pass}"
+        );
+    }
+    assert_eq!(
+        script
+            .lines()
+            .filter(|l| l.contains("--gemm-a 'fp8:keep=o'"))
+            .count(),
+        2
+    );
+    let plain = remote_script(&parse_args(&args(&["--host", "h"])).unwrap(), &manifest());
+    assert!(!plain.contains("--gemm-a") && !plain.contains("--kv-cache-dtype"));
+    assert!(!plain.contains("--cross-precision-info"));
+    for (flag, bad) in [
+        ("--kv-cache-dtype", "fp16"),
+        ("--gemm-a", "int8"),
+        ("--gemm-a", "fp8:keep=gate"),
+        ("--gemm-a", "bf16 --exact"),
+    ] {
+        let err = parse_args(&args(&["--host", "h", flag, bad])).unwrap_err();
+        assert!(err.contains(flag) && err.contains(bad), "{err}");
+    }
 }

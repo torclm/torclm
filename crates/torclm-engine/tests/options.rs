@@ -43,7 +43,7 @@ fn single_request_is_m2_s_geometry() {
 }
 
 #[test]
-fn fp8_choices_are_refused_until_their_kernels_exist() {
+fn the_fp8_kv_cache_is_refused_until_its_kernels_exist() {
     // Session::open_with and from_weights check the options first: nothing is allocated.
     use torclm_model::{GemmInput, KvDtype, PrecisionConfig};
     let with = |precision: PrecisionConfig| SessionOptions {
@@ -58,10 +58,10 @@ fn fp8_choices_are_refused_until_their_kernels_exist() {
         gemm_a: GemmInput::Fp8 { keep_bf16: None },
         ..PrecisionConfig::default()
     };
-    for (config, names) in [
-        (fp8_kv, ["--kv-cache-dtype fp8", "FP8 KV cache kernels"]),
-        (fp8_a, ["--gemm-a fp8", "W8A8 GEMM kernels"]),
-    ] {
+    // FP8 activations are served from 0.4.0's K6 (the session refuses them on BF16 weights only,
+    // once it knows the family).
+    assert!(with(fp8_a).check().is_ok());
+    for (config, names) in [(fp8_kv, ["--kv-cache-dtype fp8", "FP8 KV cache kernels"])] {
         match with(config).check() {
             Err(EngineError::Options(message)) => {
                 assert!(message.contains("arrive"), "{message}");
