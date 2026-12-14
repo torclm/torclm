@@ -11,8 +11,8 @@ use torclm_gpu::{
 use torclm_kernels::registry::{Kernels, LinearRoute};
 use torclm_model::plan::{check_context, serve_request};
 use torclm_model::{
-    Checkpoint, Family, Forward, GemmInput, KvCache, LoadStats, ModelShape,
-    PrecisionConfig, Run, StepBatch, WeightMap, Workspace, load_with_progress,
+    Checkpoint, Family, Forward, GemmInput, KvCache, LoadStats, ModelShape, PrecisionConfig, Run,
+    StepBatch, WeightMap, Workspace, load_with_progress,
 };
 
 use crate::{EngineError, Step};
