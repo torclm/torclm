@@ -523,14 +523,21 @@ fn fused_a8_small(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let (_, _, out) = add_rmsnorm_inputs(gpu, &k, (rows, width), &inputs)?;
     let norm = edges("add_rmsnorm_rows_a8", &out, rows * width)?;
     // swiglu: in each row, block 0's up is 0 or -0 (an all-zero block), block 1's up is 2^-120
-    // with a gate of 1 (values of about 2^-120.5: a subnormal scale), block 2 as usual.
+    // with a gate of 1 (values of about 2^-120.5: a subnormal scale), block 2 a gate of 20
+    // (silu(20) is 20 in FP32 and BF16) and ups of at most 0.5 but one, whose product is the
+    // block's amax and passes 448 after x / s (found by the CPU's rule).
     let (rows, inter) = (4usize, 384usize);
     let mut gate_up = random_bf16(0xa8_4300, 2 * rows * inter, 6.0);
+    let small = random_bf16(0xa8_4301, rows * 128, 0.5);
+    let saturating = saturating_ups(rows)?;
     for (r, row) in gate_up.chunks_mut(2 * inter).enumerate() {
         let (gate, up) = row.split_at_mut(inter);
         up[..128].fill(if r % 2 == 0 { 0.0 } else { -0.0 });
         gate[128..256].fill(1.0);
         up[128..256].fill(2f64.powi(-120));
+        gate[256..].fill(20.0);
+        up[256..].copy_from_slice(&small[r * 128..(r + 1) * 128]);
+        up[256 + 37 * r] = saturating[r];
     }
     let (_, _, act) = swiglu_inputs(gpu, &k, (rows, inter), &gate_up)?;
     let glu = edges("swiglu_apply_a8", &act, rows * inter)?;
@@ -540,6 +547,24 @@ fn fused_a8_small(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
          quantizer's and the CPU's bits"
     );
     Ok(())
+}
+
+/// The first `n` BF16 values `u` in `[1, 2)` whose product with a gate of 20, `v = bf16(20 u)`,
+/// passes 448 after the rule's division: `v / (v / 448) > 448` in FP32.
+fn saturating_ups(n: usize) -> Result<Vec<f64>, String> {
+    let found: Vec<f64> = (0..128u16)
+        .map(|k| 1.0 + f32::from(k) / 128.0)
+        .filter(|&u| {
+            let v = Bf16::from_f32(20.0 * u).to_f32();
+            v / (v / 448.0) > 448.0
+        })
+        .take(n)
+        .map(f64::from)
+        .collect();
+    if found.len() < n {
+        return Err(format!("fewer than {n} saturating values in [1, 2)"));
+    }
+    Ok(found)
 }
 
 /// Counts the rule's edges in `values` BF16 values (bits), by the CPU's rule: all-zero blocks
