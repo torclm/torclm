@@ -136,7 +136,7 @@ Only the Qwen3 family is supported in 0.3.0, with Qwen3-8B's two FP8 checkpoints
 | Checkpoint | Level of checking | Decode, one request |
 | --- | --- | --- |
 | Qwen3-8B | checked against `transformers`, alone and batched; the model the engine is tuned on | 13.8 tokens/s |
-| Qwen3-8B-FP8 (`Qwen/` and `nvidia/`), from 0.3.0 | checked against `transformers` (each against its own dequantized BF16 copy's references), alone and batched; bit for bit the dequantized copy; one diagnosed batching line on NVIDIA's ([checks](docs/checks.md)) | 26.3, 26.2 tokens/s |
+| Qwen3-8B-FP8 (`Qwen/` and `nvidia/`), from 0.3.0 | checked against `transformers`, alone and batched: with BF16 activations against their dequantized BF16 copy's references, bit for bit that copy (one diagnosed batching line on NVIDIA's); by default, with FP8 activations (W8A8, from 0.4.0), against their own W8A8 references ([checks](docs/checks.md)) | 26.3, 26.2 tokens/s |
 | Qwen3-4B | checked against `transformers`, alone and batched, under its own tolerances: under `--exact` the comparison passes (corpus NLL difference 0.002398 against 0.0026507) and so does the batching check E1 (0.001780 and 0.002329) | 25 tokens/s |
 | Qwen3-0.6B, 1.7B | runs: loads, answers, calls tools | 119, 54 tokens/s |
 | Qwen3-4B-Instruct-2507 | runs: loads, answers, calls tools | 25 tokens/s |

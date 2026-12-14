@@ -35,9 +35,9 @@ pub struct PrecisionConfig {
     /// The KV cache's element type. Default and exact [`KvDtype::Bf16`]; [`KvDtype::Fp8E4m3`]
     /// with `--kv-cache-dtype fp8`, or by `auto` for FP8 checkpoints once its references pass.
     pub kv: KvDtype,
-    /// The GEMM route's activations for FP8 weights. Default and exact [`GemmInput::Bf16`];
-    /// [`GemmInput::Fp8`] with `--gemm-a fp8` (FP8 weights only), or by `auto` once its references
-    /// pass and its speed bar is met.
+    /// The GEMM route's activations for FP8 weights. Exact [`GemmInput::Bf16`]; [`GemmInput::Fp8`]
+    /// with `--gemm-a fp8` or `fp8:keep=<p>` (FP8 weights only), and by `auto` per weight format
+    /// ([`PrecisionConfig::auto_for`]), the configuration that passed its references and speed bar.
     pub gemm_a: GemmInput,
 }
 

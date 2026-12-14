@@ -295,8 +295,9 @@ pub struct PrecisionArgs {
     /// FP32 scale per position and KV head; refused with `--exact`).
     #[arg(long, value_name = "TYPE", default_value = "auto")]
     kv_cache_dtype: KvCacheChoice,
-    /// The GEMM's activations for FP8 weights: `auto` (BF16 until FP8 activations pass their
-    /// references), `bf16`, `fp8` (FP8 weights only; refused with `--exact`), or
+    /// The GEMM's activations for FP8 weights: `auto` (follows the weight format: FP8 for every
+    /// projection on block-scaled checkpoints, every projection but `qkv` on per-tensor ones, BF16
+    /// for BF16 weights), `bf16`, `fp8` (FP8 weights only; refused with `--exact`), or
     /// `fp8:keep=<qkv|o|gate_up|down>` (FP8 except that projection, which keeps BF16).
     #[arg(long, value_name = "TYPE", default_value = "auto")]
     gemm_a: GemmInputChoice,
