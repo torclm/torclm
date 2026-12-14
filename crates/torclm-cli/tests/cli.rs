@@ -364,7 +364,14 @@ fn precision_refusals_exit_64_before_anything_runs() {
         assert!(stderr(&output).contains("fp16"), "{}", stderr(&output));
         let output = torclm(&[command, &dir, "--gemm-a", "int8"]);
         assert_eq!(output.status.code(), Some(64), "{command}");
-        for (flag, value) in [("--gemm-a", "fp8"), ("--kv-cache-dtype", "fp8")] {
+        let output = torclm(&[command, &dir, "--gemm-a", "fp8:keep=gate"]);
+        assert_eq!(output.status.code(), Some(64), "{command}");
+        assert!(stderr(&output).contains("gate_up"), "{}", stderr(&output));
+        for (flag, value) in [
+            ("--gemm-a", "fp8"),
+            ("--gemm-a", "fp8:keep=qkv"),
+            ("--kv-cache-dtype", "fp8"),
+        ] {
             let output = torclm(&[command, &dir, "--exact", flag, value]);
             assert_eq!(
                 output.status.code(),

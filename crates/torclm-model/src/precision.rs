@@ -62,7 +62,8 @@ pub enum KvCacheChoice {
     Fp8,
 }
 
-/// `--gemm-a`: `auto` (the default, follows the weights), `bf16` or `fp8`.
+/// `--gemm-a`: `auto` (the default, follows the weights), `bf16`, `fp8` or
+/// `fp8:keep=<projection>` (`qkv`, `o`, `gate_up`, `down`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GemmInputChoice {
     /// FP8 for FP8 checkpoints once its references and speed bar pass, BF16 otherwise.
@@ -70,9 +71,28 @@ pub enum GemmInputChoice {
     Auto,
     /// BF16 activations.
     Bf16,
-    /// FP8 activations (FP8 weights only).
-    Fp8,
+    /// FP8 activations (FP8 weights only), every projection of the GEMM route except
+    /// `keep_bf16` if named (`fp8:keep=<projection>`, the engine's `fp8-except-<projection>`).
+    Fp8 {
+        /// The one projection kept on BF16 activations, if any.
+        keep_bf16: Option<Projection>,
+    },
 }
+
+impl GemmInputChoice {
+    /// True for `fp8` and `fp8:keep=<projection>`.
+    pub fn is_fp8(self) -> bool {
+        matches!(self, GemmInputChoice::Fp8 { .. })
+    }
+}
+
+/// The projections `fp8:keep=<projection>` may name, in the receipts' spelling.
+const KEEP_PROJECTIONS: [Projection; 4] = [
+    Projection::Qkv,
+    Projection::O,
+    Projection::GateUp,
+    Projection::Down,
+];
 
 /// The values the two options accept, and the refusal of any other.
 fn choice<T>(option: &str, text: &str, auto: T, bf16: T, fp8: T) -> Result<T, String> {
@@ -100,7 +120,24 @@ impl FromStr for GemmInputChoice {
 
     fn from_str(text: &str) -> Result<Self, String> {
         use GemmInputChoice::{Auto, Bf16, Fp8};
-        choice("--gemm-a", text, Auto, Bf16, Fp8)
+        if let Some(name) = text.strip_prefix("fp8:keep=") {
+            return KEEP_PROJECTIONS
+                .into_iter()
+                .find(|p| p.as_str() == name)
+                .map(|p| Fp8 { keep_bf16: Some(p) })
+                .ok_or_else(|| {
+                    format!(
+                        "--gemm-a `{text}`: `fp8:keep=` names one projection: `qkv`, `o`, \
+                         `gate_up` or `down`"
+                    )
+                });
+        }
+        choice("--gemm-a", text, Auto, Bf16, Fp8 { keep_bf16: None }).map_err(|_| {
+            format!(
+                "--gemm-a `{text}` is not supported; give `auto`, `bf16`, `fp8` or \
+                 `fp8:keep=<qkv|o|gate_up|down>`"
+            )
+        })
     }
 }
 
@@ -127,7 +164,7 @@ impl PrecisionRequest {
         if self.exact && self.kv == KvCacheChoice::Fp8 {
             return refused("--kv-cache-dtype");
         }
-        if self.exact && self.gemm_a == GemmInputChoice::Fp8 {
+        if self.exact && self.gemm_a.is_fp8() {
             return refused("--gemm-a");
         }
         Ok(())
@@ -158,7 +195,7 @@ impl PrecisionConfig {
         weights: WeightFormat,
     ) -> Result<PrecisionConfig, ModelError> {
         req.check()?;
-        if req.gemm_a == GemmInputChoice::Fp8 && !weights.is_fp8() {
+        if req.gemm_a.is_fp8() && !weights.is_fp8() {
             return Err(ModelError::Precision(
                 "`--gemm-a fp8`: FP8 activations need FP8 weights; this checkpoint's are BF16"
                     .to_string(),
@@ -178,7 +215,7 @@ impl PrecisionConfig {
             gemm_a: match req.gemm_a {
                 GemmInputChoice::Auto => auto.gemm_a,
                 GemmInputChoice::Bf16 => GemmInput::Bf16,
-                GemmInputChoice::Fp8 => GemmInput::Fp8 { keep_bf16: None },
+                GemmInputChoice::Fp8 { keep_bf16 } => GemmInput::Fp8 { keep_bf16 },
             },
         })
     }

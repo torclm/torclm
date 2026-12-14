@@ -15,7 +15,10 @@
 //! - `fused_a8_planted`: the comparison must fail at the planted place, a row's scales written
 //!   for the neighbour row.
 //! - `fused_a8_refuses_bad_shapes`: refusals, nothing launched.
-//! - `fused_a8_small`: the sanitizer's reduced case. `fused_a8_bench` (in `bench`): information.
+//! - `fused_a8_small`: the sanitizer's reduced case, then one case of each kernel built to reach
+//!   the rule's edges (an all-zero block with `-0`, a subnormal scale, values whose `x / s`
+//!   passes 448 and saturate), each edge counted and required. `fused_a8_bench` (in `bench`):
+//!   information.
 
 mod bench;
 
@@ -202,11 +205,26 @@ fn add_rmsnorm_case(
     seed: u64,
 ) -> Result<((Vec<u8>, Vec<f32>), (Vec<u8>, Vec<f32>)), String> {
     let values = rows * width;
-    let (a, b) = (
-        upload(gpu, &random_bf16(seed, values, 4.0))?,
-        upload(gpu, &random_bf16(seed + 1, values, 4.0))?,
+    let inputs = (
+        random_bf16(seed, values, 4.0),
+        random_bf16(seed + 1, values, 4.0),
+        random_bf16(seed + 2, width, 2.0),
     );
-    let weight = upload(gpu, &random_bf16(seed + 2, width, 2.0))?;
+    let (got, want, _) = add_rmsnorm_inputs(gpu, k, (rows, width), &inputs)?;
+    Ok((got, want))
+}
+
+/// [`add_rmsnorm_case`] on given inputs `(a, b, weight)`; also returns the plain kernel's `out`
+/// (the values quantized), as BF16 bits.
+#[allow(clippy::type_complexity)]
+fn add_rmsnorm_inputs(
+    gpu: &Gpu,
+    k: &Loaded,
+    (rows, width): (usize, usize),
+    (a, b, weight): &(Vec<f64>, Vec<f64>, Vec<f64>),
+) -> Result<((Vec<u8>, Vec<f32>), (Vec<u8>, Vec<f32>), Vec<u16>), String> {
+    let values = rows * width;
+    let (a, b, weight) = (upload(gpu, a)?, upload(gpu, b)?, upload(gpu, weight)?);
     let s = gpu.stream();
     let zero = |n| DeviceBuffer::<Bf16>::zeroed(s, n).map_err(text);
     let (mut sum0, mut out0, mut sum1, mut out1) =
@@ -245,7 +263,7 @@ fn add_rmsnorm_case(
     if let Some((_, _, at)) = first_difference((&got.0, &got.1), (&want.0, &want.1), width) {
         return Err(format!("{what}, {at}"));
     }
-    Ok((got, want))
+    Ok((got, want, bits(gpu, &out0)?))
 }
 
 /// One `swiglu_apply_a8` case of `rows x inter`, as [`add_rmsnorm_case`].
@@ -256,8 +274,22 @@ fn swiglu_case(
     (rows, inter): (usize, usize),
     seed: u64,
 ) -> Result<((Vec<u8>, Vec<f32>), (Vec<u8>, Vec<f32>)), String> {
+    let gate_up = random_bf16(seed, 2 * rows * inter, 6.0);
+    let (got, want, _) = swiglu_inputs(gpu, k, (rows, inter), &gate_up)?;
+    Ok((got, want))
+}
+
+/// [`swiglu_case`] on a given `gate_up`; also returns `swiglu_apply`'s output (the values
+/// quantized), as BF16 bits.
+#[allow(clippy::type_complexity)]
+fn swiglu_inputs(
+    gpu: &Gpu,
+    k: &Loaded,
+    (rows, inter): (usize, usize),
+    gate_up: &[f64],
+) -> Result<((Vec<u8>, Vec<f32>), (Vec<u8>, Vec<f32>), Vec<u16>), String> {
     let values = rows * inter;
-    let gate_up = upload(gpu, &random_bf16(seed, 2 * values, 6.0))?;
+    let gate_up = upload(gpu, gate_up)?;
     let s = gpu.stream();
     let mut act = DeviceBuffer::<Bf16>::zeroed(s, values).map_err(text)?;
     k.swiglu
@@ -276,7 +308,7 @@ fn swiglu_case(
     if let Some((_, _, at)) = first_difference((&got.0, &got.1), (&want.0, &want.1), inter) {
         return Err(format!("{what}, {at}"));
     }
-    Ok((got, want))
+    Ok((got, want, bits(gpu, &act)?))
 }
 
 fn add_rmsnorm_a8_equals_standalone_quantize(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
@@ -466,11 +498,77 @@ fn fused_a8_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// The sanitizer's reduced case: each kernel on a few rows, against the standalone quantizer.
+/// The sanitizer's reduced case: each kernel on a few rows, against the standalone quantizer;
+/// then one case of each kernel built to reach the rule's edges (K6 review M-2), each edge
+/// counted on the values quantized and required.
 fn fused_a8_small(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let k = load(gpu)?;
     add_rmsnorm_case(gpu, &k, (3, 256), 0xa8_4000)?;
     swiglu_case(gpu, &k, (3, 384), 0xa8_4100)?;
     println!("INFO fused_a8_small: both kernels on 3 rows give the standalone quantizer's bits");
+    // add_rmsnorm: weight block 0 zero (an all-zero block, scale 1.0, with -0 where `normed` is
+    // negative), block 1 at ±2^-120 (an `out` of a few 2^-120, a subnormal scale), block 2 as
+    // usual.
+    let (rows, width) = (4usize, 384usize);
+    let mut weight = random_bf16(0xa8_4200, width, 2.0);
+    weight[..128].fill(0.0);
+    for w in &mut weight[128..256] {
+        *w = w.signum() * 2f64.powi(-120);
+    }
+    let inputs = (
+        random_bf16(0xa8_4201, rows * width, 4.0),
+        random_bf16(0xa8_4202, rows * width, 4.0),
+        weight,
+    );
+    let (_, _, out) = add_rmsnorm_inputs(gpu, &k, (rows, width), &inputs)?;
+    let norm = edges("add_rmsnorm_rows_a8", &out, rows * width)?;
+    // swiglu: in each row, block 0's up is 0 or -0 (an all-zero block), block 1's up is 2^-120
+    // with a gate of 1 (values of about 2^-120.5: a subnormal scale), block 2 as usual.
+    let (rows, inter) = (4usize, 384usize);
+    let mut gate_up = random_bf16(0xa8_4300, 2 * rows * inter, 6.0);
+    for (r, row) in gate_up.chunks_mut(2 * inter).enumerate() {
+        let (gate, up) = row.split_at_mut(inter);
+        up[..128].fill(if r % 2 == 0 { 0.0 } else { -0.0 });
+        gate[128..256].fill(1.0);
+        up[128..256].fill(2f64.powi(-120));
+    }
+    let (_, _, act) = swiglu_inputs(gpu, &k, (rows, inter), &gate_up)?;
+    let glu = edges("swiglu_apply_a8", &act, rows * inter)?;
+    println!(
+        "INFO fused_a8_small edges (all-zero blocks, subnormal scales, values whose x / s passes \
+         448 and saturate): add_rmsnorm_rows_a8 {norm}; swiglu_apply_a8 {glu}; each the standalone \
+         quantizer's and the CPU's bits"
+    );
     Ok(())
+}
+
+/// Counts the rule's edges in `values` BF16 values (bits), by the CPU's rule: all-zero blocks
+/// (scale 1.0), subnormal scales, and values whose `x / s` is above 448 (saturated to 448, the
+/// rounding of `s`). Fails when one of the three is missing: the case did not reach it.
+fn edges(name: &str, x: &[u16], values: usize) -> Result<String, String> {
+    let (_, scales) = quantize_activations(&x[..values], values / 128, 128)?;
+    let mut counts = [0usize; 3];
+    for (block, &scale) in x[..values].chunks(128).zip(&scales) {
+        let widened: Vec<f32> = block
+            .iter()
+            .map(|&b| torclm_reference::fp8_rows::bf16_to_f32(b))
+            .collect();
+        if widened.iter().all(|&v| v == 0.0) {
+            counts[0] += 1;
+        }
+        if scale.is_subnormal() {
+            counts[1] += 1;
+        }
+        counts[2] += widened
+            .iter()
+            .filter(|&&v| (v / scale).abs() > 448.0)
+            .count();
+    }
+    if counts.contains(&0) {
+        return Err(format!(
+            "{name}: the edge case misses an edge (all-zero blocks, subnormal scales, x / s above \
+             448: {counts:?})"
+        ));
+    }
+    Ok(format!("{}, {}, {}", counts[0], counts[1], counts[2]))
 }

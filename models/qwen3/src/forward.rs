@@ -43,8 +43,8 @@
 //! the GEMM route of the projections `gemm_a` names. The kernel that writes a projection's input
 //! quantizes it as it writes when that projection takes W8A8 (`blocks::takes_a8`): the residual
 //! add and norm before `qkv` (the previous layer's last add) and before `gate_up`
-//! (`add_rms_norm` with the scratch), and SwiGLU before `down` (`swiglu` with the scratch, which
-//! then writes no BF16 activation). The `o` projection's input, the attention output, and the
+//! (`add_rms_norm` with the scratch), and SwiGLU before `down` (`swiglu_a8`, which writes no BF16
+//! activation: `down` multiplies the codes, `linear_from_a8`). The `o` projection's input, the attention output, and the
 //! first layer of a range's `qkv` input (`rms_norm`) are quantized by `linear` itself. Either way
 //! the codes and scales are `gemm_w8a8_quantize`'s bits on the same BF16 values.
 
@@ -56,8 +56,8 @@ use torclm_kernels::Bf16;
 use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_kernels::registry::Projection::{Down, GateUp, O, Qkv};
 use torclm_model::blocks::{
-    LinearWeight, add, add_rms_norm, attention, embed, gather_logit_rows, linear, lm_head,
-    qk_norm_rope_and_store, rms_norm, swiglu, takes_a8,
+    LinearWeight, add, add_rms_norm, attention, embed, gather_logit_rows, linear, linear_from_a8,
+    lm_head, qk_norm_rope_and_store, rms_norm, swiglu, swiglu_a8, takes_a8,
 };
 use torclm_model::rope::{upload_rope_table, upload_rope_table_from_pos_freqs};
 use torclm_model::{Dtype, Forward, ModelError, ModelShape, Run, StepBatch, WeightMap};
@@ -259,8 +259,16 @@ impl Qwen3Forward {
         // Feed-forward: x + down_proj(silu(gate_proj(n)) * up_proj(n)), n = post_norm(x).
         linear(gpu, kern, &ws.normed, p.get(2), GateUp, &mut ws.a8, rows, gate_up_width, hidden,
             &mut ws.gate_up)?;
-        swiglu(gpu, kern, &ws.gate_up, rows, inter, &mut ws.act, a8_down.then_some(&mut ws.a8))?;
-        linear(gpu, kern, &ws.act, p.get(3), Down, &mut ws.a8, rows, hidden, inter, &mut ws.proj)?;
+        if a8_down {
+            // `down`'s input exists only as codes: no BF16 activation is written.
+            swiglu_a8(gpu, kern, &ws.gate_up, rows, inter, &mut ws.a8)?;
+            linear_from_a8(gpu, kern, p.get(3), Down, &mut ws.a8, rows, hidden, inter,
+                &mut ws.proj)?;
+        } else {
+            swiglu(gpu, kern, &ws.gate_up, rows, inter, &mut ws.act)?;
+            linear(gpu, kern, &ws.act, p.get(3), Down, &mut ws.a8, rows, hidden, inter,
+                &mut ws.proj)?;
+        }
         match next {
             Some(n) => {
                 let next_norm = arena.view_as::<Bf16>(gpu, &self.layers[n].input_norm)?;
