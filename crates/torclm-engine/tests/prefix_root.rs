@@ -138,6 +138,9 @@ fn kv_and_gemm_a_change_the_root() {
             GemmInput::Fp8 {
                 keep_bf16: Some(Projection::Down),
             },
+            GemmInput::Fp8 {
+                keep_bf16: Some(Projection::Qkv),
+            },
         ] {
             let precision = PrecisionConfig { kv, gemm_a, ..D };
             for reproducible in [false, true] {
@@ -150,12 +153,12 @@ fn kv_and_gemm_a_change_the_root() {
     let distinct = |all: &[torclm_cache::BlockHash]| {
         all.iter().collect::<std::collections::HashSet<_>>().len()
     };
-    assert_eq!(roots.len(), 12);
+    assert_eq!(roots.len(), 16);
     assert_eq!(
         distinct(&roots),
-        12,
+        16,
         "every configuration and mode has its own root"
     );
-    assert_eq!(names.len(), 48);
-    assert_eq!(distinct(&names), 48, "and every block name is its own");
+    assert_eq!(names.len(), 64);
+    assert_eq!(distinct(&names), 64, "and every block name is its own");
 }
