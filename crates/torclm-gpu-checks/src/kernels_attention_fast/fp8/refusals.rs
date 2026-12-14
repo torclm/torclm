@@ -59,9 +59,9 @@ fn codes_at<'a>(
 
 /// `attention_fp8` with 2 prompt rows of 2 heads, 1 key/value head and a pool of one block (16
 /// slots): head size 64, heads not a multiple of the key/value heads, no heads, a NaN scale, a
-/// short `q` or output, a row set of another launch, key codes one byte short, value codes one
-/// block long, key scales one short, value scales one block long, key or value codes 4 bytes past
-/// a 16-byte boundary; then a valid launch.
+/// short `q` or output, a row set of another launch, key or value codes one byte short or one
+/// block long, key or value scales one short or one block long (each side of the pool, 0.4.0
+/// K7), key or value codes 4 bytes past a 16-byte boundary; then a valid launch.
 fn launcher(gpu: &Gpu, arena: &Arena) -> Result<(), String> {
     let kernels = AttentionPrefillMmaKernels::load(gpu.context()).map_err(text)?;
     let s = gpu.stream();
@@ -98,7 +98,7 @@ fn launcher(gpu: &Gpu, arena: &Arena) -> Result<(), String> {
         Shape,
         bool,
     );
-    let cases: [Case; 15] = [
+    let cases: [Case; 18] = [
         ("head size 64", &q, good_pool, &set, (2, 1, 64, 0.5), false),
         (
             "heads not a multiple",
@@ -138,6 +138,30 @@ fn launcher(gpu: &Gpu, arena: &Arena) -> Result<(), String> {
             "key codes one byte short",
             &q,
             pool(&short, &ks, &v, &vs),
+            &set,
+            good,
+            false,
+        ),
+        (
+            "value codes one byte short",
+            &q,
+            pool(&k, &ks, &short, &vs),
+            &set,
+            good,
+            false,
+        ),
+        (
+            "key codes one block long",
+            &q,
+            pool(&long, &ks, &v, &vs),
+            &set,
+            good,
+            false,
+        ),
+        (
+            "key scales one block long",
+            &q,
+            pool(&k, &long_s, &v, &vs),
             &set,
             good,
             false,

@@ -53,8 +53,8 @@ use torclm_gpu::{Arena, DEFAULT_HOST_RESERVE_BYTES, Gpu, mem_available_bytes, pl
 use torclm_kernels::registry::Kernels;
 use torclm_model::plan::run_request;
 use torclm_model::{
-    Checkpoint, Family, Forward, HfOverrides, KvCache, RequestId, Row, RowKind, Run, StepBatch,
-    WeightFormat, Workspace, load, read_config,
+    Checkpoint, Family, Forward, HfOverrides, KvCache, KvDtype, RequestId, Row, RowKind, Run,
+    StepBatch, WeightFormat, Workspace, load, read_config,
 };
 use torclm_reference::bf16;
 
@@ -92,11 +92,22 @@ impl Loaded {
         context: usize,
         overrides: &HfOverrides,
     ) -> Result<Loaded, String> {
+        Loaded::open_kv(gpu, dir, context, overrides, KvDtype::Bf16)
+    }
+
+    /// [`Loaded::open`] with the KV cache in `kv`: the plan and the pool both in that type.
+    pub(crate) fn open_kv(
+        gpu: &Gpu,
+        dir: &Path,
+        context: usize,
+        overrides: &HfOverrides,
+        kv: KvDtype,
+    ) -> Result<Loaded, String> {
         let json = read_config(dir).map_err(text)?;
         let family = Qwen3::new(Qwen3Config::parse_with(&json, overrides).map_err(text)?);
         let ckpt = Checkpoint::open(dir).map_err(text)?;
         let ckpt = family.loadable(&ckpt).map_err(text)?;
-        let spec = family.state_spec();
+        let spec = family.state_spec().with_kv(kv);
         let request = run_request(
             family.planned_weight_bytes(&ckpt),
             &spec,
@@ -211,7 +222,7 @@ pub(crate) fn tiny_config(tied: bool) -> serde_json::Value {
 /// Writes `config.json` and a `model.safetensors` of random BF16 weights into `dir`. Matrices
 /// are scaled by `sqrt(3 / in)` so every projection keeps values near 1; norm weights are
 /// around 1.
-fn write_tiny_model(dir: &Path, config: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn write_tiny_model(dir: &Path, config: &serde_json::Value) -> Result<(), String> {
     let parsed = Qwen3Config::parse(&config.to_string()).map_err(text)?;
     std::fs::write(dir.join("config.json"), config.to_string()).map_err(text)?;
     let mut stream = Stream(0x7072_6f6d_7074);

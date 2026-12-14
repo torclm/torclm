@@ -82,7 +82,7 @@ pub enum Workload {
 /// Every workload, in the order they run (the 120K one only when the model is served with
 /// YaRN): the prompts first, so a long decode never warms the GPU before a compute-bound prompt
 /// (M4a S1 measured a 4K prompt 3 % slower right after `decode-b8-4k`).
-pub const ALL: [Workload; 14] = {
+pub const ALL: [Workload; 15] = {
     use PromptSize::{K1, K4, K32, K120, Short};
     const fn d(batch: usize, prompt: PromptSize) -> Workload {
         Workload::Decode { batch, prompt }
@@ -99,6 +99,7 @@ pub const ALL: [Workload; 14] = {
         d(1, Short),
         d(1, K1),
         d(1, K4),
+        d(1, K32),
         d(4, Short),
         d(4, K1),
         d(4, K4),
@@ -136,8 +137,9 @@ impl Workload {
         }
     }
 
-    /// Its runs: decode and the 4K prompt, the median of 5 after 1 warm-up; the 32K prompt,
-    /// of 3 after 1 (45 s a cold run); the 120K prompt, one run (about 9 minutes). A warm
+    /// Its runs: decode up to 4K and the 4K prompt, the median of 5 after 1 warm-up; the 32K
+    /// prompt and decode after it, of 3 after 1 (45 s a cold run); the 120K prompt, one run
+    /// (about 9 minutes). A warm
     /// prompt's warm-up is the run that fills the cache.
     pub fn repeats(&self) -> Repeats {
         let (warmups, runs) = match self.prompt() {
@@ -212,14 +214,15 @@ mod tests {
     #[test]
     fn all_is_the_default_and_holds_the_long_prompt_only_with_yarn() {
         let all = parse_workloads(None, false).unwrap();
-        assert_eq!(all.len(), 13);
+        assert_eq!(all.len(), 14);
         // Prompts first, then decode.
         assert_eq!(all[0].name(), "ttft-4k-cold");
         assert_eq!(all[3].name(), "ttft-32k-warm");
         assert_eq!(all[4].name(), "decode-b1-short");
-        assert_eq!(all[12].name(), "decode-b8-4k");
+        assert_eq!(all[7].name(), "decode-b1-32k");
+        assert_eq!(all[13].name(), "decode-b8-4k");
         let with_yarn = parse_workloads(Some("all"), true).unwrap();
-        assert_eq!(with_yarn.len(), 14);
+        assert_eq!(with_yarn.len(), 15);
         assert_eq!(with_yarn[4].name(), "ttft-120k-cold");
         assert_eq!(with_yarn[5].name(), "decode-b1-short");
     }
@@ -239,7 +242,7 @@ mod tests {
             ]
         );
         let decode = parse_workloads(Some("decode,decode-b1-1k"), true).unwrap();
-        assert_eq!(decode.len(), 9);
+        assert_eq!(decode.len(), 10);
         assert!(decode.iter().all(|w| matches!(w, Workload::Decode { .. })));
     }
 
@@ -267,5 +270,8 @@ mod tests {
         assert_eq!(r(ALL[2]), (1, 3));
         assert_eq!(r(ALL[4]), (0, 1));
         assert_eq!(r(ALL[5]), (1, 5));
+        // One request decoding at 32K (0.4.0 K7: where an FP8 KV cache halves the bytes read).
+        assert_eq!(ALL[8].name(), "decode-b1-32k");
+        assert_eq!(r(ALL[8]), (1, 3));
     }
 }

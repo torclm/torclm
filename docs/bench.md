@@ -26,6 +26,7 @@ It needs the `kernels` build (see [CONTRIBUTING](../CONTRIBUTING.md#the-torclm-c
 | `ttft-4k-warm`, `ttft-32k-warm` | The same prompt again with the prefix cache on: the warm-up computes it and leaves it in the cache, so each timed run computes only the rows past the last whole cached block (the line says how many tokens came from the cache). | as cold |
 | `ttft-120k-cold` | A prompt of about 120,000 tokens, cold. Only with YaRN (`--hf-overrides`, see [long contexts](serving.md#long-contexts-yarn)) at a context that holds it; `all` includes it then. | one run (about 2 minutes; 9 under `--exact`) |
 | `decode-b{1,4,8}-{short,1k,4k}` | 1, 4 or 8 copies of a prompt (one seed each) decode together; once every request has its first id, 128 decode steps are timed. Tokens per second (all requests together) and milliseconds a step. | median of 5 after 1 warm-up |
+| `decode-b1-32k` | One request decoding after a 32K prompt (0.4.0): the window where the KV cache's bytes weigh most, so where an FP8 cache (`--kv-cache-dtype fp8`) shows. Measured as the decode lines. | median of 3 after 1 |
 
 They run in this order, the prompts first: a long decode heats the GPU, and a compute-bound prompt measured right after it runs about 3 % slower (M4a S1 measured 1.551 s after `decode-b8-4k` against 1.50 s alone).
 

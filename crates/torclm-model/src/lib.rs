@@ -41,7 +41,7 @@ pub use precision::{
     PrecisionRequest, Projection,
 };
 pub use quant::WeightFormat;
-pub use state::{KvCache, KvDtype, LayerKv, LayerKvMut, LayerState, StateSpec};
+pub use state::{KvCache, KvDtype, KvHost, LayerKv, LayerKvMut, LayerState, StateSpec};
 pub use workspace::{INDEX_WORDS_PER_ROW, Workspace};
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};

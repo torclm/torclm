@@ -77,6 +77,32 @@ pub fn layer_f64_parts(
     positions: &[u32],
     table: &[f64],
 ) -> LayerParts {
+    layer_f64_parts_reading(c, w, x, positions, table, &mut |k, v, first| {
+        let kv_width = c.num_key_value_heads * c.head_dim;
+        let mut k_cache = vec![0.0; first * kv_width];
+        let mut v_cache = k_cache.clone();
+        k_cache.extend_from_slice(k);
+        v_cache.extend_from_slice(v);
+        (k_cache, v_cache)
+    })
+}
+
+/// What a layer's attention reads: given the rows' own keys (after RoPE) and values, and the
+/// first row's position, the keys and values of positions `0..first + rows` (rows of
+/// `kv_heads * head_dim`).
+pub type KvRead<'a> = dyn FnMut(&[f64], &[f64], usize) -> (Vec<f64>, Vec<f64>) + 'a;
+
+/// [`layer_f64_parts`] with the cache attention reads given by `read`: an FP8 pool's rows as
+/// the GPU stored and reads them back (`checks_kv8`), instead of the reference's own rows behind
+/// zeros.
+pub fn layer_f64_parts_reading(
+    c: &Qwen3Config,
+    w: &LayerWeightsF64,
+    x: &[f64],
+    positions: &[u32],
+    table: &[f64],
+    read: &mut KvRead<'_>,
+) -> LayerParts {
     let (hidden, head_dim, inter) = (c.hidden_size, c.head_dim, c.intermediate_size);
     let (heads, kv_heads) = (c.num_attention_heads, c.num_key_value_heads);
     let (q_width, kv_width) = (heads * head_dim, kv_heads * head_dim);
@@ -103,10 +129,9 @@ pub fn layer_f64_parts(
     let k = ops::rope(&k, kv_heads, head_dim, &rows_table);
 
     let first = positions.first().map_or(0, |&p| p as usize);
-    let mut k_cache = vec![0.0; (first + rows) * kv_width];
-    let mut v_cache = k_cache.clone();
-    k_cache[first * kv_width..].copy_from_slice(&k);
-    v_cache[first * kv_width..].copy_from_slice(&v);
+    let (k_cache, v_cache) = read(&k, &v, first);
+    assert_eq!(k_cache.len(), (first + rows) * kv_width, "the keys read");
+    assert_eq!(v_cache.len(), (first + rows) * kv_width, "the values read");
     let scale = f64::from((1.0 / (head_dim as f64).sqrt()) as f32);
     let attn = ops::attention(
         &q, &k_cache, &v_cache, heads, kv_heads, head_dim, first, scale,
