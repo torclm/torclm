@@ -336,3 +336,24 @@ fn e1_reads_sensitivity_as_oracle_match_does() {
     let (broken, _) = judge_e1_prompt(&r, Some(&[11]), &[], &tol, true);
     assert!(broken[0].starts_with("p free run: Fail"), "{broken:?}");
 }
+
+#[test]
+fn pressure_blocks_keep_128_for_0_3_0_and_fill_for_shorter_runs() {
+    use super::pressure::pressure_blocks;
+    // The 8 prompts' tokens, and the ids of 0.3.0's BF16 and FP8 runs (408 and 404 ids): 128.
+    let prompts = [19, 1143, 93, 348, 40, 44, 45, 88];
+    let with = |ids: [usize; 8]| -> Vec<(usize, usize)> { prompts.into_iter().zip(ids).collect() };
+    assert_eq!(
+        pressure_blocks(&with([11, 64, 16, 62, 64, 64, 63, 64])),
+        128
+    );
+    assert_eq!(
+        pressure_blocks(&with([11, 64, 11, 62, 64, 64, 64, 64])),
+        128
+    );
+    // Qwen's FP8 checkpoint on an FP8 KV cache (393 ids): fewer, so the pool still fills.
+    assert_eq!(
+        pressure_blocks(&with([11, 64, 11, 62, 64, 64, 53, 64])),
+        123
+    );
+}

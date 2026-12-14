@@ -6,8 +6,9 @@
 //!   reverse), arriving at the same steps, every request forced to the same number of ids. Both
 //!   runs have the same step shapes, so every kernel gets the same rows in the same places, and
 //!   `01`'s rows are computed from its own tokens only: its logits must be bit-identical.
-//! - **E4** (`e4_reproducible_resume`), reproducible mode: the 8 prompts together on 128 blocks
-//!   (2,048 tokens: each fits alone, all do not), so requests are preempted and recomputed, then
+//! - **E4** (`e4_reproducible_resume`), reproducible mode: the 8 prompts together on at most 128
+//!   blocks (2,048 tokens; fewer when the solo runs' lengths need it, `pressure_blocks`: each fits
+//!   alone, all do not), so requests are preempted and recomputed, then
 //!   resumed; every id and logit must equal the solo runs' bit for bit. That is what the
 //!   reproducible mode promises: every projection on the tensor-core GEMM (a row's bits do not
 //!   depend on its neighbours), attention invariant to the chunk start and the batch position.
@@ -31,9 +32,6 @@ const COMPANIONS: [&str; 2] = ["03-three-turns", "08-code-emoji-literal"];
 
 /// The step at which E3's second companion arrives.
 const LATE: usize = 2;
-
-/// E4's blocks: 2,048 tokens, under the 142 blocks the 8 prompts need together at the end.
-const E4_BLOCKS: u32 = 128;
 
 /// E3: the watched request's logits do not depend on what its companions hold.
 pub(super) fn e3(b: &mut Bench<'_, '_>) -> Result<(), String> {
@@ -118,15 +116,16 @@ pub(super) fn e4(b: &mut Bench<'_, '_>) -> Result<(), String> {
         .iter()
         .map(|&k| Submission::at(b.references[k].input_ids.clone(), options.clone(), 0))
         .collect();
+    let blocks = super::pressure::pressure_blocks(&super::pressure::lengths(b, &solo, &keys));
     let config = EngineConfig {
-        block_limit: Some(E4_BLOCKS),
+        block_limit: Some(blocks),
         ..b.config()
     };
     let together = b.run_engine(true, config, &submissions, &mut no_cancel)?;
     let mut failures = Vec::new();
     if together.preemptions == 0 {
         failures.push(format!(
-            "no preemption on {E4_BLOCKS} blocks: nothing was resumed"
+            "no preemption on {blocks} blocks: nothing was resumed"
         ));
     }
     // A victim with no id yet only recomputes its prompt; the resume of generated ids is what
@@ -146,11 +145,11 @@ pub(super) fn e4(b: &mut Bench<'_, '_>) -> Result<(), String> {
         }
     }
     println!(
-        "INFO e4_reproducible_resume: {} prompts on {E4_BLOCKS} blocks ({} tokens), reproducible \
+        "INFO e4_reproducible_resume: {} prompts on {blocks} blocks ({} tokens), reproducible \
          mode: {} preemptions ({:?}), {} steps, {} prompt tokens from the prefix cache ({} \
          admissions); {identical} of {} bit-identical to their solo runs ({rows} rows of logits)",
         keys.len(),
-        E4_BLOCKS as usize * BLOCK_SIZE,
+        blocks as usize * BLOCK_SIZE,
         together.preemptions,
         victims(&b.references, &together, &keys),
         together.steps,
