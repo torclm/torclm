@@ -21,45 +21,72 @@ fn request(exact: bool, kv: &str, gemm_a: &str) -> PrecisionRequest {
 }
 
 #[test]
-fn auto_keeps_bf16_until_the_verdict() {
-    // Review focus 3: an FP8 checkpoint served with no flag keeps 0.3.0's configuration until
-    // the verdict pull requests change `AUTO_FOR_FP8_WEIGHTS`, one field each.
-    assert_eq!(
-        PrecisionConfig::AUTO_FOR_FP8_WEIGHTS.kv,
-        KvDtype::Bf16,
-        "FP8 KV becomes auto's choice only with its receipts"
-    );
-    assert_eq!(
-        PrecisionConfig::AUTO_FOR_FP8_WEIGHTS.gemm_a,
-        GemmInput::Bf16
-    );
+fn auto_follows_the_weight_format() {
+    // Review focus 3, after K6's verdicts: `auto` follows the weight format, never a checkpoint
+    // name. BF16 weights keep BF16 activations; 128 x 128 block-scaled FP8 (Qwen's) takes FP8
+    // activations on every projection; per-tensor FP8 (NVIDIA's ModelOpt) keeps `qkv` on BF16
+    // activations, the projection its fallback references were made for. The KV cache stays
+    // BF16 for every format until its own verdict.
+    let want = [
+        (WeightFormat::Bf16, GemmInput::Bf16, "bf16"),
+        (
+            WeightFormat::Fp8Block128,
+            GemmInput::Fp8 { keep_bf16: None },
+            "fp8",
+        ),
+        (
+            WeightFormat::Fp8PerTensor,
+            GemmInput::Fp8 {
+                keep_bf16: Some(Projection::Qkv),
+            },
+            "fp8-except-qkv",
+        ),
+    ];
     assert_eq!(PrecisionRequest::default(), request(false, "auto", "auto"));
-    for weights in FORMATS {
+    for (weights, gemm_a, name) in want {
+        let auto = PrecisionConfig::auto_for(weights);
+        assert_eq!(
+            auto.kv,
+            KvDtype::Bf16,
+            "{weights:?}: FP8 KV waits for its receipts"
+        );
+        assert_eq!(auto.gemm_a, gemm_a, "{weights:?}");
         let config = PrecisionConfig::resolve(PrecisionRequest::default(), weights).unwrap();
-        assert_eq!(config, PrecisionConfig::default(), "{weights:?}");
         assert_eq!(
             config.to_string(),
-            "attention_p=bf16 kv=bf16 gemm_a=bf16",
+            format!("attention_p=bf16 kv=bf16 gemm_a={name}"),
             "{weights:?}"
         );
-        // The configurations that turn nothing on are the same configuration.
-        let off = PrecisionConfig::resolve(request(false, "bf16", "bf16"), weights).unwrap();
-        assert_eq!(off, config, "{weights:?}");
         let line = PrecisionConfig::auto_line(PrecisionRequest::default(), weights).unwrap();
         assert!(
-            line.starts_with("auto chose kv=bf16 gemm_a=bf16 ("),
+            line.starts_with(&format!("auto chose kv=bf16 gemm_a={name} (")),
             "{line}"
         );
+        // The configurations that turn nothing on are one configuration, whatever the format.
+        let off = PrecisionConfig::resolve(request(false, "bf16", "bf16"), weights).unwrap();
+        assert_eq!(off, PrecisionConfig::default(), "{weights:?}");
+        assert_eq!(
+            PrecisionConfig::resolve(request(false, "auto", "bf16"), weights)
+                .unwrap()
+                .gemm_a,
+            GemmInput::Bf16,
+            "{weights:?}"
+        );
+        // `--exact` keeps BF16 activations and says nothing about `auto`.
+        let exact = PrecisionConfig::resolve(request(true, "auto", "auto"), weights).unwrap();
+        assert_eq!(exact, PrecisionConfig::EXACT, "{weights:?}");
+        assert_eq!(
+            PrecisionConfig::auto_line(request(true, "auto", "auto"), weights),
+            None
+        );
     }
-    let fp8 = PrecisionConfig::auto_line(PrecisionRequest::default(), WeightFormat::Fp8Block128);
-    assert!(fp8.unwrap().contains("until their references pass"));
+    for weights in [WeightFormat::Fp8Block128, WeightFormat::Fp8PerTensor] {
+        let line = PrecisionConfig::auto_line(PrecisionRequest::default(), weights).unwrap();
+        assert!(line.contains("passed their references"), "{line}");
+    }
     // Nothing left to `auto`, nothing said.
     assert_eq!(
         PrecisionConfig::auto_line(request(false, "bf16", "bf16"), WeightFormat::Bf16),
-        None
-    );
-    assert_eq!(
-        PrecisionConfig::auto_line(request(true, "auto", "auto"), WeightFormat::Bf16),
         None
     );
     assert_eq!(
@@ -76,7 +103,8 @@ fn forced_choices_resolve() {
         let fp8_kv = PrecisionConfig::resolve(request(false, "fp8", "auto"), weights).unwrap();
         assert_eq!(fp8_kv.kv, KvDtype::Fp8E4m3, "{weights:?}");
         assert_eq!(fp8_kv.attention_p, AttentionP::Bf16);
-        assert_eq!(fp8_kv.gemm_a, GemmInput::Bf16);
+        // `--gemm-a` left to `auto` follows the weight format.
+        assert_eq!(fp8_kv.gemm_a, PrecisionConfig::auto_for(weights).gemm_a);
     }
     for weights in [WeightFormat::Fp8Block128, WeightFormat::Fp8PerTensor] {
         let both = PrecisionConfig::resolve(request(false, "fp8", "fp8"), weights).unwrap();

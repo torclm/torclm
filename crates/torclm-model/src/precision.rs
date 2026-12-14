@@ -41,7 +41,7 @@ pub struct PrecisionConfig {
     pub gemm_a: GemmInput,
 }
 
-/// What `auto` chooses for an FP8 checkpoint ([`PrecisionConfig::AUTO_FOR_FP8_WEIGHTS`]).
+/// What `auto` chooses for a weight format ([`PrecisionConfig::auto_for`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoDefaults {
     /// The KV cache's type.
@@ -179,16 +179,9 @@ impl PrecisionConfig {
         gemm_a: GemmInput::Bf16,
     };
 
-    /// What `auto` chooses for an FP8 checkpoint. BF16 both, 0.3.0's configuration, until the
-    /// verdict tasks of 0.4.0 each change one field in a pull request that cites its receipts.
-    pub const AUTO_FOR_FP8_WEIGHTS: AutoDefaults = AutoDefaults {
-        kv: KvDtype::Bf16,
-        gemm_a: GemmInput::Bf16,
-    };
-
     /// The configuration `req` asks for, for a checkpoint whose weights are `weights`: `--exact`
-    /// gives [`PrecisionConfig::EXACT`]; `auto` gives [`PrecisionConfig::AUTO_FOR_FP8_WEIGHTS`]
-    /// for FP8 weights and BF16 for BF16 weights; `bf16` and `fp8` force either way. Refused:
+    /// gives [`PrecisionConfig::EXACT`]; `auto` gives [`PrecisionConfig::auto_for`] the weight
+    /// format; `bf16` and `fp8` force either way. Refused:
     /// `--exact` with an FP8 choice, and FP8 activations on BF16 weights.
     pub fn resolve(
         req: PrecisionRequest,
@@ -220,15 +213,25 @@ impl PrecisionConfig {
         })
     }
 
-    /// What `auto` chooses for `weights`.
-    fn auto_for(weights: WeightFormat) -> AutoDefaults {
-        if weights.is_fp8() {
-            PrecisionConfig::AUTO_FOR_FP8_WEIGHTS
-        } else {
-            AutoDefaults {
-                kv: KvDtype::Bf16,
-                gemm_a: GemmInput::Bf16,
-            }
+    /// What `auto` chooses for `weights`: by the weight format, never by a checkpoint's name
+    /// (0.4.0 K6b). The KV cache stays BF16 for every format until its own verdict.
+    /// - BF16 weights: BF16 activations (FP8 activations need FP8 weights).
+    /// - FP8 with 128 x 128 block scales: FP8 activations on every
+    ///   projection, which passed their references and the speed bar (K6's receipts).
+    /// - FP8 with per-tensor scales (ModelOpt's): FP8 activations except
+    ///   `qkv`, the projection the W8A8 ablation named, which passed its own references when
+    ///   all-FP8 did not (K6b's receipts).
+    pub const fn auto_for(weights: WeightFormat) -> AutoDefaults {
+        let gemm_a = match weights {
+            WeightFormat::Bf16 => GemmInput::Bf16,
+            WeightFormat::Fp8Block128 => GemmInput::Fp8 { keep_bf16: None },
+            WeightFormat::Fp8PerTensor => GemmInput::Fp8 {
+                keep_bf16: Some(Projection::Qkv),
+            },
+        };
+        AutoDefaults {
+            kv: KvDtype::Bf16,
+            gemm_a,
         }
     }
 
@@ -251,8 +254,9 @@ impl PrecisionConfig {
         }
         let why = if !weights.is_fp8() {
             "BF16 weights: an FP8 KV cache is an opt-in, --kv-cache-dtype fp8"
-        } else if auto.kv == KvDtype::Bf16 && auto.gemm_a == GemmInput::Bf16 {
-            "FP8 weights: FP8 KV and FP8 activations stay off until their references pass"
+        } else if auto.kv == KvDtype::Bf16 {
+            "FP8 weights: FP8 activations passed their references for this weight format; FP8 \
+             KV stays off until its references pass"
         } else {
             "FP8 weights: the FP8 choices that passed their references"
         };
