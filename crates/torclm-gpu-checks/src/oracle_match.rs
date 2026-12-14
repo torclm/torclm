@@ -113,7 +113,7 @@ pub fn references_match_precision(
 }
 
 /// The overrides the references were made with (none for the model as configured).
-fn overrides_of(manifest: &Manifest) -> Result<HfOverrides, String> {
+pub(crate) fn overrides_of(manifest: &Manifest) -> Result<HfOverrides, String> {
     match &manifest.hf_overrides {
         None => Ok(HfOverrides::default()),
         Some(value) => HfOverrides::parse(&value.to_string())
