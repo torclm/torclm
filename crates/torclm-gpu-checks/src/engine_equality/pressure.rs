@@ -30,7 +30,7 @@ const PRESSURE_MARGIN: usize = 5;
 /// [`PRESSURE_MARGIN`], and never more than [`PRESSURE_BLOCKS`]. The model: every request
 /// starts at step 0 and holds `ceil((prompt + ids so far) / 16)` blocks until its last id. A
 /// fixed 128 blocks assumed 0.3.0's generation lengths; an FP8 KV cache shortens some of them
-/// (Qwen's FP8 checkpoint: 393 ids against 404 to 408), so 128 blocks never filled and the
+/// (a block-scaled FP8 checkpoint: 393 ids against 404 to 408), so 128 blocks never filled and the
 /// preemption under test never happened (0.4.0 K7). `lengths` is each prompt's (tokens, ids).
 pub(super) fn pressure_blocks(lengths: &[(usize, usize)]) -> u32 {
     let longest = lengths.iter().map(|&(_, ids)| ids).max().unwrap_or(0);

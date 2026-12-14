@@ -351,7 +351,7 @@ fn pressure_blocks_keep_128_for_0_3_0_and_fill_for_shorter_runs() {
         pressure_blocks(&with([11, 64, 11, 62, 64, 64, 64, 64])),
         128
     );
-    // Qwen's FP8 checkpoint on an FP8 KV cache (393 ids): fewer, so the pool still fills.
+    // The block-scaled FP8 checkpoint on an FP8 KV cache (393 ids): fewer, so the pool still fills.
     assert_eq!(
         pressure_blocks(&with([11, 64, 11, 62, 64, 64, 53, 64])),
         123
