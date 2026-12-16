@@ -290,9 +290,9 @@ pub struct PrecisionArgs {
     /// default rounds them to BF16 on the tensor cores (`attention_p=bf16`).
     #[arg(long)]
     exact: bool,
-    /// The KV cache's type: `auto` follows the weights (BF16 for BF16 checkpoints; for FP8
-    /// checkpoints, BF16 until FP8 KV passes its references), `bf16`, or `fp8` (e4m3 with an
-    /// FP32 scale per position and KV head; refused with `--exact`).
+    /// The KV cache's type: `auto` follows the weights (FP8 for FP8 checkpoints, BF16 for BF16
+    /// checkpoints), `bf16`, or `fp8` (e4m3 with an FP32 scale per position and KV head, an
+    /// opt-in on BF16 weights; refused with `--exact`).
     #[arg(long, value_name = "TYPE", default_value = "auto")]
     kv_cache_dtype: KvCacheChoice,
     /// The GEMM's activations for FP8 weights: `auto` (follows the weight format: FP8 for every

@@ -11,8 +11,8 @@ use torclm_gpu::{
 use torclm_kernels::registry::{Kernels, LinearRoute};
 use torclm_model::plan::{check_context, serve_request};
 use torclm_model::{
-    Checkpoint, Family, Forward, GemmInput, KvCache, KvDtype, LoadStats, ModelShape,
-    PrecisionConfig, Run, StepBatch, WeightMap, Workspace, load_with_progress,
+    Checkpoint, Family, Forward, GemmInput, KvCache, LoadStats, ModelShape, PrecisionConfig, Run,
+    StepBatch, WeightMap, Workspace, load_with_progress,
 };
 
 use crate::{EngineError, Step};
@@ -80,24 +80,15 @@ impl SessionOptions {
     }
 
     /// Refuses options that cannot describe a run: a pool that is not whole blocks or smaller
-    /// than one request's context, a step of no rows, or a precision this build has no kernels
-    /// for (an FP8 KV cache: 0.4.0's K7 brings it). (The context itself is judged against the
-    /// model when the session opens, and FP8 activations against its weights.)
+    /// than one request's context, or a step of no rows. (The context itself is judged against
+    /// the model when the session opens, and FP8 activations against its weights.)
     pub fn check(&self) -> Result<(), EngineError> {
         let SessionOptions {
             context,
             kv_tokens,
             step_rows,
-            precision,
             ..
         } = *self;
-        if precision.kv == KvDtype::Fp8E4m3 {
-            return Err(EngineError::Options(
-                "an FP8 KV cache (`--kv-cache-dtype fp8`) arrives with 0.4.0; this build has no \
-                 FP8 KV cache kernels yet"
-                    .to_string(),
-            ));
-        }
         if !kv_tokens.is_multiple_of(BLOCK_SIZE) || kv_tokens < context {
             return Err(EngineError::Options(format!(
                 "a KV pool of {kv_tokens} tokens; it must be a multiple of {BLOCK_SIZE} and at \
@@ -153,8 +144,8 @@ pub struct Session<'g> {
 }
 
 impl<'g> Session<'g> {
-    /// Opens the checkpoint in `dir` as `family`: checks the options (an FP8 KV cache is refused
-    /// here until its kernels exist, FP8 activations on BF16 weights always) and the checkpoint's
+    /// Opens the checkpoint in `dir` as `family`: checks the options (FP8 activations are refused
+    /// on BF16 weights) and the checkpoint's
     /// tensors against the family's configuration, plans weights, KV pool and workspace (with the
     /// W8A8 scratch under `gemm_a=fp8`) against
     /// `MemAvailable` minus `options.reserve`, then asks the CUDA driver for those bytes (a probe,

@@ -49,7 +49,7 @@ pub(super) struct Parts {
 pub(super) fn sessions_bytes(family: &dyn Family) -> u64 {
     let request = serve_request(
         0,
-        &family.state_spec(),
+        &family.state_spec().with_kv(crate::precision().kv),
         family.shape(),
         KV_TOKENS,
         STEP_ROWS,

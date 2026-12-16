@@ -43,34 +43,29 @@ fn single_request_is_m2_s_geometry() {
 }
 
 #[test]
-fn the_fp8_kv_cache_is_refused_until_its_kernels_exist() {
-    // Session::open_with and from_weights check the options first: nothing is allocated.
-    use torclm_model::{GemmInput, KvDtype, PrecisionConfig};
+fn the_lossy_options_pass_the_session_check() {
+    // 0.4.0 K7: the FP8 KV cache is served (its kernels are K3's and K4's); the session no longer
+    // refuses it. FP8 activations are served from K6 (refused on BF16 weights only, once the
+    // session knows the family), and both together.
+    use torclm_model::{GemmInput, KvDtype, PrecisionConfig, Projection};
     let with = |precision: PrecisionConfig| SessionOptions {
         precision,
         ..options(4096, 4096, 4096)
     };
-    let fp8_kv = PrecisionConfig {
-        kv: KvDtype::Fp8E4m3,
-        ..PrecisionConfig::default()
-    };
-    let fp8_a = PrecisionConfig {
-        gemm_a: GemmInput::Fp8 { keep_bf16: None },
-        ..PrecisionConfig::default()
-    };
-    // FP8 activations are served from 0.4.0's K6 (the session refuses them on BF16 weights only,
-    // once it knows the family).
-    assert!(with(fp8_a).check().is_ok());
-    for (config, names) in [(fp8_kv, ["--kv-cache-dtype fp8", "FP8 KV cache kernels"])] {
-        match with(config).check() {
-            Err(EngineError::Options(message)) => {
-                assert!(message.contains("arrive"), "{message}");
-                assert!(message.contains("this build has no"), "{message}");
-                for name in names {
-                    assert!(message.contains(name), "{message}");
-                }
-            }
-            other => panic!("{config}: {other:?}"),
+    for gemm_a in [
+        GemmInput::Bf16,
+        GemmInput::Fp8 { keep_bf16: None },
+        GemmInput::Fp8 {
+            keep_bf16: Some(Projection::Qkv),
+        },
+    ] {
+        for kv in [KvDtype::Bf16, KvDtype::Fp8E4m3] {
+            let config = PrecisionConfig {
+                kv,
+                gemm_a,
+                ..PrecisionConfig::default()
+            };
+            assert!(with(config).check().is_ok(), "{config}");
         }
     }
     assert!(with(PrecisionConfig::EXACT).check().is_ok());

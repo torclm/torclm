@@ -184,22 +184,22 @@ fn chunks(inputs: &Inputs, size: usize) -> Vec<Step> {
         .collect()
 }
 
-/// What every schedule must give: the BF16 store's rows (`qk_norm_rope_store`, the bits the FP8
-/// store quantizes), each key and value row replaced by `round_trip_bf16_row` of it on the CPU,
-/// attended by `attention_prefill_mma_flash` with the BF16 store's queries.
-fn reference(gpu: &Gpu, inputs: &Inputs) -> Result<Vec<f64>, String> {
+/// The BF16 store (`qk_norm_rope_store`, the bits the FP8 store quantizes) of the fused q/k/v
+/// rows `qkv` at `positions` and `slots`, each stored key and value row then replaced by
+/// `round_trip_bf16_row` of it on the CPU: the queries (host) and the rounded pool.
+fn bf16_store_rounded(
+    gpu: &Gpu,
+    inputs: &Inputs,
+    qkv: &[f64],
+    positions: &[u32],
+    slots: &[u32],
+) -> Result<(Vec<f64>, Pool), String> {
     let s = gpu.stream();
+    let rows = positions.len();
     let qk = QkNormRopeKernels::load(gpu.context()).map_err(text)?;
-    let positions: Vec<u32> = (0..PROMPT as u32).collect();
-    let slots: Vec<u32> = positions
-        .iter()
-        .map(|&p| {
-            inputs.blocks[p as usize / BLOCK_SIZE] * BLOCK_SIZE as u32 + p % BLOCK_SIZE as u32
-        })
-        .collect();
-    let rope = RopeRows::new(s, &positions, &slots, SHAPE.max_positions, CAPACITY).map_err(text)?;
-    let qkv = upload(gpu, &inputs.qkv)?;
-    let mut q = zeroed(gpu, PROMPT * HEADS * HEAD_DIM)?;
+    let rope = RopeRows::new(s, positions, slots, SHAPE.max_positions, CAPACITY).map_err(text)?;
+    let qkv = upload(gpu, qkv)?;
+    let mut q = zeroed(gpu, rows * HEADS * HEAD_DIM)?;
     let (mut k, mut v) = (zeroed(gpu, CAPACITY * SLOT)?, zeroed(gpu, CAPACITY * SLOT)?);
     qk.norm_rope_and_store(
         s,
@@ -207,7 +207,7 @@ fn reference(gpu: &Gpu, inputs: &Inputs) -> Result<Vec<f64>, String> {
         (&inputs.q_norm, &inputs.k_norm),
         &rope,
         &inputs.table,
-        PROMPT,
+        rows,
         (HEADS, KV_HEADS, HEAD_DIM),
         EPS,
         &mut q,
@@ -217,7 +217,7 @@ fn reference(gpu: &Gpu, inputs: &Inputs) -> Result<Vec<f64>, String> {
     .map_err(text)?;
     let round = |cache: &DeviceBuffer<Bf16>| -> Result<Vec<f64>, String> {
         let mut bits: Vec<u16> = to_host(gpu, cache)?.iter().map(|b| b.to_bits()).collect();
-        for &slot in &slots {
+        for &slot in slots {
             for kv in 0..KV_HEADS {
                 let at = (slot as usize * KV_HEADS + kv) * ROW;
                 let read = round_trip_bf16_row(&bits[at..at + ROW]);
@@ -227,8 +227,23 @@ fn reference(gpu: &Gpu, inputs: &Inputs) -> Result<Vec<f64>, String> {
         Ok(bits.iter().map(|&b| f64::from(bf16_to_f32(b))).collect())
     };
     let rounded = Pool::new(gpu, POOL_BLOCKS, round(&k)?, round(&v)?)?;
+    Ok((download(gpu, &q)?, rounded))
+}
+
+/// What every schedule must give: the BF16 store's rows, each key and value row replaced by
+/// `round_trip_bf16_row` of it on the CPU, attended by `attention_prefill_mma_flash` with the
+/// BF16 store's queries.
+fn reference(gpu: &Gpu, inputs: &Inputs) -> Result<Vec<f64>, String> {
+    let positions: Vec<u32> = (0..PROMPT as u32).collect();
+    let slots: Vec<u32> = positions
+        .iter()
+        .map(|&p| {
+            inputs.blocks[p as usize / BLOCK_SIZE] * BLOCK_SIZE as u32 + p % BLOCK_SIZE as u32
+        })
+        .collect();
+    let (q, rounded) = bf16_store_rounded(gpu, inputs, &inputs.qkv, &positions, &slots)?;
     let launch = Launch {
-        q: download(gpu, &q)?,
+        q,
         positions,
         seq: vec![0; PROMPT],
         tables: vec![inputs.blocks.clone()],
@@ -298,6 +313,124 @@ pub(super) fn fp8_chunk_reads_its_own_rounded_rows(
          through the blocks, in one chunk, in chunks of 17, 64 and 1,000 and after a \
          {PREFIX}-token prefix of an earlier request: bit-identical, and equal to attention over \
          every stored row rounded by round_trip_bf16_row"
+    );
+    Ok(())
+}
+
+/// A step that mixes a decode row and prompt rows through the blocks on an FP8 pool (0.4.0 K7:
+/// the K3 review's M2, the block's decode dispatch and its pool mapping, and the K4 review's
+/// minor 3, the decode output of a mixed step). Request 2's five prompt rows run first; then one
+/// step holds request 2's decode row at position 5 and request 1's 20 prompt rows, each request
+/// with its own blocks. Every output row of both steps equals, bit for bit, the BF16 kernels over
+/// the BF16 store's rows rounded by `round_trip_bf16_row` on the CPU: `attention_decode` for the
+/// decode row, `attention_prefill_mma_flash` for the prompt rows.
+pub(super) fn fp8_mixed_step_through_the_blocks(
+    gpu: &Gpu,
+    _scratch: &std::path::Path,
+) -> Result<(), String> {
+    let kernels = Kernels::load(gpu.context()).map_err(text)?;
+    let inputs = Inputs::new(gpu, 2500)?;
+    let table_of = |request: u64| -> Vec<u32> { if request == 2 { vec![3] } else { vec![0, 1] } };
+    let first: Vec<(u64, u32, RowKind)> = (0..5).map(|p| (2, p, RowKind::Prompt)).collect();
+    let mut mixed = vec![(2, 5, RowKind::Decode)];
+    mixed.extend((0..20).map(|p| (1, p, RowKind::Prompt)));
+    let mut cache = pool(gpu, KvDtype::Fp8E4m3)?;
+    let mut ws = Workspace::new(gpu, &SHAPE, mixed.len()).map_err(text)?;
+    let (width, stride) = (HEADS * HEAD_DIM, inputs.at.stride);
+    let (mut got, mut at) = (Vec::new(), 0);
+    for rows in [&first, &mixed] {
+        let n = rows.len();
+        let batch_rows = rows
+            .iter()
+            .map(|&(request, position, kind)| Row {
+                request: RequestId(request),
+                position,
+                token: 0,
+                kind,
+            })
+            .collect();
+        let mut requests: Vec<u64> = rows.iter().map(|r| r.0).collect();
+        requests.dedup();
+        let tables = requests
+            .iter()
+            .map(|&r| SeqBlocks {
+                request: RequestId(r),
+                blocks: table_of(r),
+            })
+            .collect();
+        let batch = StepBatch::with_tables(batch_rows, vec![], tables).map_err(text)?;
+        ws.upload_batch(gpu, &batch, CAPACITY).map_err(text)?;
+        let qkv = upload(gpu, &inputs.qkv[at * stride..(at + n) * stride])?;
+        blocks::qk_norm_rope_and_store(
+            gpu,
+            &kernels,
+            &SHAPE,
+            n,
+            (&qkv, inputs.at),
+            (&inputs.q_norm, &inputs.k_norm),
+            EPS,
+            &ws.batch,
+            &inputs.table,
+            &mut ws.q,
+            cache.layer_mut(0),
+        )
+        .map_err(text)?;
+        blocks::attention(
+            gpu,
+            &kernels,
+            &SHAPE,
+            n,
+            &ws.q,
+            cache.layer(0),
+            &ws.batch,
+            &mut ws.attn,
+        )
+        .map_err(text)?;
+        got.extend_from_slice(&download(gpu, &ws.attn)?[..n * width]);
+        at += n;
+    }
+    let all: Vec<(u64, u32, RowKind)> = first.iter().chain(&mixed).copied().collect();
+    let positions: Vec<u32> = all.iter().map(|r| r.1).collect();
+    let slots: Vec<u32> = all
+        .iter()
+        .map(|&(r, p, _)| {
+            table_of(r)[p as usize / BLOCK_SIZE] * BLOCK_SIZE as u32 + p % BLOCK_SIZE as u32
+        })
+        .collect();
+    let (q, rounded) =
+        bf16_store_rounded(gpu, &inputs, &inputs.qkv[..at * stride], &positions, &slots)?;
+    let parts = [
+        ("request 2's five prompt rows", Kind::PrefillMma, 0..5, 2),
+        ("the mixed step's decode row", Kind::Decode, 5..6, 2),
+        (
+            "the mixed step's 20 prompt rows",
+            Kind::PrefillMma,
+            6..26,
+            1,
+        ),
+    ];
+    for (what, kind, rows, request) in parts {
+        let launch = Launch {
+            q: q[rows.start * width..rows.end * width].to_vec(),
+            positions: positions[rows.clone()].to_vec(),
+            seq: vec![0; rows.len()],
+            tables: vec![table_of(request)],
+            heads: HEADS,
+        };
+        let want = run(gpu, kind, &rounded, &launch, None, None)?;
+        if let Some(diff) = first_difference(&want, &got[rows.start * width..rows.end * width]) {
+            return Err(format!(
+                "fp8_mixed_step_through_the_blocks: {what}, against {} over the rows rounded \
+                 on the CPU: {diff}",
+                kind.name()
+            ));
+        }
+    }
+    println!(
+        "INFO fp8_mixed_step_through_the_blocks: 5 prompt rows, then a decode row beside 20 prompt \
+         rows of another request, through the blocks on an FP8 pool: every output equal to \
+         attention_decode or attention_prefill_mma over the stored rows rounded by \
+         round_trip_bf16_row"
     );
     Ok(())
 }

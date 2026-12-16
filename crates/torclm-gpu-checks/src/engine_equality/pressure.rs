@@ -1,7 +1,7 @@
 //! E5, E6 and E7: more work than room, and clients that go away, in the default mode. Each
 //! survivor is judged by E2's rule against its solo run (the free-run clause under δ).
 //!
-//! - **E5** (`e5_preemption`): E4's setup (the 8 prompts on 128 blocks) in the default mode: at
+//! - **E5** (`e5_preemption`): E4's setup (the 8 prompts on at most 128 blocks) in the default mode: at
 //!   least one preemption, and every request still answers as alone, within the rule.
 //! - **E6** (`e6_cancellation`): two requests running at most; a waiting request is cancelled,
 //!   `02-long-text` right after its first 512-row chunk, `03-three-turns` after 5 ids. Each
@@ -11,6 +11,7 @@
 //!   running limit: none refused, all finish, each answers as alone.
 
 use torclm_engine::{EngineConfig, Event, FinishReason, StepReport};
+use torclm_kernels::paged::BLOCK_SIZE;
 use torclm_oracle::OracleFile;
 
 use super::{
@@ -18,8 +19,43 @@ use super::{
     victims,
 };
 
-/// E5's blocks, E4's.
-const E5_BLOCKS: u32 = 128;
+/// E4's and E5's blocks at most: 2,048 tokens, what 0.3.0's generations were checked with.
+pub(super) const PRESSURE_BLOCKS: u32 = 128;
+
+/// Blocks under the modelled peak that E4 and E5 give the 8 prompts (0.3.0's generations model a
+/// peak of 133 blocks, so they keep [`PRESSURE_BLOCKS`]).
+const PRESSURE_MARGIN: usize = 5;
+
+/// The blocks E4 and E5 run the 8 prompts on: the peak the solo runs' lengths model, less
+/// [`PRESSURE_MARGIN`], and never more than [`PRESSURE_BLOCKS`]. The model: every request
+/// starts at step 0 and holds `ceil((prompt + ids so far) / 16)` blocks until its last id. A
+/// fixed 128 blocks assumed 0.3.0's generation lengths; an FP8 KV cache shortens some of them
+/// (a block-scaled FP8 checkpoint: 393 ids against 404 to 408), so 128 blocks never filled and the
+/// preemption under test never happened (0.4.0 K7). `lengths` is each prompt's (tokens, ids).
+pub(super) fn pressure_blocks(lengths: &[(usize, usize)]) -> u32 {
+    let longest = lengths.iter().map(|&(_, ids)| ids).max().unwrap_or(0);
+    let peak = (0..=longest)
+        .map(|step| {
+            lengths
+                .iter()
+                .filter(|&&(_, ids)| step < ids)
+                .map(|&(prompt, _)| (prompt + step).div_ceil(BLOCK_SIZE))
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
+    let blocks = peak
+        .saturating_sub(PRESSURE_MARGIN)
+        .min(PRESSURE_BLOCKS as usize);
+    u32::try_from(blocks).unwrap_or(PRESSURE_BLOCKS)
+}
+
+/// The (prompt tokens, solo ids) of the prompts `keys`.
+pub(super) fn lengths(b: &Bench<'_, '_>, solo: &[Reply], keys: &[usize]) -> Vec<(usize, usize)> {
+    keys.iter()
+        .map(|&k| (b.references[k].input_ids.len(), solo[k].ids.len()))
+        .collect()
+}
 
 /// E6's running limit.
 const E6_RUNNING: usize = 2;
@@ -91,17 +127,18 @@ fn judge_all(
 /// E5: preempted requests still answer within the rule.
 pub(super) fn e5(b: &mut Bench<'_, '_>) -> Result<(), String> {
     let solo = b.solo_default()?;
-    let keys = indices(&b.references, &RESUME_ORDER)?;
+    let keys = victim_last(b, &solo, &indices(&b.references, &RESUME_ORDER)?)?;
     let submissions = everyone(b, &keys);
+    let blocks = pressure_blocks(&lengths(b, &solo, &keys));
     let config = EngineConfig {
-        block_limit: Some(E5_BLOCKS),
+        block_limit: Some(blocks),
         ..b.config()
     };
     let outcome = b.run_engine(false, config, &submissions, &mut no_cancel)?;
     let judged = judge_all(b, &solo, &outcome, &keys, &|_| true);
     let mut failures = judged.failures;
     if outcome.preemptions == 0 {
-        failures.push(format!("no preemption on {E5_BLOCKS} blocks"));
+        failures.push(format!("no preemption on {blocks} blocks"));
     }
     if outcome.preemptions > 0 && !resumed_judged(&outcome.victims, &judged.compared) {
         failures.push(format!(
@@ -112,7 +149,7 @@ pub(super) fn e5(b: &mut Bench<'_, '_>) -> Result<(), String> {
         ));
     }
     println!(
-        "INFO e5_preemption: {} prompts on {E5_BLOCKS} blocks, default mode: {} preemptions \
+        "INFO e5_preemption: {} prompts on {blocks} blocks, default mode: {} preemptions \
          ({:?}), {} steps, {} prompt tokens from the prefix cache ({} admissions); near ties \
          {:?}; max |Δ| of the chosen id's log-probability {:.4}",
         submissions.len(),
@@ -125,6 +162,50 @@ pub(super) fn e5(b: &mut Bench<'_, '_>) -> Result<(), String> {
         judged.max_delta
     );
     verdict(failures)
+}
+
+/// E5's submission order: `keys` with the prompt compared furthest against its solo run moved
+/// last, the last admitted being the first preempted, so that its resume is judged past the
+/// preemption. The 8 prompts first run together without the block limit (default mode, as E2)
+/// and each is judged against its solo run; ties keep the latest in `keys`. With 0.3.0's
+/// configurations that is `05-thinking-on`, already last. On an FP8 KV cache with FP8
+/// activations (block-scaled FP8 weights, 0.4.0 K7) that prompt meets a near tie at id 18
+/// against its solo run in the batched runs, so its resume past id 52 was never judged.
+fn victim_last(
+    b: &mut Bench<'_, '_>,
+    solo: &[Reply],
+    keys: &[usize],
+) -> Result<Vec<usize>, String> {
+    let submissions = everyone(b, keys);
+    let config = b.config();
+    let outcome = b.run_engine(false, config, &submissions, &mut no_cancel)?;
+    let judged = judge_all(b, solo, &outcome, keys, &|_| true);
+    if !judged.failures.is_empty() {
+        return Err(format!(
+            "the selection run without the block limit: {}",
+            judged.failures.join("; ")
+        ));
+    }
+    let reach = |i: usize| judged.compared[i].unwrap_or(0);
+    let mut best = keys.len().saturating_sub(1);
+    for i in 0..keys.len() {
+        if reach(i) >= reach(best) {
+            best = i;
+        }
+    }
+    let mut order = keys.to_vec();
+    let victim = order.remove(best);
+    order.push(victim);
+    println!(
+        "INFO e5_preemption: the victim, from a run of the {} prompts together without the block \
+         limit ({} steps; compared with their solo runs to {:?}): {}, compared to {} ids",
+        keys.len(),
+        outcome.steps,
+        judged.compared,
+        b.references[victim].id,
+        reach(best)
+    );
+    Ok(order)
 }
 
 /// Whether a victim that had at least one generated id when it was preempted was compared past

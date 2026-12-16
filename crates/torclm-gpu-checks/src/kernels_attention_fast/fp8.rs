@@ -19,7 +19,9 @@
 //!   prompt stored and attended through `blocks::qk_norm_rope_and_store` and `blocks::attention`
 //!   on an FP8 pool, in one chunk, in chunks of 17, 64 and 1,000, and after a 1,024-token prefix
 //!   written by an earlier request: every output bit-identical, and equal to the BF16 kernel's
-//!   attention over `round_trip_bf16_row` of every stored row.
+//!   attention over `round_trip_bf16_row` of every stored row. And a mixed step
+//!   (`fp8_mixed_step_through_the_blocks`, 0.4.0 K7): a decode row beside another request's
+//!   prompt rows, each output equal to the BF16 decode or prompt kernel over the rounded rows.
 //! - **Planted faults** (`attention_prefill_mma_fp8_planted`, Review Focus 1), each of which must
 //!   fail the float64 comparator at the planted rows and key/value head and nowhere else: a key
 //!   tile's scales shifted by one position, and the neighbour head's scales, for the keys and for
@@ -83,6 +85,10 @@ pub fn all() -> Vec<Check> {
         (
             "fp8_chunk_reads_its_own_rounded_rows",
             block::fp8_chunk_reads_its_own_rounded_rows,
+        ),
+        (
+            "fp8_mixed_step_through_the_blocks",
+            block::fp8_mixed_step_through_the_blocks,
         ),
         (
             "attention_prefill_mma_fp8_bench",

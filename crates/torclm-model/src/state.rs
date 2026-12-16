@@ -284,6 +284,41 @@ impl KvCache {
         }
     }
 
+    /// Layer `i`'s pool on the host, for checks (a model check compares what the forward pass
+    /// stored with what it should have; panics if there is no such layer). Waits for the work
+    /// queued before it.
+    pub fn layer_to_host(&self, gpu: &Gpu, i: usize) -> Result<KvHost, ModelError> {
+        let s = gpu.stream();
+        let read = GpuError::driver;
+        Ok(match &self.layers[i] {
+            LayerPool::Bf16 { k, v } => {
+                let bits = |b: &DeviceBuffer<Bf16>| -> Result<Vec<u16>, ModelError> {
+                    let host = b.to_host_vec(s).map_err(read("reading the KV cache"))?;
+                    Ok(host.iter().map(|x| x.to_bits()).collect())
+                };
+                KvHost::Bf16 {
+                    k: bits(k)?,
+                    v: bits(v)?,
+                }
+            }
+            LayerPool::Fp8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => KvHost::Fp8 {
+                k: k.to_host_vec(s).map_err(read("reading the KV cache"))?,
+                k_scales: k_scales
+                    .to_host_vec(s)
+                    .map_err(read("reading the KV cache"))?,
+                v: v.to_host_vec(s).map_err(read("reading the KV cache"))?,
+                v_scales: v_scales
+                    .to_host_vec(s)
+                    .map_err(read("reading the KV cache"))?,
+            },
+        })
+    }
+
     /// Layer `i`'s state, to write (panics if there is no such layer).
     pub fn layer_mut(&mut self, i: usize) -> LayerKvMut<'_> {
         let view = match &mut self.layers[i] {
@@ -305,6 +340,30 @@ impl KvCache {
             capacity: self.blocks * BLOCK_SIZE,
         }
     }
+}
+
+/// One layer's pool copied to the host ([`KvCache::layer_to_host`]), in the pool's layout:
+/// `[slot][kv_head][head_dim]` values, and for FP8 `[slot][kv_head]` scales.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KvHost {
+    /// BF16 keys and values, as bits.
+    Bf16 {
+        /// The keys.
+        k: Vec<u16>,
+        /// The values.
+        v: Vec<u16>,
+    },
+    /// FP8 e4m3 codes with an FP32 scale a row.
+    Fp8 {
+        /// The keys' codes.
+        k: Vec<u8>,
+        /// The keys' scales.
+        k_scales: Vec<f32>,
+        /// The values' codes.
+        v: Vec<u8>,
+        /// The values' scales.
+        v_scales: Vec<f32>,
+    },
 }
 
 /// One layer's pool buffers, to read: BF16 keys and values, or FP8 codes with their scales.

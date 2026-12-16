@@ -4,6 +4,10 @@
 //!   allocate; a batch uploads and reads back equal; a batch that does not fit is refused before
 //!   any launch; and a context that does not fit in memory is refused by the plan, before
 //!   allocating anything.
+//! - `kv_fp8_plans_and_allocates`: the same at the default context cap with an FP8 pool (0.4.0
+//!   K7): 76,032 bytes a token (36 layers × 8 KV heads × keys and values × 128 codes and a 4-byte
+//!   scale), allocated as planned; a context beyond memory refused by the plan with the FP8
+//!   figure, before allocating anything.
 //! - `kv_pool_allocates`: the checks' pool of 32,768 token slots allocates what the plan
 //!   counts, in BF16 and in FP8 (codes and scales), and a batch of three requests with their
 //!   block tables uploads its slots and tables.
@@ -45,6 +49,7 @@ const KV_TOKENS: usize = 32_768;
 pub fn all() -> Vec<Check> {
     vec![
         ("kv_and_workspace_allocate", kv_and_workspace_allocate),
+        ("kv_fp8_plans_and_allocates", kv_fp8_plans_and_allocates),
         ("kv_pool_allocates", kv_pool_allocates),
         ("memory_probe", memory_probe),
     ]
@@ -170,6 +175,55 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         Ok(_) => Err(format!("a context of {huge} tokens was planned")),
         Err(e) => {
             println!("INFO refused as planned: context {huge} tokens ({e})");
+            Ok(())
+        }
+    }
+}
+
+/// Bytes a token in an FP8 pool at the served shape: `36 × 8 × 2 × (128 + 4)` (design §3).
+const FP8_BYTES_PER_TOKEN: u64 = 76_032;
+
+fn kv_fp8_plans_and_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let bf16_per_token = spec().bytes_per_token();
+    let spec = spec().with_kv(KvDtype::Fp8E4m3);
+    let per_token = spec.bytes_per_token();
+    if per_token != FP8_BYTES_PER_TOKEN {
+        return Err(format!(
+            "an FP8 pool takes {per_token} bytes a token, not {FP8_BYTES_PER_TOKEN}"
+        ));
+    }
+    let request = run_request(0, &spec, &SHAPE, CONTEXT);
+    let available = mem_available_bytes().map_err(text)?;
+    plan(available, DEFAULT_HOST_RESERVE_BYTES, request).map_err(text)?;
+    let kv = KvCache::new(gpu, &spec, CONTEXT).map_err(text)?;
+    let want = per_token * CONTEXT as u64;
+    if kv.dtype() != KvDtype::Fp8E4m3
+        || kv.allocated_bytes() != request.state
+        || kv.allocated_bytes() != want
+    {
+        return Err(format!(
+            "an FP8 pool of {CONTEXT} tokens allocated {} bytes ({}); the plan counts {}, the \
+             figure is {want}",
+            kv.allocated_bytes(),
+            kv.dtype().as_str(),
+            request.state
+        ));
+    }
+    println!(
+        "INFO FP8 KV cache: {per_token} bytes a token, {} MiB at {CONTEXT} tokens (BF16: {} MiB)",
+        request.state >> 20,
+        (bf16_per_token * CONTEXT as u64) >> 20
+    );
+    drop(kv);
+    let huge = usize::try_from(available / per_token + 1).map_err(text)?;
+    match plan(
+        available,
+        DEFAULT_HOST_RESERVE_BYTES,
+        run_request(0, &spec, &SHAPE, huge),
+    ) {
+        Ok(_) => Err(format!("an FP8 context of {huge} tokens was planned")),
+        Err(e) => {
+            println!("INFO refused as planned: FP8 context {huge} tokens ({e})");
             Ok(())
         }
     }
