@@ -127,7 +127,7 @@ fn judge_all(
 /// E5: preempted requests still answer within the rule.
 pub(super) fn e5(b: &mut Bench<'_, '_>) -> Result<(), String> {
     let solo = b.solo_default()?;
-    let keys = indices(&b.references, &RESUME_ORDER)?;
+    let keys = victim_last(b, &solo, &indices(&b.references, &RESUME_ORDER)?)?;
     let submissions = everyone(b, &keys);
     let blocks = pressure_blocks(&lengths(b, &solo, &keys));
     let config = EngineConfig {
@@ -162,6 +162,50 @@ pub(super) fn e5(b: &mut Bench<'_, '_>) -> Result<(), String> {
         judged.max_delta
     );
     verdict(failures)
+}
+
+/// E5's submission order: `keys` with the prompt compared furthest against its solo run moved
+/// last, the last admitted being the first preempted, so that its resume is judged past the
+/// preemption. The 8 prompts first run together without the block limit (default mode, as E2)
+/// and each is judged against its solo run; ties keep the latest in `keys`. With 0.3.0's
+/// configurations that is `05-thinking-on`, already last. On an FP8 KV cache with FP8
+/// activations (block-scaled FP8 weights, 0.4.0 K7) that prompt meets a near tie at id 18
+/// against its solo run in the batched runs, so its resume past id 52 was never judged.
+fn victim_last(
+    b: &mut Bench<'_, '_>,
+    solo: &[Reply],
+    keys: &[usize],
+) -> Result<Vec<usize>, String> {
+    let submissions = everyone(b, keys);
+    let config = b.config();
+    let outcome = b.run_engine(false, config, &submissions, &mut no_cancel)?;
+    let judged = judge_all(b, solo, &outcome, keys, &|_| true);
+    if !judged.failures.is_empty() {
+        return Err(format!(
+            "the selection run without the block limit: {}",
+            judged.failures.join("; ")
+        ));
+    }
+    let reach = |i: usize| judged.compared[i].unwrap_or(0);
+    let mut best = keys.len().saturating_sub(1);
+    for i in 0..keys.len() {
+        if reach(i) >= reach(best) {
+            best = i;
+        }
+    }
+    let mut order = keys.to_vec();
+    let victim = order.remove(best);
+    order.push(victim);
+    println!(
+        "INFO e5_preemption: the victim, from a run of the {} prompts together without the block \
+         limit ({} steps; compared with their solo runs to {:?}): {}, compared to {} ids",
+        keys.len(),
+        outcome.steps,
+        judged.compared,
+        b.references[victim].id,
+        reach(best)
+    );
+    Ok(order)
 }
 
 /// Whether a victim that had at least one generated id when it was preempted was compared past
