@@ -218,7 +218,9 @@ impl PrecisionConfig {
     /// - BF16 weights: a BF16 KV cache (FP8 is an opt-in there) and BF16 activations (FP8
     ///   activations need FP8 weights).
     /// - FP8 weights, either format: an FP8 KV cache, which passed its references alone (`kv8`)
-    ///   and with that format's FP8 activations below (K7's receipts).
+    ///   and with that format's FP8 activations below (K7's receipts): per-tensor FP8 cleanly,
+    ///   block-scaled FP8 with one diagnosed exception, a prompt of its combined references
+    ///   (`docs/checks.md`).
     /// - FP8 with 128 x 128 block scales: FP8 activations on every
     ///   projection, which passed their references and the speed bar (K6's receipts).
     /// - FP8 with per-tensor scales (ModelOpt's): FP8 activations except
@@ -257,10 +259,31 @@ impl PrecisionConfig {
             return None;
         }
         let why = if !weights.is_fp8() {
-            "BF16 weights: an FP8 KV cache is an opt-in, --kv-cache-dtype fp8"
+            "BF16 weights: an FP8 KV cache is an opt-in, --kv-cache-dtype fp8".to_string()
         } else {
-            "FP8 weights: the FP8 KV cache and FP8 activations passed their references for this \
-             weight format"
+            // What `auto` chose is credited, never what was forced; the one diagnosed exception
+            // (block-scaled FP8 weights with an FP8 KV cache and FP8 activations on every
+            // projection) is named whenever the run is that configuration.
+            let what = match (
+                req.kv == KvCacheChoice::Auto,
+                req.gemm_a == GemmInputChoice::Auto,
+            ) {
+                (true, true) => "the FP8 KV cache and FP8 activations",
+                (true, false) => "the FP8 KV cache",
+                _ => "FP8 activations",
+            };
+            let exception = weights == WeightFormat::Fp8Block128
+                && PrecisionConfig::resolve(req, weights).is_ok_and(|c| {
+                    c.kv == KvDtype::Fp8E4m3 && c.gemm_a == GemmInput::Fp8 { keep_bf16: None }
+                });
+            format!(
+                "FP8 weights: {what} passed their references for this weight format{}",
+                if exception {
+                    ", with one diagnosed exception (03-three-turns, docs/checks.md)"
+                } else {
+                    ""
+                }
+            )
         };
         Some(format!("auto chose {} ({why})", chose.join(" ")))
     }

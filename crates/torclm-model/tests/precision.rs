@@ -81,6 +81,27 @@ fn auto_follows_the_weight_format() {
     for weights in [WeightFormat::Fp8Block128, WeightFormat::Fp8PerTensor] {
         let line = PrecisionConfig::auto_line(PrecisionRequest::default(), weights).unwrap();
         assert!(line.contains("passed their references"), "{line}");
+        // Block-scaled FP8's combined default passed with one diagnosed exception, and says so.
+        assert_eq!(
+            line.contains("one diagnosed exception"),
+            weights == WeightFormat::Fp8Block128,
+            "{line}"
+        );
+        // A forced `--gemm-a`: only the KV cache is credited, and the exception is named only
+        // when the run is the excepted configuration.
+        let kv_only = PrecisionConfig::auto_line(request(false, "auto", "bf16"), weights).unwrap();
+        assert!(
+            kv_only.contains("(FP8 weights: the FP8 KV cache passed"),
+            "{kv_only}"
+        );
+        assert!(!kv_only.contains("activations"), "{kv_only}");
+        assert!(!kv_only.contains("exception"), "{kv_only}");
+        let forced = PrecisionConfig::auto_line(request(false, "auto", "fp8"), weights).unwrap();
+        assert_eq!(
+            forced.contains("one diagnosed exception"),
+            weights == WeightFormat::Fp8Block128,
+            "{forced}"
+        );
     }
     // Nothing left to `auto`, nothing said.
     assert_eq!(
