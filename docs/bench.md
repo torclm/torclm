@@ -111,20 +111,20 @@ FP8 figures are the mean of the two runs where one number is given. Against the 
 | Decode, 8 requests, short / 1K / 4K | 178.1 / 159.3 / 118.0 | 177.6 / 165.9 / 136.9 | 177.7 / 166.2 / 137.2 | 178.2 / 159.2 / 118.5 | 178.2 / 159.5 / 119.0 | 177.6 / 163.8 / 137.0 | 177.5 / 166.1 / 136.8 | 178.3 / 160.0 / 118.9 |
 | KV pool, default 18 GiB | 131,072 tokens | 254,192 tokens | 254,192 | 131,072 | 131,072 | 254,192 | 254,192 | 131,072 |
 
-**The gate, nothing on against 0.3.0**: B/A of the means 0.9946 to 1.0060 on every line of both FP8 checkpoints and 0.997 to 1.003 on BF16 (which runs nothing new by default); the lowest, Qwen's four requests after a short prompt at 0.9946, has one of its two runs inside 0.3.0's range. Nothing is slower than 0.3.0. The 32K decode line has no 0.3.0 figure; its nothing-on column stands for 0.3.0, which the other lines show it matches.
+**The gate, nothing on against 0.3.0**: B/A of the means, taken as speed (a time line inverted, so above 1 is faster), 0.9946 to 1.0060 on every line of both FP8 checkpoints and 0.997 to 1.003 on BF16 (which runs nothing new by default); the lowest, Qwen's four requests after a short prompt at 0.9946, has one of its two runs inside 0.3.0's range. Nothing is slower than 0.3.0. `torclm bench` has no workload of four or eight requests at 32K, so those are not measured (eight at 32K would not fit in the FP8 pool of 254,192 tokens anyway); decode at 32K is one request. The 32K decode line has no 0.3.0 figure; its nothing-on column stands for 0.3.0, which the other lines show it matches.
 
-**Against the design's targets** (design §1 of 0.4.0, said plainly):
+**Against the design's targets** (the targets set before the work):
 
 | Target | Measured | |
 | --- | --- | --- |
 | KV bytes a token 76,032; about 254,000 tokens in the 18 GiB pool | 76,032; 254,192 | met |
 | Decode, one request at 32K, at least 10 % faster (estimate: about 20 %, to about 20 tokens/s) | +16.5 % (Qwen), +16.3 % (NVIDIA), 18.6 tokens/s; against nothing on | met, below the estimate |
 | Decode and prompts at short contexts within 3 % | decode short, 1K, 4K: 0.991 to 1.009; a 4K prompt warm 1.000 to 1.007 | met |
-| W8A8 alone: first token at least 15 % sooner at 4K and 32K on both checkpoints, decode within 3 % | Qwen 0.703 and 0.836; NVIDIA (`qkv` kept) 0.735 and 0.848; decode 0.986 to 1.002 | met (NVIDIA's 32K by 0.2 points) |
+| W8A8 alone (ratios against nothing on): first token at least 15 % sooner at 4K and 32K on both checkpoints, decode within 3 % | Qwen 0.703 and 0.836; NVIDIA (`qkv` kept) 0.735 and 0.848; decode 0.986 to 1.002 | met (NVIDIA's 32K by 0.2 points) |
 | The defaults (both options): the same bar against 0.3.0 | Qwen 0.705 and 0.845; NVIDIA 0.737 and 0.862 | NVIDIA's 32K missed: 13.8 % sooner, not 15 % |
 | A 4K prompt's first token about 0.65 to 0.75 s | 0.707 (Qwen), 0.740 (NVIDIA) | met |
 
-NVIDIA's combined 32K figure misses because FP8 KV makes prompt attention slower, by about 1.5 % of the whole 32K prompt here (0.862 against 0.848 for W8A8 alone), the prompt-attention kernel's cost on an FP8 pool ([kernels](kernels.md#040-what-fell-short)). The same cost shows on a prompt that reads a long cache: with FP8 KV alone a 32K prompt takes 1.4 % longer, a 120K prompt 2.7 % longer, and a 32K prompt found in the prefix cache (warm) 3 to 4 % longer. With BF16 weights and FP8 KV (an opt-in) one request decodes at 11.91 tokens/s at 32K against 10.69 (+11.4 %), eight requests at 4K at 93.6 against 84.6 (+10.7 %).
+NVIDIA's combined 32K figure misses because FP8 KV makes prompt attention slower, by about 1.5 % of the whole 32K prompt here (0.862 against 0.848 for W8A8 alone), the prompt-attention kernel's cost on an FP8 pool ([kernels](kernels.md#040-what-fell-short)). The same cost shows on a prompt that reads a long cache: with FP8 KV alone a 32K prompt takes 1.4 % longer, a 120K prompt 2.7 % longer, and a 32K prompt found in the prefix cache (warm) 3.9 % (Qwen) and 4.4 % (NVIDIA) longer, against nothing on. With BF16 weights and FP8 KV (an opt-in) one request decodes at 11.91 tokens/s at 32K against 10.69 (+11.4 %), eight requests at 4K at 93.6 against 84.6 (+10.7 %).
 
 **Where the time goes** (`nsys`, `Qwen/Qwen3-8B-FP8`, same build). A 4K prompt: 705 ms a run at the default against 997 ms with nothing on; the projections take 494 ms instead of 785 (`gemm_w8a8_large` 361, `gemm_w8a8_deep` 123, the standalone quantizer for `o` 4.4), attention 112 ms instead of 110, the row kernels that now write the FP8 codes 97 ms instead of 100. One request at 32K: 55.4 ms a step against 64.1, decode attention 14.3 ms instead of 22.8 (the KV it reads halved), the FP8 projections 30.3 ms and the BF16 `lm_head` 5.3 ms in both.
 
