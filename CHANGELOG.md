@@ -4,7 +4,9 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
-Planned as 0.4.0: an FP8 KV cache and FP8 activations for prompts (W8A8), both on by default for the FP8 checkpoints and both off for the BF16 one. With either FP8 checkpoint the first token of a 4,000-token prompt comes in 0.71 to 0.74 s instead of 1.00, the KV cache holds 254,192 tokens instead of 131,072 in the same 18 GiB, and one request decodes about 16 % faster at a 32,000-token context; at short contexts decode is unchanged. Each option is a lossy mode held to its own references, made before the engine first ran it. Qwen's checkpoint keeps one diagnosed exception on one prompt. `--exact`, and `--kv-cache-dtype bf16 --gemm-a bf16`, still give 0.3.0's results line for line ([precision](docs/serving.md#precision), [measuring speed](docs/bench.md#fp8-kv-cache-and-fp8-activations-receipts-of-040s-code)).
+## [0.4.0] - 2026-12-18
+
+An FP8 KV cache and FP8 activations for prompts (W8A8), both on by default for the FP8 checkpoints and both off for the BF16 one. With either FP8 checkpoint the first token of a 4,000-token prompt comes in 0.71 to 0.74 s instead of 1.00, the KV cache holds 254,192 tokens instead of 131,072 in the same 18 GiB, and one request decodes about 16 % faster at a 32,000-token context; at short contexts decode is unchanged. Each option is a lossy mode held to its own references, made before the engine first ran it. Qwen's checkpoint keeps one diagnosed exception on one prompt. `--exact`, and `--kv-cache-dtype bf16 --gemm-a bf16`, still give 0.3.0's results line for line ([precision](docs/serving.md#precision), [measuring speed](docs/bench.md#fp8-kv-cache-and-fp8-activations-receipts-of-040s-code)).
 
 ### Added
 
@@ -217,7 +219,8 @@ Honest limits of 0.1.0:
 - **No proxy support for hub downloads**: `HTTPS_PROXY` and the like are ignored; behind a proxy, download with `hf download` and run TorcLM on the cache (`--offline`).
 - **No packages**: one archive for aarch64 Linux, `sm_121a`; other machines build from source.
 
-[Unreleased]: https://github.com/torclm/torclm/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/torclm/torclm/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/torclm/torclm/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/torclm/torclm/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/torclm/torclm/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/torclm/torclm/releases/tag/v0.1.0
