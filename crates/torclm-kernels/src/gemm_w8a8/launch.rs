@@ -78,9 +78,9 @@ impl GemmW8a8Kernels {
             .prepare_gemm_w8a8_quantize(LaunchConfig1D::new(blocks, QUANTIZE_THREADS, 0))
             .map_err(text(KERNEL))?;
         crate::launches::record();
-        let values = (m * k / BLOCK) as u64;
+        let blocks_of_128 = (m * k / BLOCK) as u64;
         self.module
-            .gemm_w8a8_quantize(stream, &prepared, x, values, codes, scales)
+            .gemm_w8a8_quantize(stream, &prepared, x, blocks_of_128, codes, scales)
             .map_err(text(KERNEL))
     }
 

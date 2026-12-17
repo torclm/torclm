@@ -447,15 +447,45 @@ pub fn linear_from_a8(
     k: usize,
     y: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
-    take_mark(a8.ready.take(), A8Source::CodesOnly, rows, k)?;
-    check_linear(rows, n, k, product("linear", rows, k)?, w.len(), y.len())?;
+    let fp8 = matches!(w, LinearWeight::Fp8 { .. });
+    let launch = from_a8_checks(
+        a8.ready.take(),
+        projection,
+        (rows, n, k),
+        (w.len(), y.len()),
+        fp8,
+        takes_a8(kernels, rows, true, projection),
+    )?;
     let LinearWeight::Fp8 { w, scales: grid } = w else {
-        return Err(shape_error(
-            "linear",
-            "the codes of a W8A8 input need FP8 weights".to_string(),
-        ));
+        return Err(not_fp8());
     };
-    if !takes_a8(kernels, rows, true, projection) {
+    if !launch {
+        return Ok(());
+    }
+    let (codes, a_scales) = a8.views(rows, k)?;
+    Ok(kernels
+        .gemm_w8a8
+        .matmul_t(gpu.stream(), (&codes, &a_scales), (w, grid), rows, n, k, y)?)
+}
+
+/// [`linear_from_a8`]'s refusals, in its order, with nothing launched: the mark taken first (codes
+/// of exactly `rows x k` from a producer that wrote no BF16 copy), then the lengths, FP8 weights
+/// (`fp8`), and a product that takes W8A8 here (`takes`, [`takes_a8`]). `Ok(false)` when `rows` is
+/// zero (nothing to launch).
+fn from_a8_checks(
+    mark: Option<A8Ready>,
+    projection: Projection,
+    (rows, n, k): (usize, usize, usize),
+    (w_len, y_len): (usize, usize),
+    fp8: bool,
+    takes: bool,
+) -> Result<bool, ModelError> {
+    take_mark(mark, A8Source::CodesOnly, rows, k)?;
+    check_linear(rows, n, k, product("linear", rows, k)?, w_len, y_len)?;
+    if !fp8 {
+        return Err(not_fp8());
+    }
+    if !takes {
         return Err(shape_error(
             "linear",
             format!(
@@ -464,13 +494,15 @@ pub fn linear_from_a8(
             ),
         ));
     }
-    if rows == 0 {
-        return Ok(());
-    }
-    let (codes, a_scales) = a8.views(rows, k)?;
-    Ok(kernels
-        .gemm_w8a8
-        .matmul_t(gpu.stream(), (&codes, &a_scales), (w, grid), rows, n, k, y)?)
+    Ok(rows != 0)
+}
+
+/// The refusal of [`linear_from_a8`] on BF16 weights.
+fn not_fp8() -> ModelError {
+    shape_error(
+        "linear",
+        "the codes of a W8A8 input need FP8 weights".to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -493,6 +525,40 @@ mod tests {
         assert!(!take_mark(mark(x, ROWS, K), x, ROWS + 1, K).unwrap());
         assert!(!take_mark(mark(x, ROWS, K), x, ROWS, K + 128).unwrap());
         assert!(!take_mark(None, x, ROWS, K).unwrap());
+    }
+
+    #[test]
+    fn the_product_from_the_codes_refuses_before_launching() {
+        // K6b step 0 review M-2: `linear_from_a8`'s refusals, on the CPU, in its order.
+        const N: usize = 128;
+        let codes = mark(A8Source::CodesOnly, ROWS, K);
+        let lens = (N * K, ROWS * N);
+        let checks = |mark, fp8, takes| {
+            from_a8_checks(mark, Projection::Down, (ROWS, N, K), lens, fp8, takes)
+        };
+        assert!(checks(codes, true, true).unwrap());
+        // The mark comes first: missing or of another shape, refused whatever else holds.
+        for other in [None, mark(A8Source::CodesOnly, ROWS + 1, K)] {
+            let refused = checks(other, false, false).unwrap_err().to_string();
+            assert!(refused.contains("no producer wrote"), "{refused}");
+        }
+        let refused = checks(codes, false, true).unwrap_err().to_string();
+        assert!(refused.contains("need FP8 weights"), "{refused}");
+        let refused = checks(codes, true, false).unwrap_err().to_string();
+        assert!(refused.contains("does not take W8A8 here"), "{refused}");
+        // Lengths before the weights' format.
+        let short = from_a8_checks(
+            codes,
+            Projection::Down,
+            (ROWS, N, K),
+            (N * K - 1, ROWS * N),
+            false,
+            true,
+        );
+        assert!(short.unwrap_err().to_string().contains("w has"));
+        // No rows: nothing to launch.
+        let none = mark(A8Source::CodesOnly, 0, K);
+        assert!(!from_a8_checks(none, Projection::Down, (0, N, K), lens, true, true).unwrap());
     }
 
     #[test]

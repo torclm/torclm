@@ -415,14 +415,16 @@ fn gemm_w8a8_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     on_shapes(gpu, (Kernel::Mma, false), &MMA_ROWS, 5300)
 }
 
-/// Integer codes from -8 to 8 for both operands, activation scales 1, 1/2, 1/4 (by row and
-/// block) and cells 1/4, 1, 1/2 (by cell, so a scale read from the wrong place changes the sum):
-/// each product of a block is an integer up to 64 in magnitude, a block's partial an integer
-/// below 2^13 that the tensor core keeps whole (26 bits below its alignment), `t` and `t · g`
-/// multiples of 1/16, and the sum over `k / 128 = 96` blocks below `96 · 2^13 · 16 < 2^24`
-/// sixteenths: every step is exact in FP32 in any order, so each output must be the BF16 rounding
-/// of the exact value, bound zero. `n` 256 and `k` 12,288 at 7, 17 and 1,143 rows reach the
-/// three configurations; the reference runs at 17.
+/// Integer codes from -8 to 8 for both operands, activation scales 1, 1/2, 1/4 and cells 1/4, 1,
+/// 1/2, each cycling with the index; with 96 blocks a row (a multiple of 3) both patterns depend on
+/// the K block only, so this case sees a scale read from the wrong K block but not one read from
+/// the wrong row or column block (`gemm_w8a8_planted` covers those): each product of a block is an
+/// integer up to 64 in magnitude, a block's partial an integer below 2^13 that the tensor core
+/// keeps whole (26 bits below its alignment), `t` and `t · g` multiples of 1/16, and the sum over
+/// `k / 128 = 96` blocks below `96 · 2^13 · 16 < 2^24` sixteenths: every step is exact in FP32 in
+/// any order, so each output must be the BF16 rounding of the exact value, bound zero. `n` 256
+/// and `k` 12,288 at 7, 17 and 1,143 rows reach the three configurations; the reference runs at
+/// 17.
 fn gemm_w8a8_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let (n, k) = (256usize, 12_288usize);
     let blocks = k / BLOCK;

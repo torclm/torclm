@@ -67,6 +67,25 @@ From 0.3.0 (M4b), two FP8 checkpoints of Qwen3-8B are served, each at a pinned r
 
 On these eight prompts both checkpoints pick the BF16 model's token at about 99 positions in 100, and their distributions stay close to it (a KL of about 0.005 nats a position on average). The prompts are few and short: the table says the two quantizations are of the same order, not which one is better at a task.
 
+**0.4.0's configurations, the same measure** (information only; each configuration's references teacher-forced from the BF16 model's `--exact` reference, eager attention, with the configuration's roundings; corpus of 408 positions; files `quality-<rev8>-<configuration>.json` beside the ones above). The last line is the **noise floor**: Qwen's FP8 copy against NVIDIA's, two publishers' quantizations of the same model (`oracles/qwen3-8b-fp8/noise-floor-qwen-vs-nvidia.json`).
+
+| Configuration | Top-1 agreement with BF16 | KL(BF16 ‖ configuration) |
+| --- | --- | --- |
+| `Qwen/Qwen3-8B`, FP8 KV (opt-in) | 100 % | 0.0033 |
+| `Qwen/Qwen3-8B-FP8`, FP8 weights only (0.3.0) | 98.8 % | 0.0046 |
+| `Qwen/Qwen3-8B-FP8`, FP8 KV | 98.3 % | 0.0069 |
+| `Qwen/Qwen3-8B-FP8`, W8A8 | 97.8 % | 0.0065 |
+| `Qwen/Qwen3-8B-FP8`, FP8 KV and W8A8 (the default) | 98.3 % | 0.0065 |
+| `nvidia/Qwen3-8B-FP8`, FP8 weights only (0.3.0) | 99.0 % | 0.0048 |
+| `nvidia/Qwen3-8B-FP8`, FP8 KV | 99.3 % | 0.0078 |
+| `nvidia/Qwen3-8B-FP8`, W8A8, every projection | 99.5 % | 0.0060 |
+| `nvidia/Qwen3-8B-FP8`, W8A8 but `qkv` | 99.5 % | 0.0045 |
+| `nvidia/Qwen3-8B-FP8`, FP8 KV and W8A8, every projection | 99.0 % | 0.0106 |
+| `nvidia/Qwen3-8B-FP8`, FP8 KV and W8A8 but `qkv` (the default) | 99.3 % | 0.0076 |
+| Noise floor: `nvidia/Qwen3-8B-FP8` against `Qwen/Qwen3-8B-FP8`, FP8 weights only | 98.8 % | 0.0096 |
+
+On the KL, every configuration but one stays under the noise floor: on these prompts the FP8 cache and FP8 activations move the distributions less than the choice between the two publishers' FP8 weights does. The exception is NVIDIA's all-FP8 combination (0.0106), which is not a default. Top-1 agreement varies more, 97.8 to 100 %, on eight short prompts.
+
 ## Where the code is
 
 `crates/torclm-model/src/`: `checkpoint.rs` (reading and validation), `load.rs`, `verify.rs`, `error.rs`, `quant.rs` (the `quantization_config` reader). The tests, with small crafted files for every refusal in the table, are in `crates/torclm-model/tests/checkpoint.rs`.

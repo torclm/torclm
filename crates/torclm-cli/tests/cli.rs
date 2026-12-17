@@ -328,6 +328,7 @@ fn the_precision_options_parse_on_every_command() {
     for command in ["serve", "chat", "bench"] {
         for options in [
             vec!["--kv-cache-dtype", "fp8", "--gemm-a", "fp8"],
+            vec!["--kv-cache-dtype", "fp8", "--gemm-a", "fp8:keep=qkv"],
             vec!["--kv-cache-dtype", "bf16", "--gemm-a", "bf16"],
             vec!["--kv-cache-dtype", "auto", "--gemm-a", "auto", "--exact"],
             vec!["--exact", "--kv-cache-dtype", "bf16"],
