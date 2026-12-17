@@ -44,9 +44,10 @@
 //! quantizes it as it writes when that projection takes W8A8 (`blocks::takes_a8`): the residual
 //! add and norm before `qkv` (the previous layer's last add) and before `gate_up`
 //! (`add_rms_norm` with the scratch), and SwiGLU before `down` (`swiglu_a8`, which writes no BF16
-//! activation: `down` multiplies the codes, `linear_from_a8`). The `o` projection's input, the attention output, and the
-//! first layer of a range's `qkv` input (`rms_norm`) are quantized by `linear` itself. Either way
-//! the codes and scales are `gemm_w8a8_quantize`'s bits on the same BF16 values.
+//! activation: `down` multiplies the codes, `linear_from_a8`). The `o` projection's input, the
+//! attention output, and the first layer of a range's `qkv` input (`rms_norm`) are quantized by
+//! `linear` itself. Either way the codes and scales are `gemm_w8a8_quantize`'s bits on the same
+//! BF16 values.
 
 use std::ops::Range;
 
