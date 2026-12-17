@@ -96,6 +96,38 @@ Speed is a target, never a gate on its own: what blocks a change is being slower
 
 FP8 figures are the mean of the two runs where one number is given. Against the design's targets: one request at least 22 tokens/s, met (26.5); a 4K prompt within 10 % of 0.2.0's 0.962 s, that is at most 1.058 s, met (1.005 to 1.008 s). The design expected 23 to 26 tokens/s for one request and about 90 and 180 tokens/s for four at 1K and eight short requests. A prompt takes about 2 % longer than in BF16: the FP8 GEMM is slower than the BF16 one at most prompt sizes ([kernels](kernels.md#fp8-in-030-what-fell-short)). Batches of 8 read a smaller share of the ceiling than one request, because the batched FP8 GEMV is bound by its arithmetic at 8 rows (same section).
 
+## FP8 KV cache and FP8 activations: receipts of 0.4.0's code
+
+`torclm bench` on `main` at `b4f4414` (the code of 0.4.0), on a DGX Spark on 17 December 2026, CI idle and no other process on the GPU for every run, each run two fresh processes (`--workloads ttft`, then the nine decode workloads 0.3.0 has), median of 5 runs (32K: 3; 120K: one run). A is the 0.3.0 binary, rebuilt from `v0.3.0`. On each FP8 checkpoint the order was A, nothing on, the default, the default, nothing on, A ("nothing on" is `--kv-cache-dtype bf16 --gemm-a bf16`); each option alone was run twice more, and `decode-b1-32k`, which 0.3.0 does not have, in a palindrome of the four configurations. The figures are the mean of a configuration's two runs.
+
+| Workload | `Qwen/Qwen3-8B-FP8`: 0.3.0 | default (FP8 KV, W8A8) | FP8 KV alone | W8A8 alone | `nvidia/Qwen3-8B-FP8`: 0.3.0 | default (FP8 KV, W8A8 but `qkv`) | FP8 KV alone | W8A8 but `qkv` alone |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| First token, 4K prompt, cold / warm | 1.003 / 0.065 s | 0.707 / 0.066 s | 1.006 / 0.066 | 0.706 / 0.065 | 1.004 / 0.065 s | 0.740 / 0.065 s | 1.006 / 0.065 | 0.737 / 0.065 |
+| First token, 32K prompt, cold / warm | 13.59 / 0.134 s | 11.47 / 0.138 s | 13.80 / 0.139 | 11.38 / 0.134 | 13.60 / 0.133 s | 11.73 / 0.139 s | 13.78 / 0.140 | 11.52 / 0.133 |
+| First token, 120K prompt, cold (YaRN, one run) | 117.7 s | 112.6 s | 120.9 | 109.5 | 117.7 s | 113.5 s | 120.9 | 110.4 |
+| Decode, one request, short / 1K / 4K | 26.06 / 25.24 / 24.31 tokens/s | 25.83 / 25.16 / 24.51 | 25.87 / 25.16 / 24.57 | 26.09 / 25.27 / 24.28 | 26.01 / 25.28 / 24.29 | 25.82 / 25.20 / 24.52 | 25.79 / 25.20 / 24.55 | 26.04 / 25.25 / 24.24 |
+| Decode, one request, 32K | 15.95 (nothing on) | 18.59 | 18.61 | 15.97 | 16.02 (nothing on) | 18.64 | 18.56 | 15.93 |
+| Decode, 4 requests, short / 1K / 4K | 97.9 / 93.5 / 76.2 | 97.5 / 94.8 / 83.1 | 97.4 / 94.9 / 83.4 | 97.7 / 93.4 / 76.2 | 97.8 / 93.4 / 76.3 | 97.1 / 94.9 / 83.2 | 97.2 / 94.8 / 83.2 | 97.6 / 93.5 / 75.3 |
+| Decode, 8 requests, short / 1K / 4K | 178.1 / 159.3 / 118.0 | 177.6 / 165.9 / 136.9 | 177.7 / 166.2 / 137.2 | 178.2 / 159.2 / 118.5 | 178.2 / 159.5 / 119.0 | 177.6 / 163.8 / 137.0 | 177.5 / 166.1 / 136.8 | 178.3 / 160.0 / 118.9 |
+| KV pool, default 18 GiB | 131,072 tokens | 254,192 tokens | 254,192 | 131,072 | 131,072 | 254,192 | 254,192 | 131,072 |
+
+**The gate, nothing on against 0.3.0**: B/A of the means 0.9946 to 1.0060 on every line of both FP8 checkpoints and 0.997 to 1.003 on BF16 (which runs nothing new by default); the lowest, Qwen's four requests after a short prompt at 0.9946, has one of its two runs inside 0.3.0's range. Nothing is slower than 0.3.0. The 32K decode line has no 0.3.0 figure; its nothing-on column stands for 0.3.0, which the other lines show it matches.
+
+**Against the design's targets** (design §1 of 0.4.0, said plainly):
+
+| Target | Measured | |
+| --- | --- | --- |
+| KV bytes a token 76,032; about 254,000 tokens in the 18 GiB pool | 76,032; 254,192 | met |
+| Decode, one request at 32K, at least 10 % faster (estimate: about 20 %, to about 20 tokens/s) | +16.5 % (Qwen), +16.3 % (NVIDIA), 18.6 tokens/s; against nothing on | met, below the estimate |
+| Decode and prompts at short contexts within 3 % | decode short, 1K, 4K: 0.991 to 1.009; a 4K prompt warm 1.000 to 1.007 | met |
+| W8A8 alone: first token at least 15 % sooner at 4K and 32K on both checkpoints, decode within 3 % | Qwen 0.703 and 0.836; NVIDIA (`qkv` kept) 0.735 and 0.848; decode 0.986 to 1.002 | met (NVIDIA's 32K by 0.2 points) |
+| The defaults (both options): the same bar against 0.3.0 | Qwen 0.705 and 0.845; NVIDIA 0.737 and 0.862 | NVIDIA's 32K missed: 13.8 % sooner, not 15 % |
+| A 4K prompt's first token about 0.65 to 0.75 s | 0.707 (Qwen), 0.740 (NVIDIA) | met |
+
+NVIDIA's combined 32K figure misses because FP8 KV makes prompt attention slower, by about 1.5 % of the whole 32K prompt here (0.862 against 0.848 for W8A8 alone), the prompt-attention kernel's cost on an FP8 pool ([kernels](kernels.md#040-what-fell-short)). The same cost shows on a prompt that reads a long cache: with FP8 KV alone a 32K prompt takes 1.4 % longer, a 120K prompt 2.7 % longer, and a 32K prompt found in the prefix cache (warm) 3 to 4 % longer. With BF16 weights and FP8 KV (an opt-in) one request decodes at 11.91 tokens/s at 32K against 10.69 (+11.4 %), eight requests at 4K at 93.6 against 84.6 (+10.7 %).
+
+**Where the time goes** (`nsys`, `Qwen/Qwen3-8B-FP8`, same build). A 4K prompt: 705 ms a run at the default against 997 ms with nothing on; the projections take 494 ms instead of 785 (`gemm_w8a8_large` 361, `gemm_w8a8_deep` 123, the standalone quantizer for `o` 4.4), attention 112 ms instead of 110, the row kernels that now write the FP8 codes 97 ms instead of 100. One request at 32K: 55.4 ms a step against 64.1, decode attention 14.3 ms instead of 22.8 (the KV it reads halved), the FP8 projections 30.3 ms and the BF16 `lm_head` 5.3 ms in both.
+
 ## vLLM on the same machine, for information
 
 vLLM is measured once a milestone on the same DGX Spark (GB10), on the day of the milestone's receipts, with the same checkpoints and the workloads above. These figures are information, not a target.
@@ -133,3 +165,22 @@ Both FP8 checkpoints at the pinned revisions, right after the receipts above.
 | Decode, 8 requests, short / 1K / 4K | 183.0 / 176.9 / 161.5 | 179.8 / 160.9 / 119.8 | 207.4 / 203.5 / 193.0 | 179.6 / 161.0 / 119.7 |
 
 vLLM's prompts reach the first token 1.77 (Qwen's) and 2.07 (NVIDIA's) times sooner at 4K, 1.69 and 1.90 times at 32K. It was already ahead in BF16 on this machine (1.14 times at 4K, 1.30 at 32K, above), and here it also computes the products with FP8 activations on tensor cores that multiply FP8 at about twice the BF16 rate ([kernels](kernels.md#tensor-cores-on-sm_121-what-was-proven)); this run does not separate the two. After a short prompt, one request decodes 17 % (Qwen's) and 4 % (NVIDIA's) faster in TorcLM; at 1K the gap is 15 % and 2 %, and at 4K 16 % on Qwen's while the two are level on NVIDIA's (24.6 tokens/s each). Differences of a few percent are within what separates the two methods (HTTP streaming for vLLM, the engine core for TorcLM). With batches, TorcLM is ahead only on Qwen's checkpoint, for 4 requests after a short prompt (100.5 against 92.9 tokens/s) and for 4 requests at 1K (95.3 against 90.4); on NVIDIA's, vLLM leads at 4 requests after a short prompt too (104.9 against 100.3); the two are within 2 % for 8 requests after a short prompt on Qwen's, and vLLM is ahead everywhere else, most at 4K and on NVIDIA's checkpoint, by up to 61 % (8 requests at 4K on NVIDIA's: 193.0 against 119.7 tokens/s). The setups differ there too: vLLM's FP8 activations on both checkpoints, and its FP8 KV cache on NVIDIA's, which halves the bytes attention reads; this run measured the speeds, not which difference causes them. The two engines do not compute the same numbers here, so the table compares speed only, not quality.
+
+### FP8 KV cache and FP8 activations (0.4.0, 17 December 2026)
+
+Both FP8 checkpoints, right after the receipts above, with vLLM's FP8 KV cache asked for.
+
+- Version: vLLM 0.35.0, still the latest release that day, the same image as for M4b (digest above).
+- Settings: as in M4b, `--gpu-memory-utilization 0.6`, plus `--kv-cache-dtype fp8`. vLLM computes as before (FP8 activations on both checkpoints, `DeepGemmFp8BlockScaledMMKernel` for Qwen's, `FlashInferFP8ScaledMMLinearKernel` with the static input scales for NVIDIA's), now with an FP8 cache on both, scaled by 1.0 where the checkpoint gives no scale; about 870,000 KV tokens. TorcLM computes its own scale for each row of the cache and of the activations.
+- Method: as in M4a, plus one request at 32K.
+
+| Workload | vLLM, `Qwen/Qwen3-8B-FP8` | TorcLM | vLLM, `nvidia/Qwen3-8B-FP8` | TorcLM |
+| --- | --- | --- | --- | --- |
+| First token, 4K prompt, cold / warm | 0.562 / 0.051 s | 0.707 / 0.066 s | 0.477 / 0.050 s | 0.740 / 0.065 s |
+| First token, 32K prompt, cold / warm | 7.81 / 0.073 s | 11.47 / 0.138 s | 7.08 / 0.072 s | 11.73 / 0.139 s |
+| Decode, one request, short / 1K / 4K | 22.6 / 22.4 / 22.0 tokens/s | 25.8 / 25.2 / 24.5 | 24.9 / 24.8 / 24.2 | 25.8 / 25.2 / 24.5 |
+| Decode, one request, 32K | 18.2 | 18.6 | 19.9 | 18.6 |
+| Decode, 4 requests, short / 1K / 4K | 93.5 / 92.6 / 90.4 | 97.5 / 94.8 / 83.1 | 103.7 / 102.6 / 99.9 | 97.1 / 94.9 / 83.2 |
+| Decode, 8 requests, short / 1K / 4K | 185.5 / 182.7 / 175.2 | 177.6 / 165.9 / 136.9 | 203.9 / 199.3 / 187.5 | 177.6 / 163.8 / 137.0 |
+
+Both engines now quantize the activations of prompts and store the KV cache in FP8 on these checkpoints, so the prompt figures compare closer computations than in M4b, though not the same ones (other scales, other kernels, other rounding points). vLLM reaches the first token of a 4K prompt 1.26 (Qwen's) and 1.55 (NVIDIA's) times sooner, of a 32K prompt 1.47 and 1.66 times; in M4b the gaps were 1.77 and 2.07 at 4K. One request decodes faster in TorcLM after a short prompt (by 14 % on Qwen's checkpoint, 4 % on NVIDIA's) and at 4K; at 32K TorcLM is 2 % ahead on Qwen's and vLLM 6 % ahead on NVIDIA's. With batches vLLM leads but for four requests after a short prompt and at 1K on Qwen's checkpoint, most at 4K: eight requests at 4K decode at 175 to 188 tokens/s in vLLM against 137 in TorcLM, where TorcLM's batched FP8 GEMV is the known weak spot. The methods differ as before (HTTP for vLLM, the engine core for TorcLM), so a few percent mean nothing.

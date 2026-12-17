@@ -739,6 +739,13 @@ Both quantize by `gemm_w8a8::quantize_four`, the rule of `gemm_w8a8_quantize` (`
 
 "Fused" is the producer that quantizes, then `gemm_w8a8`; "unfused" the plain producer, `gemm_w8a8_quantize`, then `gemm_w8a8`; W8A16 the plain producer then `gemm_mma_fp8` (0.3.0). The fusion pays most on `down`, whose input (12,288 values a row) the standalone quantizer read from memory, and whose fused producer writes half the bytes the plain one did; on the norm's output (4,096 values a row, still in the L2) the standalone pass cost little.
 
+### 0.4.0: what fell short
+
+Measured again in 0.4.0's receipts (17 December 2026, `main` at `b4f4414`, the GPU checks' `INFO bench` lines in both passes, nothing else on the GPU), and left as they are in 0.4.0:
+
+- **`attention_prefill_mma_flash_fp8`**: 1.023 to 1.025 of the BF16 kernel's time at 4,096 rows and 1.031 to 1.032 at 32,768, against a target of 3 %, met at 4,096 and missed at 32,768. The kernel is at the register limit (above). In the whole model it costs about 1.5 % of a 32K prompt, which is why the default on `nvidia/Qwen3-8B-FP8` (FP8 KV and W8A8 but `qkv`) brings the 32K first token 13.8 % sooner than 0.3.0 rather than the 15 % W8A8 alone reaches ([measuring speed](bench.md#fp8-kv-cache-and-fp8-activations-receipts-of-040s-code)).
+- **`gemm_w8a8` with its standalone quantizer**, against `gemm_mma_fp8` from 1,024 rows, target 1.5 times: 1.53 to 1.55 on gate/up (met), 1.39 to 1.44 on q/k/v, 1.35 to 1.40 on `o` and 1.41 to 1.48 on `down` (missed). In the model the add and norm write the codes of q/k/v and gate/up, and SwiGLU those of `down` (above), so only `o` and the first q/k/v of a range pay the standalone pass.
+
 ### FP8 in 0.3.0: what fell short
 
 Two kernel targets were missed, and one kernel falls short of BF16's share of the ceiling; all three stay as they are in 0.3.0:
