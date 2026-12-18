@@ -23,13 +23,13 @@ use torclm_model::RequestId;
 
 use crate::config::{ConfigError, EngineConfig};
 use crate::events::{Event, FinishReason, Health, Limits, RequestOptions, SubmitError};
-use crate::greedy::{check_finite, log_softmax, top_k};
 use crate::request::{Queue, Seq};
 use crate::scheduler::{Plan, build_batch, schedule};
 use crate::thread::HealthCell;
-use crate::{EngineError, Step, apply_penalties, sample};
+use crate::{EngineError, Step};
 
 mod phases;
+mod sampling;
 
 use phases::Lap;
 pub use phases::PhaseTimes;
@@ -311,7 +311,9 @@ impl<S: Step> EngineCore<S> {
 
         let bound = self.limits.bound();
         let mut rows = logits.into_iter();
-        let mut endings = Vec::new();
+        // First every entry's bookkeeping, collecting the rows to choose from; then the rows
+        // chosen together (in parallel from `PARALLEL_MIN_ROWS`); then the ids sent in plan order.
+        let mut chosen_from = Vec::new();
         for entry in &plan.entries {
             // The logit rows come in plan order, one per entry that wants logits.
             let row = entry.wants_logits.then(|| rows.next()).flatten();
@@ -324,13 +326,11 @@ impl<S: Step> EngineCore<S> {
                 // A table and the pool disagree: a bug, as for a refused release.
                 panic!("request {}'s blocks cannot be published: {err}", entry.id.0);
             }
-            let (Some(row), Some(request)) = (row, self.requests.get_mut(&entry.id)) else {
-                continue;
-            };
-            if let Some(ending) = next_id(seq, request, row, bound) {
-                endings.push((entry.id, ending));
+            if let (Some(row), true) = (row, self.requests.contains_key(&entry.id)) {
+                chosen_from.push((entry.id, row));
             }
         }
+        let endings = self.choose_and_send(chosen_from, bound);
         for (id, ending) in endings {
             self.end(id, ending);
             report.finished.push(id);
@@ -506,67 +506,4 @@ fn check_writes(queue: &Queue, plan: &Plan, alloc: &BlockAllocator) -> Result<()
         }
     }
     Ok(())
-}
-
-/// Chooses `seq`'s next id from its logits `row` (forced, else sampled keyed by the id's
-/// position), sends it, and returns how the request ends, if it does.
-fn next_id(seq: &mut Seq, request: &mut Request, row: Vec<f32>, bound: usize) -> Option<Ending> {
-    let index = request.generated;
-    // The id's position: the prompt length plus its index in the reply.
-    let position = seq.tokens.len();
-    let options = &request.options;
-    let chosen = match options.forced.get(index) {
-        Some(&id) => check_finite(&row).map(|()| id),
-        None => {
-            let position = u32::try_from(position).unwrap_or(u32::MAX);
-            if options.sampling.penalized() && !request.counts.is_empty() {
-                // The penalties apply to a copy: the logprobs and captured logits stay raw (as
-                // vLLM's default `raw_logprobs`).
-                let mut penalized = row.clone();
-                apply_penalties(&mut penalized, &options.sampling, &request.counts);
-                sample(&penalized, &options.sampling, position)
-            } else {
-                sample(&row, &options.sampling, position)
-            }
-        }
-    };
-    let id = match chosen {
-        Ok(id) => id,
-        Err(e) => {
-            return Some(Ending::Failed(format!("generated position {index}: {e}")));
-        }
-    };
-    let top_logprobs = if options.top_logprobs > 0 {
-        top_k(&log_softmax(&row), options.top_logprobs)
-    } else {
-        Vec::new()
-    };
-    let logits = options.capture_logits.then_some(row);
-    // The first token says how much of the prompt the cache held (admitted before it was sent).
-    let cached_tokens = (index == 0).then(|| seq.cached_tokens.unwrap_or(0));
-    seq.tokens.push(id);
-    request.generated += 1;
-    if options.sampling.penalized() {
-        *request.counts.entry(id).or_insert(0) += 1;
-    }
-    let sent = request.events.send(Event::Token {
-        id,
-        top_logprobs,
-        logits,
-        cached_tokens,
-    });
-    if sent.is_err() {
-        // Nobody listens: a cancel.
-        return Some(Ending::Gone);
-    }
-    if options.stop_ids.contains(&id) {
-        Some(Ending::Finished(FinishReason::Eos))
-    } else if options.max_tokens == Some(request.generated) {
-        Some(Ending::Finished(FinishReason::MaxTokens))
-    } else if seq.tokens.len() >= bound {
-        // Prompt + reply fill the bound: there is no position for another id.
-        Some(Ending::Finished(FinishReason::ContextFull))
-    } else {
-        None
-    }
 }

@@ -6,6 +6,11 @@
 //! `t` with probability `p_t`, needs no sequential cumulative scan, and is the shape the M4 GPU
 //! sampler computes in parallel (one Philox draw per token, one argmin).
 
+mod rows;
+pub use rows::{
+    MAX_THREADS, PARALLEL_MIN_ROWS, SampleInput, SampleOutput, sample_rows, threads_for,
+};
+
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;

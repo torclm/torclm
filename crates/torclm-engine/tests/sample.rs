@@ -410,3 +410,107 @@ fn resolve_takes_and_checks_the_penalties() {
         }
     }
 }
+
+/// A tiny deterministic generator for the batches (SplitMix64).
+struct Mix(u64);
+
+impl Mix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+#[test]
+fn parallel_sampling_equals_serial() {
+    use torclm_engine::sample::{SampleInput, sample_rows};
+    let mut rng = Mix(7);
+    for _ in 0..64 {
+        let n = 1 + rng.below(32) as usize;
+        let vocab = 64 + rng.below(200) as usize;
+        let mut counts = Vec::new();
+        for _ in 0..n {
+            let mut c = HashMap::new();
+            for _ in 0..rng.below(6) {
+                c.insert(rng.below(vocab as u64) as u32, 1 + rng.below(3) as u32);
+            }
+            counts.push(c);
+        }
+        let mut rows = Vec::new();
+        for _ in 0..n {
+            let mut row: Vec<f32> = (0..vocab).map(|_| rng.unit() * 12.0 - 6.0).collect();
+            if rng.below(16) == 0 {
+                row[rng.below(vocab as u64) as usize] = f32::NAN;
+            }
+            rows.push(row);
+        }
+        let inputs: Vec<_> = (0..n)
+            .map(|i| {
+                let penalized = rng.below(2) == 0;
+                let sampling = Sampling {
+                    temperature: [0.0, 0.3, 0.7, 1.0, 1.7][rng.below(5) as usize],
+                    top_k: [0, 1, 5, 40][rng.below(4) as usize],
+                    top_p: [1.0, 0.95, 0.5][rng.below(3) as usize],
+                    presence_penalty: if penalized { 0.5 } else { 0.0 },
+                    frequency_penalty: if penalized { -0.25 } else { 0.0 },
+                    seed: rng.next(),
+                };
+                (
+                    (rng.below(8) == 0).then_some(rng.below(8) as u32),
+                    sampling,
+                    rng.below(5000) as u32,
+                    (penalized && !counts[i].is_empty()).then_some(i),
+                    [0, 0, 3][rng.below(3) as usize],
+                )
+            })
+            .collect();
+        let batch = || -> Vec<_> {
+            rows.iter()
+                .zip(&inputs)
+                .map(
+                    |(row, &(forced, sampling, position, counts_of, top_logprobs))| {
+                        (
+                            row.clone(),
+                            SampleInput {
+                                forced,
+                                sampling,
+                                position,
+                                penalty_counts: counts_of.map(|i| &counts[i]),
+                                top_logprobs,
+                            },
+                        )
+                    },
+                )
+                .collect()
+        };
+        let serial = sample_rows(batch(), 1);
+        assert_eq!(serial.len(), n);
+        for threads in [2, 4] {
+            let parallel = sample_rows(batch(), threads);
+            assert_eq!(parallel.len(), n);
+            for (a, b) in serial.iter().zip(&parallel) {
+                match (&a.chosen, &b.chosen) {
+                    (Ok(x), Ok(y)) => assert_eq!(x, y),
+                    (Err(x), Err(y)) => assert_eq!(x.to_string(), y.to_string()),
+                    other => panic!("serial and {threads} threads differ: {other:?}"),
+                }
+                assert_eq!(a.top_logprobs, b.top_logprobs);
+                let same_bits = a
+                    .row
+                    .iter()
+                    .zip(&b.row)
+                    .all(|(x, y)| x.to_bits() == y.to_bits());
+                assert!(same_bits && a.row.len() == b.row.len());
+            }
+        }
+    }
+}
