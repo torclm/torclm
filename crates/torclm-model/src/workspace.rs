@@ -11,10 +11,9 @@
 //! [`swap_streams`](Workspace::swap_streams) makes the result the hidden state.
 
 use crate::blocks::A8Scratch;
-use crate::{DeviceBatch, MAX_LOGIT_ROWS, ModelError, ModelShape, StepBatch};
+use crate::{DeviceBatch, MAX_LOGIT_ROWS, ModelError, ModelShape, StepBatch, StepInputs};
 use cuda_core::DeviceBuffer;
-use torclm_gpu::copy::buffer_prefix_to_host;
-use torclm_gpu::{Gpu, GpuError};
+use torclm_gpu::{Gpu, GpuError, PinnedBuffer};
 use torclm_kernels::Bf16;
 use torclm_kernels::attention_decode::scratch_len;
 
@@ -49,6 +48,11 @@ pub struct Workspace {
     pub logit_in: DeviceBuffer<Bf16>,
     /// The logits, `MAX_LOGIT_ROWS x vocab`.
     pub logits: DeviceBuffer<Bf16>,
+    /// The logits on the host, `MAX_LOGIT_ROWS x vocab` of page-locked memory, allocated once:
+    /// where [`logits_to_host`](Workspace::logits_to_host) copies a step's logits before it
+    /// widens them. Invariant (design §3.1, for later work such as logprobs or a GPU sampler):
+    /// nothing reads this buffer after the next step that writes it is launched.
+    logits_host: PinnedBuffer<Bf16>,
     /// The batch on the device. Its own field, so a layer reads the positions and tables while
     /// it writes the activation buffers. Validated by [`upload_batch`](Workspace::upload_batch).
     pub batch: DeviceBatch,
@@ -59,19 +63,15 @@ pub struct Workspace {
     rows: usize,
 }
 
-/// The 32-bit words the uploaded batch holds per row: the token id, the RoPE rows' position and
-/// slot, the paged rows' position and sequence, and the row's index in its kind's row set.
-pub const INDEX_WORDS_PER_ROW: u64 = 6;
-
 impl Workspace {
     /// The bytes the workspace takes for `rows` rows and `logit_rows` rows of logits: what
-    /// [`Workspace::new`] allocates, and what the memory plan counts, with the batch's index
-    /// buffers, replaced at every step with exactly the rows of the batch: [`INDEX_WORDS_PER_ROW`]
-    /// 32-bit words a row; and the decode attention's scratch, FP32, sized for the model's longest
-    /// context (`attention_decode::scratch_len(heads, head_dim, max_positions)`, whatever `rows`).
-    /// Not counted: the step's block-table matrix (one word per table entry, a few KB to a few
-    /// tens of KB) and the prefill tiles (two words per tile of at most 64 rows of one request),
-    /// which the host reserve absorbs. An overflow gives `u64::MAX`, which no plan accepts.
+    /// [`Workspace::new`] allocates, and what the memory plan counts: the activation buffers;
+    /// the step's fixed inputs for `rows` rows and the model's longest context, with their two
+    /// pinned staging areas ([`StepInputs::bytes`]); the pinned copy of the logits (`logit_rows
+    /// x vocab` BF16 values, host memory, but the same memory on a unified-memory machine); and
+    /// the decode attention's scratch, FP32, sized for the model's longest context
+    /// (`attention_decode::scratch_len(heads, head_dim, max_positions)`, whatever `rows`). An
+    /// overflow gives `u64::MAX`, which no plan accepts.
     pub fn bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> u64 {
         Self::checked_bytes(shape, rows, logit_rows).unwrap_or(u64::MAX)
     }
@@ -87,11 +87,13 @@ impl Workspace {
             .checked_add(sizes.kv.checked_mul(2)?)?
             .checked_add(sizes.inter.checked_mul(3)?)?
             .checked_add(sizes.logit_in)?
-            .checked_add(sizes.logits)?;
+            .checked_add(sizes.logits.checked_mul(2)?)?;
         let scratch = scratch_len(shape.heads, shape.head_dim, shape.max_positions)? as u64;
+        let inputs = StepInputs::bytes(rows, shape.max_positions);
+        (inputs != u64::MAX).then_some(())?;
         bf16_values
             .checked_mul(2)?
-            .checked_add((rows as u64).checked_mul(4 * INDEX_WORDS_PER_ROW)?)?
+            .checked_add(inputs)?
             .checked_add(scratch.checked_mul(4)?)
     }
 
@@ -125,9 +127,7 @@ impl Workspace {
                 block: "workspace",
                 detail: format!("{len} values do not fit the address space"),
             })?;
-            DeviceBuffer::<Bf16>::zeroed(gpu.stream(), len)
-                .map_err(GpuError::driver("allocating the workspace"))
-                .map_err(ModelError::from)
+            torclm_gpu::alloc::zeroed::<Bf16>(gpu.stream(), len).map_err(ModelError::from)
         };
         Ok(Workspace {
             stream_a: bf16(sizes.hidden)?,
@@ -146,7 +146,11 @@ impl Workspace {
             act: bf16(sizes.inter)?,
             logit_in: bf16(sizes.logit_in)?,
             logits: bf16(sizes.logits)?,
-            batch: DeviceBatch::empty(gpu, scratch)?,
+            logits_host: PinnedBuffer::new(
+                gpu.context(),
+                usize::try_from(sizes.logits).map_err(|_| overflow())?,
+            )?,
+            batch: DeviceBatch::new(gpu, scratch, rows, shape.max_positions)?,
             a8: A8Scratch::empty(gpu)?,
             shape: *shape,
             rows,
@@ -181,10 +185,11 @@ impl Workspace {
     /// Checks `batch` (positions below `capacity`, the slots of the KV pool, and blocks inside
     /// it; ids below the vocabulary; positions inside the model's RoPE table; no more rows than
     /// the workspace holds) and uploads it: ids, slots, block tables ([`Tables::Identity`]
-    /// resolved to the whole pool in order, blocks `0..capacity / 16`) and the rows by kind,
-    /// waiting for the copies (the GB10 copy rule). A slot twice is refused. Nothing is launched
-    /// before this succeeds, so a damaged id, position or table is an error here, never an
-    /// out-of-bounds access later.
+    /// resolved to the whole pool in order, blocks `0..capacity / 16`), the rows by kind and the
+    /// logit rows, staged into the fixed inputs: the copies are queued ahead of the step's
+    /// kernels on the GPU's stream, not waited for (`DeviceBatch`). A slot twice is refused.
+    /// Nothing is launched before this succeeds, so a damaged id, position or table is an error
+    /// here, never an out-of-bounds access later.
     ///
     /// [`Tables::Identity`]: crate::Tables::Identity
     pub fn upload_batch(
@@ -206,8 +211,9 @@ impl Workspace {
                 ),
             });
         }
-        // Everything is built first and assigned together: an error leaves the previous batch
-        // whole (and the decode scratch is kept, never reallocated).
+        // A batch refused by the checks above (or the layout's and the fixed inputs' in
+        // `replace`) leaves the previous batch whole; the decode scratch is kept, never
+        // reallocated.
         self.batch
             .replace(gpu, batch, capacity, self.shape.max_positions)
     }
@@ -236,11 +242,14 @@ impl Workspace {
     }
 
     /// The first `rows` rows of the logits, as `f32` rows of `vocab` values: row `i` is the
-    /// logits of `batch.logit_rows()[i]`. Waits for the work queued before it. Only the
-    /// `rows x vocab` values wanted cross to the host, not the whole buffer.
-    pub fn logits_to_host(&self, gpu: &Gpu, rows: usize) -> Result<Vec<Vec<f32>>, ModelError> {
+    /// logits of `batch.logit_rows()[i]`. Only the `rows x vocab` values wanted cross to the
+    /// host, copied into the pinned `logits_host` and widened from there: one asynchronous copy
+    /// and one synchronize, which waits for the step's work queued before it.
+    pub fn logits_to_host(&mut self, gpu: &Gpu, rows: usize) -> Result<Vec<Vec<f32>>, ModelError> {
         let wanted = self.check_rows("logits_to_host", rows, MAX_LOGIT_ROWS)? * self.shape.vocab;
-        let host = buffer_prefix_to_host(gpu, &self.logits, wanted)?;
+        let host = self
+            .logits_host
+            .copy_prefix_from_device(gpu.stream(), &self.logits, wanted)?;
         Ok(host
             .chunks(self.shape.vocab)
             .map(|row| row.iter().map(|v| v.to_f32()).collect())

@@ -24,6 +24,11 @@ pub enum Rule {
     Bytecode,
     /// An absolute home folder (`/Users/<name>/`, `/home/<name>/`) in a file: a private path.
     HomePath,
+    /// `device-alloc-through-torclm-gpu`: a device allocation (`DeviceBuffer::zeroed`,
+    /// `::from_host`, `::uninit…`) in the sources of `torclm-model`, `torclm-kernels`,
+    /// `torclm-engine` or a model family, where every allocation goes through
+    /// `torclm_gpu::alloc` (which counts them: a step must make none).
+    DeviceAlloc,
 }
 
 impl fmt::Display for Rule {
@@ -37,6 +42,7 @@ impl fmt::Display for Rule {
             Rule::Unreadable => "Unreadable",
             Rule::Bytecode => "Bytecode",
             Rule::HomePath => "HomePath",
+            Rule::DeviceAlloc => "DeviceAlloc",
         })
     }
 }
@@ -322,9 +328,69 @@ fn check_file(rel: &Path, text: &str, out: &mut Vec<Violation>) {
         );
     }
 
+    if !in_tests && !is_self && counted_crate(&unix) {
+        for (i, line) in code_lines(text) {
+            if let Some(call) = device_alloc(line) {
+                push(
+                    i,
+                    Rule::DeviceAlloc,
+                    format!(
+                        "`DeviceBuffer::{call}` outside torclm-gpu: allocate through \
+                         `torclm_gpu::alloc` (device-alloc-through-torclm-gpu)"
+                    ),
+                );
+            }
+        }
+    }
+
     if let Some(module) = kernel_module(&unix) {
         check_kernel_prefix(text, module, &mut push);
     }
+}
+
+/// The sources whose device allocations must go through `torclm_gpu::alloc`.
+const COUNTED_CRATES: [&str; 3] = [
+    "crates/torclm-model/src/",
+    "crates/torclm-kernels/src/",
+    "crates/torclm-engine/src/",
+];
+
+/// `crates/torclm-{model,kernels,engine}/src/…` and `models/<family>/src/…`.
+fn counted_crate(unix: &str) -> bool {
+    COUNTED_CRATES.iter().any(|c| unix.starts_with(c))
+        || unix
+            .strip_prefix("models/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(_, rest)| rest.starts_with("src/"))
+}
+
+/// The allocating constructor a line calls on `DeviceBuffer` (`zeroed`, `from_host` or
+/// `uninit…`), with or without a turbofish (`DeviceBuffer::<u32>::zeroed(`).
+fn device_alloc(line: &str) -> Option<&'static str> {
+    const TYPE: &str = "DeviceBuffer::";
+    line.match_indices(TYPE).find_map(|(i, _)| {
+        if line[..i].chars().next_back().is_some_and(is_ident) {
+            return None;
+        }
+        let mut rest = &line[i + TYPE.len()..];
+        if let Some(generic) = rest.strip_prefix('<') {
+            // Skip the turbofish's balanced angle brackets, then `::`.
+            let mut depth = 1usize;
+            let end = generic.char_indices().find_map(|(j, c)| {
+                match c {
+                    '<' => depth += 1,
+                    '>' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(j)
+            })?;
+            rest = generic[end + 1..].strip_prefix("::")?;
+        }
+        ["zeroed(", "from_host(", "uninit"]
+            .into_iter()
+            .find(|call| rest.starts_with(call))
+            .map(|call| call.trim_end_matches('('))
+    })
 }
 
 /// Non-comment lines with their 1-based numbers.

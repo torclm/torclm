@@ -75,6 +75,5 @@ pub fn upload_rope_table_from_pos_freqs(
 }
 
 fn upload(gpu: &Gpu, table: &[Bf16]) -> Result<DeviceBuffer<Bf16>, GpuError> {
-    DeviceBuffer::from_host(gpu.stream(), table)
-        .map_err(GpuError::driver("uploading the RoPE table"))
+    torclm_gpu::alloc::from_host(gpu.stream(), table)
 }

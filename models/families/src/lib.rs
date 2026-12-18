@@ -19,6 +19,13 @@ pub const VLLM_REASONING_PARSER: &str = "qwen3";
 /// Every family this engine runs.
 pub const FAMILIES: &[&FamilyEntry] = &[&torclm_qwen3::FAMILY];
 
+/// Writes a tiny random checkpoint (`config.json` and `model.safetensors`, two layers, a
+/// vocabulary of 1,024, 64 positions) of the first family into `dir`: a real model folder of a
+/// few MB, for the GPU checks that drive whole steps through the engine.
+pub fn write_tiny_checkpoint(dir: &Path) -> Result<(), String> {
+    torclm_qwen3::checks::write_tiny_checkpoint(dir)
+}
+
 /// Every architecture some family handles, in registry order.
 pub fn supported() -> Vec<String> {
     FAMILIES

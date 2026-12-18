@@ -42,7 +42,9 @@ use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread};
-use torclm_gpu::{GpuError, KernelResources, UploadBuffer, kernel_resources};
+use torclm_gpu::{
+    FixedInput, GpuError, KernelResources, StagingArea, UploadBuffer, kernel_resources,
+};
 
 use crate::paged::Uploader;
 use crate::registry::ModuleInfo;
@@ -287,16 +289,13 @@ impl RopeRows {
     ) -> Result<Self, GpuError> {
         check_rope_rows(positions, slots, table_positions, slot_capacity).map_err(Self::refusal)?;
         Self::upload(
-            stream,
             positions,
             slots,
             table_positions,
             slot_capacity,
-            &mut |_, host| {
-                DeviceBuffer::from_host(stream, host)
-                    .map_err(GpuError::driver("uploading RoPE rows"))
-            },
+            &mut |_, host| crate::paged::fresh(stream, host),
         )
+        .and_then(|rows| crate::paged::waited(stream, rows, "waiting for RoPE rows"))
     }
 
     /// [`new`](Self::new), uploading into `buffers` (positions, then slots) instead of fresh
@@ -311,12 +310,37 @@ impl RopeRows {
     ) -> Result<Self, GpuError> {
         check_rope_rows(positions, slots, table_positions, slot_capacity).map_err(Self::refusal)?;
         Self::upload(
-            stream,
             positions,
             slots,
             table_positions,
             slot_capacity,
             &mut |i, host| buffers[i].upload(stream, host),
+        )
+        .and_then(|rows| crate::paged::waited(stream, rows, "waiting for RoPE rows"))
+    }
+
+    /// The same checks as [`new`](Self::new) (a slot twice included), then the positions and the
+    /// slots staged into `inputs` through `area` ([`FixedInput::stage`]): queued on `stream`,
+    /// **not waited for**.
+    pub fn staged(
+        stream: &CudaStream,
+        inputs: (&mut FixedInput<u32>, &mut FixedInput<u32>),
+        area: &mut StagingArea<'_>,
+        (positions, slots): (&[u32], &[u32]),
+        table_positions: usize,
+        slot_capacity: usize,
+    ) -> Result<Self, GpuError> {
+        check_rope_rows(positions, slots, table_positions, slot_capacity).map_err(Self::refusal)?;
+        let (a, b) = inputs;
+        Self::upload(
+            positions,
+            slots,
+            table_positions,
+            slot_capacity,
+            &mut |i, host| match i {
+                0 => a.stage(stream, area, host),
+                _ => b.stage(stream, area, host),
+            },
         )
     }
 
@@ -336,16 +360,13 @@ impl RopeRows {
             .and_then(|()| check_distinct_slots(slots))
             .map_err(Self::refusal)?;
         Self::upload(
-            stream,
             positions,
             slots,
             table_positions,
             slot_capacity,
-            &mut |_, host| {
-                DeviceBuffer::from_host(stream, host)
-                    .map_err(GpuError::driver("uploading RoPE rows"))
-            },
+            &mut |_, host| crate::paged::fresh(stream, host),
         )
+        .and_then(|rows| crate::paged::waited(stream, rows, "waiting for RoPE rows"))
     }
 
     fn refusal(detail: String) -> GpuError {
@@ -357,25 +378,20 @@ impl RopeRows {
 
     /// Uploads checked rows with `up` (given the field's index and its values; it returns a
     /// buffer holding exactly those values: a private closure of this type's constructors).
+    /// Waits for nothing: the constructors that promise the copies done wait after it.
     fn upload(
-        stream: &CudaStream,
         positions: &[u32],
         slots: &[u32],
         table_positions: usize,
         slot_capacity: usize,
         up: Uploader<'_>,
     ) -> Result<Self, GpuError> {
-        let rows = Self {
+        Ok(Self {
             positions: up(0, positions)?,
             slots: up(1, slots)?,
             table_positions,
             slot_capacity,
-        };
-        // The copies must finish before the kernel reads (GB10 copy rule).
-        stream
-            .synchronize()
-            .map_err(GpuError::driver("waiting for RoPE rows"))?;
-        Ok(rows)
+        })
     }
 
     /// The number of rows.

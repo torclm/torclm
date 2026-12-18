@@ -344,7 +344,9 @@ pub fn check_gather_logit_rows(
 /// This is the first step of the head: gather the logit rows, apply the final norm to those
 /// rows, then [`lm_head`] into `ws.logits`. RMSNorm is per row, so gathering first gives the
 /// same bits as norming every row first, for far less work on a prefill. Rows of the logits
-/// follow `batch.logit_rows()` (a row asked for twice is computed twice: harmless).
+/// follow `batch.logit_rows()` (a row asked for twice is computed twice: harmless). `indices`
+/// are those rows on the device, staged with the batch (`DeviceBatch::logit_rows`): nothing is
+/// uploaded or allocated here. Refused when `indices` does not hold one index per logit row.
 #[allow(clippy::too_many_arguments)]
 pub fn gather_logit_rows(
     gpu: &Gpu,
@@ -353,19 +355,26 @@ pub fn gather_logit_rows(
     rows: usize,
     width: usize,
     logit_rows: &[usize],
+    indices: &DeviceBuffer<u32>,
     out: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
     check_gather_logit_rows(rows, width, logit_rows, src.len(), out.len())?;
+    if indices.len() != logit_rows.len() {
+        return Err(shape_error(
+            "gather_logit_rows",
+            format!(
+                "{} staged indices for {} logit rows",
+                indices.len(),
+                logit_rows.len()
+            ),
+        ));
+    }
     if logit_rows.is_empty() {
         return Ok(());
     }
-    // Each index is below `rows` <= the step's rows, so it fits 32 bits.
-    let indices: Vec<u32> = logit_rows.iter().map(|&r| r as u32).collect();
-    let indices = DeviceBuffer::from_host(gpu.stream(), &indices)
-        .map_err(torclm_gpu::GpuError::driver("uploading the logit rows"))?;
     Ok(kernels
         .embed
-        .gather_rows(gpu.stream(), src, width, rows, &indices, out)?)
+        .gather_rows(gpu.stream(), src, width, rows, indices, out)?)
 }
 
 /// `rows` rows of `hidden` values through a `[vocab][hidden]` projection into `rows` rows of

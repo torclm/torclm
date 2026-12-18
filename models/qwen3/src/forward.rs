@@ -359,7 +359,8 @@ impl Forward for Qwen3Forward {
         let (s, ws, n) = (&self.shape, &mut *run.ws, wanted.len());
         let final_norm = arena.view_as::<Bf16>(gpu, &self.final_norm)?;
         let lm_head_w = arena.view_as::<Bf16>(gpu, &self.lm_head)?;
-        gather_logit_rows(gpu, kern, &ws.stream_a, rows, s.hidden, wanted, &mut ws.logit_in)?;
+        let indices = ws.batch.logit_rows();
+        gather_logit_rows(gpu, kern, &ws.stream_a, rows, s.hidden, wanted, indices, &mut ws.logit_in)?;
         rms_norm(gpu, kern, &ws.logit_in, &final_norm, n, s.hidden, self.eps, &mut ws.normed)?;
         lm_head(gpu, kern, &ws.normed, &lm_head_w, n, s.hidden, s.vocab, &mut ws.logits)
     }

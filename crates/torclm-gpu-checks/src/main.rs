@@ -31,6 +31,7 @@ mod probe;
 mod proofs;
 mod sass;
 mod speed;
+mod staging;
 
 use std::path::Path;
 use std::process::ExitCode;

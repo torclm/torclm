@@ -33,7 +33,6 @@
 
 use std::path::Path;
 
-use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 use torclm_model::{HfOverrides, KvDtype, KvHost, Run, StepBatch};
@@ -204,7 +203,7 @@ fn set_hidden(gpu: &Gpu, loaded: &mut Loaded, x: &[f64]) -> Result<(), String> {
         }
         *h = bits;
     }
-    loaded.ws.stream_a = DeviceBuffer::from_host(gpu.stream(), &host).map_err(text)?;
+    loaded.ws.stream_a = torclm_gpu::alloc::from_host(gpu.stream(), &host).map_err(text)?;
     Ok(())
 }
 

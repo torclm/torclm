@@ -1,7 +1,8 @@
 //! The step batch refuses what a step must not compute, on the CPU, before any launch.
 
 use torclm_model::{
-    BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, SeqBlocks, StepBatch, Tables,
+    BatchError, BatchLayout, MAX_LOGIT_ROWS, ModelError, RequestId, Row, RowKind, SeqBlocks,
+    StepBatch, StepInputs, Tables,
 };
 
 fn row(request: u64, position: u32, token: u32) -> Row {
@@ -285,4 +286,57 @@ fn check_fits_refuses_a_block_outside_the_cache() {
             blocks: 9
         })
     );
+}
+
+#[test]
+fn fixed_inputs_are_sized_for_step_rows() {
+    // The 8B shape's longest context, 40,960 positions: tables of 40,960 / 16 = 2,560 entries.
+    assert_eq!(StepInputs::table_stride(40_960), 2_560);
+    assert_eq!(StepInputs::table_stride(40_961), 2_561);
+    // At 2,048 rows: ids, the RoPE positions and slots, the paged positions and sequences, the
+    // decode rows and the prompt rows, one word a row each (7 x 2,048 = 14,336); the prompt
+    // tiles, two words a tile and at most one tile a row (4,096); one table of 2,560 entries a
+    // sequence, at most one sequence a row (2,048 x 2,560 = 5,242,880); 64 logit rows.
+    let words = 14_336 + 4_096 + 5_242_880 + 64;
+    assert_eq!(words, 5_261_376);
+    assert_eq!(StepInputs::words(2_048, 40_960), Some(words));
+    // The device buffers and two pinned staging areas of the same size, 4 bytes a word:
+    // 3 x 5,261,376 x 4 = 63,136,512 bytes.
+    assert_eq!(StepInputs::bytes(2_048, 40_960), 63_136_512);
+    // YaRN's 131,072 positions: tables of 8,192 entries.
+    assert_eq!(
+        StepInputs::words(2_048, 131_072),
+        Some(2_048 * 9 + 2_048 * 8_192 + 64)
+    );
+    assert_eq!(StepInputs::words(usize::MAX, 40_960), None);
+    assert_eq!(StepInputs::bytes(usize::MAX, 40_960), u64::MAX);
+}
+
+#[test]
+fn a_batch_beyond_the_fixed_inputs_is_refused() {
+    let refused = |r: Result<(), ModelError>| {
+        matches!(
+            r,
+            Err(ModelError::Shape {
+                block: "workspace",
+                ..
+            })
+        )
+    };
+    // Steps of up to 4 rows, contexts of up to 64 positions: tables of 4 entries.
+    let layout = |rows: Vec<Row>, tables: Vec<SeqBlocks>| {
+        let batch = StepBatch::with_tables(rows, vec![0], tables).unwrap();
+        BatchLayout::of(&batch, 1024).unwrap()
+    };
+    let fits = layout(prompt(&[1, 2, 3, 4]), vec![table(1, &[7, 8, 9, 10])]);
+    assert!(StepInputs::check(4, 64, &fits, 1).is_ok());
+    // `step_rows + 1` rows.
+    let five = layout(prompt(&[1, 2, 3, 4, 5]), vec![table(1, &[7])]);
+    assert!(refused(StepInputs::check(4, 64, &five, 1)));
+    // A table wider than the stride (5 entries; 64 positions hold 4).
+    let wide = layout(prompt(&[1]), vec![table(1, &[7, 8, 9, 10, 11])]);
+    assert!(refused(StepInputs::check(4, 64, &wide, 1)));
+    assert!(StepInputs::check(4, 65, &wide, 1).is_ok());
+    // More logit rows than the head gathers.
+    assert!(refused(StepInputs::check(4, 64, &fits, MAX_LOGIT_ROWS + 1)));
 }

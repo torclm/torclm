@@ -34,7 +34,7 @@ mod workspace;
 pub use batch::{
     BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, SeqBlocks, StepBatch, Tables,
 };
-pub use device_batch::{BatchLayout, DeviceBatch, PromptRun};
+pub use device_batch::{BatchLayout, DeviceBatch, PromptRun, StepInputs};
 pub use family::{
     Family, FamilyEntry, Forward, ModelShape, OpenFamily, Run, forward, forward_marked, read_config,
 };
@@ -44,7 +44,7 @@ pub use precision::{
 };
 pub use quant::WeightFormat;
 pub use state::{KvCache, KvDtype, KvHost, LayerKv, LayerKvMut, LayerState, StateSpec};
-pub use workspace::{INDEX_WORDS_PER_ROW, Workspace};
+pub use workspace::Workspace;
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};
 pub use error::{LoadError, ModelError};

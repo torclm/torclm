@@ -16,7 +16,7 @@
 //! the same bits.
 
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Gpu, GpuError, PrefixMut, prefix_mut};
+use torclm_gpu::{Gpu, PrefixMut, prefix_mut};
 use torclm_kernels::Bf16;
 use torclm_kernels::gemv::MAX_ROWS as GEMV_MAX_ROWS;
 use torclm_kernels::registry::{Kernels, LinearRoute, Projection};
@@ -259,10 +259,9 @@ impl A8Scratch {
             ));
         }
         let codes = product("a8", rows, max_k)?;
-        let allocating = || GpuError::driver("allocating the W8A8 scratch");
         Ok(A8Scratch {
-            codes: DeviceBuffer::zeroed(gpu.stream(), codes).map_err(allocating())?,
-            scales: DeviceBuffer::zeroed(gpu.stream(), codes / 128).map_err(allocating())?,
+            codes: torclm_gpu::alloc::zeroed(gpu.stream(), codes)?,
+            scales: torclm_gpu::alloc::zeroed(gpu.stream(), codes / 128)?,
             ready: None,
         })
     }
