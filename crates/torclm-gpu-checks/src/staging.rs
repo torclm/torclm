@@ -307,6 +307,7 @@ fn engine_steps_allocate_nothing(gpu: &Gpu, scratch: &Path) -> Result<(), String
         context: POSITIONS as usize,
         kv_tokens: REQUESTS as usize * POSITIONS as usize,
         step_rows: STEP_ROWS,
+        max_running: REQUESTS as usize,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: PrecisionConfig::default(),

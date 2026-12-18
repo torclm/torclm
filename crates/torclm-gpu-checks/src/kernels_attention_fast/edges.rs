@@ -12,7 +12,9 @@ use torclm_kernels::attention_prefill_mma::AttentionPrefillMmaKernels;
 use torclm_kernels::paged::{BLOCK_SIZE, PagedRows, RowSet};
 use torclm_reference::compare::bounds;
 
-use super::{Kind, Launch, Pool, Request, decode_scratch, reference, run, run_paged, want_of};
+use super::{
+    Kind, Launch, Pool, Request, decode_scratch, exact_splits, reference, run, run_paged, want_of,
+};
 use crate::kernels_attention::{HEAD_DIM, HEADS, KV_HEADS, SLOT, table_matrix};
 use crate::kernels_rows::{text, zeroed};
 use crate::kit::{expect_pass, random_bf16, small_integers, upload};
@@ -212,6 +214,7 @@ pub(super) fn run_with_scale(
                 scale,
                 &mut decode_scratch(gpu, paged.positions_end())?,
                 &mut out,
+                exact_splits(&paged),
             ),
     }
     .map_err(text)?;
@@ -411,7 +414,19 @@ pub(super) fn attention_fast_refuses_bad_launches(
             &mut scratch
         };
         let d = decode.attention(
-            s, q, cache, cache, paged, &d_rows, heads, kv, hd, sc, scratch, out,
+            s,
+            q,
+            cache,
+            cache,
+            paged,
+            &d_rows,
+            heads,
+            kv,
+            hd,
+            sc,
+            scratch,
+            out,
+            exact_splits(paged),
         );
         for (kernel, result) in [("prefill", p), ("prefill_mma", pm), ("decode", d)] {
             match (i == 0 || (short_s && kernel != "decode"), result) {

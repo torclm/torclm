@@ -89,13 +89,21 @@ impl<S: Step> EngineCore<S> {
     /// An engine over `model` with the limits of `config` ([`EngineConfig::check`]), its
     /// allocator over `min(model.pool_blocks(), block_limit)` blocks. Refuses a step budget that
     /// differs from the model's ([`ConfigError::StepRowsDiffer`]: the model's workspace holds that
-    /// many rows, one source for both).
+    /// many rows, one source for both), and more running requests than the model's step holds
+    /// ([`ConfigError::RunningAboveModel`]).
     pub fn new(model: S, config: EngineConfig) -> Result<EngineCore<S>, EngineError> {
         config.check()?;
         if config.step_rows != model.max_rows() {
             return Err(ConfigError::StepRowsDiffer {
                 step_rows: config.step_rows,
                 model_rows: model.max_rows(),
+            }
+            .into());
+        }
+        if config.max_running > model.max_sequences() {
+            return Err(ConfigError::RunningAboveModel {
+                max_running: config.max_running,
+                model_sequences: model.max_sequences(),
             }
             .into());
         }

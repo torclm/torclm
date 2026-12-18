@@ -433,8 +433,8 @@ impl AttentionDecodeKernels {
     /// Refused ([`GpuError::KernelLaunch`]), with nothing launched, as `attention` refuses (a
     /// head size other than 128, heads that are not a multiple of the key/value heads, a scale
     /// that is not finite, a row set of another launch, `q` or `out` too short or `q` off a
-    /// 16-byte boundary, a scratch too short), and when `cache` is not a pool of the
-    /// `pool_blocks · 16` slots `paged` addresses ([`KvFp8::check`]: codes of exactly
+    /// 16-byte boundary, a scratch too short, a split grid outside it), and when `cache` is not a
+    /// pool of the `pool_blocks · 16` slots `paged` addresses ([`KvFp8::check`]: codes of exactly
     /// `slots · kv_heads · 128` bytes on a 16-byte boundary, scales of exactly `slots · kv_heads`
     /// values).
     #[allow(clippy::too_many_arguments)]
@@ -451,6 +451,7 @@ impl AttentionDecodeKernels {
         scale: f32,
         scratch: &mut DeviceBuffer<f32>,
         out: &mut DeviceBuffer<Bf16>,
+        splits: usize,
     ) -> Result<(), GpuError> {
         const KERNEL: &str = "attention_decode_split_fp8";
         let fail = |detail: String| GpuError::KernelLaunch {
@@ -467,7 +468,7 @@ impl AttentionDecodeKernels {
             paged,
             rows,
             (heads, kv_heads, head_dim),
-            scratch,
+            (scratch, splits),
             out,
             &mut |group, scratch| {
                 let config = LaunchConfig1D::new(group.blocks, SPLIT_THREADS, 0);

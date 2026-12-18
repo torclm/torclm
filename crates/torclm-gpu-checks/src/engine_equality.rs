@@ -216,6 +216,8 @@ fn open_session<'g>(gpu: &'g Gpu, model_dir: &Path) -> Result<Session<'g>, Strin
         context: CONTEXT,
         kv_tokens: KV_TOKENS,
         step_rows: STEP_ROWS,
+        // Any engine the checks make over the session (up to the most a step returns logits for).
+        max_running: torclm_model::MAX_LOGIT_ROWS,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: crate::precision(),

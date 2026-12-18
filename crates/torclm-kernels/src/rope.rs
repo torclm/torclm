@@ -319,6 +319,17 @@ impl RopeRows {
         .and_then(|rows| crate::paged::waited(stream, rows, "waiting for RoPE rows"))
     }
 
+    /// The checks of [`new`](Self::new) ([`check_rope_rows`], a slot twice included), alone, as
+    /// the constructors refuse: what a caller runs before it gives up anything the constructor
+    /// would replace.
+    pub fn check(
+        (positions, slots): (&[u32], &[u32]),
+        table_positions: usize,
+        slot_capacity: usize,
+    ) -> Result<(), GpuError> {
+        check_rope_rows(positions, slots, table_positions, slot_capacity).map_err(Self::refusal)
+    }
+
     /// The same checks as [`new`](Self::new) (a slot twice included), then the positions and the
     /// slots staged into `inputs` through `area` ([`FixedInput::stage`]): queued on `stream`,
     /// **not waited for**.

@@ -396,6 +396,8 @@ fn compare(
         context,
         kv_tokens,
         step_rows,
+        // One request at a time (`generate`, `score`).
+        max_running: 1,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: crate::precision(),

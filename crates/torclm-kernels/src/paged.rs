@@ -153,9 +153,25 @@ impl PagedRows {
         waited(stream, rows, "waiting for paged rows")
     }
 
-    /// The same checks as [`new`](Self::new), then each field staged into its fixed input
-    /// (positions, sequences, tables) through `area` ([`FixedInput::stage`]): queued on `stream`,
-    /// **not waited for**. The kernels queued after it on `stream` read the staged values.
+    /// The check of [`new`](Self::new) ([`check_paged_rows`]), alone, as the constructors
+    /// refuse: what a caller runs before it gives up anything the constructor would replace.
+    pub fn check(
+        (positions, seq, tables): (&[u32], &[u32], &[u32]),
+        table_width: usize,
+        pool_blocks: usize,
+    ) -> Result<(), GpuError> {
+        check_paged_rows(positions, seq, tables, table_width, pool_blocks).map_err(refusal)
+    }
+
+    /// The same checks as [`new`](Self::new), on `tables` as rows of `table_width` entries, then
+    /// each field staged into its fixed input (positions, sequences, tables) through `area`
+    /// ([`FixedInput::stage`]): queued on `stream`, **not waited for**. The kernels queued after
+    /// it on `stream` read the staged values. The tables land at a fixed stride of
+    /// `table_stride` entries a sequence (one strided copy of the `table_width` entries used,
+    /// [`FixedInput::stage_2d`]), which is the matrix width the kernels are given: the entries
+    /// past `table_width` keep what they held, and no row reads them (a row reads entries up to
+    /// `position / 16`, below `table_width`, checked). A fixed stride keeps the kernels'
+    /// arguments the same from one step to the next, which a captured graph needs.
     pub fn staged(
         stream: &CudaStream,
         inputs: (
@@ -165,17 +181,17 @@ impl PagedRows {
         ),
         area: &mut StagingArea<'_>,
         (positions, seq, tables): (&[u32], &[u32], &[u32]),
-        table_width: usize,
+        (table_width, table_stride): (usize, usize),
         pool_blocks: usize,
     ) -> Result<Self, GpuError> {
-        check_paged_rows(positions, seq, tables, table_width, pool_blocks).map_err(refusal)?;
+        Self::check((positions, seq, tables), table_width, pool_blocks)?;
         let (a, b, c) = inputs;
         let up = &mut |i: usize, host: &[u32]| match i {
             0 => a.stage(stream, area, host),
             1 => b.stage(stream, area, host),
-            _ => c.stage(stream, area, host),
+            _ => c.stage_2d(stream, area, host, table_width, table_stride),
         };
-        Self::upload((positions, seq, tables), table_width, pool_blocks, up)
+        Self::upload((positions, seq, tables), table_stride, pool_blocks, up)
     }
 
     /// Like [`new`](Self::new) but accepting table entries and sequences the kernels must ignore,
@@ -304,6 +320,11 @@ impl RowSet {
         check_row_set(rows, batch_rows).map_err(refusal)?;
         let set = Self::upload(rows, batch_rows, &mut |_, host| buffer.upload(stream, host))?;
         waited(stream, set, "waiting for a row set")
+    }
+
+    /// The check of [`new`](Self::new) ([`check_row_set`]), alone, as the constructors refuse.
+    pub fn check(rows: &[u32], batch_rows: usize) -> Result<(), GpuError> {
+        check_row_set(rows, batch_rows).map_err(refusal)
     }
 
     /// The same check as [`new`](Self::new), then the rows staged into `input` through `area`

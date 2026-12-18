@@ -27,6 +27,7 @@ mod kit;
 mod load_check;
 mod model_state;
 mod oracle_match;
+mod padding;
 mod probe;
 mod proofs;
 mod sass;

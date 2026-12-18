@@ -32,7 +32,8 @@ mod verify;
 mod workspace;
 
 pub use batch::{
-    BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, SeqBlocks, StepBatch, Tables,
+    BatchError, MAX_LOGIT_ROWS, PADDING_BLOCKS, PADDING_REQUEST, PaddingBlocks, ROW_BUCKETS,
+    RequestId, Row, RowKind, SeqBlocks, StepBatch, Tables, pad_decode_batch, row_bucket,
 };
 pub use device_batch::{BatchLayout, DeviceBatch, PromptRun, StepInputs};
 pub use family::{
@@ -44,7 +45,7 @@ pub use precision::{
 };
 pub use quant::WeightFormat;
 pub use state::{KvCache, KvDtype, KvHost, LayerKv, LayerKvMut, LayerState, StateSpec};
-pub use workspace::Workspace;
+pub use workspace::{StepGeometry, Workspace};
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};
 pub use error::{LoadError, ModelError};

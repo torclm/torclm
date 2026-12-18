@@ -14,7 +14,7 @@ use torclm_kernels::rope::RopeRows;
 
 use super::{Fp8Pool, varied_pool};
 use crate::kernels_attention::{HEAD_DIM, HEADS, KV_HEADS, table_matrix};
-use crate::kernels_attention_fast::{Request, decode_scratch, random_table};
+use crate::kernels_attention_fast::{Request, decode_scratch, exact_splits, random_table};
 use crate::kernels_fused_rows::refused;
 use crate::kernels_rows::{EPS, text, zeroed};
 use crate::kit::{download, random_bf16, upload};
@@ -348,6 +348,7 @@ fn decode(gpu: &Gpu, arena: &Arena) -> Result<(), String> {
         ("scratch too short", &q, good_pool, &set, good, false, true),
         ("a valid launch", &q, good_pool, &set, good, false, false),
     ];
+    let splits = exact_splits(&paged);
     for (what, q, cache, rows, (heads, kv, hd, sc), short_o, short_s) in cases {
         let out = if short_o { &mut short_out } else { &mut out };
         let scratch = if short_s {
@@ -355,8 +356,11 @@ fn decode(gpu: &Gpu, arena: &Arena) -> Result<(), String> {
         } else {
             &mut scratch
         };
-        let mut call =
-            || kernels.attention_fp8(s, q, cache, &paged, rows, heads, kv, hd, sc, scratch, out);
+        let mut call = || {
+            kernels.attention_fp8(
+                s, q, cache, &paged, rows, heads, kv, hd, sc, scratch, out, splits,
+            )
+        };
         if what == "a valid launch" {
             call().map_err(|e| format!("attention_decode_fp8, a valid launch was refused: {e}"))?;
         } else {
@@ -413,6 +417,7 @@ fn ignored_rows(gpu: &Gpu) -> Result<(), String> {
             0.5,
             &mut scratch,
             &mut want,
+            exact_splits(&paged),
         )
         .map_err(text)?;
     decode
@@ -428,6 +433,7 @@ fn ignored_rows(gpu: &Gpu) -> Result<(), String> {
             0.5,
             &mut scratch,
             &mut got,
+            exact_splits(&paged),
         )
         .map_err(text)?;
     let (want, got) = (download(gpu, &want)?, download(gpu, &got)?);

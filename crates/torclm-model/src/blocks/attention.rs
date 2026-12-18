@@ -5,7 +5,9 @@
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
+use torclm_kernels::attention_decode::{SPLIT, max_splits, split_bucket};
 use torclm_kernels::kv_fp8::{KvFp8, KvFp8Mut};
+use torclm_kernels::paged::PagedRows;
 use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_kernels::registry::{AttentionP, Kernels};
 
@@ -230,7 +232,8 @@ pub fn check_attention(
 /// and values must be stored already (`qk_norm_rope_and_store`).
 ///
 /// **The kernel is chosen by row kind and precision, never by row count.** Decode rows go to the
-/// split-K decode attention (`attention_decode`); prompt rows to the tensor-core prefill attention
+/// split-K decode attention (`attention_decode`, its grid at the step's split bucket); prompt
+/// rows to the tensor-core prefill attention
 /// (`attention_prefill_mma`, weights rounded to BF16) under [`AttentionP::Bf16`], the default, or
 /// to the tiled FP32 prefill attention (`attention_prefill`) under [`AttentionP::F32`]
 /// (`--exact`): two launches over disjoint rows of `out`. Each kernel's arithmetic for a row
@@ -296,6 +299,7 @@ pub fn attention(
         } => {
             if !decode.is_empty() {
                 let mut scratch = batch.decode_scratch()?;
+                let splits = decode_splits(paged, heads, scratch.len());
                 kernels.attention_decode.attention(
                     s,
                     q,
@@ -309,6 +313,7 @@ pub fn attention(
                     scale,
                     &mut scratch,
                     out,
+                    splits,
                 )?;
             }
             if !prompt.is_empty() {
@@ -339,6 +344,7 @@ pub fn attention(
             };
             if !decode.is_empty() {
                 let mut scratch = batch.decode_scratch()?;
+                let splits = decode_splits(paged, heads, scratch.len());
                 kernels.attention_decode.attention_fp8(
                     s,
                     q,
@@ -351,6 +357,7 @@ pub fn attention(
                     scale,
                     &mut scratch,
                     out,
+                    splits,
                 )?;
             }
             if !prompt.is_empty() {
@@ -361,6 +368,16 @@ pub fn attention(
         }
     }
     Ok(())
+}
+
+/// The decode grid of a step: the split bucket ([`split_bucket`]) of the splits its longest
+/// context needs, under the scratch's maximum. Every decode launch takes it, eager or not, so an
+/// eager step and a graph replay of its bucket launch the same arguments (design 0.5.0 §3.3).
+fn decode_splits(paged: &PagedRows, heads: usize, scratch_len: usize) -> usize {
+    split_bucket(
+        paged.positions_end().div_ceil(SPLIT),
+        max_splits(heads, scratch_len),
+    )
 }
 
 #[cfg(test)]

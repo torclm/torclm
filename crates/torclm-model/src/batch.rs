@@ -14,6 +14,12 @@
 
 use torclm_cache::BLOCK_SIZE;
 
+mod padding;
+
+pub use padding::{
+    PADDING_BLOCKS, PADDING_REQUEST, PaddingBlocks, ROW_BUCKETS, pad_decode_batch, row_bucket,
+};
+
 /// The most rows whose logits one step may ask for (logits are `vocab` wide: this bounds the
 /// workspace).
 pub const MAX_LOGIT_ROWS: usize = 64;
@@ -145,6 +151,15 @@ pub enum BatchError {
         /// Blocks in the cache.
         blocks: usize,
     },
+    /// A block of the padding request's table inside the pool, where only the padding blocks
+    /// past it ([`PaddingBlocks`]) may be.
+    #[error("padding block {block} is inside the pool of {blocks} blocks")]
+    PaddingInsidePool {
+        /// The block.
+        block: u32,
+        /// Blocks in the pool.
+        blocks: usize,
+    },
     /// A token id outside the vocabulary.
     #[error("row {row} has token id {token}, but the vocabulary has {vocab} tokens")]
     TokenOutOfRange {
@@ -243,7 +258,9 @@ impl StepBatch {
     }
 
     /// Refuses a row at or past `capacity`, the number of positions the KV cache holds.
-    /// Explicit tables also refuse a block outside a cache of `capacity / 16` blocks.
+    /// Explicit tables also refuse a block outside a cache of `capacity / 16` blocks, except the
+    /// padding request's ([`PADDING_REQUEST`]), whose blocks must be the [`PADDING_BLOCKS`] just
+    /// past the pool ([`BatchError::PaddingInsidePool`] inside it).
     pub fn check_fits(&self, capacity: usize) -> Result<(), BatchError> {
         if let Some(row) = self.rows.iter().find(|r| r.position as usize >= capacity) {
             return Err(BatchError::PastContext {
@@ -253,12 +270,24 @@ impl StepBatch {
         }
         if let Tables::Explicit(tables) = &self.tables {
             let blocks = capacity / BLOCK_SIZE;
-            let bad = tables
-                .iter()
-                .flat_map(|t| &t.blocks)
-                .find(|&&b| b as usize >= blocks);
-            if let Some(&block) = bad {
-                return Err(BatchError::BlockOutOfRange { block, blocks });
+            for table in tables {
+                let padding = table.request == PADDING_REQUEST;
+                let limit = if padding {
+                    blocks + PADDING_BLOCKS
+                } else {
+                    blocks
+                };
+                for &block in &table.blocks {
+                    if padding && (block as usize) < blocks {
+                        return Err(BatchError::PaddingInsidePool { block, blocks });
+                    }
+                    if block as usize >= limit {
+                        return Err(BatchError::BlockOutOfRange {
+                            block,
+                            blocks: limit,
+                        });
+                    }
+                }
             }
         }
         Ok(())
