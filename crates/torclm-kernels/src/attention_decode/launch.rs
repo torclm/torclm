@@ -31,6 +31,53 @@ pub fn heads_per_block(group_rows: usize, splits: usize) -> usize {
     }
 }
 
+/// The split grid a decode launch runs for `needed` splits (`ceil(positions_end / 512)`, at
+/// least 1): `needed` rounded up to a power of two, capped at `max_splits`, the splits the
+/// scratch holds a row (80 at 40,960 positions, 256 at 131,072). A step's grid then takes one of
+/// a few values (1, 2, 4, ..., `max_splits`), so a captured graph serves every context of its
+/// bucket. Bit-neutral: a split past a row's position writes nothing, the merge reads only the
+/// row's own `position / 512 + 1` splits, and [`heads_per_block`] changes how heads share a
+/// block, not a head's arithmetic. A `needed` above `max_splits` gives `max_splits`, which
+/// [`check_decode_grid`] then refuses.
+pub fn split_bucket(needed: usize, max_splits: usize) -> usize {
+    needed.max(1).next_power_of_two().min(max_splits)
+}
+
+/// The splits a scratch of `scratch_len` FP32 values holds a row, for `heads` query heads of
+/// [`PARTIAL`]` - 2` values: `scratch_len / (DECODE_GROUP · heads · PARTIAL)` (0 for no heads).
+pub fn max_splits(heads: usize, scratch_len: usize) -> usize {
+    scratch_len
+        .checked_div(DECODE_GROUP.saturating_mul(heads).saturating_mul(PARTIAL))
+        .unwrap_or(0)
+}
+
+/// The first problem with a decode grid of `splits` splits for rows reaching `positions_end`
+/// positions and a scratch of `max_splits` splits a row, if any: a grid that does not cover the
+/// longest context (fewer than `ceil(positions_end / 512)` splits), or wider than the scratch.
+/// Pure: the launchers run it before anything is launched, and a graph replay can run it on the
+/// staged batch.
+pub fn check_decode_grid(
+    positions_end: usize,
+    splits: usize,
+    max_splits: usize,
+) -> Result<(), String> {
+    let needed = positions_end.div_ceil(SPLIT);
+    if needed > max_splits {
+        return Err(format!(
+            "the scratch holds {max_splits} splits a row; a context of {positions_end} needs \
+             {needed}"
+        ));
+    }
+    if splits < needed.max(1) || splits > max_splits {
+        return Err(format!(
+            "a grid of {splits} splits for a context of {positions_end}: it must be {} to \
+             {max_splits}",
+            needed.max(1)
+        ));
+    }
+    Ok(())
+}
+
 /// The split-K decode attention kernels, loaded on a device: over a BF16 pool, and over an FP8
 /// one ([`AttentionDecodeKernels::attention_fp8`]).
 pub struct AttentionDecodeKernels {
@@ -79,10 +126,14 @@ impl AttentionDecodeKernels {
     /// crate::attention_prefill::AttentionPrefillKernels::attention) describes the buffers. The
     /// rows go in groups of [`DECODE_GROUP`], each a split launch then a merge launch through
     /// `scratch`, which must hold [`scratch_len`]`(heads, head_dim, n)` values for `n` at least
-    /// `paged.positions_end()`. Asynchronous: ordered on `stream`.
+    /// `paged.positions_end()`. The split grid is `splits` wide: the engine passes
+    /// [`split_bucket`] of the needed splits, so an eager step and a graph replay launch the same
+    /// arguments; any grid from the needed splits up to the scratch's gives the same bits.
+    /// Asynchronous: ordered on `stream`.
     ///
     /// Refused ([`GpuError::KernelLaunch`]), with nothing launched, as the prefill launcher
-    /// refuses, and when the scratch is too short for the longest context of `paged`.
+    /// refuses, and when the scratch is too short for the longest context of `paged` or `splits`
+    /// is outside it ([`check_decode_grid`]).
     #[allow(clippy::too_many_arguments)]
     pub fn attention(
         &self,
@@ -98,6 +149,7 @@ impl AttentionDecodeKernels {
         scale: f32,
         scratch: &mut DeviceBuffer<f32>,
         out: &mut DeviceBuffer<Bf16>,
+        splits: usize,
     ) -> Result<(), GpuError> {
         let fail = |detail: String| GpuError::KernelLaunch {
             kernel: "attention_decode_split",
@@ -116,7 +168,7 @@ impl AttentionDecodeKernels {
             paged,
             rows,
             (heads, kv_heads, head_dim),
-            scratch,
+            (scratch, splits),
             out,
             &mut |group, scratch| {
                 let config = LaunchConfig1D::new(group.blocks, SPLIT_THREADS, 0);
@@ -155,8 +207,9 @@ impl AttentionDecodeKernels {
         )
     }
 
-    /// The groups of a launch whose sizes are checked, `kernel` its split kernel: refuses a scratch too short for the
-    /// longest context of `paged` or a grid that does not fit, then for each group of up to
+    /// The groups of a launch whose sizes are checked, `kernel` its split kernel: refuses a scratch
+    /// too short for the longest context of `paged`, a split grid of `splits` outside it
+    /// ([`check_decode_grid`]) or a grid that does not fit, then for each group of up to
     /// [`DECODE_GROUP`] rows calls `split` (the split launch, BF16 or FP8, which writes the
     /// group's partial results to the scratch) and launches `attention_decode_merge` over them.
     /// Nothing is launched when a refusal comes first.
@@ -168,7 +221,7 @@ impl AttentionDecodeKernels {
         paged: &PagedRows,
         rows: &RowSet,
         (heads, kv_heads, head_dim): (usize, usize, usize),
-        scratch: &mut DeviceBuffer<f32>,
+        (scratch, splits): (&mut DeviceBuffer<f32>, usize),
         out: &mut DeviceBuffer<Bf16>,
         split: &mut SplitLaunch<'_>,
     ) -> Result<(), GpuError> {
@@ -176,17 +229,8 @@ impl AttentionDecodeKernels {
         if rows.is_empty() {
             return Ok(());
         }
-        let splits = paged.positions_end().div_ceil(SPLIT);
-        let per_split = DECODE_GROUP * heads * PARTIAL;
-        let max_splits = scratch.len() / per_split;
-        if splits > max_splits {
-            return Err(fail(format!(
-                "the scratch holds {} values, {} are needed for a context of {}",
-                scratch.len(),
-                splits * per_split,
-                paged.positions_end()
-            )));
-        }
+        let max_splits = max_splits(heads, scratch.len());
+        check_decode_grid(paged.positions_end(), splits, max_splits).map_err(fail)?;
         let grid = |a: usize, b: usize| {
             a.checked_mul(b)
                 .and_then(|x| u32::try_from(x).ok())

@@ -9,8 +9,12 @@
 //!   scale), allocated as planned; a context beyond memory refused by the plan with the FP8
 //!   figure, before allocating anything.
 //! - `kv_pool_allocates`: the checks' pool of 32,768 token slots allocates what the plan
-//!   counts, in BF16 and in FP8 (codes and scales), and a batch of three requests with their
-//!   block tables uploads its slots and tables.
+//!   counts (with the two padding blocks beside it), in BF16 and in FP8 (codes and scales), and
+//!   a batch of three requests with their block tables uploads its slots and tables, at the
+//!   table matrix's fixed stride.
+//! - `refused_rows_keep_the_batch`: a batch refused by the kernels' row checks (a position past
+//!   the RoPE table) leaves the previous batch whole (0.5.0 T3b: the checks run before the old
+//!   views are dropped).
 //! - `memory_probe`: the CUDA probe the session plans with gives back everything it took.
 
 use std::path::Path;
@@ -21,8 +25,9 @@ use torclm_gpu::{
 };
 use torclm_model::plan::{run_request, serve_request};
 use torclm_model::{
-    BatchError, KvCache, KvDtype, LayerState, ModelError, ModelShape, PromptRun, RequestId, Row,
-    RowKind, SeqBlocks, StateSpec, StepBatch, Workspace,
+    BatchError, KvCache, KvDtype, LayerState, ModelError, ModelShape, PADDING_BLOCKS,
+    PADDING_REQUEST, PoolSlots, PromptRun, RequestId, Row, RowKind, SeqBlocks, StateSpec,
+    StepBatch, StepGeometry, Workspace,
 };
 
 use crate::checks::Check;
@@ -51,6 +56,7 @@ pub fn all() -> Vec<Check> {
         ("kv_and_workspace_allocate", kv_and_workspace_allocate),
         ("kv_fp8_plans_and_allocates", kv_fp8_plans_and_allocates),
         ("kv_pool_allocates", kv_pool_allocates),
+        ("refused_rows_keep_the_batch", refused_rows_keep_the_batch),
         ("memory_probe", memory_probe),
     ]
 }
@@ -110,7 +116,7 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     // A three-row batch reads back equal.
     let batch = StepBatch::new(vec![row(0, 9707), row(1, 11), row(2, 151_935)], vec![2])
         .map_err(|e| text(&e))?;
-    ws.upload_batch(gpu, &batch, kv.capacity())
+    ws.upload_batch(gpu, &batch, kv.slots())
         .map_err(|e| text(&e))?;
     let ids = ws
         .batch
@@ -133,7 +139,10 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
             "read back ids {ids:?}, positions {positions:?}, slots {slots:?}"
         ));
     }
-    if paged.table_width() != CONTEXT / 16 || paged.pool_blocks() != CONTEXT / 16 {
+    // The table matrix at the workspace's fixed stride (the model's longest context), over the
+    // pool and its padding blocks.
+    let stride = SHAPE.max_positions / 16;
+    if paged.table_width() != stride || paged.pool_blocks() != CONTEXT / 16 + PADDING_BLOCKS {
         return Err(format!(
             "the identity table is {} wide over {} blocks",
             paged.table_width(),
@@ -147,7 +156,7 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         ("an id at the vocabulary size", row(0, SHAPE.vocab as u32)),
     ] {
         let batch = StepBatch::new(vec![bad], vec![0]).map_err(|e| text(&e))?;
-        if ws.upload_batch(gpu, &batch, kv.capacity()).is_ok() {
+        if ws.upload_batch(gpu, &batch, kv.slots()).is_ok() {
             return Err(format!("{what} was accepted"));
         }
     }
@@ -196,7 +205,8 @@ fn kv_fp8_plans_and_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
     let available = mem_available_bytes().map_err(text)?;
     plan(available, DEFAULT_HOST_RESERVE_BYTES, request).map_err(text)?;
     let kv = KvCache::new(gpu, &spec, CONTEXT).map_err(text)?;
-    let want = per_token * CONTEXT as u64;
+    // The pool and its two padding blocks.
+    let want = per_token * (CONTEXT + PADDING_BLOCKS * 16) as u64;
     if kv.dtype() != KvDtype::Fp8E4m3
         || kv.allocated_bytes() != request.state
         || kv.allocated_bytes() != want
@@ -243,7 +253,14 @@ fn rows(request: u64, positions: std::ops::Range<u32>, kind: RowKind) -> Vec<Row
 
 fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let spec = spec();
-    let request = serve_request(0, &spec, &SHAPE, KV_TOKENS, 64, 0);
+    let request = serve_request(
+        0,
+        &spec,
+        &SHAPE,
+        KV_TOKENS,
+        StepGeometry::rows(64, &SHAPE),
+        0,
+    );
     let kv = KvCache::new(gpu, &spec, KV_TOKENS).map_err(text)?;
     if kv.allocated_bytes() != request.state || kv.blocks() != 2048 || kv.capacity() != KV_TOKENS {
         return Err(format!(
@@ -261,7 +278,14 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     );
     // The FP8 pool of the same slots: codes and a scale per slot and KV head, as planned.
     let fp8_spec = spec.clone().with_kv(KvDtype::Fp8E4m3);
-    let fp8_request = serve_request(0, &fp8_spec, &SHAPE, KV_TOKENS, 64, 0);
+    let fp8_request = serve_request(
+        0,
+        &fp8_spec,
+        &SHAPE,
+        KV_TOKENS,
+        StepGeometry::rows(64, &SHAPE),
+        0,
+    );
     let fp8 = KvCache::new(gpu, &fp8_spec, KV_TOKENS).map_err(text)?;
     if fp8.allocated_bytes() != fp8_request.state || fp8.dtype() != KvDtype::Fp8E4m3 {
         return Err(format!(
@@ -294,7 +318,7 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     batch_rows.extend(rows(2, 40..41, RowKind::Decode));
     batch_rows.extend(rows(3, 0..3, RowKind::Prompt));
     let batch = StepBatch::with_tables(batch_rows, vec![3, 4, 7], tables.clone()).map_err(text)?;
-    ws.upload_batch(gpu, &batch, kv.capacity()).map_err(text)?;
+    ws.upload_batch(gpu, &batch, kv.slots()).map_err(text)?;
 
     let read =
         |buffer: &cuda_core::DeviceBuffer<u32>| buffer.to_host_vec(gpu.stream()).map_err(text);
@@ -302,7 +326,17 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let paged = ws.batch.paged_rows().map_err(text)?;
     let slots = read(rope_rows.slots())?;
     let want_slots = [1614, 1615, 80, 81, 536, 24_000, 24_001, 24_002];
-    let (seq, matrix) = (read(paged.seq())?, read(paged.tables())?);
+    let (seq, staged) = (read(paged.seq())?, read(paged.tables())?);
+    // Three tables at the fixed stride, of which the first 3 entries were copied.
+    let stride = SHAPE.max_positions / 16;
+    let matrix: Vec<u32> = (0..3)
+        .flat_map(|s| {
+            staged
+                .get(s * stride..s * stride + 3)
+                .unwrap_or(&[])
+                .to_vec()
+        })
+        .collect();
     let none = u32::MAX;
     let want_matrix = [100, 5, none, 9, 2047, 33, 1500, none, none];
     let decode = read(ws.batch.decode_rows().map_err(text)?.rows())?;
@@ -322,8 +356,9 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     if slots != want_slots
         || seq != [0, 0, 0, 0, 1, 2, 2, 2]
         || matrix != want_matrix
-        || paged.table_width() != 3
-        || paged.pool_blocks() != 2048
+        || staged.len() != 3 * stride
+        || paged.table_width() != stride
+        || paged.pool_blocks() != 2048 + PADDING_BLOCKS
         || decode != [4]
         || prompt != [0, 1, 2, 3, 5, 6, 7]
         || ws.batch.prompt_runs() != runs
@@ -344,9 +379,27 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     }];
     let batch =
         StepBatch::with_tables(rows(1, 0..1, RowKind::Prompt), vec![0], past).map_err(text)?;
-    match ws.upload_batch(gpu, &batch, kv.capacity()) {
+    match ws.upload_batch(gpu, &batch, kv.slots()) {
         Err(ModelError::Batch(BatchError::BlockOutOfRange { block: 2048, .. })) => {}
         other => return Err(format!("a block past the pool: {other:?}")),
+    }
+    // The padding request's table only on the padding blocks past the pool, never inside it.
+    let inside = vec![SeqBlocks {
+        request: PADDING_REQUEST,
+        blocks: vec![2047],
+    }];
+    let batch = StepBatch::with_tables(
+        vec![Row {
+            request: PADDING_REQUEST,
+            ..rows(1, 0..1, RowKind::Decode)[0]
+        }],
+        vec![0],
+        inside,
+    )
+    .map_err(text)?;
+    match ws.upload_batch(gpu, &batch, kv.slots()) {
+        Err(ModelError::Batch(BatchError::PaddingInsidePool { block: 2047, .. })) => {}
+        other => return Err(format!("a padding block inside the pool: {other:?}")),
     }
     let mut shared = tables;
     shared[2].blocks = vec![5];
@@ -357,6 +410,57 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         Err(BatchError::SharedBlock { block: 5 }) => Ok(()),
         other => Err(format!("a block in two tables: {other:?}")),
     }
+}
+
+/// A workspace whose steps reach past the model's RoPE table (a context cap of 50,000 positions
+/// over a 40,960-position model): a batch at position 45,000 passes the batch's and the step
+/// inputs' checks and is refused by the RoPE rows' check, and the batch uploaded before it is
+/// still whole (its ids and row count), because every check runs before the old views go.
+fn refused_rows_keep_the_batch(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let geometry = StepGeometry {
+        rows: 8,
+        sequences: 2,
+        max_model_len: 50_000,
+    };
+    let mut ws = Workspace::with_geometry(gpu, &SHAPE, geometry).map_err(text)?;
+    // A pool of 3,200 blocks (51,200 slots): the upload checks blocks against it; no KV cache
+    // is read or written here.
+    let capacity = 3_200 * 16;
+    let first = StepBatch::with_tables(
+        vec![row(0, 9707), row(1, 11), row(2, 151_935)],
+        vec![2],
+        vec![SeqBlocks {
+            request: RequestId(1),
+            blocks: vec![7],
+        }],
+    )
+    .map_err(text)?;
+    ws.upload_batch(gpu, &first, PoolSlots::with_padding(capacity))
+        .map_err(text)?;
+    let far = 45_000u32;
+    let blocks: Vec<u32> = (0..far / 16 + 1).collect();
+    let past_rope = StepBatch::with_tables(
+        vec![row(far, 5)],
+        vec![0],
+        vec![SeqBlocks {
+            request: RequestId(1),
+            blocks,
+        }],
+    )
+    .map_err(text)?;
+    match ws.upload_batch(gpu, &past_rope, PoolSlots::with_padding(capacity)) {
+        Err(ModelError::Gpu(e)) if e.to_string().contains("position 45000") => {}
+        other => return Err(format!("a position past the RoPE table: {other:?}")),
+    }
+    let ids = ws.batch.ids().to_host_vec(gpu.stream()).map_err(text)?;
+    if ids != [9707, 11, 151_935] || ws.batch.rows() != 3 || ws.batch.paged_rows().is_err() {
+        return Err(format!(
+            "a refused upload changed the batch: ids {ids:?}, {} rows",
+            ws.batch.rows()
+        ));
+    }
+    println!("INFO refused_rows_keep_the_batch: a RoPE refusal left the 3-row batch whole");
+    Ok(())
 }
 
 /// The CUDA probe the session plans with, at `min(36 GB, MemAvailable - 12 GiB)`: it reports the

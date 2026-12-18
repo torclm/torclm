@@ -242,6 +242,43 @@ fn config_beyond_the_model_is_refused() {
     ));
 }
 
+/// A model whose step holds tables for only `1` request.
+struct OneTable(PagedFake);
+
+impl torclm_engine::Step for OneTable {
+    fn step(&mut self, batch: &torclm_model::StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.0.step(batch)
+    }
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+    fn max_rows(&self) -> usize {
+        self.0.max_rows()
+    }
+    fn max_sequences(&self) -> usize {
+        1
+    }
+    fn pool_blocks(&self) -> usize {
+        self.0.pool_blocks()
+    }
+    fn vocab(&self) -> usize {
+        self.0.vocab()
+    }
+}
+
+#[test]
+fn more_running_than_the_model_holds_is_refused() {
+    let fake = || OneTable(PagedFake::new(VOCAB, 64, 64, 8));
+    assert!(matches!(
+        EngineCore::new(fake(), config(2, 8, 4)),
+        Err(EngineError::Config(ConfigError::RunningAboveModel {
+            max_running: 2,
+            model_sequences: 1
+        }))
+    ));
+    assert!(EngineCore::new(fake(), config(1, 8, 4)).is_ok());
+}
+
 #[test]
 fn forced_tokens_are_fed() {
     let mut c = core(config(8, 8, 4), 64, 64);

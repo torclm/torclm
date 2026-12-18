@@ -52,7 +52,7 @@ pub(super) fn sessions_bytes(family: &dyn Family) -> u64 {
         &family.state_spec().with_kv(crate::precision().kv),
         family.shape(),
         KV_TOKENS,
-        STEP_ROWS,
+        options().step_geometry(),
         0,
     );
     request.total().saturating_mul(2)
@@ -63,6 +63,8 @@ fn options() -> SessionOptions {
         context: CONTEXT,
         kv_tokens: KV_TOKENS,
         step_rows: STEP_ROWS,
+        // The comparison's steps hold up to this many requests.
+        max_running: torclm_model::MAX_LOGIT_ROWS,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: crate::precision(),

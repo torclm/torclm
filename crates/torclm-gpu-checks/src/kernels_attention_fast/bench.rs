@@ -11,7 +11,7 @@ use torclm_kernels::mma_probe;
 use torclm_kernels::paged::{PagedRows, RowSet};
 use torclm_reference::bf16;
 
-use super::{Kind, Launch, Pool, Request, decode_scratch, run};
+use super::{Kind, Launch, Pool, Request, decode_scratch, exact_splits, run};
 use crate::kernels_attention::{HEAD_DIM, HEADS, KV_HEADS, SLOT, scale, table_matrix};
 use crate::kernels_rows::{ceiling_gb_s, text, zeroed};
 use crate::kit::{bench, bench_line, download, time_median, upload};
@@ -212,6 +212,7 @@ pub(super) fn attention_fast_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
                     scale(),
                     &mut scratch,
                     &mut out,
+                    exact_splits(&paged),
                 )?;
                 Ok(())
             },

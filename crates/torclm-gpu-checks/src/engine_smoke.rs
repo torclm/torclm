@@ -53,6 +53,7 @@ pub fn check(model_dir: &Path, oracle_dir: &Path) -> Result<(), String> {
         context: KV_TOKENS,
         kv_tokens: KV_TOKENS,
         step_rows: STEP_ROWS,
+        max_running: config.max_running,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: crate::precision(),

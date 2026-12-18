@@ -82,6 +82,16 @@ pub enum ConfigError {
         /// The rows the model's step holds.
         model_rows: usize,
     },
+    /// More running requests than the model's step holds tables for
+    /// ([`Step::max_sequences`](crate::Step::max_sequences): the session's `max_running`, which
+    /// sizes its step inputs); [`EngineCore::new`](crate::EngineCore::new) refuses it.
+    #[error("max_running ({max_running}) is above the model's step of {model_sequences} requests")]
+    RunningAboveModel {
+        /// The engine's running limit.
+        max_running: usize,
+        /// The requests the model's step holds.
+        model_sequences: usize,
+    },
     /// A prefill chunk cap above the step budget: a chunk never gets more than the budget.
     #[error("prefill_cap ({prefill_cap}) is above step_rows ({step_rows})")]
     PrefillCapAboveBudget {

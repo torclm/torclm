@@ -495,7 +495,7 @@ pub fn layer_matches_cpu_with(
             ws: &mut l.ws,
         };
         run.ws
-            .upload_batch(gpu, &step, run.kv.capacity())
+            .upload_batch(gpu, &step, run.kv.slots())
             .map_err(text)?;
         l.model.embed(&mut run, &step).map_err(text)?;
         for layers in [0..0, 0..1, 1..last, last..last + 1] {

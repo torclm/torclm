@@ -12,7 +12,7 @@ use torclm_kernels::registry::{Kernels, LinearRoute};
 use torclm_model::plan::{check_context, serve_request};
 use torclm_model::{
     Checkpoint, Family, Forward, GemmInput, KvCache, LoadStats, ModelShape, PrecisionConfig, Run,
-    StepBatch, WeightMap, Workspace, load_with_progress,
+    StepBatch, StepGeometry, WeightMap, Workspace, load_with_progress,
 };
 
 use crate::launch::LaunchMode;
@@ -56,6 +56,9 @@ pub struct SessionOptions {
     /// The most rows one step may hold (the workspace's rows); a longer prompt is prefilled in
     /// chunks of this many rows.
     pub step_rows: usize,
+    /// The most requests one step may hold: the engine's `max_running`, which an engine over the
+    /// session may not exceed. The step inputs hold this many block tables.
+    pub max_running: usize,
     /// Bytes of `MemAvailable` left to the system.
     pub reserve: u64,
     /// Every projection on the tensor-core GEMM (`LinearRoute::MmaAlways`), so a row's result
@@ -74,6 +77,7 @@ impl SessionOptions {
             context,
             kv_tokens: blocks_for(context).saturating_mul(BLOCK_SIZE),
             step_rows: context,
+            max_running: 1,
             reserve,
             reproducible: false,
             precision: PrecisionConfig::default(),
@@ -81,13 +85,15 @@ impl SessionOptions {
     }
 
     /// Refuses options that cannot describe a run: a pool that is not whole blocks or smaller
-    /// than one request's context, or a step of no rows. (The context itself is judged against
-    /// the model when the session opens, and FP8 activations against its weights.)
+    /// than one request's context, or a step of no rows or no requests. (The context itself is
+    /// judged against the model when the session opens, and FP8 activations against its
+    /// weights.)
     pub fn check(&self) -> Result<(), EngineError> {
         let SessionOptions {
             context,
             kv_tokens,
             step_rows,
+            max_running,
             ..
         } = *self;
         if !kv_tokens.is_multiple_of(BLOCK_SIZE) || kv_tokens < context {
@@ -101,7 +107,22 @@ impl SessionOptions {
                 "a step of 0 rows; it must hold at least 1".to_string(),
             ));
         }
+        if max_running == 0 {
+            return Err(EngineError::Options(
+                "a step of 0 requests; it must hold at least 1".to_string(),
+            ));
+        }
         Ok(())
+    }
+
+    /// What the session's step inputs are sized for: `step_rows` rows of up to `max_running`
+    /// requests, each below the context cap.
+    pub fn step_geometry(&self) -> StepGeometry {
+        StepGeometry {
+            rows: self.step_rows,
+            sequences: self.max_running,
+            max_model_len: self.context,
+        }
     }
 }
 
@@ -140,6 +161,7 @@ pub struct Session<'g> {
     ws: Workspace,
     context: usize,
     step_rows: usize,
+    max_running: usize,
     plan: MemoryPlan,
     load: LoadStats,
     /// Whether each step records its phases (the bench asks).
@@ -186,7 +208,7 @@ impl<'g> Session<'g> {
             &spec,
             family.shape(),
             options.kv_tokens,
-            options.step_rows,
+            options.step_geometry(),
             a8_bytes(family.as_ref(), options),
         );
         let available = mem_available_bytes()?;
@@ -235,7 +257,7 @@ impl<'g> Session<'g> {
             &family.state_spec().with_kv(options.precision.kv),
             family.shape(),
             options.kv_tokens,
-            options.step_rows,
+            options.step_geometry(),
             a8_bytes(family.as_ref(), options),
         );
         let plan = plan(mem_available_bytes()?, options.reserve, request)?;
@@ -292,7 +314,7 @@ impl<'g> Session<'g> {
         let allocating = Instant::now();
         let spec = family.state_spec().with_kv(options.precision.kv);
         let kv = KvCache::new(gpu, &spec, options.kv_tokens)?;
-        let mut ws = Workspace::new(gpu, family.shape(), options.step_rows)?;
+        let mut ws = Workspace::with_geometry(gpu, family.shape(), options.step_geometry())?;
         if options.precision.gemm_a != GemmInput::Bf16 {
             ws.enable_a8(gpu, Workspace::a8_width(family.shape()))?;
         }
@@ -310,6 +332,7 @@ impl<'g> Session<'g> {
             ws,
             context: options.context,
             step_rows: options.step_rows,
+            max_running: options.max_running,
             plan,
             load,
             phase_timing: false,
@@ -386,7 +409,7 @@ impl<'g> Session<'g> {
             ws: &mut self.ws,
         };
         if layers.start == 0 {
-            run.ws.upload_batch(self.gpu, batch, run.kv.capacity())?;
+            run.ws.upload_batch(self.gpu, batch, run.kv.slots())?;
             self.model.embed(&mut run, batch)?;
         }
         self.model.layers(&mut run, batch, layers)?;
@@ -449,6 +472,10 @@ impl Step for Session<'_> {
 
     fn max_rows(&self) -> usize {
         self.step_rows
+    }
+
+    fn max_sequences(&self) -> usize {
+        self.max_running
     }
 
     fn pool_blocks(&self) -> usize {

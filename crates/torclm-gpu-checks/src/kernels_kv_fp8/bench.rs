@@ -16,7 +16,7 @@ use torclm_kernels::rope::RopeRows;
 use torclm_reference::ops;
 
 use crate::kernels_attention::{HEAD_DIM, HEADS, KV_HEADS, SLOT, THETA, scale, table_matrix};
-use crate::kernels_attention_fast::{Launch, Request, decode_scratch};
+use crate::kernels_attention_fast::{Launch, Request, decode_scratch, exact_splits};
 use crate::kernels_rows::{EPS, ceiling_gb_s, text, zeroed};
 use crate::kit::{bench, bench_line, random_bf16, splitmix, time_median, upload};
 
@@ -203,6 +203,7 @@ fn decode_bench(gpu: &Gpu, kv: &KvFp8Kernels, ceiling: f64) -> Result<(), String
                 scale(),
                 &mut scratch,
                 &mut out,
+                exact_splits(&paged),
             )
         })?;
         println!(
@@ -223,6 +224,7 @@ fn decode_bench(gpu: &Gpu, kv: &KvFp8Kernels, ceiling: f64) -> Result<(), String
                 scale(),
                 &mut scratch,
                 &mut out,
+                exact_splits(&paged),
             )
         })?;
         println!(

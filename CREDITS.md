@@ -47,5 +47,6 @@ Format: `repo@sha:path`, the repository, the commit that was read, and the file.
 | A SASS gate that fails a programmatic-dependent-launch kernel reading global memory before its wait, with a predicated wait or no wait; and an order check that launches each kernel behind a deliberately slow writer, a planted read before the wait seeing its poison | `ashhart/TensorFold@9eb67bba46e111b4426a5203be2858a79a378909:docs/receipts/glm-decode-pdl-60e67379/README.md` |
 | The stale-read test of host-to-device copies on an integrated GPU (several hundred rounds of copy then kernel read), reproduced with pinned staging before relying on it | `jesdga95/basalt@584bf07c217abd88571b939c795c22b1d0a345de:include/basalt/core/device_copy.hpp` |
 | A thin CUDA graph wrapper over the driver for cuda-oxide (capture, instantiate, launch, destroy on drop) | `midagedev/bloomery@2b883bd7047c3e999cdfd605690daa5309f647a9:crates/gpu/src/graph.rs` |
+| Padding rows of a captured shape that write into reserved padding slots beside the pool, rather than every kernel learning a "no slot" sentinel | `sgl-project/sglang@07dc270445bbab3e4ebe514476ad28f4eee50cfb:python/sglang/srt/managers/overlap_utils.py` |
 
 Thanks to the people behind these projects, and to NVIDIA for [cuda-oxide](https://github.com/NVIDIA/cuda-rust), on which the kernels are built.

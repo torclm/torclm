@@ -21,7 +21,7 @@ use torclm_model::generation::{GenerationOverride, SamplingDefaults, eos_ids, sa
 use torclm_model::plan::serve_request;
 use torclm_model::{
     Checkpoint, GemmInput, HfOverrides, LoadStats, ModelShape, PrecisionConfig, PrecisionRequest,
-    WeightFormat, Workspace, Yarn,
+    StepGeometry, WeightFormat, Workspace, Yarn,
 };
 use torclm_server::{AppState, ServerConfig, TextSide, served_name};
 use tracing::{info, warn};
@@ -306,15 +306,12 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
                     Workspace::a8_bytes(family.shape(), options.max_num_batched_tokens)
                 }
             };
-            let fixed = serve_request(
-                weights,
-                &spec,
-                family.shape(),
-                0,
-                options.max_num_batched_tokens,
-                a8,
-            )
-            .total();
+            let steps = StepGeometry {
+                rows: options.max_num_batched_tokens,
+                sequences: options.max_num_seqs,
+                max_model_len,
+            };
+            let fixed = serve_request(weights, &spec, family.shape(), 0, steps, a8).total();
             pool_bytes(None, Some(fraction), mem_total_bytes()?, fixed)?
         }
         (bytes, fraction) => pool_bytes(bytes, fraction, 0, 0)?,
@@ -325,6 +322,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         context: max_model_len,
         kv_tokens,
         step_rows: options.max_num_batched_tokens,
+        max_running: options.max_num_seqs,
         reserve: config.host_reserve_bytes,
         reproducible: options.reproducible,
         precision: precision.config,

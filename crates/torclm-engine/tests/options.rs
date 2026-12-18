@@ -7,6 +7,7 @@ fn options(context: usize, kv_tokens: usize, step_rows: usize) -> SessionOptions
         context,
         kv_tokens,
         step_rows,
+        max_running: 8,
         reserve: 0,
         reproducible: false,
         precision: torclm_model::PrecisionConfig::default(),
@@ -21,6 +22,13 @@ fn the_pool_is_whole_blocks_and_holds_a_context() {
         ("not whole blocks", options(4096, 32_760, 4096)),
         ("smaller than the context", options(4096, 4080, 4096)),
         ("a step of no rows", options(4096, 4096, 0)),
+        (
+            "a step of no requests",
+            SessionOptions {
+                max_running: 0,
+                ..options(4096, 4096, 4096)
+            },
+        ),
     ] {
         match bad.check() {
             Err(EngineError::Options(message)) => {
@@ -37,6 +45,16 @@ fn single_request_is_m2_s_geometry() {
     // `--context 4001`).
     let o = SessionOptions::single_request(4001, 7);
     assert_eq!((o.context, o.kv_tokens, o.step_rows), (4001, 4016, 4001));
+    assert_eq!(o.max_running, 1);
+    // The step inputs: one table, at the stride of the context cap.
+    assert_eq!(
+        o.step_geometry(),
+        torclm_model::StepGeometry {
+            rows: 4001,
+            sequences: 1,
+            max_model_len: 4001
+        }
+    );
     assert_eq!(o.reserve, 7);
     assert!(!o.reproducible);
     assert!(o.check().is_ok());

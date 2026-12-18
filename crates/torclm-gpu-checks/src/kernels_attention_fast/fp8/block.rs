@@ -133,8 +133,12 @@ fn run_schedule(
     let mut out = vec![f64::NAN; PROMPT * width];
     for step in steps {
         let n = step.positions.len();
-        ws.upload_batch(gpu, &batch_of(step)?, CAPACITY)
-            .map_err(text)?;
+        ws.upload_batch(
+            gpu,
+            &batch_of(step)?,
+            torclm_model::PoolSlots::with_padding(CAPACITY),
+        )
+        .map_err(text)?;
         let stride = inputs.at.stride;
         let qkv = upload(
             gpu,
@@ -359,7 +363,8 @@ pub(super) fn fp8_mixed_step_through_the_blocks(
             })
             .collect();
         let batch = StepBatch::with_tables(batch_rows, vec![], tables).map_err(text)?;
-        ws.upload_batch(gpu, &batch, CAPACITY).map_err(text)?;
+        ws.upload_batch(gpu, &batch, torclm_model::PoolSlots::with_padding(CAPACITY))
+            .map_err(text)?;
         let qkv = upload(gpu, &inputs.qkv[at * stride..(at + n) * stride])?;
         blocks::qk_norm_rope_and_store(
             gpu,
@@ -461,7 +466,8 @@ pub(super) fn f32_prompt_rows_refused(gpu: &Gpu) -> Result<(), String> {
         },
     ];
     let batch = StepBatch::with_tables(rows, vec![], tables).map_err(text)?;
-    ws.upload_batch(gpu, &batch, CAPACITY).map_err(text)?;
+    ws.upload_batch(gpu, &batch, torclm_model::PoolSlots::with_padding(CAPACITY))
+        .map_err(text)?;
     let inputs = Inputs::new(gpu, 2400)?;
     let qkv = upload(gpu, &inputs.qkv[..21 * inputs.at.stride])?;
     blocks::qk_norm_rope_and_store(

@@ -11,11 +11,39 @@
 //! [`swap_streams`](Workspace::swap_streams) makes the result the hidden state.
 
 use crate::blocks::A8Scratch;
-use crate::{DeviceBatch, MAX_LOGIT_ROWS, ModelError, ModelShape, StepBatch, StepInputs};
+use crate::{
+    DeviceBatch, MAX_LOGIT_ROWS, ModelError, ModelShape, PoolSlots, StepBatch, StepInputs,
+};
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{Gpu, GpuError, PinnedBuffer};
 use torclm_kernels::Bf16;
 use torclm_kernels::attention_decode::scratch_len;
+
+/// What a workspace's step inputs are sized for: steps of up to `rows` rows, of up to
+/// `sequences` requests, each request's positions below `max_model_len`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepGeometry {
+    /// Rows a step holds at most (the session's `step_rows`).
+    pub rows: usize,
+    /// Requests a step holds at most: tables of the table matrix (a server's `max_running`).
+    pub sequences: usize,
+    /// Positions one request may use (the context cap): the table matrix's stride is
+    /// `ceil(max_model_len / 16)` entries.
+    pub max_model_len: usize,
+}
+
+impl StepGeometry {
+    /// Steps of `rows` rows with a table for each row and contexts up to `shape.max_positions`:
+    /// the most any batch of `rows` rows can ask, what [`Workspace::new`] sizes for (the checks'
+    /// workspaces; a session sizes for its own requests and context cap).
+    pub fn rows(rows: usize, shape: &ModelShape) -> StepGeometry {
+        StepGeometry {
+            rows,
+            sequences: rows,
+            max_model_len: shape.max_positions,
+        }
+    }
+}
 
 /// The buffers of a step. The activation buffers are `rows` rows long (more than a step uses is
 /// fine: kernels take the row count of the step); the uploaded [`batch`](Workspace::batch) is
@@ -64,20 +92,20 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// The bytes the workspace takes for `rows` rows and `logit_rows` rows of logits: what
-    /// [`Workspace::new`] allocates, and what the memory plan counts: the activation buffers;
-    /// the step's fixed inputs for `rows` rows and the model's longest context, with their two
-    /// pinned staging areas ([`StepInputs::bytes`]); the pinned copy of the logits (`logit_rows
+    /// The bytes the workspace takes for steps of `geometry` and `logit_rows` rows of logits:
+    /// what [`Workspace::with_geometry`] allocates, and what the memory plan counts: the
+    /// activation buffers of `geometry.rows` rows; the step's fixed inputs for `geometry`, with
+    /// their two pinned staging areas ([`StepInputs::bytes`]); the pinned copy of the logits (`logit_rows
     /// x vocab` BF16 values, host memory, but the same memory on a unified-memory machine); and
     /// the decode attention's scratch, FP32, sized for the model's longest context
     /// (`attention_decode::scratch_len(heads, head_dim, max_positions)`, whatever `rows`). An
     /// overflow gives `u64::MAX`, which no plan accepts.
-    pub fn bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> u64 {
-        Self::checked_bytes(shape, rows, logit_rows).unwrap_or(u64::MAX)
+    pub fn bytes(shape: &ModelShape, geometry: StepGeometry, logit_rows: usize) -> u64 {
+        Self::checked_bytes(shape, geometry, logit_rows).unwrap_or(u64::MAX)
     }
 
-    fn checked_bytes(shape: &ModelShape, rows: usize, logit_rows: usize) -> Option<u64> {
-        let sizes = Sizes::new(shape, rows, logit_rows)?;
+    fn checked_bytes(shape: &ModelShape, geometry: StepGeometry, logit_rows: usize) -> Option<u64> {
+        let sizes = Sizes::new(shape, geometry.rows, logit_rows)?;
         // 4 of hidden (two streams, normed, proj); 3 of the queries' width (q, attn, and in qkv)
         // and 2 of the keys' (the keys and values in qkv); 3 of intermediate (gate_up, act).
         let bf16_values = sizes
@@ -89,7 +117,7 @@ impl Workspace {
             .checked_add(sizes.logit_in)?
             .checked_add(sizes.logits.checked_mul(2)?)?;
         let scratch = scratch_len(shape.heads, shape.head_dim, shape.max_positions)? as u64;
-        let inputs = StepInputs::bytes(rows, shape.max_positions);
+        let inputs = StepInputs::bytes(geometry);
         (inputs != u64::MAX).then_some(())?;
         bf16_values
             .checked_mul(2)?
@@ -97,9 +125,27 @@ impl Workspace {
             .checked_add(scratch.checked_mul(4)?)
     }
 
-    /// Allocates the workspace for steps of up to `rows` rows. Refused when `rows` is zero or
-    /// a size overflows.
+    /// Allocates the workspace for steps of up to `rows` rows of any requests
+    /// ([`StepGeometry::rows`]). Refused when `rows` is zero or a size overflows.
     pub fn new(gpu: &Gpu, shape: &ModelShape, rows: usize) -> Result<Workspace, ModelError> {
+        Self::with_geometry(gpu, shape, StepGeometry::rows(rows, shape))
+    }
+
+    /// Allocates the workspace for steps of `geometry`: what a session allocates, its step
+    /// inputs sized for its own running requests and context cap. Refused when `geometry` has
+    /// no rows or no sequences, or a size overflows.
+    pub fn with_geometry(
+        gpu: &Gpu,
+        shape: &ModelShape,
+        geometry: StepGeometry,
+    ) -> Result<Workspace, ModelError> {
+        let rows = geometry.rows;
+        if geometry.sequences == 0 {
+            return Err(ModelError::Shape {
+                block: "workspace",
+                detail: format!("step inputs for 0 requests ({geometry:?})"),
+            });
+        }
         let sizes = (rows > 0)
             .then_some(())
             .and_then(|()| Sizes::new(shape, rows, MAX_LOGIT_ROWS))
@@ -150,7 +196,7 @@ impl Workspace {
                 gpu.context(),
                 usize::try_from(sizes.logits).map_err(|_| overflow())?,
             )?,
-            batch: DeviceBatch::new(gpu, scratch, rows, shape.max_positions)?,
+            batch: DeviceBatch::new(gpu, scratch, geometry)?,
             a8: A8Scratch::empty(gpu)?,
             shape: *shape,
             rows,
@@ -182,8 +228,9 @@ impl Workspace {
         Ok(())
     }
 
-    /// Checks `batch` (positions below `capacity`, the slots of the KV pool, and blocks inside
-    /// it; ids below the vocabulary; positions inside the model's RoPE table; no more rows than
+    /// Checks `batch` (positions below `pool.planned`, the slots of the planned KV pool, and
+    /// blocks inside it, a padding request's on the padding blocks just past it; ids below the
+    /// vocabulary; positions inside the model's RoPE table; no more rows than
     /// the workspace holds) and uploads it: ids, slots, block tables ([`Tables::Identity`]
     /// resolved to the whole pool in order, blocks `0..capacity / 16`), the rows by kind and the
     /// logit rows, staged into the fixed inputs: the copies are queued ahead of the step's
@@ -196,9 +243,9 @@ impl Workspace {
         &mut self,
         gpu: &Gpu,
         batch: &StepBatch,
-        capacity: usize,
+        pool: PoolSlots,
     ) -> Result<(), ModelError> {
-        batch.check_fits(capacity)?;
+        batch.check_fits(pool.planned)?;
         batch.check_tokens(self.shape.vocab)?;
         let rows = batch.rows();
         if rows.len() > self.rows {
@@ -215,7 +262,7 @@ impl Workspace {
         // `replace`) leaves the previous batch whole; the decode scratch is kept, never
         // reallocated.
         self.batch
-            .replace(gpu, batch, capacity, self.shape.max_positions)
+            .replace(gpu, batch, pool, self.shape.max_positions)
     }
 
     /// The residual stream as it is now.

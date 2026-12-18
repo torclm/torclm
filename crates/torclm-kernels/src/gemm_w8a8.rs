@@ -98,6 +98,9 @@ pub const REFERENCE_TILE_N: usize = 32;
 pub const SMALL_THREADS: u32 = 128;
 /// Rows a launch on `gemm_w8a8_small` takes at most, and the rows of its `a` stage.
 pub const SMALL_MAX_ROWS: usize = 16;
+// The W8A8 and BF16 GEMMs change configuration at the same row count, so the decode route and
+// its row buckets (`torclm_model::ROW_BUCKETS`) see one boundary.
+const _: () = assert!(SMALL_MAX_ROWS == crate::gemm_mma::SMALL_MAX_ROWS);
 /// Columns of `y` a block of `gemm_w8a8_small` computes.
 pub const SMALL_TILE_N: usize = 32;
 /// Stages in `gemm_w8a8_small`'s ring.

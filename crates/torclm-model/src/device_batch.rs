@@ -4,19 +4,19 @@
 //! A batch's rows find their keys and values in the paged pool through their requests' block
 //! tables. [`BatchLayout::of`] works that out on the CPU (a pure function, tested without a GPU):
 //! each row's sequence (its request's row in the table matrix) and slot, the padded table
-//! matrix, and the rows by kind. [`DeviceBatch`] is that layout staged on the device, as the
-//! checked kernel inputs ([`RopeRows`], [`PagedRows`], the decode rows as a [`RowSet`] and the
-//! prompt rows as [`PrefillRows`]), the token ids and the logit-row indices, with the decode
-//! attention's scratch.
+//! matrix and the fixed stride it is staged at, and the rows by kind. [`DeviceBatch`] is that
+//! layout staged on the device, as the checked kernel inputs ([`RopeRows`], [`PagedRows`], the
+//! decode rows as a [`RowSet`] and the prompt rows as [`PrefillRows`]), the token ids and the
+//! logit-row indices, with the decode attention's scratch.
 //!
 //! **Fixed inputs, no wait, no allocation.** Every step stages its batch into one set of
-//! buffers allocated at load ([`StepInputs`], sized for `step_rows` and the longest context),
-//! through two pinned staging areas used in turn (`torclm_gpu::staging`): the copies are queued
+//! buffers allocated at load ([`StepInputs`], sized for the session's steps: its rows, its
+//! running requests and its context cap), through two pinned staging areas used in turn (`torclm_gpu::staging`): the copies are queued
 //! on the step's stream ahead of its kernels and nothing waits for them, and the step allocates
 //! and frees nothing. (0.4.0 waited for every upload, about six synchronizes a step, and kept
 //! two sets of growable upload buffers in turn; a fresh allocation per upload had cost a
-//! `cuMemAlloc` and a synchronous `cuMemFree` a step.) The addresses never change, which the
-//! CUDA graphs of 0.5.0 rely on.
+//! `cuMemAlloc` and a synchronous `cuMemFree` a step.) The addresses never change, and neither
+//! does the table matrix's stride, which the CUDA graphs of 0.5.0 rely on.
 
 mod inputs;
 
@@ -31,7 +31,7 @@ use torclm_kernels::rope::RopeRows;
 
 pub use inputs::StepInputs;
 
-use crate::{ModelError, RowKind, StepBatch, Tables};
+use crate::{ModelError, PoolSlots, RowKind, StepBatch, StepGeometry, Tables};
 
 /// Consecutive prompt rows of one request: where a prefill tile may run without crossing into
 /// another request.
@@ -54,10 +54,14 @@ pub struct BatchLayout {
     pub seq: Vec<u32>,
     /// Each row's slot in the pool: `table[position / 16] * 16 + position % 16`.
     pub slots: Vec<u32>,
-    /// The tables, `[sequence][table_width]`, shorter ones padded with `u32::MAX`.
+    /// The tables, `[sequence][table_width]`, shorter ones padded with `u32::MAX`: the entries
+    /// copied to the device.
     pub tables: Vec<u32>,
     /// Entries per table: the longest table's length.
     pub table_width: usize,
+    /// The device matrix's entries a sequence: the fixed stride the tables are staged at and the
+    /// width the kernels are given, at least `table_width`.
+    pub table_stride: usize,
     /// The indices of the decode rows, in order.
     pub decode_rows: Vec<u32>,
     /// The indices of the prompt rows, in order.
@@ -67,12 +71,17 @@ pub struct BatchLayout {
 }
 
 impl BatchLayout {
-    /// The layout of `batch` in a pool of `capacity` slots (`capacity / 16` blocks).
-    /// [`Tables::Identity`] is one request whose table is the whole pool in order, so position
-    /// `p` is slot `p`. Refused when a row is not inside its table, or an index does not fit 32
-    /// bits; the batch's own checks (`check_fits`, `with_tables`) refuse these first, with
-    /// their names.
-    pub fn of(batch: &StepBatch, capacity: usize) -> Result<BatchLayout, ModelError> {
+    /// The layout of `batch` in a pool of `capacity` slots (`capacity / 16` blocks), its tables
+    /// at a stride of `table_stride` entries. [`Tables::Identity`] is one request whose table is
+    /// the pool in order (position `p` is slot `p`), as far as its rows reach. Refused when a
+    /// row is not inside its table, a table is wider than the stride, or an index does not fit
+    /// 32 bits; the batch's own checks (`check_fits`, `with_tables`) refuse the first ones first,
+    /// with their names.
+    pub fn of(
+        batch: &StepBatch,
+        capacity: usize,
+        table_stride: usize,
+    ) -> Result<BatchLayout, ModelError> {
         let refused = |detail: String| ModelError::Shape {
             block: "workspace",
             detail,
@@ -80,7 +89,15 @@ impl BatchLayout {
         let identity: Vec<u32>;
         let tables: Vec<(crate::RequestId, &[u32])> = match batch.tables() {
             Tables::Identity => {
-                let blocks = u32::try_from(capacity / BLOCK_SIZE)
+                // The blocks up to the furthest row's, never past the pool.
+                let reach = batch
+                    .rows()
+                    .iter()
+                    .map(|r| r.position as usize / BLOCK_SIZE + 1)
+                    .max()
+                    .unwrap_or(0)
+                    .min(capacity / BLOCK_SIZE);
+                let blocks = u32::try_from(reach)
                     .map_err(|_| refused(format!("a pool of {capacity} slots")))?;
                 identity = (0..blocks).collect();
                 let request = batch.rows().first().map(|r| r.request);
@@ -94,12 +111,19 @@ impl BatchLayout {
                 .collect(),
         };
         let table_width = tables.iter().map(|(_, b)| b.len()).max().unwrap_or(0);
+        if table_width > table_stride {
+            return Err(refused(format!(
+                "a block table of {table_width} entries is wider than the stride of \
+                 {table_stride}"
+            )));
+        }
         let mut layout = BatchLayout {
             positions: Vec::with_capacity(batch.rows().len()),
             seq: Vec::with_capacity(batch.rows().len()),
             slots: Vec::with_capacity(batch.rows().len()),
             tables: Vec::with_capacity(tables.len() * table_width),
             table_width: table_width.max(1),
+            table_stride,
             decode_rows: Vec::new(),
             prompt_rows: Vec::new(),
             prompt_runs: Vec::new(),
@@ -181,44 +205,59 @@ struct Staged {
 
 impl DeviceBatch {
     /// No rows: what a workspace holds before its first upload, with the fixed inputs for
-    /// `step_rows` rows and contexts of `max_model_len` positions, and a decode scratch of
-    /// `scratch_len` FP32 values. A step cannot pass the blocks' row checks with it.
+    /// `geometry`, and a decode scratch of `scratch_len` FP32 values. A step cannot pass the
+    /// blocks' row checks with it.
     pub(crate) fn new(
         gpu: &Gpu,
         scratch_len: usize,
-        step_rows: usize,
-        max_model_len: usize,
+        geometry: StepGeometry,
     ) -> Result<DeviceBatch, ModelError> {
         Ok(DeviceBatch {
-            inputs: StepInputs::new(gpu, step_rows, max_model_len)?,
+            inputs: StepInputs::new(gpu, geometry)?,
             staged: None,
             nothing: torclm_gpu::alloc::zeroed(gpu.stream(), 0)?,
             decode_scratch: RefCell::new(torclm_gpu::alloc::zeroed(gpu.stream(), scratch_len)?),
         })
     }
 
-    /// Replaces the staged rows with `batch`, already checked against the pool's `capacity`
-    /// slots and the vocabulary, for a RoPE table of `table_positions` positions. The layout and
-    /// the fixed inputs' limits are checked first: a batch they refuse leaves the previous batch
-    /// whole. Then the previous batch is dropped and `batch` staged: [`RopeRows`] refuses a slot
-    /// twice, the last guard before cache writes, and [`PagedRows`] a table entry outside the
-    /// pool; such a refusal (or a driver error) leaves no batch, so every launch refuses until
-    /// the next upload. The copies are queued on the GPU's stream and **not waited for**: the
-    /// kernels queued after them read the staged values. The decode scratch is kept.
+    /// Replaces the staged rows with `batch`, already checked against the planned pool of `pool`
+    /// and the vocabulary, for a RoPE table of `table_positions` positions. The kernels are bound
+    /// by `pool.kernel`, the pool and its padding blocks (a padding row's slot is there). Every check runs before anything is dropped: the
+    /// layout, the fixed inputs' limits, and the checks of the kernels' row types ([`RopeRows`]
+    /// refuses a slot twice, the last guard before cache writes; [`PagedRows`] a table entry
+    /// outside the pool; [`RowSet`] a row twice), so a refused batch leaves the previous batch
+    /// whole. Then the previous batch is dropped and `batch` staged (only a driver error there
+    /// leaves no batch, and every launch refuses until the next upload). The copies are queued
+    /// on the GPU's stream and **not waited for**: the kernels queued after them read the staged
+    /// values. The decode scratch is kept.
     pub(crate) fn replace(
         &mut self,
         gpu: &Gpu,
         batch: &StepBatch,
-        capacity: usize,
+        pool: PoolSlots,
         table_positions: usize,
     ) -> Result<(), ModelError> {
-        let layout = BatchLayout::of(batch, capacity)?;
+        if pool.kernel < pool.planned {
+            return Err(ModelError::Shape {
+                block: "workspace",
+                detail: format!("{pool:?}: the buffers hold fewer slots than the planned pool"),
+            });
+        }
+        let layout = BatchLayout::of(batch, pool.planned, self.inputs.stride())?;
         self.inputs.check_fits(&layout, batch.logit_rows().len())?;
+        let kernel_capacity = pool.kernel;
+        let kernel_blocks = kernel_capacity / BLOCK_SIZE;
         let ids: Vec<u32> = batch.rows().iter().map(|r| r.token).collect();
         // Each logit row is a row of the batch (`StepBatch` checks it), fewer than `step_rows`,
         // so it fits 32 bits.
         let logit_rows: Vec<u32> = batch.logit_rows().iter().map(|&r| r as u32).collect();
-        // The views of the last batch go first: a fixed input refuses to be staged while one is
+        let rows = (&layout.positions[..], &layout.slots[..]);
+        RopeRows::check(rows, table_positions, kernel_capacity)?;
+        let paged_rows = (&layout.positions[..], &layout.seq[..], &layout.tables[..]);
+        PagedRows::check(paged_rows, layout.table_width, kernel_blocks)?;
+        RowSet::check(&layout.decode_rows, ids.len())?;
+        RowSet::check(&layout.prompt_rows, ids.len())?;
+        // The views of the last batch go now: a fixed input refuses to be staged while one is
         // alive, so no checked row type ever sees its values change.
         self.staged = None;
         let stream = gpu.stream();
@@ -237,17 +276,17 @@ impl DeviceBatch {
             stream,
             (rope_positions, rope_slots),
             &mut area,
-            (&layout.positions, &layout.slots),
+            rows,
             table_positions,
-            capacity,
+            kernel_capacity,
         )?;
         let paged = PagedRows::staged(
             stream,
             (paged_positions, paged_seq, paged_tables),
             &mut area,
-            (&layout.positions, &layout.seq, &layout.tables),
-            layout.table_width,
-            capacity / BLOCK_SIZE,
+            paged_rows,
+            (layout.table_width, layout.table_stride),
+            kernel_blocks,
         )?;
         let staged = Staged {
             ids: ids_in.stage(stream, &mut area, &ids)?,

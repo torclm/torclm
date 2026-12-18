@@ -102,6 +102,10 @@ pub fn all() -> Vec<Check> {
         ),
         ("attention_fast_bench", bench::attention_fast_bench),
         ("attention_decode_grid", grid::attention_decode_grid),
+        (
+            "decode_split_bucket_is_bit_neutral",
+            grid::decode_split_bucket_is_bit_neutral,
+        ),
     ];
     checks.extend(fp8::all());
     checks
@@ -439,11 +443,22 @@ pub(crate) fn run_paged(
                     scale(),
                     &mut scratch,
                     &mut out,
+                    exact_splits(paged),
                 )
                 .map_err(text)?;
         }
     }
     download(gpu, &out)
+}
+
+/// The splits the rows of `paged` need, `ceil(positions_end / 512)` (at least 1): the exact grid
+/// the decode launch took before 0.5.0's split buckets, which the kernel checks keep (the
+/// engine's bucketed grid is checked against it bit for bit, `decode_split_bucket_is_bit_neutral`).
+pub(crate) fn exact_splits(paged: &PagedRows) -> usize {
+    paged
+        .positions_end()
+        .div_ceil(attention_decode::SPLIT)
+        .max(1)
 }
 
 /// A decode scratch for contexts up to `positions`.

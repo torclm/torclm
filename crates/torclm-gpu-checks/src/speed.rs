@@ -220,6 +220,8 @@ fn session_options(kv_tokens: usize) -> SessionOptions {
         context: CONTEXT,
         kv_tokens,
         step_rows: STEP_ROWS,
+        // The engines of the speed checks run the default limit.
+        max_running: torclm_engine::EngineConfig::default().max_running,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: crate::precision(),

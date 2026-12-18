@@ -2,9 +2,12 @@
 //! chunk cap, first-come-first-served admission, blocks on demand, preemption of the last admitted
 //! request by recompute, and the rows a plan turns into.
 
-use torclm_cache::{BLOCK_SIZE, BlockAllocator, blocks_for};
-use torclm_engine::{EngineConfig, Plan, Queue, Seq, build_batch, schedule};
-use torclm_model::{BatchError, RequestId, RowKind};
+use torclm_cache::{BLOCK_SIZE, BlockAllocator, BlockHash, RootParts, blocks_for};
+use torclm_engine::{EngineConfig, Plan, Queue, Seq, SessionOptions, build_batch, schedule};
+use torclm_model::{
+    BatchError, BatchLayout, PADDING_REQUEST, PaddingBlocks, PrecisionConfig, RequestId, RowKind,
+    StepInputs, Tables, pad_decode_batch, row_bucket,
+};
 
 /// The token the fake engine appends when a plan entry wants logits.
 const NEXT: u32 = 7;
@@ -541,4 +544,115 @@ fn build_batch_refuses_an_unknown_request() {
         build_batch(&queue, &plan),
         Err(BatchError::MissingTable { .. })
     ));
+}
+
+/// Review focus 4 (0.5.0): the padding blocks sit past the planned pool, and nothing that hands
+/// out or names blocks ever reaches them. Random workloads under pressure (preemptions, the
+/// pool's last block in use), with and without the prefix cache: every table of every step names
+/// blocks below the allocator's total, a step holds at most `max_running` tables (what the step
+/// inputs' table matrix is sized for), the pool's invariants hold, and every decode step padded
+/// to its bucket keeps its real tables and puts its padding rows on the two blocks past the pool.
+#[test]
+fn padding_blocks_are_outside_the_allocator() {
+    let (mut padded_steps, mut preemptions, mut last_block_used) = (0, 0, 0);
+    for seed in 0..400 {
+        let (config, alloc, mut queue, lengths) = random_setup(seed);
+        let total = alloc.total_blocks();
+        let mut alloc = if seed % 2 == 0 {
+            alloc
+        } else {
+            let root = BlockHash::root(&RootParts {
+                checkpoint: "test/padding@0",
+                rope: "plain",
+                dtype: "bf16",
+                precision: "attention_p=bf16",
+                reproducible: false,
+            });
+            BlockAllocator::with_prefix_cache(total, root)
+        };
+        let padding = PaddingBlocks { first_block: total };
+        // The session such an engine runs on: its step inputs hold `step_rows` rows and
+        // `max_running` tables at the stride of the context cap (here the whole pool).
+        let pool_tokens = total as usize * BLOCK_SIZE;
+        let session = SessionOptions {
+            context: pool_tokens,
+            kv_tokens: pool_tokens,
+            step_rows: config.step_rows,
+            max_running: config.max_running,
+            reserve: 0,
+            reproducible: false,
+            precision: PrecisionConfig::default(),
+        };
+        let geometry = session.step_geometry();
+        let stride = StepInputs::table_stride(geometry.max_model_len);
+        let fits = |batch: &torclm_model::StepBatch| {
+            let layout = BatchLayout::of(batch, pool_tokens, stride).unwrap();
+            StepInputs::check(geometry, &layout, batch.logit_rows().len())
+        };
+        let mut steps = 0;
+        while !(queue.running.is_empty() && queue.waiting.is_empty()) {
+            let plan = schedule(&mut queue, &mut alloc, &config);
+            preemptions += plan.preempted.len();
+            alloc.check().unwrap();
+            if !plan.entries.is_empty() {
+                let batch = build_batch(&queue, &plan).unwrap();
+                let Tables::Explicit(tables) = batch.tables() else {
+                    panic!("seed {seed}: the engine's steps carry explicit tables")
+                };
+                assert!(tables.len() <= config.max_running, "seed {seed}");
+                for &block in tables.iter().flat_map(|t| &t.blocks) {
+                    assert!(block < total, "seed {seed}: block {block} of {total}");
+                    last_block_used += usize::from(block == total - 1);
+                }
+                assert!(
+                    fits(&batch).is_ok(),
+                    "seed {seed}: a step past the step inputs"
+                );
+                let rows = batch.rows().len();
+                let decode_only = batch.rows().iter().all(|r| r.kind == RowKind::Decode);
+                if let (true, Some(bucket)) = (decode_only, row_bucket(rows, config.max_running)) {
+                    let padded = pad_decode_batch(&batch, bucket, padding).unwrap();
+                    assert_eq!(padded.rows().len(), bucket);
+                    assert_eq!(padded.check_fits(total as usize * BLOCK_SIZE), Ok(()));
+                    assert!(
+                        fits(&padded).is_ok(),
+                        "seed {seed}: {rows} rows padded to {bucket} past the step inputs \
+                         (max_running {}, step_rows {})",
+                        config.max_running,
+                        config.step_rows
+                    );
+                    let Tables::Explicit(padded_tables) = padded.tables() else {
+                        panic!("seed {seed}: padded tables are explicit")
+                    };
+                    let (real, pad) = padded_tables.split_at(tables.len());
+                    assert_eq!(real, &tables[..], "seed {seed}");
+                    if bucket > rows {
+                        assert_eq!(pad.len(), 1);
+                        assert_eq!(pad[0].request, PADDING_REQUEST);
+                        assert_eq!(pad[0].blocks, vec![total, total + 1]);
+                        padded_steps += 1;
+                    }
+                }
+            }
+            apply(&mut queue, &plan);
+            let done: Vec<RequestId> = queue
+                .running
+                .iter()
+                .filter(|s| s.tokens.len() > lengths[s.id.0 as usize])
+                .map(|s| s.id)
+                .collect();
+            for id in done {
+                let mut seq = queue.remove(id).unwrap();
+                seq.release(&mut alloc).unwrap();
+            }
+            alloc.check().unwrap();
+            assert_eq!(alloc.total_blocks(), total, "seed {seed}");
+            steps += 1;
+            assert!(steps < 100_000, "seed {seed}: no end in sight");
+        }
+    }
+    // The workloads do reach the pool's limits and pad steps.
+    assert!(preemptions > 20, "{preemptions} preemptions");
+    assert!(last_block_used > 0);
+    assert!(padded_steps > 100, "{padded_steps} padded steps");
 }

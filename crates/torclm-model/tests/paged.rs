@@ -80,12 +80,14 @@ fn rows(request: u64, positions: std::ops::Range<u32>, kind: RowKind) -> Vec<Row
 #[test]
 fn identity_layout_is_the_pool_in_order() {
     let batch = StepBatch::new(rows(9, 30..34, RowKind::Prompt), vec![3]).unwrap();
-    let layout = BatchLayout::of(&batch, 64).unwrap();
+    let layout = BatchLayout::of(&batch, 64, 4).unwrap();
     assert_eq!(layout.slots, vec![30, 31, 32, 33], "position p is slot p");
     assert_eq!(layout.positions, vec![30, 31, 32, 33]);
     assert_eq!(layout.seq, vec![0; 4]);
-    assert_eq!(layout.tables, vec![0, 1, 2, 3]);
-    assert_eq!(layout.table_width, 4);
+    // The pool in order, as far as the rows reach (position 33 is in block 2).
+    assert_eq!(layout.tables, vec![0, 1, 2]);
+    assert_eq!(layout.table_width, 3);
+    assert_eq!(layout.table_stride, 4);
     assert!(layout.decode_rows.is_empty());
     assert_eq!(layout.prompt_rows, vec![0, 1, 2, 3]);
     assert_eq!(
@@ -120,7 +122,7 @@ fn explicit_layout_follows_each_table() {
         },
     ];
     let batch = StepBatch::with_tables(all, vec![3, 4, 6], tables).unwrap();
-    let layout = BatchLayout::of(&batch, 128).unwrap();
+    let layout = BatchLayout::of(&batch, 128, 8).unwrap();
     assert_eq!(
         layout.slots,
         vec![
@@ -185,7 +187,7 @@ fn two_requests_of_prompt_rows_are_two_runs() {
         },
     ];
     let batch = StepBatch::with_tables(all, vec![], tables).unwrap();
-    let layout = BatchLayout::of(&batch, 128).unwrap();
+    let layout = BatchLayout::of(&batch, 128, 8).unwrap();
     assert_eq!(layout.prompt_runs.len(), 2, "a run never crosses requests");
     assert_eq!(layout.slots, vec![48, 49, 64, 65]);
 }

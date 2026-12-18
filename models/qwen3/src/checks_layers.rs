@@ -24,7 +24,7 @@ fn layer_inputs(loaded: &mut Loaded, gpu: &Gpu, tokens: &[u32]) -> Result<Vec<Ve
         ws: &mut l.ws,
     };
     run.ws
-        .upload_batch(gpu, &step, run.kv.capacity())
+        .upload_batch(gpu, &step, run.kv.slots())
         .map_err(text)?;
     l.model.embed(&mut run, &step).map_err(text)?;
     let mut hidden = vec![run.ws.hidden_to_host(gpu, rows).map_err(text)?];

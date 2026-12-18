@@ -44,7 +44,7 @@ use torclm_reference::fp8_rows::{bf16_to_f32, kv_read};
 
 use crate::checks::Check;
 use crate::kernels_attention::{HEAD_DIM, HEADS, KV_HEADS, SLOT, scale, table_matrix};
-use crate::kernels_attention_fast::{Launch, Pool, decode_scratch};
+use crate::kernels_attention_fast::{Launch, Pool, decode_scratch, exact_splits};
 use crate::kernels_rows::text;
 use crate::kit::{download, random_bf16, splitmix, upload};
 
@@ -299,6 +299,7 @@ pub(crate) fn run_fp8(
             softmax_scale.unwrap_or_else(scale),
             &mut scratch,
             &mut out,
+            exact_splits(&paged),
         )
         .map_err(text)?;
     download(gpu, &out)

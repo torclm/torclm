@@ -314,11 +314,12 @@ mod tests {
         let (available, reserve) = (25 * GIB, 8 * GIB);
 
         let small = RunSizing::new(weights, &spec, &shape, 4096).unwrap();
-        assert_eq!(small.request.state, 147_456 * 4096);
+        // The pool and its two padding blocks (32 slots).
+        assert_eq!(small.request.state, 147_456 * (4096 + 32));
         small.plan(available, reserve).unwrap();
 
         let big = RunSizing::new(weights, &spec, &shape, 40_960).unwrap();
-        assert_eq!(big.request.state, 147_456 * 40_960);
+        assert_eq!(big.request.state, 147_456 * (40_960 + 32));
         let refusal = big.plan(available, reserve).unwrap_err();
         assert_eq!(refusal.exit_code(), 2);
         let message = refusal.message();
@@ -354,7 +355,8 @@ mod tests {
         let run = RunSizing::new(ckpt.device_bytes(), &spec, &shape, 4096).unwrap();
         let (text, fits) = report(&ckpt, 20 * GIB, 8 * GIB, Some(&run));
         assert!(fits, "{text}");
-        assert!(text.contains("KV cache at 4096 tokens: 0.56 GiB"), "{text}");
+        // 4,096 slots and the two padding blocks' 32: 608,698,368 bytes.
+        assert!(text.contains("KV cache at 4096 tokens: 0.57 GiB"), "{text}");
         assert!(text.contains("workspace at 4096 tokens:"), "{text}");
         assert!(
             text.contains("total (weights + KV cache + workspace)"),

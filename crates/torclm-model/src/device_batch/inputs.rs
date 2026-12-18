@@ -1,18 +1,20 @@
-//! The step's fixed inputs: one set of device buffers, sized for the session's `step_rows` and
-//! the model's longest context, that every step stages its batch into.
+//! The step's fixed inputs: one set of device buffers, sized for the session's steps (its
+//! `step_rows`, its `max_running` requests and its context cap), that every step stages its
+//! batch into.
 
 use torclm_cache::BLOCK_SIZE;
 use torclm_gpu::{FixedInput, Gpu, Staging};
 
-use crate::{BatchLayout, MAX_LOGIT_ROWS, ModelError};
+use crate::{BatchLayout, MAX_LOGIT_ROWS, ModelError, StepGeometry};
 
 /// The step's inputs, at fixed device addresses: token ids, the RoPE rows (positions, slots),
 /// the paged rows (positions, sequences, block tables), the decode rows, the prompt rows and
 /// their tiles, and the logit-row indices; with the two pinned staging areas they are copied
-/// from. Allocated once, for `step_rows` rows and tables of up to
-/// [`table_stride`](StepInputs::table_stride) entries, one per sequence of a step (at most one
-/// sequence per row); never grown, never replaced, never alternated: a step's copies are queued
-/// after the last step's kernels on the same stream, so one set serves every step.
+/// from. Allocated once for a [`StepGeometry`]: `rows` rows, and a table matrix of `sequences`
+/// tables at the fixed stride of [`table_stride`](StepInputs::table_stride) entries (a step holds
+/// one table a request, and at most `max_running` requests run); never grown, never replaced,
+/// never alternated: a step's copies are queued after the last step's kernels on the same
+/// stream, so one set serves every step.
 pub struct StepInputs {
     pub(super) staging: Staging,
     pub(super) ids: FixedInput<u32>,
@@ -24,22 +26,25 @@ pub struct StepInputs {
     /// Rows, tiles.
     pub(super) prompt_rows: [FixedInput<u32>; 2],
     pub(super) logit_rows: FixedInput<u32>,
-    step_rows: usize,
-    max_model_len: usize,
+    geometry: StepGeometry,
 }
 
-/// The capacities, in 32-bit words, of the inputs of a set for `rows` rows and tables of
-/// `stride` entries, in the order of [`StepInputs`]' fields: ids; RoPE positions and slots;
-/// paged positions, sequences and tables; decode rows; prompt rows and tiles (two words a
-/// tile, at most one tile a row); logit rows.
-fn capacities(rows: usize, stride: usize) -> Option<[usize; 10]> {
+/// The capacities, in 32-bit words, of the inputs of a set for `geometry`, in the order of
+/// [`StepInputs`]' fields: ids; RoPE positions and slots; paged positions, sequences and tables
+/// (`sequences` tables of the stride); decode rows; prompt rows and tiles (two words a tile, at
+/// most one tile a row); logit rows.
+fn capacities(geometry: StepGeometry) -> Option<[usize; 10]> {
+    let StepGeometry {
+        rows, sequences, ..
+    } = geometry;
+    let stride = StepInputs::table_stride(geometry.max_model_len);
     Some([
         rows,
         rows,
         rows,
         rows,
         rows,
-        rows.checked_mul(stride)?,
+        sequences.checked_mul(stride)?,
         rows,
         rows,
         rows.checked_mul(2)?,
@@ -49,16 +54,16 @@ fn capacities(rows: usize, stride: usize) -> Option<[usize; 10]> {
 
 impl StepInputs {
     /// Entries of a block table: `ceil(max_model_len / 16)`, enough for a request at the
-    /// longest context.
+    /// longest context. The table matrix's stride, for the server's life: the kernels are given
+    /// this width whatever the step, so their arguments do not change between steps.
     pub fn table_stride(max_model_len: usize) -> usize {
         max_model_len.div_ceil(BLOCK_SIZE)
     }
 
-    /// The 32-bit words of a set for `step_rows` rows and contexts of up to `max_model_len`
-    /// positions: `step_rows · (9 + table_stride) + MAX_LOGIT_ROWS` (each staging area holds as
-    /// many); `None` when it overflows.
-    pub fn words(step_rows: usize, max_model_len: usize) -> Option<usize> {
-        capacities(step_rows, Self::table_stride(max_model_len))?
+    /// The 32-bit words of a set for `geometry`: `rows · 9 + sequences · table_stride +
+    /// MAX_LOGIT_ROWS` (each staging area holds as many); `None` when it overflows.
+    pub fn words(geometry: StepGeometry) -> Option<usize> {
+        capacities(geometry)?
             .iter()
             .try_fold(0usize, |sum, &c| sum.checked_add(c))
     }
@@ -67,27 +72,18 @@ impl StepInputs {
     /// size (pinned host memory comes out of the same memory on a unified-memory machine), so
     /// three times [`words`](StepInputs::words) · 4; `u64::MAX` when it overflows, which no
     /// plan accepts.
-    pub fn bytes(step_rows: usize, max_model_len: usize) -> u64 {
-        Self::words(step_rows, max_model_len)
+    pub fn bytes(geometry: StepGeometry) -> u64 {
+        Self::words(geometry)
             .and_then(|w| (w as u64).checked_mul(3 * 4))
             .unwrap_or(u64::MAX)
     }
 
-    /// Allocates the set for steps of up to `step_rows` rows and contexts of up to
-    /// `max_model_len` positions.
-    pub fn new(
-        gpu: &Gpu,
-        step_rows: usize,
-        max_model_len: usize,
-    ) -> Result<StepInputs, ModelError> {
-        let stride = Self::table_stride(max_model_len);
-        let (Some(caps), Some(words)) = (
-            capacities(step_rows, stride),
-            Self::words(step_rows, max_model_len),
-        ) else {
+    /// Allocates the set for `geometry`.
+    pub fn new(gpu: &Gpu, geometry: StepGeometry) -> Result<StepInputs, ModelError> {
+        let (Some(caps), Some(words)) = (capacities(geometry), Self::words(geometry)) else {
             return Err(ModelError::Shape {
                 block: "workspace",
-                detail: format!("step inputs for {step_rows} rows and tables of {stride} overflow"),
+                detail: format!("step inputs for {geometry:?} overflow"),
             });
         };
         let s = gpu.stream();
@@ -100,18 +96,16 @@ impl StepInputs {
             decode_rows: fixed(6)?,
             prompt_rows: [fixed(7)?, fixed(8)?],
             logit_rows: fixed(9)?,
-            step_rows,
-            max_model_len,
+            geometry,
         })
     }
 
-    /// Refuses a batch the set cannot hold: more rows than `step_rows`, a table wider than the
-    /// stride of `max_model_len` positions, more tables than rows, or more logit rows than
-    /// [`MAX_LOGIT_ROWS`]. Pure: the checks [`DeviceBatch`](crate::DeviceBatch) runs before it
-    /// stages anything.
+    /// Refuses a batch a set for `geometry` cannot hold: more rows than `rows`, a layout at
+    /// another stride, a table wider than the stride, more tables than `sequences`, or more
+    /// logit rows than [`MAX_LOGIT_ROWS`]. Pure: the checks [`DeviceBatch`](crate::DeviceBatch)
+    /// runs before it stages anything.
     pub fn check(
-        step_rows: usize,
-        max_model_len: usize,
+        geometry: StepGeometry,
         layout: &BatchLayout,
         logit_rows: usize,
     ) -> Result<(), ModelError> {
@@ -121,6 +115,11 @@ impl StepInputs {
                 detail,
             })
         };
+        let StepGeometry {
+            rows: step_rows,
+            sequences,
+            max_model_len,
+        } = geometry;
         let rows = layout.positions.len();
         let stride = Self::table_stride(max_model_len);
         if rows > step_rows {
@@ -128,18 +127,16 @@ impl StepInputs {
                 "the batch has {rows} rows; the step inputs hold {step_rows}"
             ));
         }
-        if layout.table_width > stride {
+        if layout.table_width > stride || layout.table_stride != stride {
             return refused(format!(
-                "a block table of {} entries; the step inputs hold {stride} ({max_model_len} \
-                 positions)",
-                layout.table_width
+                "a block table of {} entries at a stride of {}; the step inputs hold {stride} \
+                 ({max_model_len} positions)",
+                layout.table_width, layout.table_stride
             ));
         }
-        if layout.tables.len() > step_rows.saturating_mul(stride) {
-            return refused(format!(
-                "{} tables; the step inputs hold {step_rows}",
-                layout.tables.len() / layout.table_width.max(1)
-            ));
+        let tables = layout.tables.len() / layout.table_width.max(1);
+        if tables > sequences {
+            return refused(format!("{tables} tables; the step inputs hold {sequences}"));
         }
         if logit_rows > MAX_LOGIT_ROWS {
             return refused(format!(
@@ -151,16 +148,21 @@ impl StepInputs {
 
     /// [`check`](StepInputs::check) against this set.
     pub fn check_fits(&self, layout: &BatchLayout, logit_rows: usize) -> Result<(), ModelError> {
-        Self::check(self.step_rows, self.max_model_len, layout, logit_rows)
+        Self::check(self.geometry, layout, logit_rows)
+    }
+
+    /// What the set is sized for.
+    pub fn geometry(&self) -> StepGeometry {
+        self.geometry
     }
 
     /// The rows the set holds.
     pub fn step_rows(&self) -> usize {
-        self.step_rows
+        self.geometry.rows
     }
 
-    /// Entries of a table the set holds.
+    /// Entries of a table the set holds: the table matrix's stride.
     pub fn stride(&self) -> usize {
-        Self::table_stride(self.max_model_len)
+        Self::table_stride(self.geometry.max_model_len)
     }
 }

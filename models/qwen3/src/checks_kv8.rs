@@ -170,9 +170,7 @@ fn embed(loaded: &mut Loaded, gpu: &Gpu, b: &StepBatch) -> Result<(), String> {
         kv: &mut loaded.kv,
         ws: &mut loaded.ws,
     };
-    run.ws
-        .upload_batch(gpu, b, run.kv.capacity())
-        .map_err(text)?;
+    run.ws.upload_batch(gpu, b, run.kv.slots()).map_err(text)?;
     model.embed(&mut run, b).map_err(text)
 }
 

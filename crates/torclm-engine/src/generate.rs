@@ -33,6 +33,12 @@ pub trait Step {
     /// The most rows one step may hold.
     fn max_rows(&self) -> usize;
 
+    /// The most requests one step may hold (an engine over the model runs at most this many at
+    /// once). By default one a row: a model whose steps take any batch of `max_rows` rows.
+    fn max_sequences(&self) -> usize {
+        self.max_rows()
+    }
+
     /// Blocks of 16 token slots in the KV pool, shared by every request.
     fn pool_blocks(&self) -> usize;
 

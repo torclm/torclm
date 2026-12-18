@@ -38,7 +38,10 @@ use crate::registry::ModuleInfo;
 mod fp8;
 mod launch;
 
-pub use launch::{AttentionDecodeKernels, ONE_HEAD_WORK, heads_per_block};
+pub use launch::{
+    AttentionDecodeKernels, ONE_HEAD_WORK, check_decode_grid, heads_per_block, max_splits,
+    split_bucket,
+};
 
 /// Positions of a split; split `s` holds positions `512 s .. 512 s + 512`.
 pub const SPLIT: usize = 512;

@@ -287,4 +287,57 @@ mod tests {
         );
         assert!(default.message().contains("--kv-cache-memory-bytes"));
     }
+
+    /// The two padding blocks of 0.5.0 sit beside the pool: the printed pool (254,192 tokens at
+    /// the FP8 default, 131,072 in BF16) is what v0.4.0 printed, and the plan counts exactly two
+    /// blocks more.
+    #[test]
+    fn the_printed_pool_is_unchanged() {
+        use torclm_model::plan::serve_request;
+        use torclm_model::{KvDtype, LayerState, ModelShape, PADDING_BLOCKS, StateSpec};
+        let shape = ModelShape {
+            hidden: 4096,
+            layers: 36,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 12288,
+            vocab: 151_936,
+            max_positions: 40_960,
+        };
+        let bf16 = StateSpec {
+            layers: vec![
+                LayerState::FullAttentionKv {
+                    kv_heads: 8,
+                    head_dim: 128,
+                    dtype: KvDtype::Bf16,
+                };
+                36
+            ],
+        };
+        let steps = torclm_model::StepGeometry {
+            rows: 2048,
+            sequences: 8,
+            max_model_len: 40_960,
+        };
+        for (spec, printed) in [
+            (bf16.clone().with_kv(KvDtype::Fp8E4m3), 254_192),
+            (bf16, 131_072),
+        ] {
+            let per_token = spec.bytes_per_token();
+            let tokens = kv_pool_tokens(
+                DEFAULT_KV_POOL_BYTES,
+                per_token,
+                40_960,
+                PoolSource::Default,
+            )
+            .unwrap();
+            assert_eq!(tokens, printed);
+            let state = serve_request(0, &spec, &shape, tokens, steps, 0).state;
+            assert_eq!(
+                state,
+                (tokens + PADDING_BLOCKS * BLOCK_SIZE) as u64 * per_token
+            );
+        }
+    }
 }

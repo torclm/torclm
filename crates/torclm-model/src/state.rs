@@ -15,7 +15,7 @@ use torclm_cache::{BLOCK_SIZE, blocks_for};
 use torclm_gpu::{Gpu, GpuError, alloc};
 use torclm_kernels::Bf16;
 
-use crate::ModelError;
+use crate::{ModelError, PADDING_BLOCKS, PaddingBlocks};
 
 /// The element type of the KV cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -126,6 +126,30 @@ impl StateSpec {
     }
 }
 
+/// The token slots of a KV pool a batch is uploaded for: the `planned` pool (what the batch's
+/// blocks are checked against, a padding request's past it) and the `kernel` slots its buffers
+/// hold, the padding blocks included (what the kernels are bound by). [`KvCache::slots`] gives a
+/// cache's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolSlots {
+    /// Slots of the planned pool.
+    pub planned: usize,
+    /// Slots the buffers hold.
+    pub kernel: usize,
+}
+
+impl PoolSlots {
+    /// A planned pool of `planned` slots with the [`PADDING_BLOCKS`] past it, as every
+    /// [`KvCache`] of `planned` slots (a multiple of 16) allocates: for checks that upload
+    /// batches for such a cache without holding it.
+    pub fn with_padding(planned: usize) -> PoolSlots {
+        PoolSlots {
+            planned,
+            kernel: planned.saturating_add(PADDING_BLOCKS * BLOCK_SIZE),
+        }
+    }
+}
+
 /// One layer's pool buffers.
 enum LayerPool {
     Bf16 {
@@ -161,9 +185,17 @@ impl LayerPool {
 /// identity table ([`StepBatch::new`](crate::StepBatch::new)) uses slot `p`, as M2's contiguous
 /// cache did.
 ///
+/// **Padding blocks.** Each buffer holds [`PADDING_BLOCKS`] more blocks past the planned ones:
+/// where the padding rows of a step filled to its row bucket write and read
+/// ([`pad_decode_batch`](crate::pad_decode_batch), [`padding`](KvCache::padding)). The planned
+/// count ([`blocks`](KvCache::blocks), [`capacity`](KvCache::capacity)) is what the allocator,
+/// the prefix cache, the start-up line and the bench see; the kernels are bound by
+/// [`kernel_blocks`](KvCache::kernel_blocks).
+///
 /// These are owned buffers, not regions of the weight arena: cuda-oxide only writes through
 /// owned buffers at the pinned revision. The memory plan counts them all the same
-/// ([`plan::serve_request`](crate::plan::serve_request)), in the same whole blocks.
+/// ([`plan::serve_request`](crate::plan::serve_request)), in the same whole blocks, padding
+/// blocks included.
 pub struct KvCache {
     layers: Vec<LayerPool>,
     blocks: usize,
@@ -172,8 +204,9 @@ pub struct KvCache {
 
 impl KvCache {
     /// Allocates the pool for `capacity` token slots, rounded up to whole blocks
-    /// (`blocks_for(capacity)` blocks of 16), of the state `spec` declares, in its type. Refused
-    /// when `capacity` is zero or the layers ask for different types.
+    /// (`blocks_for(capacity)` blocks of 16), and the [`PADDING_BLOCKS`] past them, of the state
+    /// `spec` declares, in its type. Refused when `capacity` is zero or the layers ask for
+    /// different types.
     pub fn new(gpu: &Gpu, spec: &StateSpec, capacity: usize) -> Result<KvCache, ModelError> {
         let refused = |detail: String| ModelError::Shape {
             block: "kv_cache",
@@ -187,7 +220,7 @@ impl KvCache {
             None => KvDtype::Bf16,
         };
         let blocks = blocks_for(capacity);
-        let slots = blocks
+        let slots = (blocks + PADDING_BLOCKS)
             .checked_mul(BLOCK_SIZE)
             .ok_or_else(|| refused(format!("{capacity} slots overflow")))?;
         let mut layers = Vec::with_capacity(spec.layers.len());
@@ -234,14 +267,42 @@ impl KvCache {
         })
     }
 
-    /// Token slots the pool holds: `blocks() * 16`.
+    /// Token slots the planned pool holds: `blocks() * 16`.
     pub fn capacity(&self) -> usize {
         self.blocks * BLOCK_SIZE
     }
 
-    /// Blocks of 16 slots in the pool.
+    /// Blocks of 16 slots in the planned pool: what the allocator hands out.
     pub fn blocks(&self) -> usize {
         self.blocks
+    }
+
+    /// Blocks the buffers hold: the planned pool and the [`PADDING_BLOCKS`] past it. The kernels'
+    /// bound.
+    pub fn kernel_blocks(&self) -> usize {
+        self.blocks + PADDING_BLOCKS
+    }
+
+    /// Token slots the buffers hold: `kernel_blocks() * 16`.
+    pub fn kernel_capacity(&self) -> usize {
+        self.kernel_blocks() * BLOCK_SIZE
+    }
+
+    /// The slots a batch for this cache is uploaded for: the planned pool and the kernels' bound.
+    pub fn slots(&self) -> PoolSlots {
+        PoolSlots {
+            planned: self.capacity(),
+            kernel: self.kernel_capacity(),
+        }
+    }
+
+    /// The padding blocks: the first is block `blocks()`, just past the planned pool.
+    pub fn padding(&self) -> PaddingBlocks {
+        // A pool's block count fits 32 bits: a batch's tables name blocks as `u32`, and the
+        // allocator counts them so.
+        PaddingBlocks {
+            first_block: u32::try_from(self.blocks).unwrap_or(u32::MAX),
+        }
     }
 
     /// The pool's element type.
@@ -279,7 +340,7 @@ impl KvCache {
         };
         LayerKv {
             view,
-            capacity: self.blocks * BLOCK_SIZE,
+            capacity: self.kernel_capacity(),
         }
     }
 
@@ -320,6 +381,7 @@ impl KvCache {
 
     /// Layer `i`'s state, to write (panics if there is no such layer).
     pub fn layer_mut(&mut self, i: usize) -> LayerKvMut<'_> {
+        let capacity = self.kernel_capacity();
         let view = match &mut self.layers[i] {
             LayerPool::Bf16 { k, v } => KvViewMut::Bf16 { k, v },
             LayerPool::Fp8 {
@@ -334,10 +396,7 @@ impl KvCache {
                 v_scales,
             },
         };
-        LayerKvMut {
-            view,
-            capacity: self.blocks * BLOCK_SIZE,
-        }
+        LayerKvMut { view, capacity }
     }
 }
 
