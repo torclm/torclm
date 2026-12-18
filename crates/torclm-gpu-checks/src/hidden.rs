@@ -98,6 +98,7 @@ pub fn report(
     println!("INFO hidden {id}: {}", precision.line());
     let options = SessionOptions {
         precision,
+        launch: crate::launch_options(),
         ..SessionOptions::single_request(tokens.len(), DEFAULT_HOST_RESERVE_BYTES)
     };
     let mut session = Session::open(gpu, model_dir, family, &options).map_err(text)?;

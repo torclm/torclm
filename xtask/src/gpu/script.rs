@@ -209,6 +209,9 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
     if options.cross_precision_info {
         model += " --cross-precision-info";
     }
+    if options.no_pdl {
+        model += " --no-pdl";
+    }
     script += "echo '== in the toolchain image, no network =='\n";
     script += &format!(
         "step run {RUN_LIMIT} run toolchain/run.sh --gpu --name \"$run_id-run\" --no-network {mounts}\

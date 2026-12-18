@@ -199,6 +199,7 @@ fn options() -> Options {
         prefix_caching: true,
         hf_overrides: torclm_model::HfOverrides::default(),
         precision: torclm_model::PrecisionRequest::default(),
+        launch: torclm_engine::launch::LaunchOptions::default(),
     }
 }
 

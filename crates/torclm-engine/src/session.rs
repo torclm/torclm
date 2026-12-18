@@ -15,7 +15,7 @@ use torclm_model::{
     StepBatch, StepGeometry, WeightMap, Workspace, load_with_progress,
 };
 
-use crate::launch::LaunchMode;
+use crate::launch::{LaunchMode, LaunchOptions};
 use crate::{EngineError, Step, StepPhases};
 
 /// The chunk the memory probe allocates at a time: 1 GiB.
@@ -67,6 +67,9 @@ pub struct SessionOptions {
     /// The lossy choices the model is served with (design §5.8): the default, or
     /// [`PrecisionConfig::EXACT`] for `--exact`.
     pub precision: PrecisionConfig,
+    /// What the steps launch with ([`LaunchOptions`]: PDL on unless `--no-pdl`). It changes no
+    /// computed bit.
+    pub launch: LaunchOptions,
 }
 
 impl SessionOptions {
@@ -81,6 +84,7 @@ impl SessionOptions {
             reserve,
             reproducible: false,
             precision: PrecisionConfig::default(),
+            launch: LaunchOptions::default(),
         }
     }
 
@@ -307,6 +311,7 @@ impl<'g> Session<'g> {
             kernels.linear_route = LinearRoute::MmaAlways;
         }
         options.precision.apply(&mut kernels);
+        kernels.set_pdl(options.launch.pdl);
         observe(OpenEvent::Stage {
             name: "kernel modules loaded",
             seconds: loading.elapsed().as_secs_f64(),
@@ -356,6 +361,14 @@ impl<'g> Session<'g> {
         };
     }
 
+    /// Launches the decode path's kernels with programmatic dependent launch from now on when
+    /// `on`, plainly when off ([`SessionOptions::launch`]), between steps. For the checks, which
+    /// compare both on one load: PDL changes when a kernel may start, no computed bit.
+    #[doc(hidden)]
+    pub fn set_pdl(&mut self, on: bool) {
+        self.kernels.set_pdl(on);
+    }
+
     /// Whether the reproducible mode is on ([`set_reproducible`](Session::set_reproducible)).
     pub fn reproducible(&self) -> bool {
         self.kernels.linear_route == LinearRoute::MmaAlways
@@ -367,10 +380,14 @@ impl<'g> Session<'g> {
         PrecisionConfig::of(&self.kernels, self.kv.dtype())
     }
 
-    /// How the session launches its steps (always the plain loop for now: every kernel
-    /// launched from the host, one step at a time).
+    /// How the session launches its steps: every kernel launched from the host, one step at a
+    /// time, the decode path's kernels with programmatic dependent launch unless the options
+    /// turned it off ([`SessionOptions::launch`]).
     pub fn launch_mode(&self) -> LaunchMode {
-        LaunchMode::PLAIN
+        LaunchMode {
+            pdl: self.kernels.pdl(),
+            ..LaunchMode::PLAIN
+        }
     }
 
     /// The memory plan the session was admitted with.

@@ -73,6 +73,7 @@ pub fn all() -> Vec<Check> {
     checks.extend(crate::model_state::all());
     checks.extend(crate::padding::all());
     checks.extend(crate::proofs::all());
+    checks.extend(crate::pdl_order::all());
     checks.extend(crate::staging::all());
     checks
 }

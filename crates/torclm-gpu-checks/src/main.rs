@@ -28,6 +28,7 @@ mod load_check;
 mod model_state;
 mod oracle_match;
 mod padding;
+mod pdl_order;
 mod probe;
 mod proofs;
 mod sass;
@@ -38,6 +39,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
+use torclm_engine::launch::{LaunchMode, LaunchOptions};
 use torclm_families::{CheckInputs, CheckOutcome};
 use torclm_gpu::{Gpu, cuda_version};
 use torclm_model::{
@@ -78,6 +80,15 @@ fn main() -> ExitCode {
             true
         }
     };
+    println!(
+        "INFO {} for the checks that open the model{}",
+        launch_mode().line(),
+        if launch_options().pdl {
+            ""
+        } else {
+            " (--no-pdl)"
+        }
+    );
     let scratch = scratch_dir();
     let gpu = match Gpu::open(0) {
         Ok(gpu) => gpu,
@@ -490,6 +501,23 @@ fn resolved_precision() -> Result<&'static (PrecisionConfig, Option<String>), &'
         .as_ref()
 }
 
+/// What the checks that open the model launch their steps with: PDL on unless `--no-pdl` (the
+/// commands' switch), graphs as the commands' default.
+pub(crate) fn launch_options() -> LaunchOptions {
+    LaunchOptions {
+        pdl: !std::env::args().skip(1).any(|a| a == "--no-pdl"),
+        ..LaunchOptions::default()
+    }
+}
+
+/// The launch mode [`launch_options`] opens a session in (eager until graphs land).
+fn launch_mode() -> LaunchMode {
+    LaunchMode {
+        pdl: launch_options().pdl,
+        ..LaunchMode::PLAIN
+    }
+}
+
 /// The value after `flag` on the command line, if the flag is there.
 fn arg_value(flag: &str) -> Option<String> {
     let mut args = std::env::args().skip(1);
@@ -557,7 +585,10 @@ mod tests {
         assert!(names_match("e1_", &[]), "--only e1_ selects E1");
         for name in engine_equality::names() {
             assert!(names_match(name, &[]), "{name} is selectable");
-            assert!(name.starts_with('e'), "--only e selects {name}");
+            assert!(
+                name.starts_with('e') || name.starts_with("pdl_"),
+                "--only e (or pdl_) selects {name}"
+            );
         }
     }
 }

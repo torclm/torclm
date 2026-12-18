@@ -311,6 +311,7 @@ fn engine_steps_allocate_nothing(gpu: &Gpu, scratch: &Path) -> Result<(), String
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: PrecisionConfig::default(),
+        launch: crate::launch_options(),
     };
     let mut session = Session::open(gpu, dir.path(), family, &options).map_err(text)?;
     session.step(&step_batch(0)?).map_err(text)?;

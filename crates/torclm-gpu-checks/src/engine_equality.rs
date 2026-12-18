@@ -26,6 +26,7 @@
 mod cache;
 mod isolation;
 mod judge;
+mod launch;
 mod oracle;
 mod pressure;
 mod runs;
@@ -79,7 +80,7 @@ const RESUME_ORDER: [&str; 8] = [
 ];
 
 /// The checks, in the order they run.
-const CHECKS: [(&str, Check); 11] = [
+const CHECKS: [(&str, Check); 12] = [
     ("e1_oracle_under_batching", oracle::e1),
     ("e2_concurrent_equals_solo", oracle::e2),
     ("e3_companion_invariance", isolation::e3),
@@ -91,6 +92,7 @@ const CHECKS: [(&str, Check); 11] = [
     ("e9_warm_equals_cold", cache::e9),
     ("e10_warm_under_the_rule", cache::e10),
     ("e11_cache_accounting", cache::e11),
+    ("pdl_tokens_on_and_off", launch::pdl_tokens_on_and_off),
 ];
 
 /// One check over the shared session.
@@ -221,6 +223,7 @@ fn open_session<'g>(gpu: &'g Gpu, model_dir: &Path) -> Result<Session<'g>, Strin
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: crate::precision(),
+        launch: crate::launch_options(),
     };
     let started = Instant::now();
     let mut waits = 0;

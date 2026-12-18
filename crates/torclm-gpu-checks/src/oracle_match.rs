@@ -401,6 +401,7 @@ fn compare(
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: crate::precision(),
+        launch: crate::launch_options(),
     };
     let mut session = open_session(gpu, model_dir, make_family, &options)?;
     let weight_bytes = session.load_stats().bytes;

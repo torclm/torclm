@@ -12,6 +12,7 @@
 
 pub mod alloc;
 pub mod arena;
+pub mod carving;
 pub mod copy;
 pub mod device;
 mod error;
@@ -28,6 +29,7 @@ pub mod upload;
 pub use arena::{
     ALIGNMENT, Arena, ArenaError, ArenaLayout, Region, RegionView, padded_size, typed_len,
 };
+pub use carving::Carving;
 pub use copy::{CopyStats, copy_buffer_to_region, copy_file_to_device, copy_to_host, gb_per_s};
 pub use device::{DeviceInfo, Gpu, check_device};
 pub use error::{GpuError, cuda_version};
