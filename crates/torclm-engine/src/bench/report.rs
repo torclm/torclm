@@ -3,6 +3,7 @@
 use super::stats::Summary;
 use super::workloads::Workload;
 use super::yardstick::{Yardstick, memory_share, peak_share};
+use crate::PhaseTimes;
 
 /// What a workload measured.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -17,6 +18,10 @@ pub enum Measured {
         bytes_per_step: f64,
         /// Kernel launches a step, the mean over the runs' steps.
         launches_per_step: f64,
+        /// The share of the steps that replayed a captured graph (0 to 1).
+        replays_per_step: f64,
+        /// The host's time by phase, the mean a step ([`PhaseTimes::per_step`]).
+        phases: PhaseTimes,
     },
     /// A time to first token.
     Ttft {
@@ -64,6 +69,8 @@ pub struct RunInfo {
     /// How the checkpoint stores its projections (`WeightFormat::name`: `bf16`,
     /// `fp8-e4m3-block128`, `fp8-e4m3-per-tensor`): the last column.
     pub weights: String,
+    /// How the session launched its steps (`LaunchMode`'s text: `eager`, `graphs+pdl`, ...).
+    pub launch: String,
 }
 
 /// The GPU's temperature and SM clock when a workload started, recorded beside its figures (a
@@ -102,11 +109,13 @@ impl GpuState {
     }
 }
 
-/// The CSV file's first line; [`Line::csv_row`] gives the others. Later columns are appended at
-/// the end, so the columns before them keep their places in older files.
+/// The CSV file's first line; [`Line::csv_row`] gives the others. The launch and host-phase
+/// columns of 0.5.0 sit after `launches_per_step`, which they belong with; they move the three
+/// columns after them (the GPU's state and the weights).
 pub const CSV_HEADER: &str = "date,commit,checkpoint_revision,mode,yarn,max_model_len,workload,\
 batch,prompt_tokens,cached_tokens,runs,unit,median,min,max,ms_per_step,work,work_unit,yardstick,\
-yardstick_unit,share_pct,precision,launches_per_step,gpu_temperature_c,sm_clock_mhz,weights";
+yardstick_unit,share_pct,precision,launches_per_step,launch,replays_per_step,host_sampling_ms,\
+host_schedule_ms,host_stage_ms,host_launch_ms,host_wait_ms,gpu_temperature_c,sm_clock_mhz,weights";
 
 /// A count of launches a step: a whole number as one (`365`), a mean that is not one with a
 /// decimal (`365.5`).
@@ -116,6 +125,20 @@ fn launches(per_step: f64) -> String {
     } else {
         format!("{per_step:.1}")
     }
+}
+
+/// The six CSV fields after `launch` for a decode row: the share of steps that replayed a graph,
+/// and the host's time by phase in milliseconds a step.
+fn host_columns(replays_per_step: f64, p: &PhaseTimes) -> String {
+    let ms = |d: std::time::Duration| format!("{:.3}", d.as_secs_f64() * 1e3);
+    format!(
+        "{replays_per_step:.3},{},{},{},{},{}",
+        ms(p.sampling),
+        ms(p.schedule),
+        ms(p.stage),
+        ms(p.launch),
+        ms(p.wait)
+    )
 }
 
 /// `text` as one CSV field: quoted, with its quotes doubled, when it holds a comma, a quote or a
@@ -149,7 +172,7 @@ impl Line {
     }
 
     /// The line `torclm bench` prints.
-    pub fn text(&self, yardstick: &Yardstick) -> String {
+    pub fn text(&self, yardstick: &Yardstick, run: &RunInfo) -> String {
         let name = self.workload.name();
         let share = self.share(yardstick) * 100.0;
         match self.measured {
@@ -158,9 +181,10 @@ impl Line {
                 ms_per_step,
                 bytes_per_step,
                 launches_per_step,
+                ..
             } => format!(
                 "{name}: {} x {} tokens: {:.2} tokens/s (median of {}, {:.2} to {:.2}), {:.1} ms a \
-                 step, {:.2} GB read a step, {share:.1}% of the memory ceiling, {} launches a step",
+                 step, {:.2} GB read a step, {share:.1}% of the memory ceiling, {} launches a step, launch {}",
                 self.workload.batch(),
                 self.prompt_tokens,
                 t.median,
@@ -169,7 +193,8 @@ impl Line {
                 t.max,
                 ms_per_step.median,
                 bytes_per_step / 1e9,
-                launches(launches_per_step)
+                launches(launches_per_step),
+                run.launch
             ),
             Measured::Ttft {
                 seconds: s,
@@ -183,14 +208,15 @@ impl Line {
                 };
                 format!(
                     "{name}: {} tokens{cached}: {:.3} s (median of {}, {:.3} to {:.3}), {:.2} \
-                     TFLOP, {:.1} TFLOP/s, {share:.1}% of the tensor-core peak",
+                     TFLOP, {:.1} TFLOP/s, {share:.1}% of the tensor-core peak, launch {}",
                     self.prompt_tokens,
                     s.median,
                     s.runs,
                     s.min,
                     s.max,
                     flop / 1e12,
-                    flop / s.median / 1e12
+                    flop / s.median / 1e12,
+                    run.launch
                 )
             }
         }
@@ -198,13 +224,15 @@ impl Line {
 
     /// Its CSV row under [`CSV_HEADER`], named by `run`, with the GPU's state at its start.
     pub fn csv_row(&self, run: &RunInfo, yardstick: &Yardstick, gpu: GpuState) -> String {
-        let (cached, unit, s, step, work, work_unit, stick, stick_unit, launched) =
+        let (cached, unit, s, step, work, work_unit, stick, stick_unit, launched, host) =
             match self.measured {
                 Measured::Decode {
                     tokens_per_s,
                     ms_per_step,
                     bytes_per_step,
                     launches_per_step,
+                    replays_per_step,
+                    phases,
                 } => (
                     0,
                     "tokens/s",
@@ -215,6 +243,7 @@ impl Line {
                     yardstick.ceiling_gb_s,
                     "GB/s",
                     launches(launches_per_step),
+                    host_columns(replays_per_step, &phases),
                 ),
                 Measured::Ttft {
                     seconds,
@@ -230,11 +259,12 @@ impl Line {
                     yardstick.peak_tflop_s,
                     "TFLOP/s",
                     String::new(),
+                    ",,,,,".to_string(),
                 ),
             };
         format!(
             "{},{},{},{},{},{},{},{},{},{cached},{},{unit},{:.4},{:.4},{:.4},{step},{work:.0},\
-             {work_unit},{stick:.1},{stick_unit},{:.1},{},{launched},{},{},{}",
+             {work_unit},{stick:.1},{stick_unit},{:.1},{},{launched},{},{host},{},{},{}",
             csv_field(&run.date),
             csv_field(&run.commit),
             csv_field(&run.revision),
@@ -250,6 +280,7 @@ impl Line {
             s.max,
             self.share(yardstick) * 100.0,
             csv_field(&run.precision),
+            csv_field(&run.launch),
             gpu.temperature_c
                 .map_or_else(String::new, |v| v.to_string()),
             gpu.sm_clock_mhz.map_or_else(String::new, |v| v.to_string()),
@@ -260,6 +291,8 @@ impl Line {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::super::workloads::PromptSize;
     use super::*;
 
@@ -280,6 +313,7 @@ mod tests {
             max_model_len: 40_960,
             precision: "attention_p=bf16".to_string(),
             weights: "bf16".to_string(),
+            launch: "eager".to_string(),
         }
     }
 
@@ -309,6 +343,16 @@ mod tests {
                 ms_per_step: summary(70.7, 70.4, 70.9),
                 bytes_per_step: 15.14e9,
                 launches_per_step: 365.0,
+                replays_per_step: 0.0,
+                phases: PhaseTimes {
+                    sampling: Duration::from_micros(130),
+                    schedule: Duration::from_micros(40),
+                    stage: Duration::from_micros(350),
+                    launch: Duration::from_micros(2_900),
+                    wait: Duration::from_micros(67_000),
+                    steps: 128,
+                    replays: 0,
+                },
             },
         }
     }
@@ -318,9 +362,10 @@ mod tests {
         let line = decode();
         assert_eq!(format!("{:.1}", line.share(&DAY) * 100.0), "85.0");
         assert_eq!(
-            line.text(&DAY),
+            line.text(&DAY, &run("default")),
             "decode-b1-short: 1 x 19 tokens: 14.14 tokens/s (median of 5, 14.10 to 14.20), 70.7 \
-             ms a step, 15.14 GB read a step, 85.0% of the memory ceiling, 365 launches a step"
+             ms a step, 15.14 GB read a step, 85.0% of the memory ceiling, 365 launches a step, \
+             launch eager"
         );
         assert_eq!(launches(365.5), "365.5");
     }
@@ -340,26 +385,38 @@ mod tests {
             },
         };
         assert_eq!(
-            line.text(&DAY),
+            line.text(&DAY, &run("default")),
             "ttft-4k-warm: 4012 tokens (4000 from the prefix cache): 1.500 s (median of 5, 1.490 \
-             to 1.600), 58.10 TFLOP, 38.7 TFLOP/s, 33.3% of the tensor-core peak"
+             to 1.600), 58.10 TFLOP, 38.7 TFLOP/s, 33.3% of the tensor-core peak, launch eager"
         );
         assert_eq!(
             line.csv_row(&run("default"), &DAY, GpuState::default()),
             "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
              ttft-4k-warm,1,4012,4000,5,s,1.5000,1.4900,1.6000,,58100000000000,FLOP,116.2,\
-             TFLOP/s,33.3,attention_p=bf16,,,,bf16"
+             TFLOP/s,33.3,attention_p=bf16,,eager,,,,,,,,,bf16"
         );
     }
 
     #[test]
     fn the_csv_header_and_a_decode_row() {
         let columns: Vec<&str> = CSV_HEADER.split(',').collect();
-        assert_eq!(columns.len(), 26);
+        assert_eq!(columns.len(), 33);
         assert_eq!(columns[21], "precision");
         assert_eq!(columns[22], "launches_per_step");
         assert_eq!(
-            columns[23..],
+            columns[23..30],
+            [
+                "launch",
+                "replays_per_step",
+                "host_sampling_ms",
+                "host_schedule_ms",
+                "host_stage_ms",
+                "host_launch_ms",
+                "host_wait_ms"
+            ]
+        );
+        assert_eq!(
+            columns[30..],
             ["gpu_temperature_c", "sm_clock_mhz", "weights"]
         );
         assert_eq!(
@@ -378,10 +435,65 @@ mod tests {
             row,
             "2026-12-07T09:36:01Z,0.1.0 (commit abc1234),b968826d,default,none,40960,\
              decode-b1-short,1,19,0,5,tokens/s,14.1400,14.1000,14.2000,70.70,15140000000,bytes,\
-             251.8,GB/s,85.0,attention_p=bf16,365,64,2405,bf16"
+             251.8,GB/s,85.0,attention_p=bf16,365,eager,0.000,0.130,0.040,0.350,2.900,67.000,\
+             64,2405,bf16"
         );
-        assert_eq!(row.split(',').count(), 26);
+        assert_eq!(row.split(',').count(), 33);
         assert_eq!(csv_field("a,\"b\""), "\"a,\"\"b\"\"\"");
+    }
+
+    #[test]
+    fn csv_has_launch_and_phase_columns() {
+        let header: Vec<&str> = CSV_HEADER.split(',').collect();
+        let row = decode().csv_row(&run("default"), &DAY, WARM_GPU);
+        let fields: Vec<&str> = row.split(',').collect();
+        assert_eq!(fields.len(), header.len());
+        let at = |name: &str| fields[header.iter().position(|c| *c == name).unwrap()];
+        assert_eq!(at("launch"), "eager");
+        assert_eq!(at("host_wait_ms"), "67.000");
+        assert_eq!(at("host_launch_ms"), "2.900");
+        // A prompt row has the same columns, the decode-only ones empty.
+        let ttft = Line {
+            workload: Workload::Ttft {
+                prompt: PromptSize::K4,
+                warm: false,
+            },
+            prompt_tokens: 4012,
+            measured: Measured::Ttft {
+                seconds: summary(1.5, 1.49, 1.6),
+                cached: 0,
+                flop: 58.1e12,
+            },
+        };
+        let row = ttft.csv_row(&run("default"), &DAY, WARM_GPU);
+        let fields: Vec<&str> = row.split(',').collect();
+        assert_eq!(fields.len(), header.len());
+        assert_eq!(
+            fields[header.iter().position(|c| *c == "launch").unwrap()],
+            "eager"
+        );
+        assert_eq!(
+            fields[header.iter().position(|c| *c == "host_wait_ms").unwrap()],
+            ""
+        );
+    }
+
+    #[test]
+    fn line_text_names_the_launch_mode() {
+        let graphs = RunInfo {
+            launch: "graphs+pdl".to_string(),
+            ..run("default")
+        };
+        assert!(
+            decode()
+                .text(&DAY, &run("default"))
+                .ends_with(", launch eager")
+        );
+        assert!(
+            decode()
+                .text(&DAY, &graphs)
+                .ends_with(", launch graphs+pdl")
+        );
     }
 
     #[test]
@@ -459,7 +571,7 @@ mod tests {
             .filter(|(_, (a, b))| a != b)
             .map(|(i, _)| i)
             .collect();
-        assert_eq!(differ, [25], "only the weights column differs");
+        assert_eq!(differ, [32], "only the weights column differs");
     }
 
     #[test]
@@ -472,6 +584,6 @@ mod tests {
         assert_eq!(GpuState::from_nvidia_smi(""), GpuState::default());
         assert_eq!(GpuState::default().text(), "GPU at start n/a, n/a");
         let row = decode().csv_row(&run("default"), &DAY, partial);
-        assert!(row.ends_with(",365,71,,bf16"), "{row}");
+        assert!(row.ends_with(",71,,bf16"), "{row}");
     }
 }

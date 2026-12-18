@@ -10,7 +10,10 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use torclm_model::{RequestId, RowKind, StepBatch};
 
-use crate::{EngineCore, EngineError, Event, RequestOptions, Session, Step, StepReport};
+use crate::{
+    EngineCore, EngineError, Event, PhaseTimes, RequestOptions, Session, Step, StepPhases,
+    StepReport,
+};
 
 /// A run still busy after this many steps is a livelock.
 pub const MAX_STEPS: usize = 20_000;
@@ -59,6 +62,14 @@ impl Step for Borrowed<'_, '_> {
 
     fn vocab(&self) -> usize {
         self.session.vocab()
+    }
+
+    fn set_phase_timing(&mut self, on: bool) {
+        self.session.set_phase_timing(on);
+    }
+
+    fn last_phases(&self) -> Option<StepPhases> {
+        self.session.last_phases()
     }
 }
 
@@ -169,6 +180,10 @@ pub struct Window {
     pub held_at_start: f64,
     /// Kernel launches a step of the window (`torclm_kernels::launches`), the mean over its steps.
     pub launches_per_step: f64,
+    /// The share of the window's steps that replayed a captured graph (0 to 1).
+    pub replays_per_step: f64,
+    /// The host's time by phase, the mean over the window's steps ([`PhaseTimes::per_step`]).
+    pub phases: PhaseTimes,
 }
 
 /// The options of request `seed` (the requests of a run differ by their seed).
@@ -189,10 +204,15 @@ pub fn decode_window<S: Step>(
     step_until(core, &mut live, |live| live.iter().all(|l| l.tokens > 0))?;
     let start: Vec<usize> = live.iter().map(|l| l.tokens).collect();
     let launched = torclm_kernels::launches::count();
+    core.set_phase_timing(true);
     let started = Instant::now();
     let ran = step_until(core, &mut live, |live| {
         live.iter().zip(&start).all(|(l, s)| l.tokens - s >= steps)
-    })?;
+    });
+    let phases = core.phase_times().unwrap_or_default().per_step();
+    // Off before an error leaves: the next window on this session starts clean.
+    core.set_phase_timing(false);
+    let ran = ran?;
     let seconds = started.elapsed().as_secs_f64();
     let launches = torclm_kernels::launches::count() - launched;
     let tokens: usize = live.iter().zip(&start).map(|(l, s)| l.tokens - s).sum();
@@ -203,6 +223,8 @@ pub fn decode_window<S: Step>(
         ms_per_step: seconds * 1000.0 / ran as f64,
         held_at_start: prompt.len() as f64 + ids_at_start,
         launches_per_step: launches as f64 / ran.max(1) as f64,
+        replays_per_step: phases.replays as f64 / ran.max(1) as f64,
+        phases,
     })
 }
 
@@ -341,5 +363,13 @@ impl Step for &mut Timed<'_, '_> {
 
     fn vocab(&self) -> usize {
         self.session.vocab()
+    }
+
+    fn set_phase_timing(&mut self, on: bool) {
+        self.session.set_phase_timing(on);
+    }
+
+    fn last_phases(&self) -> Option<StepPhases> {
+        self.session.last_phases()
     }
 }

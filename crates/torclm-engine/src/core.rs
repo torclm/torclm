@@ -29,6 +29,11 @@ use crate::scheduler::{Plan, build_batch, schedule};
 use crate::thread::HealthCell;
 use crate::{EngineError, Step, apply_penalties, sample};
 
+mod phases;
+
+use phases::Lap;
+pub use phases::PhaseTimes;
+
 /// What one step did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepReport {
@@ -76,6 +81,8 @@ pub struct EngineCore<S: Step> {
     failed: bool,
     /// Set Failed before any request is told of a failure (the engine thread's).
     pub(crate) health: Option<Arc<HealthCell>>,
+    /// The host phase times, when the bench asked for them.
+    phases: Option<PhaseTimes>,
 }
 
 impl<S: Step> EngineCore<S> {
@@ -115,7 +122,21 @@ impl<S: Step> EngineCore<S> {
             limits,
             failed: false,
             health: None,
+            phases: None,
         })
+    }
+
+    /// Switches the host phase times on (reset to zero) or off ([`PhaseTimes`]; the bench's
+    /// only: off, no clock is read). The model records its own phases too, when it can.
+    pub fn set_phase_timing(&mut self, on: bool) {
+        self.phases = on.then(PhaseTimes::default);
+        self.model.set_phase_timing(on);
+    }
+
+    /// The times summed over the steps since [`set_phase_timing`](EngineCore::set_phase_timing)
+    /// switched them on; `None` when off.
+    pub fn phase_times(&self) -> Option<PhaseTimes> {
+        self.phases
     }
 
     /// The limits requests are checked against.
@@ -220,6 +241,7 @@ impl<S: Step> EngineCore<S> {
             ));
         }
         let mut report = StepReport::default();
+        let mut lap = Lap::new(self.phases.is_some());
         // Cancels before the plan, never between `schedule` and `build_batch`.
         let mut gone: Vec<RequestId> = self
             .requests
@@ -271,10 +293,12 @@ impl<S: Step> EngineCore<S> {
         }
         report.rows = batch.rows().len();
         report.logit_rows = batch.logit_rows().len();
+        let before_model = lap.lap();
         let logits = match self.model.step(&batch) {
             Ok(logits) => logits,
             Err(e) => return Err(self.fail(e)),
         };
+        let in_model = lap.lap();
         let vocab = self.model.vocab();
         if logits.len() != report.logit_rows || logits.iter().any(|row| row.len() != vocab) {
             let e = EngineError::Shape(format!(
@@ -310,6 +334,15 @@ impl<S: Step> EngineCore<S> {
         for (id, ending) in endings {
             self.end(id, ending);
             report.finished.push(id);
+        }
+        let after_model = lap.lap();
+        let inner = self
+            .phases
+            .is_some()
+            .then(|| self.model.last_phases())
+            .flatten();
+        if let Some(phases) = &mut self.phases {
+            phases.record(before_model, in_model, inner, after_model);
         }
         Ok(report)
     }

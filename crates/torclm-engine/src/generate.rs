@@ -38,6 +38,28 @@ pub trait Step {
 
     /// Width of a row of logits; token ids are below it.
     fn vocab(&self) -> usize;
+
+    /// Switches the recording of [`last_phases`](Step::last_phases) on or off (off by default:
+    /// a model that records nothing ignores it).
+    fn set_phase_timing(&mut self, _on: bool) {}
+
+    /// Where the last step's time went, when recording is on and the model records it.
+    fn last_phases(&self) -> Option<StepPhases> {
+        None
+    }
+}
+
+/// Where one model step's host time went (the bench's phase times, [`crate::PhaseTimes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepPhases {
+    /// Laying out the inputs and copying them to the device.
+    pub stage: std::time::Duration,
+    /// Launching the kernels, or replaying their graph.
+    pub launch: std::time::Duration,
+    /// Waiting for the logits to reach the host.
+    pub wait: std::time::Duration,
+    /// Whether the step replayed a captured graph.
+    pub replayed: bool,
 }
 
 /// What a generation is asked for.

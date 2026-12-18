@@ -19,13 +19,13 @@
 //! misread here. The answers (warm = cold) and the property test's per-position identity check
 //! catch that case.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use torclm_cache::BLOCK_SIZE;
 use torclm_model::{RequestId, RowKind, StepBatch, Tables};
 
 pub use crate::thread::{Hooks, spawn_with_hooks};
-use crate::{EngineError, Step};
+use crate::{EngineError, Step, StepPhases};
 
 /// The favoured id's logit; every other id has 0. At temperature 0.6 over 32 ids the favoured
 /// one has a probability of about 0.15, so sampled draws really depend on their keys.
@@ -49,6 +49,13 @@ fn chain(before: u64, token: u32, kind: RowKind) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Sleeps `d` unless it is zero (a step with no delay makes no system call for it).
+fn nap(d: Duration) {
+    if !d.is_zero() {
+        std::thread::sleep(d);
+    }
+}
+
 /// A fake model over a paged pool (see the module documentation).
 #[derive(Debug, Clone)]
 pub struct PagedFake {
@@ -61,6 +68,7 @@ pub struct PagedFake {
     delay: Duration,
     steps: u64,
     misreads: u64,
+    last: StepPhases,
 }
 
 impl PagedFake {
@@ -76,6 +84,7 @@ impl PagedFake {
             delay: Duration::ZERO,
             steps: 0,
             misreads: 0,
+            last: StepPhases::default(),
         }
     }
 
@@ -138,9 +147,10 @@ impl Step for PagedFake {
                 self.steps
             )));
         }
-        if !self.delay.is_zero() {
-            std::thread::sleep(self.delay);
-        }
+        // The delay is slept in three parts, one a phase it reports (`last_phases`).
+        let third = self.delay / 3;
+        let started = Instant::now();
+        nap(third);
         if batch.rows().len() > self.max_rows {
             return Err(EngineError::Shape(format!(
                 "a step of {} rows; the model holds {}",
@@ -187,6 +197,8 @@ impl Step for PagedFake {
                 digest: chain(before, row.token, row.kind),
             });
         }
+        let staged = Instant::now();
+        nap(third);
         let mut out = Vec::with_capacity(batch.logit_rows().len());
         for &r in batch.logit_rows() {
             let row = batch.rows()[r];
@@ -210,7 +222,19 @@ impl Step for PagedFake {
             logits[((1 + sum) % self.vocab as u64) as usize] = FAVOURED;
             out.push(logits);
         }
+        let launched = Instant::now();
+        nap(third);
+        self.last = StepPhases {
+            stage: staged - started,
+            launch: launched - staged,
+            wait: launched.elapsed(),
+            replayed: false,
+        };
         Ok(out)
+    }
+
+    fn last_phases(&self) -> Option<StepPhases> {
+        Some(self.last)
     }
 
     fn capacity(&self) -> usize {

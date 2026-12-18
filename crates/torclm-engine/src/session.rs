@@ -15,7 +15,8 @@ use torclm_model::{
     StepBatch, WeightMap, Workspace, load_with_progress,
 };
 
-use crate::{EngineError, Step};
+use crate::launch::LaunchMode;
+use crate::{EngineError, Step, StepPhases};
 
 /// The chunk the memory probe allocates at a time: 1 GiB.
 pub const PROBE_CHUNK_BYTES: u64 = 1 << 30;
@@ -141,6 +142,9 @@ pub struct Session<'g> {
     step_rows: usize,
     plan: MemoryPlan,
     load: LoadStats,
+    /// Whether each step records its phases (the bench asks).
+    phase_timing: bool,
+    last_phases: Option<StepPhases>,
 }
 
 impl<'g> Session<'g> {
@@ -308,6 +312,8 @@ impl<'g> Session<'g> {
             step_rows: options.step_rows,
             plan,
             load,
+            phase_timing: false,
+            last_phases: None,
         })
     }
 
@@ -336,6 +342,12 @@ impl<'g> Session<'g> {
     /// ([`SessionOptions::precision`]).
     pub fn precision(&self) -> PrecisionConfig {
         PrecisionConfig::of(&self.kernels, self.kv.dtype())
+    }
+
+    /// How the session launches its steps (always the plain loop for now: every kernel
+    /// launched from the host, one step at a time).
+    pub fn launch_mode(&self) -> LaunchMode {
+        LaunchMode::PLAIN
     }
 
     /// The memory plan the session was admitted with.
@@ -397,8 +409,38 @@ impl Step for Session<'_> {
             ws: &mut self.ws,
         };
         let layers = self.family.shape().layers;
-        torclm_model::forward(self.model.as_ref(), &mut run, batch, layers)?;
-        Ok(self.ws.logits_to_host(self.gpu, batch.logit_rows().len())?)
+        if !self.phase_timing {
+            torclm_model::forward(self.model.as_ref(), &mut run, batch, layers)?;
+            return Ok(self.ws.logits_to_host(self.gpu, batch.logit_rows().len())?);
+        }
+        // The same body (`forward_marked`), a clock reading at each mark.
+        let started = Instant::now();
+        let (mut staged, mut launched) = (started, started);
+        torclm_model::forward_marked(
+            self.model.as_ref(),
+            &mut run,
+            batch,
+            layers,
+            &mut || staged = Instant::now(),
+            &mut || launched = Instant::now(),
+        )?;
+        let logits = self.ws.logits_to_host(self.gpu, batch.logit_rows().len())?;
+        self.last_phases = Some(StepPhases {
+            stage: staged - started,
+            launch: launched - staged,
+            wait: launched.elapsed(),
+            replayed: false,
+        });
+        Ok(logits)
+    }
+
+    fn set_phase_timing(&mut self, on: bool) {
+        self.phase_timing = on;
+        self.last_phases = None;
+    }
+
+    fn last_phases(&self) -> Option<StepPhases> {
+        self.last_phases
     }
 
     fn capacity(&self) -> usize {

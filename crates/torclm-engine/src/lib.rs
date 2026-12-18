@@ -20,6 +20,7 @@ mod error;
 mod events;
 mod generate;
 pub mod greedy;
+pub mod launch;
 pub mod philox;
 mod prefix;
 mod request;
@@ -31,12 +32,13 @@ mod session;
 pub mod testing;
 mod thread;
 
-pub use self::core::{EngineCore, StepReport};
+pub use self::core::{EngineCore, PhaseTimes, StepReport};
 pub use config::{ConfigError, EngineConfig};
 pub use error::EngineError;
 pub use events::{EngineStats, Event, FinishReason, Health, Limits, RequestOptions, SubmitError};
 pub use generate::{
-    GenerateOptions, Generated, SCORED_TOP, Step, StopReason, generate, position_scores, score,
+    GenerateOptions, Generated, SCORED_TOP, Step, StepPhases, StopReason, generate,
+    position_scores, score,
 };
 pub use prefix::{ROPE_AS_CONFIGURED, checkpoint_name, prefix_root, rope_settings};
 pub use request::{Queue, Seq};

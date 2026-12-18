@@ -10,7 +10,9 @@ use super::report::{Line, Measured};
 use super::stats::{Summary, repeat};
 use super::workloads::{DECODE_STEPS, PromptSize, Workload};
 use super::yardstick::Costs;
-use crate::{EngineConfig, EngineCore, RequestOptions, Sampling, SamplingRequest, Session, Step};
+use crate::{
+    EngineConfig, EngineCore, PhaseTimes, RequestOptions, Sampling, SamplingRequest, Session, Step,
+};
 
 /// The prompts' token ids, by size; the caller renders them (the engine has no text side).
 pub type Prompts = BTreeMap<PromptSize, Vec<u32>>;
@@ -123,6 +125,8 @@ impl Bench<'_, '_> {
                         DECODE_STEPS,
                     ),
                     launches_per_step: mean(&pick(|w| w.launches_per_step)),
+                    replays_per_step: mean(&pick(|w| w.replays_per_step)),
+                    phases: PhaseTimes::mean(&runs.iter().map(|w| w.phases).collect::<Vec<_>>()),
                 }
             }
             Workload::Ttft { warm, .. } => {
