@@ -59,6 +59,8 @@ impl Lab<'_, '_> {
             launches_per_step: median(
                 &runs.iter().map(|w| w.launches_per_step).collect::<Vec<_>>(),
             )?,
+            replays_per_step: median(&runs.iter().map(|w| w.replays_per_step).collect::<Vec<_>>())?,
+            phases: runs.first().map(|w| w.phases).unwrap_or_default(),
         };
         println!(
             "INFO speed {label}: {n} request(s), prompt {} tokens, {DECODE_TOKENS} decode steps: \

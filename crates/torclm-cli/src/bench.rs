@@ -288,6 +288,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         max_model_len: context,
         precision: precision.config.to_string(),
         weights: weights.name().to_string(),
+        launch: String::new(),
     };
     let prompts = prompts(dir, &workloads)?;
 
@@ -297,6 +298,10 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     let before_load = mem_available_bytes()?;
     let family = torclm_families::open_with(dir, &options.hf_overrides)?;
     let mut session = Session::open_with(&gpu, dir, family, &session_options, &mut log_open())?;
+    let run = RunInfo {
+        launch: session.launch_mode().to_string(),
+        ..run
+    };
 
     println!("torclm bench {}", version());
     println!("date: {}", run.date);
@@ -355,7 +360,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
                 // Every line names the precision it ran under (design §5.8).
                 println!(
                     "{} [precision {}; {}]",
-                    line.text(&yardstick),
+                    line.text(&yardstick, &run),
                     run.precision,
                     state.text()
                 );

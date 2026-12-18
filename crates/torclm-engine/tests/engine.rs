@@ -352,3 +352,61 @@ fn sampled_draws_ignore_companions() {
     let greedy_reply = solo(cfg, 64, 64, &[(target.0.clone(), greedy(Some(16)))]).remove(0);
     assert_ne!(alone.ids, greedy_reply.ids, "the draws are sampled");
 }
+
+/// One request of 10 steps (a 3-token prompt: one prefill step, then 9 decode steps) on a fake
+/// that sleeps `delay` a step; the core, after the steps ran.
+fn ten_steps(timing: bool) -> (EngineCore<PagedFake>, std::time::Duration) {
+    let cfg = config(8, 8, 4);
+    let fake = PagedFake::new(VOCAB, 64, 64, cfg.step_rows)
+        .with_delay(std::time::Duration::from_millis(3));
+    let mut c = EngineCore::new(fake, cfg).expect("a valid engine");
+    c.set_phase_timing(timing);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    c.submit(RequestId(0), prompt(3, 1), greedy(Some(10)), tx)
+        .expect("accepted");
+    let started = std::time::Instant::now();
+    let mut steps = 0;
+    while !c.is_idle() {
+        c.step().expect("a step");
+        steps += 1;
+    }
+    assert_eq!(steps, 10);
+    (c, started.elapsed())
+}
+
+#[test]
+fn phase_times_are_off_by_default() {
+    let (c, _) = ten_steps(false);
+    assert!(c.phase_times().is_none());
+    // Switching on starts from zero; switching off drops them.
+    let mut c = c;
+    c.set_phase_timing(true);
+    assert_eq!(c.phase_times().map(|p| p.steps), Some(0));
+    c.set_phase_timing(false);
+    assert!(c.phase_times().is_none());
+}
+
+#[test]
+fn phase_times_count_every_step() {
+    let (c, wall) = ten_steps(true);
+    let p = c.phase_times().expect("timing is on");
+    assert_eq!(p.steps, 10);
+    assert_eq!(p.replays, 0);
+    for (name, t) in [
+        ("sampling", p.sampling),
+        ("schedule", p.schedule),
+        ("stage", p.stage),
+        ("launch", p.launch),
+        ("wait", p.wait),
+    ] {
+        assert!(!t.is_zero(), "{name} was not counted");
+    }
+    // The fake sleeps a third of its 3 ms in each of stage, launch and wait.
+    assert!(p.wait >= std::time::Duration::from_millis(10));
+    let sum = p.sampling + p.schedule + p.stage + p.launch + p.wait;
+    assert!(
+        sum <= wall,
+        "the phases ({sum:?}) outlast the wall time ({wall:?})"
+    );
+    assert_eq!(p.per_step().steps, 10);
+}
