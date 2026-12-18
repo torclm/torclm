@@ -5,9 +5,11 @@
 //!   (three fixed inputs, one of them a strided matrix), two pinned areas in turn, each batch
 //!   read back by a kernel into its own output, no synchronize until the end; every output must
 //!   hold its batch's values.
-//! - `staging_area_waits_for_its_event`: an area's copy is held behind a slow kernel; handing the
-//!   area out again (the third `next`) must block until that copy ran, which is shown by an event
-//!   recorded before the copy: still running before the call, complete when it returns.
+//! - `staging_area_waits_for_its_event`: an area's copy is held behind a slow kernel (its spin
+//!   sized from the measured SM clock); handing the area out again (the third `next`) must block
+//!   until that copy ran, which is shown by an event recorded before the copy: still running
+//!   before the call, complete when it returns. An attempt the host reached too late is redone
+//!   with a longer spin (0.5, 2, 8 s).
 //! - `engine_steps_allocate_nothing`: a tiny model through the engine's session, a thousand
 //!   steps after the first (decode steps of 1 to 8 rows, prompt chunks, mixed steps): the
 //!   process's device allocation count does not move.
@@ -152,8 +154,14 @@ fn copies_are_fresh(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     }
 }
 
-/// SM clock cycles the slow kernel spins before its copy: a few hundred milliseconds.
-const SLOW_CYCLES: u64 = 600_000_000;
+/// SM clock cycles of the calibration spin (a few milliseconds at the GB10's clock).
+const CALIBRATION_CYCLES: u64 = 20_000_000;
+/// How long the slow kernel holds the first area's copy, tried in turn: an attempt is
+/// inconclusive when the host is delayed past the kernel before it asks for the area again (the
+/// first run on the machine was: a driver call of this thread blocked behind the frees of the
+/// check before, which cuda-core's retirement thread makes synchronously), and the next attempt
+/// spins four times longer. Bounded: 8 s at most.
+const SLOW_SECONDS: [f64; 3] = [0.5, 2.0, 8.0];
 
 fn area_waits_for_its_event(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let stream = gpu.stream();
@@ -162,47 +170,75 @@ fn area_waits_for_its_event(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let mut input = FixedInput::<u32>::new(stream, SHORT).map_err(text)?;
     let mut src = DeviceBuffer::<u32>::zeroed(stream, SHORT).map_err(text)?;
     let mut dst = DeviceBuffer::<u32>::zeroed(stream, SHORT).map_err(text)?;
-    stream.synchronize().map_err(text)?;
+    // Whatever the checks before left to free is freed now, not during an attempt.
+    gpu.context().synchronize().map_err(text)?;
+    std::thread::sleep(std::time::Duration::from_millis(500));
 
-    // The slow kernel, then an event behind it, then the first area's copy behind both.
+    // The SM clock, measured: cycles of a spin over its wall time (the launch included, so the
+    // rate is an underestimate and the spins below last at least their target).
     kernels
-        .slow_writer(stream, &mut src, &mut dst, SHORT, SLOW_CYCLES)
+        .slow_writer(stream, &mut src, &mut dst, SHORT, 0)
         .map_err(text)?;
-    let slow_done = stream.record_event(None).map_err(text)?;
-    let mut first = staging.next().map_err(text)?;
-    let view = input
-        .stage(stream, &mut first, &[7u32; SHORT])
-        .map_err(text)?;
-    first.close(stream).map_err(text)?;
-    drop(view);
-    // The second area is free: handed out at once.
-    let second = staging.next().map_err(text)?;
-    second.close(stream).map_err(text)?;
-    if slow_done.query().map_err(text)? {
-        return Err(
-            "inconclusive: the slow kernel finished before the first area was asked for again; \
-             raise SLOW_CYCLES"
-                .to_string(),
-        );
-    }
-    // The third `next` is the first area again: it must wait for its copy, so for the kernel.
-    let started = Instant::now();
-    let third = staging.next().map_err(text)?;
-    let waited = started.elapsed();
-    let ran = slow_done.query().map_err(text)?;
-    third.close(stream).map_err(text)?;
     stream.synchronize().map_err(text)?;
-    println!(
-        "INFO staging_area_waits_for_its_event: the third next() waited {:.1} ms; the copy's \
-         kernel {} when it returned",
-        waited.as_secs_f64() * 1e3,
-        if ran { "had run" } else { "had NOT run" }
-    );
-    if ran {
-        Ok(())
-    } else {
-        Err("the area was handed out again before its copy ran".to_string())
+    let started = Instant::now();
+    kernels
+        .slow_writer(stream, &mut src, &mut dst, SHORT, CALIBRATION_CYCLES)
+        .map_err(text)?;
+    stream.synchronize().map_err(text)?;
+    let hz = CALIBRATION_CYCLES as f64 / started.elapsed().as_secs_f64();
+
+    for (attempt, seconds) in SLOW_SECONDS.into_iter().enumerate() {
+        let cycles = (hz * seconds) as u64;
+        // The slow kernel, then an event behind it, then the first area's copy behind both.
+        kernels
+            .slow_writer(stream, &mut src, &mut dst, SHORT, cycles)
+            .map_err(text)?;
+        let slow_done = stream.record_event(None).map_err(text)?;
+        let mut first = staging.next().map_err(text)?;
+        let view = input
+            .stage(stream, &mut first, &[7u32; SHORT])
+            .map_err(text)?;
+        first.close(stream).map_err(text)?;
+        drop(view);
+        // The second area is free: handed out at once.
+        let second = staging.next().map_err(text)?;
+        second.close(stream).map_err(text)?;
+        let early = slow_done.query().map_err(text)?;
+        // The third `next` is the first area again: it must wait for its copy, so for the kernel.
+        let started = Instant::now();
+        let third = staging.next().map_err(text)?;
+        let waited = started.elapsed();
+        let ran = slow_done.query().map_err(text)?;
+        third.close(stream).map_err(text)?;
+        stream.synchronize().map_err(text)?;
+        if early {
+            println!(
+                "INFO staging_area_waits_for_its_event: attempt {} inconclusive (a {seconds} s spin \
+                 had ended before the area was asked for again)",
+                attempt + 1
+            );
+            continue;
+        }
+        println!(
+            "INFO staging_area_waits_for_its_event: SM clock {:.0} MHz; attempt {}, a {seconds} s \
+             spin: the third next() waited {:.1} ms; the copy's kernel {} when it returned",
+            hz / 1e6,
+            attempt + 1,
+            waited.as_secs_f64() * 1e3,
+            if ran { "had run" } else { "had NOT run" }
+        );
+        return if ran {
+            Ok(())
+        } else {
+            Err("the area was handed out again before its copy ran".to_string())
+        };
     }
+    Err(format!(
+        "inconclusive in {} attempts (spins of up to {} s ended before the area was asked for \
+         again)",
+        SLOW_SECONDS.len(),
+        SLOW_SECONDS[SLOW_SECONDS.len() - 1]
+    ))
 }
 
 /// The tiny model's positions (its RoPE table), and the requests of the allocation check, each
