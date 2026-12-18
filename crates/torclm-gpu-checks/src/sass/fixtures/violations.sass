@@ -1,0 +1,71 @@
+
+	code for sm_121a
+		Function : planted_load_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;                             /* 0x0000df00ff017b82 */
+                                                                                     /* 0x000fe20000000800 */
+        /*0010*/              @!P0 LDG.E.CONSTANT R7, desc[UR4][R2.64] ;               /* 0x0000000402078981 */
+                                                                                     /* 0x000ea8000c1e9900 */
+        /*0020*/                   ACQBULK ;                                           /* 0x00000000000079b5 */
+                                                                                     /* 0x000fe20000000000 */
+        /*0030*/                   STG.E desc[UR4][R4.64], R7 ;                        /* 0x0000000704007986 */
+                                                                                     /* 0x004fe2000c101904 */
+        /*0040*/                   EXIT ;                                              /* 0x000000000000794d */
+                                                                                     /* 0x000fea0003800000 */
+		..........
+
+
+		Function : planted_store_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/              @!P0 STG.E desc[UR4][R2.64], R5 ;
+        /*0020*/                   ACQBULK ;
+        /*0030*/                   EXIT ;
+		..........
+
+
+		Function : planted_exit_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   S2R R0, SR_CTAID.X ;
+        /*0010*/                   ISETP.NE.AND P0, PT, R0, RZ, PT ;
+        /*0020*/              @!P0 EXIT ;
+        /*0030*/                   ACQBULK ;
+        /*0040*/                   LDG.E R7, desc[UR4][R2.64] ;
+        /*0050*/                   EXIT ;
+		..........
+
+
+		Function : planted_trigger_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   PREEXIT ;
+        /*0010*/                   ACQBULK ;
+        /*0020*/                   LDG.E R7, desc[UR4][R2.64] ;
+        /*0030*/                   EXIT ;
+		..........
+
+
+		Function : planted_predicated_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   ISETP.NE.AND P0, PT, R0, RZ, PT ;
+        /*0010*/               @P0 ACQBULK ;
+        /*0020*/                   LDG.E R7, desc[UR4][R2.64] ;
+        /*0030*/                   EXIT ;
+		..........
+
+
+		Function : planted_branch_over_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   ISETP.NE.AND P0, PT, R0, RZ, PT ;
+        /*0010*/               @P0 BRA 0x40 ;
+        /*0020*/                   ACQBULK ;
+        /*0030*/                   LDG.E R7, desc[UR4][R2.64] ;
+        /*0040*/                   EXIT ;
+		..........
+
+
+		Function : planted_no_wait_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   LDG.E R7, desc[UR4][R2.64] ;
+        /*0010*/                   STG.E desc[UR4][R4.64], R7 ;
+        /*0020*/                   EXIT ;
+		..........

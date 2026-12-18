@@ -28,6 +28,8 @@ mod load_check;
 mod model_state;
 mod oracle_match;
 mod probe;
+mod proofs;
+mod sass;
 mod speed;
 
 use std::path::Path;
@@ -41,6 +43,19 @@ use torclm_model::{
 };
 
 fn main() -> ExitCode {
+    // The `sass` stage of `cargo xtask gpu-checks`: write the embedded cubins and stop (no GPU).
+    if let Some(dir) = arg_value("--dump-cubins") {
+        return match sass::dump_cubins(Path::new(&dir)) {
+            Ok(n) => {
+                println!("INFO {n} cubins written to {dir}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                println!("FAIL dump_cubins: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // The first line names the precision of the checks that open the model, or refuses it. A
     // refusal (a bad `--model-dir` among them) fails the run and skips the checks that open the
     // model, but the checks that need none still run.

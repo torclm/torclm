@@ -1,0 +1,51 @@
+
+	code for sm_121a
+		Function : pdl_probe_reader_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;                             /* 0x0000df00ff017b82 */
+                                                                                     /* 0x000fe20000000800 */
+        /*0010*/                   S2R R5, SR_CTAID.X ;                                /* 0x0000000000057919 */
+                                                                                     /* 0x000e220000002500 */
+        /*0020*/                   S2R R0, SR_TID.X ;                                  /* 0x0000000000007919 */
+                                                                                     /* 0x000e240000002100 */
+        /*0030*/                   ACQBULK ;                                           /* 0x00000000000079b5 */
+                                                                                     /* 0x000fe20000000000 */
+        /*0040*/                   LDC.64 R2, c[0x0][0x388] ;                          /* 0x0000e200ff027b82 */
+                                                                                     /* 0x000e620000000a00 */
+        /*0050*/                   IMAD R5, R5, UR4, R0 ;                              /* 0x0000000405057c24 */
+                                                                                     /* 0x001fca000f8e0200 */
+        /*0060*/                   ISETP.GE.U32.AND P0, PT, R5, R2, PT ;               /* 0x000000020500720c */
+                                                                                     /* 0x002fda0003f06070 */
+        /*0070*/              @P0 EXIT ;                                               /* 0x000000000000094d */
+                                                                                     /* 0x000fea0003800000 */
+        /*0080*/                   LDG.E.CONSTANT R7, desc[UR4][R2.64] ;               /* 0x0000000402077981 */
+                                                                                     /* 0x000ea8000c1e9900 */
+        /*0090*/                   STG.E desc[UR4][R4.64], R7 ;                        /* 0x0000000704007986 */
+                                                                                     /* 0x004fe2000c101904 */
+        /*00a0*/                   PREEXIT ;                                           /* 0x00000000000073d1 */
+                                                                                     /* 0x000fea0000000000 */
+        /*00b0*/                   EXIT ;                                              /* 0x000000000000794d */
+                                                                                     /* 0x000fea0003800000 */
+        /*00c0*/                   BRA 0xc0;                                           /* 0xfffffffc00fc7947 */
+                                                                                     /* 0x000fc0000383ffff */
+		..........
+
+
+		Function : pdl_probe_looping_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_TID.X ;
+        /*0020*/                   MOV R4, RZ ;
+.L_x_0:
+        /*0030*/                   IADD3 R4, PT, PT, R4, 0x1, RZ ;
+        /*0040*/                   ISETP.GE.U32.AND P0, PT, R4, 0x10, PT ;
+        /*0050*/              @!P0 BRA `(.L_x_0) ;
+        /*0060*/                   LDS R6, [R0] ;
+        /*0070*/                   ATOMS.ADD RZ, [R0], R4 ;
+        /*0080*/                   ACQBULK ;
+        /*0090*/                   LDG.E R7, desc[UR4][R2.64] ;
+        /*00a0*/                   RED.E.ADD.STRONG.GPU desc[UR4][R2.64], R7 ;
+        /*00b0*/                   EXIT ;
+.L_x_1:
+        /*00c0*/                   BRA `(.L_x_1);
+		..........

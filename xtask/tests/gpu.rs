@@ -151,6 +151,12 @@ fn script_verifies_then_builds_then_runs_twice() {
     assert_eq!(script.matches("|| status=1").count(), 2, "{script}");
     assert!(script.trim_end().ends_with("exit $status"));
     assert!(script.contains("--arch sm_121a --materialize-cubin"));
+    // The SASS stage: after the build, before the runs, in the image that has `cuobjdump`.
+    assert!(script.contains("--dump-cubins target/sass"));
+    assert!(script.contains("cuobjdump -sass \"$f\" > \"${f%.cubin}.sass\""));
+    assert!(script.contains("TORCLM_TOOLCHAIN_IMAGE=torclm-toolchain:full toolchain/run.sh"));
+    assert!(at("cargo oxide build") < at("step sass"));
+    assert!(at("step sass") < at("step run "));
 }
 
 /// Runs the lock script in a shell where `flock` only logs, to see what happens in what order.
@@ -1090,7 +1096,7 @@ fn the_watchdog_is_quiet_while_the_parent_lives() {
 fn every_step_names_the_container_it_kills() {
     let script = remote_script(&options(), &manifest());
     let steps: Vec<&str> = script.lines().filter(|l| l.starts_with("step ")).collect();
-    assert_eq!(steps.len(), 4, "{steps:?}");
+    assert_eq!(steps.len(), 5, "{steps:?}");
     for line in steps {
         let words: Vec<&str> = line.split_whitespace().collect();
         let container = words[3];

@@ -26,6 +26,7 @@ use crate::gemv::{self, GemvKernels};
 use crate::gemv_fp8::{self, GemvFp8Kernels};
 use crate::kv_fp8::{self, KvFp8Kernels};
 use crate::mma_probe::{self, MmaProbeKernels};
+use crate::pdl_probe::{self, PdlProbeKernels};
 use crate::probe::{self, ProbeKernels};
 use crate::qk_norm_rope::{self, QkNormRopeKernels};
 use crate::rmsnorm::{self, RmsnormKernels};
@@ -66,6 +67,7 @@ pub const MODULES: &[ModuleInfo] = &[
     gemm_mma_fp8::INFO,
     gemm_w8a8::INFO,
     kv_fp8::INFO,
+    pdl_probe::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -121,6 +123,9 @@ pub struct Kernels {
     pub gemm_w8a8: GemmW8a8Kernels,
     /// FP8 KV rows quantized and read back (the checks' way to build and read an FP8 pool).
     pub kv_fp8: KvFp8Kernels,
+    /// The programmatic-dependent-launch probe: a slow writer, the contract-form reader and
+    /// planted breaches (the first proofs of 0.5.0 and the order checks; never on a serving path).
+    pub pdl_probe: PdlProbeKernels,
     /// Which kernel a projection of up to 16 rows runs on (`blocks::linear`).
     pub linear_route: LinearRoute,
     /// The precision of prompt attention's weights, which picks its kernel
@@ -271,6 +276,7 @@ impl Kernels {
             gemm_mma_fp8: GemmMmaFp8Kernels::load(ctx)?,
             gemm_w8a8: GemmW8a8Kernels::load(ctx)?,
             kv_fp8: KvFp8Kernels::load(ctx)?,
+            pdl_probe: PdlProbeKernels::load(ctx)?,
             linear_route: LinearRoute::GemvForSmallBatches,
             attention_p: AttentionP::Bf16,
             gemm_a: GemmInput::Bf16,
@@ -301,6 +307,7 @@ impl Kernels {
         all.extend(self.gemm_mma_fp8.resources()?);
         all.extend(self.gemm_w8a8.resources()?);
         all.extend(self.kv_fp8.resources()?);
+        all.extend(self.pdl_probe.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }
