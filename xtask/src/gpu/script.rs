@@ -131,7 +131,7 @@ step() {
 }
 
 /// The second part of the session, sent after the copy while the locks are still held: verify the
-/// copy, fetch, build, run twice in the image.
+/// copy, fetch, build, list the SASS of the built cubins, run twice in the image.
 pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
     let mut script = String::from("set -euo pipefail\n");
     script += &format!("cd {}\n", quote(&options.remote_dir));
@@ -157,6 +157,14 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
          step build {BUILD_LIMIT} build toolchain/run.sh --name \"$run_id-build\" --no-network \
          env CARGO_NET_OFFLINE=true cargo oxide build --arch sm_121a --materialize-cubin -- \
          --release --locked -p torclm-gpu-checks\n"
+    );
+    // The SASS of every embedded cubin, for the PDL gate (`pdl_sass_gate` reads target/sass):
+    // the cubins written by the checks binary, then `cuobjdump -sass` (in the `full` image).
+    script += &format!(
+        "step sass {BUILD_LIMIT} sass env TORCLM_TOOLCHAIN_IMAGE=torclm-toolchain:full \
+         toolchain/run.sh --name \"$run_id-sass\" --no-network sh -c 'rm -rf target/sass && \
+         target/release/torclm-gpu-checks --dump-cubins target/sass && \
+         for f in target/sass/*.cubin; do cuobjdump -sass \"$f\" > \"${{f%.cubin}}.sass\" || exit 1; done'\n"
     );
     // Both passes run whatever happens to the first, and the script fails if either does.
     script += "status=0\n";

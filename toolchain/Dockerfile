@@ -86,8 +86,8 @@ ENV CUDA_TOOLKIT_PATH=/usr/local/cuda \
 WORKDIR /work
 
 # The GPU machine adds the timeline profiler, compute-sanitizer (memcheck, racecheck, synccheck
-# of kernels with shared memory or cp.async), rust-analyzer, and cargo-about for
-# a release's third-party licence notices; CI does not need them.
+# of kernels with shared memory or cp.async), rust-analyzer, cargo-about for
+# a release's third-party licence notices, and cuobjdump; CI does not need them.
 FROM ci AS full
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cuda-nsight-systems-13-5=13.5.0-1 \
@@ -106,3 +106,9 @@ RUN curl -fsSL --retry 3 -o /tmp/about.tar.gz \
     && install -m 0755 "/tmp/cargo-about-${ABOUT_VERSION}-aarch64-unknown-linux-musl/cargo-about" /opt/cargo/bin/cargo-about \
     && rm -rf /tmp/about.tar.gz "/tmp/cargo-about-${ABOUT_VERSION}-aarch64-unknown-linux-musl" \
     && cargo-about --version
+
+# cuobjdump, for the SASS gate of programmatic dependent launch (0.5.0): `cargo xtask gpu-checks`
+# lists the SASS of the built cubins and checks what each PDL kernel does before its wait.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cuda-cuobjdump-13-5=13.5.37-1 \
+    && rm -rf /var/lib/apt/lists/*

@@ -26,20 +26,28 @@ It opens the GPU and refuses a machine that cannot run TorcLM, plans memory befo
 
 **Kernel resources** (`resources.rs`). `kernel_resources` reads, from a loaded module, a kernel's registers per thread, local memory per thread (where spills go) and static shared memory per block. The numbers pinned in `crates/torclm-kernels/resources.toml` are compared with these by the GPU checks: a change that moves one fails with the old and new values and must update the pin on purpose.
 
+## Graphs and the copy rule (0.5.0)
+
+**Graphs** (`graph.rs`). `capture(stream, record)` records what `record` queues on a stream into a CUDA graph and instantiates it; `Graph::launch` replays it on a stream, in that stream's order; dropping the `Graph` destroys both driver objects. Only five driver operations are used: capture (begin and end), instantiate, launch, destroy, and the edge query (`Graph::edge_types`, which tells a programmatic edge from a full one, and `Graph::kernel_nodes`). No node is patched, disabled or updated in place. A replay launches the captured kernels with the captured arguments, so every buffer a captured launch touched must outlive the graph and keep its address; only its contents change between replays. The capture is begun in thread-local mode: the capturing thread must allocate, free and synchronize nothing while it records, but other threads may, so cuda-core's retirement thread, which frees dropped buffers on its own thread, cannot invalidate a capture. The capture is ended on every path, an error included, so a stream is never left capturing.
+
+**The copy rule, restated.** Pinned source, stream-ordered, the staging area not rewritten before an event says its copy ran. A `PinnedBuffer` (`pinned.rs`) is page-locked host memory (cuda-core's allocator). `copy_to_device` queues the copy on a stream, records an event behind it and returns without waiting; the kernels queued after it on the same stream read what it copied. Writing the buffer again goes through `as_mut_slice`, which waits for that event first (at once when the copy has run), and dropping it waits too, so the driver never reads host memory that changed or was freed under it. Two buffers used in turn let the host fill one while the other's copy is queued. This replaces "synchronize after each copy" for the step's small uploads, which emptied the GPU's queue about six times a step; the stale reads that rule guards against were seen with pageable sources. The first proofs reproduce the stale-read test on this machine with pinned staging (500 rounds, two areas, one synchronize in all) before the engine relies on it. The weight loader keeps its synchronize per chunk.
+
+**Programmatic dependent launch.** A kernel launched with PDL may start before the kernel ahead of it has finished; its `griddepcontrol.wait` waits for that kernel's completion and memory flush. The contract every PDL kernel keeps: no global load or store of step data, no `return` and no `launch_dependents` before the wait, and every block executes the wait. A wait covers only the kernel just ahead, so a block that exits or triggers before its wait breaks the chain for the kernel after it. The probe kernels (`torclm_kernels::pdl_probe`) and the first proofs show on this machine that the contract form gives the plain launch's bits behind a deliberately slow writer, in a stream and inside a replayed graph, while a read, a store or an exit before the wait each goes wrong. Because the compiler may move a load above the wait, the GPU checks also read the SASS of every built cubin (`cuobjdump -sass`, the `sass` stage of `cargo xtask gpu-checks`) and fail a PDL entry that loads, stores, exits or triggers before its wait, whose wait is predicated or jumped over, or that has none; planted kernels must fail it.
+
 ## Rules it enforces
 
 - Only compute capability 12.1 and a CUDA 13.0 driver or newer.
 - Memory is planned from `MemAvailable`, minus the reserve, before anything is loaded.
 - Regions are 256-byte aligned and inside the arena; sizes and offsets use checked 64-bit arithmetic.
-- Every host-to-device copy synchronizes before its data is used.
+- Every host-to-device copy synchronizes before its data is used, or (pinned staging, 0.5.0) is ordered on the stream before the kernels that read it, its host memory not rewritten or freed before its event says the copy ran.
 - Each `unsafe` block carries a comment saying why it is sound.
 
 ## Where the code is
 
-`crates/torclm-gpu/src/`: `device.rs`, `memory.rs`, `probe_alloc.rs`, `upload.rs`, `arena.rs`, `copy.rs`, `segments.rs`, `resources.rs`, `error.rs`. CPU tests are in `crates/torclm-gpu/tests/` and in the files; what needs a GPU is in `crates/torclm-gpu-checks` (see [checks.md](checks.md)).
+`crates/torclm-gpu/src/`: `device.rs`, `memory.rs`, `probe_alloc.rs`, `upload.rs`, `arena.rs`, `copy.rs`, `segments.rs`, `resources.rs`, `pinned.rs`, `graph.rs`, `error.rs`. CPU tests are in `crates/torclm-gpu/tests/` and in the files; what needs a GPU is in `crates/torclm-gpu-checks` (see [checks.md](checks.md)).
 
 ## Not done yet
 
-- One stream and one device (ordinal 0). No streams per request, events between them or CUDA graphs.
+- One stream and one device (ordinal 0). No streams per request or events between them. The graph wrapper and pinned staging exist (0.5.0 T2); the engine does not use them yet.
 - No pool for recurrent state here (the KV pool is in `torclm-model`, its bookkeeping in `torclm-cache`), no device-to-device copies, no checking that a launch's arguments match the kernel's contract beyond what the probe kernels do.
 - The reserve is one number for the whole machine. A cap that simulates a smaller memory size is not built.

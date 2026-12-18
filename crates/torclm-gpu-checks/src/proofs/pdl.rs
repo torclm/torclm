@@ -1,0 +1,327 @@
+//! PDL proofs on the probe kernels (`torclm_kernels::pdl_probe`).
+//!
+//! Each try resets the buffers (a fresh pattern in the writer's source, the poison in its
+//! destination), then queues the slow writer and the kernel under test, and reads the result once
+//! the stream is done. The writer lets its dependent start at once and copies only after a spin,
+//! so a dependent that reads or writes before its wait meets the writer mid-flight: the planted
+//! breaches must be caught at least once in [`TRIES`], the contract form never.
+
+use std::path::Path;
+
+use cuda_core::{CudaStream, DeviceBuffer};
+use torclm_gpu::{EdgeType, Gpu, GpuError, Graph, capture};
+use torclm_kernels::pdl_probe::PdlProbeKernels;
+
+use crate::kernels_rows::text;
+
+/// Values copied: 64 blocks of 256 threads, all resident at once.
+const N: usize = 1 << 14;
+/// The writer's spin before it copies: about a millisecond of SM clock.
+const DELAY_CYCLES: u64 = 2_000_000;
+/// Tries per proof.
+const TRIES: u32 = 50;
+/// What the writer's destination holds before the writer copies.
+const POISON: u32 = 0xdead_beef;
+
+/// The probe kernels and the buffers of one proof.
+struct Probe {
+    kernels: PdlProbeKernels,
+    src: DeviceBuffer<u32>,
+    dst: DeviceBuffer<u32>,
+    out: DeviceBuffer<u32>,
+    /// A second buffer for the middle kernel of a chain.
+    middle: DeviceBuffer<u32>,
+}
+
+/// The source pattern of try `t`: distinct per try and value, never the poison.
+fn pattern(t: u32) -> Vec<u32> {
+    (0..N as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) ^ (t << 24)) | 1)
+        .map(|v| if v == POISON { 1 } else { v })
+        .collect()
+}
+
+impl Probe {
+    fn new(gpu: &Gpu) -> Result<Self, String> {
+        let stream = gpu.stream();
+        let zeroed = || DeviceBuffer::<u32>::zeroed(stream, N).map_err(text);
+        let probe = Self {
+            kernels: PdlProbeKernels::load(gpu.context()).map_err(text)?,
+            src: zeroed()?,
+            dst: zeroed()?,
+            out: zeroed()?,
+            middle: zeroed()?,
+        };
+        stream.synchronize().map_err(text)?;
+        Ok(probe)
+    }
+
+    /// The pattern of try `t` into the source, the poison into the destination, zeros into the
+    /// output; waits for the copies.
+    fn reset(&mut self, gpu: &Gpu, t: u32) -> Result<Vec<u32>, String> {
+        let stream = gpu.stream();
+        let want = pattern(t);
+        self.src.copy_from_host(stream, &want).map_err(text)?;
+        self.dst
+            .copy_from_host(stream, &vec![POISON; N])
+            .map_err(text)?;
+        self.out.copy_from_host(stream, &vec![0; N]).map_err(text)?;
+        self.middle
+            .copy_from_host(stream, &vec![0; N])
+            .map_err(text)?;
+        Ok(want)
+    }
+
+    fn writer(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        self.kernels
+            .slow_writer(stream, &mut self.src, &mut self.dst, N, DELAY_CYCLES)
+    }
+
+    fn reader(&mut self, stream: &CudaStream, pdl: bool) -> Result<(), GpuError> {
+        self.kernels
+            .reader(stream, &self.dst, &mut self.out, N, pdl)
+    }
+
+    fn early_read(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        self.kernels.early_read(stream, &self.dst, &mut self.out, N)
+    }
+
+    /// Reads `buffer` once the stream is done.
+    fn read(gpu: &Gpu, buffer: &DeviceBuffer<u32>) -> Result<Vec<u32>, String> {
+        let host = buffer.to_host_vec(gpu.stream()).map_err(text)?;
+        gpu.stream().synchronize().map_err(text)?;
+        Ok(host)
+    }
+}
+
+/// How `got` differs from `want`: values equal to the poison, and other differences.
+fn damage(got: &[u32], want: &[u32]) -> (usize, usize) {
+    got.iter()
+        .zip(want)
+        .filter(|(g, w)| g != w)
+        .fold(
+            (0, 0),
+            |(p, o), (g, _)| {
+                if *g == POISON { (p + 1, o) } else { (p, o + 1) }
+            },
+        )
+}
+
+/// Runs `queue` after a reset in each of [`TRIES`] tries and returns, per try, the damage to
+/// what `judged` picks (the output, or the writer's destination).
+fn tries(
+    gpu: &Gpu,
+    probe: &mut Probe,
+    queue: &mut dyn FnMut(&mut Probe, &CudaStream) -> Result<(), GpuError>,
+    judged: fn(&Probe) -> &DeviceBuffer<u32>,
+) -> Result<Vec<(usize, usize)>, String> {
+    (0..TRIES)
+        .map(|t| {
+            let want = probe.reset(gpu, t)?;
+            queue(probe, gpu.stream()).map_err(text)?;
+            Ok(damage(&Probe::read(gpu, judged(probe))?, &want))
+        })
+        .collect()
+}
+
+fn out(probe: &Probe) -> &DeviceBuffer<u32> {
+    &probe.out
+}
+
+fn dst(probe: &Probe) -> &DeviceBuffer<u32> {
+    &probe.dst
+}
+
+/// Tries where anything went wrong, and the totals: `(tries, poisoned values, other values)`.
+fn summary(results: &[(usize, usize)]) -> (usize, usize, usize) {
+    results.iter().fold((0, 0, 0), |(n, p, o), (dp, d_o)| {
+        (n + usize::from(dp + d_o > 0), p + dp, o + d_o)
+    })
+}
+
+/// None of the tries went wrong.
+fn clean(name: &str, results: &[(usize, usize)]) -> Result<(), String> {
+    let (bad, poisoned, other) = summary(results);
+    println!(
+        "INFO {name}: {bad} of {TRIES} tries wrong ({poisoned} poisoned values, {other} other)"
+    );
+    if bad == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{bad} of {TRIES} tries wrong: {poisoned} poisoned values, {other} other differences"
+        ))
+    }
+}
+
+/// A planted breach was caught: the poison seen in at least one try.
+fn caught(name: &str, results: &[(usize, usize)]) -> Result<(), String> {
+    let (bad, poisoned, other) = summary(results);
+    println!(
+        "INFO {name}: the poison seen in {bad} of {TRIES} tries ({poisoned} values; {other} other)"
+    );
+    if poisoned > 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "the planted breach was never caught in {TRIES} tries: the writer and its dependent \
+             did not overlap, so the proof shows nothing"
+        ))
+    }
+}
+
+pub(super) fn pair_equals_plain(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let mut probe = Probe::new(gpu)?;
+    for t in 0..TRIES {
+        let mut results = [Vec::new(), Vec::new()];
+        for (i, pdl) in [false, true].into_iter().enumerate() {
+            probe.reset(gpu, t)?;
+            probe.writer(gpu.stream()).map_err(text)?;
+            probe.reader(gpu.stream(), pdl).map_err(text)?;
+            results[i] = Probe::read(gpu, &probe.out)?;
+        }
+        if results[0] != results[1] {
+            let i = results[0]
+                .iter()
+                .zip(&results[1])
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            return Err(format!(
+                "try {t}: value {i} is {:#010x} with PDL, {:#010x} with plain launches",
+                results[1][i], results[0][i]
+            ));
+        }
+        if results[0] != pattern(t) {
+            return Err(format!("try {t}: the plain pair did not copy the pattern"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn order_slow_writer(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let mut probe = Probe::new(gpu)?;
+    let results = tries(
+        gpu,
+        &mut probe,
+        &mut |p, s| {
+            p.writer(s)?;
+            p.reader(s, true)
+        },
+        out,
+    )?;
+    clean("proof_pdl_order_slow_writer", &results)
+}
+
+pub(super) fn planted_early_read(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let mut probe = Probe::new(gpu)?;
+    let results = tries(
+        gpu,
+        &mut probe,
+        &mut |p, s| {
+            p.writer(s)?;
+            p.early_read(s)
+        },
+        out,
+    )?;
+    caught("proof_pdl_planted_early_read", &results)
+}
+
+pub(super) fn planted_early_store(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let mut probe = Probe::new(gpu)?;
+    // The planted kernel stores the poison into the writer's source before its wait; the writer
+    // then copies it into its destination, which is judged.
+    let results = tries(
+        gpu,
+        &mut probe,
+        &mut |p, s| {
+            p.writer(s)?;
+            p.kernels.early_store(s, &mut p.src, N, POISON)
+        },
+        dst,
+    )?;
+    caught("proof_pdl_planted_early_store", &results)
+}
+
+pub(super) fn planted_exit_chain(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let mut probe = Probe::new(gpu)?;
+    // A = the slow writer, B = one block that exits before its wait, C = the contract-form
+    // reader of A's output. C waits for B only, and B for nothing.
+    let breached = tries(
+        gpu,
+        &mut probe,
+        &mut |p, s| {
+            p.writer(s)?;
+            p.kernels.exit_before_wait(s, &p.src, &mut p.middle, N, 1)?;
+            p.reader(s, true)
+        },
+        out,
+    )?;
+    // The control: B in the contract form keeps the chain, so C never sees the poison.
+    let kept = tries(
+        gpu,
+        &mut probe,
+        &mut |p, s| {
+            p.writer(s)?;
+            p.kernels.reader(s, &p.src, &mut p.middle, N, true)?;
+            p.reader(s, true)
+        },
+        out,
+    )?;
+    clean(
+        "proof_pdl_planted_exit_chain control (B in contract form)",
+        &kept,
+    )?;
+    caught("proof_pdl_planted_exit_chain", &breached)
+}
+
+/// Captures the slow writer then `second` on the stream.
+fn capture_pair(
+    gpu: &Gpu,
+    probe: &mut Probe,
+    second: fn(&mut Probe, &CudaStream) -> Result<(), GpuError>,
+) -> Result<Graph, String> {
+    capture(gpu.stream(), |s| {
+        probe.writer(s)?;
+        second(probe, s)
+    })
+    .map_err(text)
+}
+
+fn reader_pdl(p: &mut Probe, s: &CudaStream) -> Result<(), GpuError> {
+    p.reader(s, true)
+}
+
+fn early_read(p: &mut Probe, s: &CudaStream) -> Result<(), GpuError> {
+    p.early_read(s)
+}
+
+pub(super) fn edge_survives_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let mut probe = Probe::new(gpu)?;
+    let graph = capture_pair(gpu, &mut probe, reader_pdl)?;
+    let edges = graph.edge_types().map_err(text)?;
+    let nodes = graph.kernel_nodes().map_err(text)?;
+    println!("INFO proof_pdl_edge_survives_capture: {nodes} kernel nodes, edges {edges:?}");
+    if edges.contains(&EdgeType::Programmatic) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the captured writer -> PDL reader pair has edges {edges:?}: the programmatic edge was \
+             lost in capture"
+        ))
+    }
+}
+
+pub(super) fn order_in_replayed_graph(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let mut probe = Probe::new(gpu)?;
+    let ordered = capture_pair(gpu, &mut probe, reader_pdl)?;
+    let breached = capture_pair(gpu, &mut probe, early_read)?;
+    let replays =
+        |graph: &Graph, probe: &mut Probe| tries(gpu, probe, &mut |_, s| graph.launch(s), out);
+    let kept = replays(&ordered, &mut probe)?;
+    let control = replays(&breached, &mut probe)?;
+    clean("proof_pdl_order_in_replayed_graph (contract form)", &kept)?;
+    caught(
+        "proof_pdl_order_in_replayed_graph control (early read)",
+        &control,
+    )
+}

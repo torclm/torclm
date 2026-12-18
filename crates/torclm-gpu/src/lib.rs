@@ -7,13 +7,16 @@
 //!
 //! Layers, each in its own file: [`memory`] and [`arena`] are pure arithmetic and bookkeeping
 //! (testable without a GPU); [`device`], [`arena::Arena`], [`copy`], [`resources`],
-//! [`probe_alloc`], [`prefix`] and [`upload`] are the only places that call the CUDA driver.
+//! [`probe_alloc`], [`prefix`], [`upload`], [`pinned`] and [`graph`] are the only places that call
+//! the CUDA driver.
 
 pub mod arena;
 pub mod copy;
 pub mod device;
 mod error;
+pub mod graph;
 pub mod memory;
+pub mod pinned;
 pub mod prefix;
 pub mod probe_alloc;
 pub mod resources;
@@ -26,10 +29,12 @@ pub use arena::{
 pub use copy::{CopyStats, copy_buffer_to_region, copy_file_to_device, copy_to_host, gb_per_s};
 pub use device::{DeviceInfo, Gpu, check_device};
 pub use error::{GpuError, cuda_version};
+pub use graph::{EdgeType, Graph, capture};
 pub use memory::{
     DEFAULT_HOST_RESERVE_BYTES, MemoryPlan, MemoryRequest, PlanError, mem_available_bytes,
     mem_total_bytes, parse_mem_available, parse_mem_total, plan, plan_with_device,
 };
+pub use pinned::PinnedBuffer;
 pub use prefix::{Prefix, PrefixMut, prefix, prefix_mut};
 pub use probe_alloc::{probe_allocatable, probe_allocatable_then};
 pub use resources::{KernelResources, kernel_resources};
