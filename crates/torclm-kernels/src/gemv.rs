@@ -35,7 +35,10 @@ use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::vector::U32x4;
-use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread, warp};
+use cuda_device::{
+    DisjointSlice, SharedArray, cuda_module, kernel, launch_contract,
+    programmatic_dependent_launch, thread, warp,
+};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
@@ -57,7 +60,12 @@ pub const ALIGNMENT: u64 = 16;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "gemv",
-    kernels: &["gemv_reference", "gemv_rows"],
+    kernels: &[
+        "gemv_reference",
+        "gemv_rows",
+        "gemv_reference_pdl",
+        "gemv_rows_pdl",
+    ],
 };
 
 /// The most rows of activations `gemv_rows` takes: a decode batch the tensor-core GEMM's small
@@ -120,6 +128,25 @@ mod kernels {
         requires = (x.len() >= k, w.len() >= n * k, y.len() >= n)
     )]
     pub fn gemv_reference(x: &[Bf16], w: &[Bf16], n: u64, k: u64, mut y: DisjointSlice<Bf16>) {
+        reference_body(x, w, n, k, &mut y);
+    }
+
+    /// `gemv_reference` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (x.len() >= k, w.len() >= n * k, y.len() >= n)
+    )]
+    #[programmatic_dependent_launch]
+    pub fn gemv_reference_pdl(x: &[Bf16], w: &[Bf16], n: u64, k: u64, mut y: DisjointSlice<Bf16>) {
+        reference_body(x, w, n, k, &mut y);
+    }
+
+    /// The body of `gemv_reference` and its twin: waits first ([PDL contract](crate::pdl)), lets the kernel after it start once its row's products are added.
+    #[inline(always)]
+    fn reference_body(x: &[Bf16], w: &[Bf16], n: u64, k: u64, y: &mut DisjointSlice<Bf16>) {
+        crate::pdl::wait();
         let row =
             thread::blockIdx_x() as usize * ROWS_PER_BLOCK + thread::threadIdx_x() as usize / 32;
         let lane = warp::lane_id() as usize;
@@ -149,6 +176,7 @@ mod kernels {
             acc = add_word(acc, wv, xv);
             c += 32;
         }
+        crate::pdl::trigger(crate::pdl::TRIGGER_GEMV);
         let sum = sum_over_warp(acc);
         if lane == 0 {
             // SAFETY: row < n <= y.len() (launch contract); lane 0 of this row's warp is the
@@ -181,8 +209,34 @@ mod kernels {
         requires = (m <= 16, x.len() >= m * k, w.len() >= n * k, y.len() >= m * n)
     )]
     pub fn gemv_rows(x: &[Bf16], w: &[Bf16], m: u64, n: u64, k: u64, mut y: DisjointSlice<Bf16>) {
+        rows_body(x, w, m, n, k, &mut y);
+    }
+
+    /// `gemv_rows` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (m <= 16, x.len() >= m * k, w.len() >= n * k, y.len() >= m * n)
+    )]
+    #[programmatic_dependent_launch]
+    pub fn gemv_rows_pdl(
+        x: &[Bf16],
+        w: &[Bf16],
+        m: u64,
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16>,
+    ) {
+        rows_body(x, w, m, n, k, &mut y);
+    }
+
+    /// The body of `gemv_rows` and its twin: waits first ([PDL contract](crate::pdl)), lets the kernel after it start once every stage is added.
+    #[inline(always)]
+    fn rows_body(x: &[Bf16], w: &[Bf16], m: u64, n: u64, k: u64, y: &mut DisjointSlice<Bf16>) {
         static mut X_STAGE: SharedArray<u32, STAGE_U32, 16> = SharedArray::UNINIT;
 
+        crate::pdl::wait();
         let tid = thread::threadIdx_x() as usize;
         let row = thread::blockIdx_x() as usize * ROWS_PER_BLOCK + tid / 32;
         let lane = tid % 32;
@@ -256,6 +310,7 @@ mod kernels {
             thread::sync_threads();
             base += STAGE_WORDS;
         }
+        crate::pdl::trigger(crate::pdl::TRIGGER_GEMV);
         if !active {
             return;
         }
@@ -278,6 +333,7 @@ mod kernels {
 /// The GEMV kernels, loaded on a device.
 pub struct GemvKernels {
     module: kernels::LoadedModule,
+    pdl: bool,
 }
 
 impl GemvKernels {
@@ -288,7 +344,13 @@ impl GemvKernels {
         let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
             detail: e.to_string(),
         })?;
-        Ok(Self { module })
+        Ok(Self { module, pdl: false })
+    }
+
+    /// Launches the PDL entries (`gemv_reference_pdl`, `gemv_rows_pdl`) from now on when `on`, the plain ones when off (the
+    /// default).
+    pub fn set_pdl(&mut self, on: bool) {
+        self.pdl = on;
     }
 
     /// `y = w . x`, one load at a time per lane: `w` is `n x k`
@@ -316,14 +378,16 @@ impl GemvKernels {
             kernel: "gemv_reference",
             detail,
         };
-        let prepared = self
-            .module
-            .prepare_gemv_reference(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .gemv_reference(stream, &prepared, x, w, n as u64, k as u64, y)
-            .map_err(|e| launch_error(e.to_string()))
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_gemv_reference, gemv_reference],
+            [prepare_gemv_reference_pdl, gemv_reference_pdl],
+            stream,
+            (x, w, n as u64, k as u64, y,)
+        )
     }
 
     /// `y = x . w^T` for `m` rows of activations, `1 <= m <=` [`MAX_ROWS`]: `w` is `n x k`, `x`
@@ -356,14 +420,16 @@ impl GemvKernels {
         let Some(config) = launch_config("gemv_rows", (x, m), w, n, k, y)? else {
             return Ok(());
         };
-        let prepared = self
-            .module
-            .prepare_gemv_rows(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .gemv_rows(stream, &prepared, x, w, m as u64, n as u64, k as u64, y)
-            .map_err(|e| launch_error(e.to_string()))
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_gemv_rows, gemv_rows],
+            [prepare_gemv_rows_pdl, gemv_rows_pdl],
+            stream,
+            (x, w, m as u64, n as u64, k as u64, y,)
+        )
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].

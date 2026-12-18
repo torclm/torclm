@@ -27,7 +27,10 @@ use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::vector::{U32x2, U32x4};
-use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread, warp};
+use cuda_device::{
+    DisjointSlice, SharedArray, cuda_module, kernel, launch_contract,
+    programmatic_dependent_launch, thread, warp,
+};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
@@ -38,7 +41,12 @@ use crate::registry::ModuleInfo;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "gemv_fp8",
-    kernels: &["gemv_fp8_reference", "gemv_fp8_rows"],
+    kernels: &[
+        "gemv_fp8_reference",
+        "gemv_fp8_rows",
+        "gemv_fp8_reference_pdl",
+        "gemv_fp8_rows_pdl",
+    ],
 };
 
 #[cuda_module]
@@ -80,6 +88,44 @@ mod kernels {
         k: u64,
         mut y: DisjointSlice<Bf16>,
     ) {
+        reference_body(x, w, scales, n, k, &mut y);
+    }
+
+    /// `gemv_fp8_reference` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            x.len() >= k,
+            w.len() >= n * k,
+            scales.len() * 16384 >= n * k,
+            y.len() >= n
+        )
+    )]
+    #[programmatic_dependent_launch]
+    pub fn gemv_fp8_reference_pdl(
+        x: &[Bf16],
+        w: &[u8],
+        scales: &[f32],
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16>,
+    ) {
+        reference_body(x, w, scales, n, k, &mut y);
+    }
+
+    /// The body of `gemv_fp8_reference` and its twin: waits first ([PDL contract](crate::pdl)), lets the kernel after it start once its row's products are added.
+    #[inline(always)]
+    fn reference_body(
+        x: &[Bf16],
+        w: &[u8],
+        scales: &[f32],
+        n: u64,
+        k: u64,
+        y: &mut DisjointSlice<Bf16>,
+    ) {
+        crate::pdl::wait();
         let row =
             thread::blockIdx_x() as usize * ROWS_PER_BLOCK + thread::threadIdx_x() as usize / 32;
         let lane = warp::lane_id() as usize;
@@ -116,6 +162,7 @@ mod kernels {
             acc = add_group(acc, &fp8::dequant_group(wv, scale), xv);
             c += 32;
         }
+        crate::pdl::trigger(crate::pdl::TRIGGER_GEMV);
         let sum = crate::gemv::sum_over_warp(acc);
         if lane == 0 {
             // SAFETY: row < n <= y.len() (launch contract); lane 0 of this row's warp is the
@@ -153,8 +200,49 @@ mod kernels {
         k: u64,
         mut y: DisjointSlice<Bf16>,
     ) {
+        rows_body(x, w, scales, m, n, k, &mut y);
+    }
+
+    /// `gemv_fp8_rows` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m <= 16,
+            x.len() >= m * k,
+            w.len() >= n * k,
+            scales.len() * 16384 >= n * k,
+            y.len() >= m * n
+        )
+    )]
+    #[programmatic_dependent_launch]
+    pub fn gemv_fp8_rows_pdl(
+        x: &[Bf16],
+        w: &[u8],
+        scales: &[f32],
+        m: u64,
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16>,
+    ) {
+        rows_body(x, w, scales, m, n, k, &mut y);
+    }
+
+    /// The body of `gemv_fp8_rows` and its twin: waits first ([PDL contract](crate::pdl)), lets the kernel after it start once every stage is added.
+    #[inline(always)]
+    fn rows_body(
+        x: &[Bf16],
+        w: &[u8],
+        scales: &[f32],
+        m: u64,
+        n: u64,
+        k: u64,
+        y: &mut DisjointSlice<Bf16>,
+    ) {
         static mut X_STAGE: SharedArray<u32, STAGE_U32, 16> = SharedArray::UNINIT;
 
+        crate::pdl::wait();
         let tid = thread::threadIdx_x() as usize;
         let row = thread::blockIdx_x() as usize * ROWS_PER_BLOCK + tid / 32;
         let lane = tid % 32;
@@ -238,6 +326,7 @@ mod kernels {
             thread::sync_threads();
             base += STAGE_WORDS;
         }
+        crate::pdl::trigger(crate::pdl::TRIGGER_GEMV);
         if !active {
             return;
         }
@@ -260,6 +349,7 @@ mod kernels {
 /// The FP8 GEMV kernels, loaded on a device.
 pub struct GemvFp8Kernels {
     module: kernels::LoadedModule,
+    pdl: bool,
 }
 
 impl GemvFp8Kernels {
@@ -270,7 +360,13 @@ impl GemvFp8Kernels {
         let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
             detail: e.to_string(),
         })?;
-        Ok(Self { module })
+        Ok(Self { module, pdl: false })
+    }
+
+    /// Launches the PDL entries (`gemv_fp8_reference_pdl`, `gemv_fp8_rows_pdl`) from now on when `on`, the plain ones when off (the
+    /// default).
+    pub fn set_pdl(&mut self, on: bool) {
+        self.pdl = on;
     }
 
     /// `y = w . x` for one row: `w` is the `[n][k]` FP8 matrix with its grid `scales`, `x` has `k`
@@ -298,14 +394,16 @@ impl GemvFp8Kernels {
             kernel: KERNEL,
             detail,
         };
-        let prepared = self
-            .module
-            .prepare_gemv_fp8_reference(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .gemv_fp8_reference(stream, &prepared, x, w, scales, n as u64, k as u64, y)
-            .map_err(|e| launch_error(e.to_string()))
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_gemv_fp8_reference, gemv_fp8_reference],
+            [prepare_gemv_fp8_reference_pdl, gemv_fp8_reference_pdl],
+            stream,
+            (x, w, scales, n as u64, k as u64, y,)
+        )
     }
 
     /// `y = x . w^T` for `m` rows of activations, `1 <= m <=` [`MAX_ROWS`]: `w` is the `[n][k]` FP8
@@ -338,16 +436,16 @@ impl GemvFp8Kernels {
             )));
         }
         let config = launch_config(KERNEL, (x, m), w, scales, (n, k), y)?;
-        let prepared = self
-            .module
-            .prepare_gemv_fp8_rows(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .gemv_fp8_rows(
-                stream, &prepared, x, w, scales, m as u64, n as u64, k as u64, y,
-            )
-            .map_err(|e| launch_error(e.to_string()))
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_gemv_fp8_rows, gemv_fp8_rows],
+            [prepare_gemv_fp8_rows_pdl, gemv_fp8_rows_pdl],
+            stream,
+            (x, w, scales, m as u64, n as u64, k as u64, y,)
+        )
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].

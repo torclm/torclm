@@ -25,7 +25,10 @@ use cuda_device::vector::U32x2;
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
-use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread, warp};
+use cuda_device::{
+    DisjointSlice, SharedArray, cuda_module, kernel, launch_contract,
+    programmatic_dependent_launch, thread, warp,
+};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
@@ -44,7 +47,12 @@ const WARPS: usize = BLOCK_THREADS as usize / 32;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "add_rmsnorm",
-    kernels: &["add_rmsnorm_rows", "add_rmsnorm_rows_a8"],
+    kernels: &[
+        "add_rmsnorm_rows",
+        "add_rmsnorm_rows_a8",
+        "add_rmsnorm_rows_pdl",
+        "add_rmsnorm_rows_a8_pdl",
+    ],
 };
 
 #[cuda_module]
@@ -77,9 +85,54 @@ mod kernels {
         mut sum: DisjointSlice<Bf16>,
         mut out: DisjointSlice<Bf16>,
     ) {
+        rows_body(a, b, weight, width, rows, eps, &mut sum, &mut out);
+    }
+
+    /// `add_rmsnorm_rows` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            a.len() >= rows * width,
+            b.len() >= rows * width,
+            weight.len() >= width,
+            sum.len() >= rows * width,
+            out.len() >= rows * width
+        )
+    )]
+    #[programmatic_dependent_launch]
+    pub fn add_rmsnorm_rows_pdl(
+        a: &[Bf16],
+        b: &[Bf16],
+        weight: &[Bf16],
+        width: u64,
+        rows: u64,
+        eps: f32,
+        mut sum: DisjointSlice<Bf16>,
+        mut out: DisjointSlice<Bf16>,
+    ) {
+        rows_body(a, b, weight, width, rows, eps, &mut sum, &mut out);
+    }
+
+    /// The body of `add_rmsnorm_rows` and its twin: waits first ([PDL contract](crate::pdl)), lets the kernel after it start once the row's sum is made.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn rows_body(
+        a: &[Bf16],
+        b: &[Bf16],
+        weight: &[Bf16],
+        width: u64,
+        rows: u64,
+        eps: f32,
+        sum: &mut DisjointSlice<Bf16>,
+        out: &mut DisjointSlice<Bf16>,
+    ) {
         /// One partial sum per warp.
         static mut WARP_SUMS: SharedArray<f32, WARPS> = SharedArray::UNINIT;
 
+        crate::pdl::wait();
         let row = thread::blockIdx_x() as u64;
         // The same for every thread of the block, so the barrier below is reached by all.
         if row >= rows {
@@ -118,6 +171,7 @@ mod kernels {
             w += 1;
         }
         let inv = 1.0 / (total / width as f32 + eps).sqrt();
+        crate::pdl::trigger(crate::pdl::TRIGGER_ROWS);
 
         let mut j = tid;
         while j < width {
@@ -166,9 +220,82 @@ mod kernels {
         mut codes: DisjointSlice<u8>,
         mut scales: DisjointSlice<f32>,
     ) {
+        a8_body(
+            a,
+            b,
+            weight,
+            width,
+            rows,
+            eps,
+            &mut sum,
+            &mut out,
+            &mut codes,
+            &mut scales,
+        );
+    }
+
+    /// `add_rmsnorm_rows_a8` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            a.len() >= rows * width,
+            b.len() >= rows * width,
+            weight.len() >= width,
+            sum.len() >= rows * width,
+            out.len() >= rows * width,
+            codes.len() >= rows * width,
+            scales.len() * 128 >= rows * width
+        )
+    )]
+    #[programmatic_dependent_launch]
+    pub fn add_rmsnorm_rows_a8_pdl(
+        a: &[Bf16],
+        b: &[Bf16],
+        weight: &[Bf16],
+        width: u64,
+        rows: u64,
+        eps: f32,
+        mut sum: DisjointSlice<Bf16>,
+        mut out: DisjointSlice<Bf16>,
+        mut codes: DisjointSlice<u8>,
+        mut scales: DisjointSlice<f32>,
+    ) {
+        a8_body(
+            a,
+            b,
+            weight,
+            width,
+            rows,
+            eps,
+            &mut sum,
+            &mut out,
+            &mut codes,
+            &mut scales,
+        );
+    }
+
+    /// The body of `add_rmsnorm_rows_a8` and its twin: waits first ([PDL contract](crate::pdl)), lets the kernel after it start once the row's sum is made.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn a8_body(
+        a: &[Bf16],
+        b: &[Bf16],
+        weight: &[Bf16],
+        width: u64,
+        rows: u64,
+        eps: f32,
+        sum: &mut DisjointSlice<Bf16>,
+        out: &mut DisjointSlice<Bf16>,
+        codes: &mut DisjointSlice<u8>,
+        scales: &mut DisjointSlice<f32>,
+    ) {
         /// One partial sum per warp.
         static mut WARP_SUMS_A8: SharedArray<f32, WARPS> = SharedArray::UNINIT;
 
+        crate::pdl::wait();
         let row = thread::blockIdx_x() as u64;
         // The same for every thread of the block, so the barriers below are reached by all.
         if row >= rows {
@@ -207,6 +334,7 @@ mod kernels {
             w += 1;
         }
         let inv = 1.0 / (total / width as f32 + eps).sqrt();
+        crate::pdl::trigger(crate::pdl::TRIGGER_ROWS);
 
         let mut j = tid;
         while j < width {
@@ -263,6 +391,7 @@ mod kernels {
 /// The fused residual add and RMSNorm, loaded on a device.
 pub struct AddRmsnormKernels {
     module: kernels::LoadedModule,
+    pdl: bool,
 }
 
 impl AddRmsnormKernels {
@@ -273,7 +402,13 @@ impl AddRmsnormKernels {
         let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
             detail: e.to_string(),
         })?;
-        Ok(Self { module })
+        Ok(Self { module, pdl: false })
+    }
+
+    /// Launches the PDL entries (`add_rmsnorm_rows_pdl`, `add_rmsnorm_rows_a8_pdl`) from now on when `on`, the plain ones when off (the
+    /// default).
+    pub fn set_pdl(&mut self, on: bool) {
+        self.pdl = on;
     }
 
     /// For `rows` rows of `width` values: `sum = round(a + b)` (the residual add) and `out` the
@@ -328,25 +463,16 @@ impl AddRmsnormKernels {
             return Ok(());
         }
         let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
-        let prepared = self
-            .module
-            .prepare_add_rmsnorm_rows(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .add_rmsnorm_rows(
-                stream,
-                &prepared,
-                a,
-                b,
-                weight,
-                width as u64,
-                rows as u64,
-                eps,
-                sum,
-                out,
-            )
-            .map_err(|e| launch_error(e.to_string()))
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_add_rmsnorm_rows, add_rmsnorm_rows],
+            [prepare_add_rmsnorm_rows_pdl, add_rmsnorm_rows_pdl],
+            stream,
+            (a, b, weight, width as u64, rows as u64, eps, sum, out,)
+        )
     }
 
     /// [`add_rmsnorm`](Self::add_rmsnorm), and `out` quantized for the W8A8 product that reads
@@ -385,15 +511,15 @@ impl AddRmsnormKernels {
             return Ok(());
         };
         let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
-        let prepared = self
-            .module
-            .prepare_add_rmsnorm_rows_a8(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .add_rmsnorm_rows_a8(
-                stream,
-                &prepared,
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_add_rmsnorm_rows_a8, add_rmsnorm_rows_a8],
+            [prepare_add_rmsnorm_rows_a8_pdl, add_rmsnorm_rows_a8_pdl],
+            stream,
+            (
                 a,
                 b,
                 weight,
@@ -405,7 +531,7 @@ impl AddRmsnormKernels {
                 codes,
                 scales,
             )
-            .map_err(|e| launch_error(e.to_string()))
+        )
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
@@ -470,44 +596,4 @@ fn a8_grid(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a8_launches_are_refused_or_sized() {
-        let (rows, width) = (3usize, 256usize);
-        let values = rows * width;
-        let lens = [values, values, values, values, width];
-        let ok = (values, values / 128);
-        let at = 1u64 << 20;
-        assert_eq!(a8_grid((rows, width, 1e-6), lens, ok, at), Ok(Some(3)));
-        assert_eq!(
-            a8_grid((0, width, 1e-6), [0, 0, 0, 0, width], (0, 0), at),
-            Ok(None)
-        );
-        let refused = |r: Result<Option<u32>, String>, why: &str| {
-            let err = r.unwrap_err();
-            assert!(err.contains(why), "{why}: {err}");
-        };
-        refused(a8_grid((rows, 192, 1e-6), lens, ok, at), "multiple of 128");
-        refused(a8_grid((rows, 0, 1e-6), lens, ok, at), "multiple of 128");
-        refused(a8_grid((rows, width, -1.0), lens, ok, at), "eps");
-        refused(a8_grid((usize::MAX, width, 1e-6), lens, ok, at), "overflow");
-        for i in 0..5 {
-            let mut short = lens;
-            short[i] -= 1;
-            refused(a8_grid((rows, width, 1e-6), short, ok, at), "are needed");
-        }
-        refused(
-            a8_grid((rows, width, 1e-6), lens, (ok.0 - 1, ok.1), at),
-            "codes holds",
-        );
-        for scales in [ok.1 - 1, ok.1 + 1] {
-            refused(
-                a8_grid((rows, width, 1e-6), lens, (ok.0, scales), at),
-                "exactly 6",
-            );
-        }
-        refused(a8_grid((rows, width, 1e-6), lens, ok, at + 8), "out starts");
-    }
-}
+mod tests;

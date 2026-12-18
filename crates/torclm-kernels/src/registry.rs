@@ -294,6 +294,15 @@ impl Kernels {
     /// start changes (`pdl_order_*`, `pdl_tokens_on_and_off`).
     pub fn set_pdl(&mut self, on: bool) {
         self.pdl = on;
+        self.embed.set_pdl(on);
+        self.rmsnorm.set_pdl(on);
+        self.add_rmsnorm.set_pdl(on);
+        self.gemv.set_pdl(on);
+        self.gemv_fp8.set_pdl(on);
+        self.qk_norm_rope.set_pdl(on);
+        self.attention_decode.set_pdl(on);
+        self.swiglu.set_pdl(on);
+        self.add.set_pdl(on);
     }
 
     /// Whether the kernels of [`PDL_KERNELS`](crate::pdl::PDL_KERNELS) launch with PDL.

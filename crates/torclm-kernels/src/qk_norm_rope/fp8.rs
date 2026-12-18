@@ -12,7 +12,10 @@
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
-use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread, warp};
+use cuda_device::{
+    DisjointSlice, cuda_module, kernel, launch_contract, programmatic_dependent_launch, thread,
+    warp,
+};
 use torclm_gpu::GpuError;
 
 use super::{
@@ -104,6 +107,127 @@ mod kernels {
         mut v_codes: DisjointSlice<u8>,
         mut v_scales: DisjointSlice<f32>,
     ) {
+        store_body(
+            qkv,
+            q_weight,
+            k_weight,
+            positions,
+            slots,
+            table,
+            rows,
+            heads,
+            kv_heads,
+            table_positions,
+            slot_capacity,
+            stride,
+            q_offset,
+            k_offset,
+            v_offset,
+            eps,
+            &mut q_out,
+            &mut k_codes,
+            &mut k_scales,
+            &mut v_codes,
+            &mut v_scales,
+        );
+    }
+
+    /// `qk_norm_rope_store_fp8` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qkv.len() + stride >= q_offset + rows * stride + heads * 128,
+            qkv.len() + stride >= k_offset + rows * stride + kv_heads * 128,
+            qkv.len() + stride >= v_offset + rows * stride + kv_heads * 128,
+            q_weight.len() >= 128,
+            k_weight.len() >= 128,
+            table.len() >= table_positions * 128,
+            q_out.len() >= rows * heads * 128,
+            k_codes.len() >= slot_capacity * kv_heads * 128,
+            v_codes.len() >= slot_capacity * kv_heads * 128,
+            k_scales.len() >= slot_capacity * kv_heads,
+            v_scales.len() >= slot_capacity * kv_heads
+        )
+    )]
+    #[programmatic_dependent_launch]
+    pub fn qk_norm_rope_store_fp8_pdl(
+        qkv: &[Bf16],
+        q_weight: &[Bf16],
+        k_weight: &[Bf16],
+        positions: &[u32],
+        slots: &[u32],
+        table: &[Bf16],
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        table_positions: u64,
+        slot_capacity: u64,
+        stride: u64,
+        q_offset: u64,
+        k_offset: u64,
+        v_offset: u64,
+        eps: f32,
+        mut q_out: DisjointSlice<Bf16>,
+        mut k_codes: DisjointSlice<u8>,
+        mut k_scales: DisjointSlice<f32>,
+        mut v_codes: DisjointSlice<u8>,
+        mut v_scales: DisjointSlice<f32>,
+    ) {
+        store_body(
+            qkv,
+            q_weight,
+            k_weight,
+            positions,
+            slots,
+            table,
+            rows,
+            heads,
+            kv_heads,
+            table_positions,
+            slot_capacity,
+            stride,
+            q_offset,
+            k_offset,
+            v_offset,
+            eps,
+            &mut q_out,
+            &mut k_codes,
+            &mut k_scales,
+            &mut v_codes,
+            &mut v_scales,
+        );
+    }
+
+    /// The body of `qk_norm_rope_store_fp8` and its twin: waits first ([PDL contract](crate::pdl)), lets the kernel after it start once the head's norm is made.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn store_body(
+        qkv: &[Bf16],
+        q_weight: &[Bf16],
+        k_weight: &[Bf16],
+        positions: &[u32],
+        slots: &[u32],
+        table: &[Bf16],
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        table_positions: u64,
+        slot_capacity: u64,
+        stride: u64,
+        q_offset: u64,
+        k_offset: u64,
+        v_offset: u64,
+        eps: f32,
+        q_out: &mut DisjointSlice<Bf16>,
+        k_codes: &mut DisjointSlice<u8>,
+        k_scales: &mut DisjointSlice<f32>,
+        v_codes: &mut DisjointSlice<u8>,
+        v_scales: &mut DisjointSlice<f32>,
+    ) {
+        crate::pdl::wait();
         let per_row = heads + kv_heads;
         let tid = thread::threadIdx_x() as usize;
         let warp_head = thread::blockIdx_x() as u64 * HEADS_PER_BLOCK as u64 + (tid / 32) as u64;
@@ -154,13 +278,14 @@ mod kernels {
         let s3 = warp::reduce_sum_f32(x[3] * x[3]);
         let total = 0.0f32 + s0 + s1 + s2 + s3;
         let inv = 1.0 / (total / HEAD_DIM as f32 + eps).sqrt();
+        crate::pdl::trigger(crate::pdl::TRIGGER_ATTENTION);
 
         // A key head's rotated values and the values beside them: [l, l + 64, l + 32, l + 96].
         let mut k = [0.0f32; 4];
         let mut v = [0.0f32; 4];
         let mut e = 0usize;
-        #[unroll]
         while e < LANE_PAIRS {
+            crate::pdl::unroll!();
             let i = lane + 32 * e;
             // SAFETY: as in `qk_norm_rope_store`: i + 64 < 128 <= weight.len(), and the cos
             // and sin entries are inside the position's row of the table (launch contract).
@@ -304,14 +429,18 @@ impl QkNormRopeKernels {
             (rope_rows.table_positions(), rope_rows.slot_capacity());
         let module = &self.fp8.module;
         let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
-        let prepared = module
-            .prepare_qk_norm_rope_store_fp8(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        module
-            .qk_norm_rope_store_fp8(
-                stream,
-                &prepared,
+        crate::pdl::launch_entry!(
+            module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_qk_norm_rope_store_fp8, qk_norm_rope_store_fp8],
+            [
+                prepare_qk_norm_rope_store_fp8_pdl,
+                qk_norm_rope_store_fp8_pdl
+            ],
+            stream,
+            (
                 qkv,
                 q_weight,
                 k_weight,
@@ -334,6 +463,6 @@ impl QkNormRopeKernels {
                 cache.v,
                 cache.v_scales,
             )
-            .map_err(|e| launch_error(e.to_string()))
+        )
     }
 }

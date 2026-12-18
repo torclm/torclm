@@ -56,6 +56,76 @@ pub fn twin(kernel: &str) -> String {
     format!("{kernel}{TWIN_SUFFIX}")
 }
 
+/// Whether the row kernels (the embedding gather, the norms, SwiGLU, the residual add) let their
+/// dependents start after their main loop, or only when they exit (T4 Step 3 measures both).
+pub(crate) const TRIGGER_ROWS: bool = true;
+
+/// As [`TRIGGER_ROWS`], for the GEMV kernels (BF16 and FP8 weights).
+pub(crate) const TRIGGER_GEMV: bool = true;
+
+/// As [`TRIGGER_ROWS`], for the decode attention (the split kernels, the merge) and the fused
+/// norm, RoPE and KV store before it.
+pub(crate) const TRIGGER_ATTENTION: bool = true;
+
+/// The wait of the [contract](self): the first statement of every body of a [`PDL_KERNELS`]
+/// kernel, executed by every thread. Returns at once in a plain launch.
+#[inline(always)]
+pub(crate) fn wait() {
+    // SAFETY: `griddepcontrol.wait` only blocks until the grids this one depends on have
+    // completed and their memory is visible; it touches no memory itself. In a launch without
+    // the PDL attribute there is nothing to wait for and it returns at once.
+    unsafe { cuda_device::grid::dependency::wait() };
+}
+
+/// Lets the kernel after this one start when `on` (one of the `TRIGGER_*` choices): called after
+/// [`wait`] and after the main loop, never before the wait. The dependent waits for this kernel's
+/// completion before it touches anything, so what this kernel writes after the trigger is still
+/// seen.
+#[inline(always)]
+pub(crate) fn trigger(on: bool) {
+    if on {
+        // SAFETY: called after `wait` (the contract's form); the kernels after this one each wait
+        // for its completion and memory flush before they read or write step data.
+        unsafe { cuda_device::grid::dependency::trigger_dependents() };
+    }
+}
+
+/// Launches a kernel or its PDL twin: `launch_entry!(module, pdl, config, fail,
+/// [prepare_plain, plain], [prepare_twin, twin], stream, (args...))`, recording the launch
+/// ([`launches`](crate::launches)) and mapping a driver error through `fail`.
+macro_rules! launch_entry {
+    (
+        $module:expr, $pdl:expr, $config:expr, $fail:expr,
+        [$prepare:ident, $launch:ident], [$prepare_pdl:ident, $launch_pdl:ident],
+        $stream:expr, ($($arg:expr),* $(,)?)
+    ) => {{
+        if $pdl {
+            let prepared = $module.$prepare_pdl($config).map_err(|e| $fail(e.to_string()))?;
+            crate::launches::record();
+            $module
+                .$launch_pdl($stream, &prepared, $($arg),*)
+                .map_err(|e| $fail(e.to_string()))
+        } else {
+            let prepared = $module.$prepare($config).map_err(|e| $fail(e.to_string()))?;
+            crate::launches::record();
+            $module
+                .$launch($stream, &prepared, $($arg),*)
+                .map_err(|e| $fail(e.to_string()))
+        }
+    }};
+}
+pub(crate) use launch_entry;
+
+/// A full unroll of the loop it opens: what `#[unroll]` expands to in a `#[kernel]` (the marker
+/// call cuda-oxide's importer reads). The kernels' bodies are plain `#[inline(always)]`
+/// functions, which the attribute does not reach, so they put `unroll!();` first in the loop.
+macro_rules! unroll {
+    () => {
+        ::cuda_device::thread::__unroll_config(const { ::cuda_device::thread::__unroll_factor(0) })
+    };
+}
+pub(crate) use unroll;
+
 #[cfg(test)]
 mod tests {
     use super::*;
