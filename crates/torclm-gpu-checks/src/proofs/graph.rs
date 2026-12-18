@@ -3,7 +3,10 @@
 //! a thread-local capture succeeds beside another thread that allocates, copies and drops
 //! buffers; and the memory one such graph takes.
 
+use std::cell::RefCell;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -145,8 +148,8 @@ fn same_bits(round: u64, replay: &[u16], eager: &[u16]) -> Result<(), String> {
 }
 
 pub(super) fn replay_changed_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let mut chain = Chain::new(gpu)?;
-    let graph = capture(gpu.stream(), |s| chain.record(s)).map_err(text)?;
+    // The graph owns the chain: its buffers live as long as it can launch over them.
+    let mut graph = capture(gpu.stream(), Chain::new(gpu)?, |s, c| c.record(s)).map_err(text)?;
     let nodes = graph.kernel_nodes().map_err(text)?;
     let edges = graph.edge_types().map_err(text)?;
     println!("INFO proof_graph_replay_changed_inputs: {nodes} kernel nodes, edges {edges:?}");
@@ -158,6 +161,7 @@ pub(super) fn replay_changed_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), St
     }
     let mut previous: Option<Vec<u16>> = None;
     for round in 0..ROUNDS {
+        let chain = graph.keep_mut();
         chain.set_inputs(gpu, round)?;
         let eager = chain.eager(gpu)?;
         if previous.as_ref() == Some(&eager) {
@@ -165,7 +169,7 @@ pub(super) fn replay_changed_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), St
         }
         chain.poison_outputs(gpu)?;
         graph.launch(gpu.stream()).map_err(text)?;
-        let replay = chain.outputs(gpu)?;
+        let replay = graph.keep().outputs(gpu)?;
         same_bits(round, &replay, &eager)?;
         previous = Some(eager);
     }
@@ -176,9 +180,11 @@ pub(super) fn replay_changed_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), St
 const MEASURED_GRAPHS: usize = 32;
 
 pub(super) fn memory(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let mut chain = Chain::new(gpu)?;
+    // Every graph shares one chain (each keeps it alive), so only graphs are measured.
+    let chain = Rc::new(RefCell::new(Chain::new(gpu)?));
+    let record = |s: &CudaStream, c: &mut Rc<RefCell<Chain>>| c.borrow_mut().record(s);
     // One graph first, so module loads and first-capture costs are outside the measure.
-    let warm = capture(gpu.stream(), |s| chain.record(s)).map_err(text)?;
+    let warm = capture(gpu.stream(), Rc::clone(&chain), record).map_err(text)?;
     warm.launch(gpu.stream()).map_err(text)?;
     gpu.stream().synchronize().map_err(text)?;
     let read = || -> Result<(u64, u64), String> {
@@ -189,7 +195,7 @@ pub(super) fn memory(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let before = read()?;
     let mut graphs = Vec::with_capacity(MEASURED_GRAPHS);
     for _ in 0..MEASURED_GRAPHS {
-        let graph = capture(gpu.stream(), |s| chain.record(s)).map_err(text)?;
+        let graph = capture(gpu.stream(), Rc::clone(&chain), record).map_err(text)?;
         // The first launch uploads the graph to the device: counted with it.
         graph.launch(gpu.stream()).map_err(text)?;
         graphs.push(graph);
@@ -216,9 +222,9 @@ pub(super) fn memory(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 const CAPTURES: u64 = 20;
 
 pub(super) fn capture_beside_retirement(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let mut chain = Chain::new(gpu)?;
-    chain.set_inputs(gpu, 99)?;
-    let eager = chain.eager(gpu)?;
+    let chain = Rc::new(RefCell::new(Chain::new(gpu)?));
+    chain.borrow_mut().set_inputs(gpu, 99)?;
+    let eager = chain.borrow_mut().eager(gpu)?;
     let stop = AtomicBool::new(false);
     let worked = AtomicU64::new(0);
     let context = gpu.context().clone();
@@ -247,19 +253,19 @@ pub(super) fn capture_beside_retirement(gpu: &Gpu, _scratch: &Path) -> Result<()
             }
             let mut during = 0;
             for round in 0..CAPTURES {
-                let graph = capture(gpu.stream(), |s| {
+                let graph = capture(gpu.stream(), Rc::clone(&chain), |s, c| {
                     let start = worked.load(Ordering::Relaxed);
                     // Host sleeps between the launches widen the capture window; sleeping is
                     // not a driver call, so it is allowed while capturing.
-                    chain.record(s)?;
+                    c.borrow_mut().record(s)?;
                     std::thread::sleep(Duration::from_millis(2));
                     during += worked.load(Ordering::Relaxed) - start;
                     Ok(())
                 })
                 .map_err(|e| format!("capture {round}: {e}"))?;
-                chain.poison_outputs(gpu)?;
+                chain.borrow_mut().poison_outputs(gpu)?;
                 graph.launch(gpu.stream()).map_err(text)?;
-                same_bits(round, &chain.outputs(gpu)?, &eager)?;
+                same_bits(round, &chain.borrow().outputs(gpu)?, &eager)?;
             }
             println!(
                 "INFO proof_capture_beside_retirement: the other thread made {during} rounds of \
@@ -276,4 +282,38 @@ pub(super) fn capture_beside_retirement(gpu: &Gpu, _scratch: &Path) -> Result<()
             .unwrap_or_else(|_| Err("the worker thread panicked".into()));
         result.and(worker.map_err(|e| format!("worker: {e}")))
     })
+}
+
+pub(super) fn panic_ends_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let stream = gpu.stream();
+    let chain = Chain::new(gpu)?;
+    // A planted panic after the first launches were recorded; its message is kept off the log.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        capture(stream, chain, |s, c| {
+            c.record(s)?;
+            panic!("a planted panic inside a capture");
+        })
+    }));
+    std::panic::set_hook(hook);
+    if unwound.is_ok() {
+        return Err("the planted panic did not unwind out of capture".into());
+    }
+    // The stream is no longer capturing: an ordinary copy and synchronize work on it, and a new
+    // capture there replays the eager bits.
+    let probe = DeviceBuffer::from_host(stream, &[1u32, 2, 3]).map_err(text)?;
+    stream
+        .synchronize()
+        .map_err(|e| format!("the stream after the panic: {e}"))?;
+    if probe.to_host_vec(stream).map_err(text)? != [1, 2, 3] {
+        return Err("a copy on the stream after the panic came back changed".into());
+    }
+    let mut graph = capture(stream, Chain::new(gpu)?, |s, c| c.record(s))
+        .map_err(|e| format!("a capture after the panic: {e}"))?;
+    graph.keep_mut().set_inputs(gpu, 7)?;
+    let eager = graph.keep_mut().eager(gpu)?;
+    graph.keep_mut().poison_outputs(gpu)?;
+    graph.launch(stream).map_err(text)?;
+    same_bits(0, &graph.keep().outputs(gpu)?, &eager)
 }

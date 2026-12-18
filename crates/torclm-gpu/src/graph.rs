@@ -2,8 +2,29 @@
 //!
 //! [`capture`] records what a closure queues on a stream into a graph and instantiates it;
 //! [`Graph::launch`] replays it. A replay launches the same kernels with the same arguments, so
-//! every device address a captured launch read or wrote is baked into the graph: whoever keeps a
-//! [`Graph`] keeps those buffers alive and changes their contents, never their addresses.
+//! every device address a captured launch read or wrote is baked into the graph.
+//!
+//! **The graph owns what it launches over.** [`capture`] takes a value `K` (the buffers the
+//! recorded launches touch, or the owner of them) and the closure records over it; the
+//! [`Graph<K>`] keeps it and drops it only after the driver objects are destroyed. So no buffer a
+//! replay reads or writes can be freed while the graph can still launch, and [`Graph::launch`] is
+//! safe. [`Graph::keep_mut`] changes the contents between replays (new inputs in place), never
+//! the addresses: `K` must not move or reallocate the device memory it owns (a `DeviceBuffer`
+//! never does; replacing a buffer through `keep_mut` would free the captured one, which the
+//! graph's next replay would then use — `K` that allows that must not expose it).
+//!
+//! **One thread at a time.** The driver does not synchronize calls on one graph, queries
+//! included, so a [`Graph`] is `Send` (when `K` is) but not `Sync`:
+//!
+//! ```compile_fail
+//! fn shared<T: Sync>() {}
+//! shared::<torclm_gpu::Graph<()>>();
+//! ```
+//!
+//! ```
+//! fn moved<T: Send>() {}
+//! moved::<torclm_gpu::Graph<()>>();
+//! ```
 //!
 //! Only five driver operations are used (design §7): capture (begin and end), instantiate,
 //! launch, destroy, and the edge query. No node is patched, disabled or updated in place.
@@ -12,7 +33,9 @@
 //! capturing thread may not make calls that capture forbids (an allocation, a free, a
 //! synchronize), but other threads may, so cuda-core's retirement thread, which frees dropped
 //! buffers on its own thread, cannot invalidate a capture. The capturing thread must allocate
-//! and drop nothing while it records; the closure is given only the stream.
+//! and drop nothing while it records. The capture is ended on every path: an error, and a panic
+//! in the closure too (a guard ends it while the panic unwinds), so a stream is never left
+//! capturing.
 
 use std::ptr;
 use std::sync::Arc;
@@ -47,43 +70,81 @@ impl EdgeType {
     }
 }
 
-/// A captured and instantiated graph. Dropping it destroys the executable graph and the graph.
+/// A captured and instantiated graph, and `keep`, what its launches read and write. Dropping it
+/// destroys the executable graph and the graph, then drops `keep`.
 ///
 /// The graph launches on the stream given to [`launch`](Self::launch) in that stream's order: it
 /// starts after the work queued before it and the work queued after it waits for it.
-pub struct Graph {
+pub struct Graph<K> {
     /// The context both handles belong to; kept alive as long as they are.
     context: Arc<CudaContext>,
     graph: sys::CUgraph,
     exec: sys::CUgraphExec,
+    /// Dropped after the handles (fields drop after `Drop::drop` runs).
+    keep: K,
 }
 
 // SAFETY: the two handles are opaque driver objects of `context`, which is shared across threads
-// already (`Arc<CudaContext>` is `Send + Sync`). The driver allows a graph and an executable
-// graph to be used from any thread of the process with the context bound; every method binds it
-// first. `Graph` gives no `&mut` access to either handle, and launching an executable graph from
-// two threads at once is allowed by the driver (the launches are ordered on their streams).
-unsafe impl Send for Graph {}
-// SAFETY: as for `Send`: every method takes `&self` and calls thread-safe driver entry points.
-unsafe impl Sync for Graph {}
+// already (`Arc<CudaContext>` is `Send + Sync`), and the driver allows a graph to be used from
+// any thread of the process with its context bound (every method binds it first). Moving a
+// `Graph` moves its only owner, so calls on its handles stay serialized; `Graph` is not `Sync`,
+// since the driver does not synchronize concurrent calls on one graph. `keep` moves with it,
+// hence `K: Send`.
+unsafe impl<K: Send> Send for Graph<K> {}
 
-/// Records what `record` queues on `stream` and instantiates it.
+/// Ends a capture when dropped, unless [`end`](Self::end) ended it: the path a panic in the
+/// recording closure takes. The partial graph, if any, is destroyed.
+struct Capturing<'a> {
+    stream: &'a CudaStream,
+    open: bool,
+}
+
+impl Capturing<'_> {
+    /// Ends the capture and returns the captured graph (null when the driver returned none).
+    fn end(&mut self) -> (sys::CUgraph, Result<(), DriverError>) {
+        self.open = false;
+        let mut graph: sys::CUgraph = ptr::null_mut();
+        // SAFETY: the stream was put in capture by `capture`, on this thread, and this is the
+        // only place that ends it; `graph` is a valid place for the driver to write the
+        // captured graph's handle.
+        let ended =
+            unsafe { sys::cuStreamEndCapture(self.stream.cu_stream(), &mut graph).result() };
+        (graph, ended)
+    }
+}
+
+impl Drop for Capturing<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            let (graph, _) = self.end();
+            destroy_graph(graph);
+        }
+    }
+}
+
+/// Records what `record` queues on `stream` over `keep` and instantiates it; the graph owns
+/// `keep` from then on.
 ///
 /// The capture is thread-local (see the module notes): `record` must queue launches and
-/// asynchronous copies on `stream` only, and allocate, free and synchronize nothing. The capture
-/// is ended on every path, an error from `record` included, so the stream is never left
-/// capturing. An error from `record` is returned as it is; a capture the driver invalidated (a
-/// forbidden call in `record`) or an instantiation that fails is [`GpuError::Driver`].
-pub fn capture(
+/// asynchronous copies on `stream` only, and allocate, free and synchronize nothing. `record`
+/// gets `keep` mutably because the typed launchers take their outputs as `&mut DeviceBuffer`;
+/// it must not replace or reallocate what `keep` owns. The capture is ended on every path, an
+/// error from `record` and a panic in it included, so the stream is never left capturing. An
+/// error from `record` is returned as it is (and `keep` dropped); a capture the driver
+/// invalidated (a forbidden call in `record`) or an instantiation that fails is
+/// [`GpuError::Driver`].
+pub fn capture<K>(
     stream: &CudaStream,
-    record: impl FnOnce(&CudaStream) -> Result<(), GpuError>,
-) -> Result<Graph, GpuError> {
+    mut keep: K,
+    record: impl FnOnce(&CudaStream, &mut K) -> Result<(), GpuError>,
+) -> Result<Graph<K>, GpuError> {
     let context = stream.context().clone();
     context
         .bind_to_thread()
         .map_err(GpuError::driver("binding the context for a capture"))?;
     // SAFETY: `stream` is a live stream of `context` (bound above); it is not capturing (a stream
-    // is only ever put in capture by this function, which ends it before returning).
+    // is only ever put in capture by this function, which ends it before returning, a panic
+    // included, through `Capturing`).
     unsafe {
         sys::cuStreamBeginCapture_v2(
             stream.cu_stream(),
@@ -92,16 +153,17 @@ pub fn capture(
         .result()
     }
     .map_err(GpuError::driver("beginning a stream capture"))?;
-    let recorded = record(stream);
-    let mut graph: sys::CUgraph = ptr::null_mut();
-    // SAFETY: the stream was put in capture just above by this thread; `graph` is a valid place
-    // for the driver to write the captured graph's handle (null when the capture failed).
-    let ended = unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &mut graph).result() };
+    let mut capturing = Capturing { stream, open: true };
+    let recorded = record(stream, &mut keep);
+    let (graph, ended) = capturing.end();
     if let Err(e) = recorded {
         destroy_graph(graph);
         return Err(e);
     }
-    ended.map_err(GpuError::driver("ending a stream capture"))?;
+    if let Err(e) = ended {
+        destroy_graph(graph);
+        return Err(GpuError::driver("ending a stream capture")(e));
+    }
     let mut exec: sys::CUgraphExec = ptr::null_mut();
     // SAFETY: `graph` is the valid graph the capture just returned; `exec` is a valid place for
     // the executable graph's handle; flags 0 asks for nothing special.
@@ -114,6 +176,7 @@ pub fn capture(
         context,
         graph,
         exec,
+        keep,
     })
 }
 
@@ -125,7 +188,20 @@ fn destroy_graph(graph: sys::CUgraph) {
     }
 }
 
-impl Graph {
+impl<K> Graph<K> {
+    /// What the graph's launches read and write.
+    pub fn keep(&self) -> &K {
+        &self.keep
+    }
+
+    /// What the graph's launches read and write, to change contents between replays (new inputs
+    /// in place). Replacing or reallocating a buffer the capture used is not allowed: the next
+    /// replay would use the old address (see the module notes). Queued replays read and write
+    /// these buffers too: changes are ordered with them by the stream, as for any launch.
+    pub fn keep_mut(&mut self) -> &mut K {
+        &mut self.keep
+    }
+
     /// Replays the graph on `stream`. Asynchronous: ordered on `stream` like a kernel launch.
     /// `stream` must belong to the graph's context.
     pub fn launch(&self, stream: &CudaStream) -> Result<(), GpuError> {
@@ -216,7 +292,7 @@ impl Graph {
     }
 }
 
-impl Drop for Graph {
+impl<K> Drop for Graph<K> {
     fn drop(&mut self) {
         // Destroying an executable graph while a launch of it is queued is allowed: the driver
         // destroys it once the launch is done. Errors cannot be reported from a drop.

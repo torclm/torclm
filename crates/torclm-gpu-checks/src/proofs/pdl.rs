@@ -6,10 +6,13 @@
 //! so a dependent that reads or writes before its wait meets the writer mid-flight: the planted
 //! breaches must be caught at least once in [`TRIES`], the contract form never.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
 use cuda_core::{CudaStream, DeviceBuffer};
 use torclm_gpu::{EdgeType, Gpu, GpuError, Graph, capture};
+use torclm_kernels::launches;
 use torclm_kernels::pdl_probe::PdlProbeKernels;
 
 use crate::kernels_rows::text;
@@ -294,15 +297,19 @@ pub(super) fn planted_exit_chain(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
     )
 }
 
-/// Captures the slow writer then `second` on the stream.
+/// A probe shared by several graphs, each keeping it alive.
+type Shared = Rc<RefCell<Probe>>;
+
+/// Captures the slow writer then `second` on the stream, over the shared probe.
 fn capture_pair(
     gpu: &Gpu,
-    probe: &mut Probe,
+    probe: &Shared,
     second: fn(&mut Probe, &CudaStream) -> Result<(), GpuError>,
-) -> Result<Graph, String> {
-    capture(gpu.stream(), |s| {
-        probe.writer(s)?;
-        second(probe, s)
+) -> Result<Graph<Shared>, String> {
+    capture(gpu.stream(), Rc::clone(probe), |s, p| {
+        let mut p = p.borrow_mut();
+        p.writer(s)?;
+        second(&mut p, s)
     })
     .map_err(text)
 }
@@ -316,8 +323,8 @@ fn early_read(p: &mut Probe, s: &CudaStream) -> Result<(), GpuError> {
 }
 
 pub(super) fn edge_survives_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let mut probe = Probe::new(gpu)?;
-    let graph = capture_pair(gpu, &mut probe, reader_pdl)?;
+    let probe = Rc::new(RefCell::new(Probe::new(gpu)?));
+    let graph = capture_pair(gpu, &probe, reader_pdl)?;
     let edges = graph.edge_types().map_err(text)?;
     let nodes = graph.kernel_nodes().map_err(text)?;
     println!("INFO proof_pdl_edge_survives_capture: {nodes} kernel nodes, edges {edges:?}");
@@ -332,16 +339,69 @@ pub(super) fn edge_survives_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), St
 }
 
 pub(super) fn order_in_replayed_graph(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let mut probe = Probe::new(gpu)?;
-    let ordered = capture_pair(gpu, &mut probe, reader_pdl)?;
-    let breached = capture_pair(gpu, &mut probe, early_read)?;
-    let replays =
-        |graph: &Graph, probe: &mut Probe| tries(gpu, probe, &mut |_, s| graph.launch(s), out);
-    let kept = replays(&ordered, &mut probe)?;
-    let control = replays(&breached, &mut probe)?;
+    let probe = Rc::new(RefCell::new(Probe::new(gpu)?));
+    let ordered = capture_pair(gpu, &probe, reader_pdl)?;
+    let breached = capture_pair(gpu, &probe, early_read)?;
+    let replays = |graph: &Graph<Shared>| {
+        tries(
+            gpu,
+            &mut probe.borrow_mut(),
+            &mut |_, s| graph.launch(s),
+            out,
+        )
+    };
+    let kept = replays(&ordered)?;
+    let control = replays(&breached)?;
     clean("proof_pdl_order_in_replayed_graph (contract form)", &kept)?;
     caught(
         "proof_pdl_order_in_replayed_graph control (early read)",
         &control,
     )
+}
+
+/// Every refusal of the probe's launchers (a buffer shorter than `n`, `n` zero, zero blocks)
+/// returns `KernelLaunch` and launches nothing.
+pub(super) fn probe_refusals_launch_nothing(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let mut p = Probe::new(gpu)?;
+    let s = gpu.stream();
+    let mut short = DeviceBuffer::<u32>::zeroed(s, N - 1).map_err(text)?;
+    s.synchronize().map_err(text)?;
+    let before = launches::count();
+    let k = &p.kernels;
+    let cases: Vec<(&str, Result<(), GpuError>)> = vec![
+        (
+            "slow writer into a short buffer",
+            k.slow_writer(s, &mut p.src, &mut short, N, DELAY_CYCLES),
+        ),
+        (
+            "reader of zero values",
+            k.reader(s, &p.dst, &mut p.out, 0, true),
+        ),
+        (
+            "plain reader from a short buffer",
+            k.reader(s, &short, &mut p.out, N, false),
+        ),
+        (
+            "early read into a short buffer",
+            k.early_read(s, &p.dst, &mut short, N),
+        ),
+        (
+            "early store into a short buffer",
+            k.early_store(s, &mut short, N, POISON),
+        ),
+        (
+            "exit before wait with zero blocks",
+            k.exit_before_wait(s, &p.src, &mut p.middle, N, 0),
+        ),
+    ];
+    for (what, result) in cases {
+        match result {
+            Err(GpuError::KernelLaunch { .. }) => {}
+            other => return Err(format!("{what}: expected a refusal, got {other:?}")),
+        }
+    }
+    match launches::count() - before {
+        0 => Ok(()),
+        n => Err(format!("the refusals launched {n} kernels")),
+    }
 }

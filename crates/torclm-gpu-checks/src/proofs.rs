@@ -3,7 +3,8 @@
 //!
 //! - [`graph`]: a captured graph of typed launches replays the eager launches' bits after its
 //!   inputs change in place; a thread-local capture succeeds while another thread allocates,
-//!   copies and frees; and what a small graph costs in memory (information for the reserve).
+//!   copies and frees; a panic while recording ends the capture and leaves the stream usable;
+//!   and what a small graph costs in memory (information for the reserve).
 //! - [`pdl`]: a PDL reader in the contract form, behind a slow writer that really overlaps it,
 //!   gives the plain pair's bits and never sees the writer's poison, while each planted breach
 //!   goes wrong (a read before the wait sees the poison, a store before the wait corrupts the
@@ -35,6 +36,14 @@ pub fn all() -> Vec<Check> {
         (
             "proof_capture_beside_retirement",
             graph::capture_beside_retirement,
+        ),
+        (
+            "proof_capture_panic_ends_capture",
+            graph::panic_ends_capture,
+        ),
+        (
+            "proof_pdl_probe_refusals_launch_nothing",
+            pdl::probe_refusals_launch_nothing,
         ),
         ("proof_pdl_pair_equals_plain", pdl::pair_equals_plain),
         ("proof_pdl_order_slow_writer", pdl::order_slow_writer),
