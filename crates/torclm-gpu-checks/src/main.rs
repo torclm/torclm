@@ -510,6 +510,13 @@ pub(crate) fn launch_options() -> LaunchOptions {
     }
 }
 
+/// True with `--under-sanitizer`: the run is under compute-sanitizer, which serializes kernels, so
+/// no PDL launch overlaps the one before it and the order checks' planted breaches cannot be
+/// caught; they are then reported as `INFO`, and the order checks judge the bits alone.
+pub(crate) fn under_sanitizer() -> bool {
+    std::env::args().skip(1).any(|a| a == "--under-sanitizer")
+}
+
 /// The launch mode [`launch_options`] opens a session in (eager until graphs land).
 fn launch_mode() -> LaunchMode {
     LaunchMode {

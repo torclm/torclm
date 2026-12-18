@@ -55,6 +55,9 @@ mod kernels {
         ids: &[u32],
         mut out: DisjointSlice<Bf16, Runtime2DIndex>,
     ) {
+        // The wait before the cell's index: `index_2d_runtime` branches on the output's row
+        // width, and a branch the compiler placed before a wait inside the body could skip it.
+        crate::pdl::wait();
         let idx = thread::index_2d_runtime(&out);
         body(table, width, rows_in_table, ids, idx, &mut out);
     }
@@ -74,12 +77,16 @@ mod kernels {
         ids: &[u32],
         mut out: DisjointSlice<Bf16, Runtime2DIndex>,
     ) {
+        // The wait before the cell's index: `index_2d_runtime` branches on the output's row
+        // width, and a branch the compiler placed before a wait inside the body could skip it.
+        crate::pdl::wait();
         let idx = thread::index_2d_runtime(&out);
         body(table, width, rows_in_table, ids, idx, &mut out);
     }
 
-    /// The body of both entries: waits first ([PDL contract](crate::pdl)), lets the kernel after
-    /// it start once the value is read. `idx` is the thread's cell, `None` past the output.
+    /// The body of both entries, called right after the wait ([PDL contract](crate::pdl)): lets
+    /// the kernel after it start once the value is read. `idx` is the thread's cell, `None` past
+    /// the output.
     #[inline(always)]
     fn body(
         table: &[Bf16],
@@ -89,7 +96,6 @@ mod kernels {
         idx: Option<ThreadIndex<'_, Runtime2DIndex>>,
         out: &mut DisjointSlice<Bf16, Runtime2DIndex>,
     ) {
-        crate::pdl::wait();
         let Some(idx) = idx else {
             return;
         };

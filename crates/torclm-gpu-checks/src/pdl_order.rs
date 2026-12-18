@@ -11,7 +11,8 @@
 //! inside a replayed graph (the writer then the kernel captured, the programmatic edge between
 //! them). In the same configuration the three planted breaches of `pdl_probe` must each be
 //! caught at least once (an early read, an early store, an exit before the wait), so the check
-//! had power when it ran. The weights a kernel reads are plain buffers outside the carving: they
+//! had power when it ran (under `--under-sanitizer`, which serializes kernels, they are reported
+//! only). The weights a kernel reads are plain buffers outside the carving: they
 //! are no step data, and the contract allows reading them before the wait.
 
 mod attention;
@@ -278,6 +279,14 @@ fn controls(gpu: &Gpu, k: &Kernels, data: &mut Data) -> Result<(), String> {
         seen[0], seen[1], seen[2]
     );
     match seen.iter().position(|c| *c == 0) {
+        Some(c) if crate::under_sanitizer() => {
+            println!(
+                "INFO pdl_order controls: the planted {} not caught under the sanitizer, which \
+                 serializes kernels (no overlap to catch); the bits are judged alone",
+                ["early read", "early store", "exit before the wait"][c]
+            );
+            Ok(())
+        }
         Some(c) => Err(format!(
             "the planted {} was never caught in {TRIES} tries: the writer and its dependent did \
              not overlap, so the check showed nothing",
