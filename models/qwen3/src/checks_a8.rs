@@ -153,7 +153,7 @@ fn run_layers(
         ws: &mut l.ws,
     };
     run.ws
-        .upload_batch(gpu, &step, run.kv.capacity())
+        .upload_batch(gpu, &step, run.kv.slots())
         .map_err(text)?;
     l.model.embed(&mut run, &step).map_err(text)?;
     let mut runs = Vec::new();
@@ -359,7 +359,7 @@ fn tiny_a8(gpu: &Gpu, scratch: &Path, tied: bool, format: WeightFormat) -> Resul
             ws: &mut l.ws,
         };
         run.ws
-            .upload_batch(gpu, &step, run.kv.capacity())
+            .upload_batch(gpu, &step, run.kv.slots())
             .map_err(text)?;
         l.model.embed(&mut run, &step).map_err(text)?;
         l.model

@@ -31,7 +31,7 @@ use torclm_kernels::rope::RopeRows;
 
 pub use inputs::StepInputs;
 
-use crate::{ModelError, PADDING_BLOCKS, RowKind, StepBatch, StepGeometry, Tables};
+use crate::{ModelError, PoolSlots, RowKind, StepBatch, StepGeometry, Tables};
 
 /// Consecutive prompt rows of one request: where a prefill tile may run without crossing into
 /// another request.
@@ -220,10 +220,9 @@ impl DeviceBatch {
         })
     }
 
-    /// Replaces the staged rows with `batch`, already checked against the planned pool's
-    /// `capacity` slots and the vocabulary, for a RoPE table of `table_positions` positions. The
-    /// kernels are bound by the pool and the [`PADDING_BLOCKS`] beside it (every `KvCache` has
-    /// them; a padding row's slot is there). Every check runs before anything is dropped: the
+    /// Replaces the staged rows with `batch`, already checked against the planned pool of `pool`
+    /// and the vocabulary, for a RoPE table of `table_positions` positions. The kernels are bound
+    /// by `pool.kernel`, the pool and its padding blocks (a padding row's slot is there). Every check runs before anything is dropped: the
     /// layout, the fixed inputs' limits, and the checks of the kernels' row types ([`RopeRows`]
     /// refuses a slot twice, the last guard before cache writes; [`PagedRows`] a table entry
     /// outside the pool; [`RowSet`] a row twice), so a refused batch leaves the previous batch
@@ -235,12 +234,18 @@ impl DeviceBatch {
         &mut self,
         gpu: &Gpu,
         batch: &StepBatch,
-        capacity: usize,
+        pool: PoolSlots,
         table_positions: usize,
     ) -> Result<(), ModelError> {
-        let layout = BatchLayout::of(batch, capacity, self.inputs.stride())?;
+        if pool.kernel < pool.planned {
+            return Err(ModelError::Shape {
+                block: "workspace",
+                detail: format!("{pool:?}: the buffers hold fewer slots than the planned pool"),
+            });
+        }
+        let layout = BatchLayout::of(batch, pool.planned, self.inputs.stride())?;
         self.inputs.check_fits(&layout, batch.logit_rows().len())?;
-        let kernel_capacity = capacity + PADDING_BLOCKS * BLOCK_SIZE;
+        let kernel_capacity = pool.kernel;
         let kernel_blocks = kernel_capacity / BLOCK_SIZE;
         let ids: Vec<u32> = batch.rows().iter().map(|r| r.token).collect();
         // Each logit row is a row of the batch (`StepBatch` checks it), fewer than `step_rows`,

@@ -3,10 +3,10 @@
 //! request by recompute, and the rows a plan turns into.
 
 use torclm_cache::{BLOCK_SIZE, BlockAllocator, BlockHash, RootParts, blocks_for};
-use torclm_engine::{EngineConfig, Plan, Queue, Seq, build_batch, schedule};
+use torclm_engine::{EngineConfig, Plan, Queue, Seq, SessionOptions, build_batch, schedule};
 use torclm_model::{
-    BatchError, PADDING_REQUEST, PaddingBlocks, RequestId, RowKind, Tables, pad_decode_batch,
-    row_bucket,
+    BatchError, BatchLayout, PADDING_REQUEST, PaddingBlocks, PrecisionConfig, RequestId, RowKind,
+    StepInputs, Tables, pad_decode_batch, row_bucket,
 };
 
 /// The token the fake engine appends when a plan entry wants logits.
@@ -571,6 +571,24 @@ fn padding_blocks_are_outside_the_allocator() {
             BlockAllocator::with_prefix_cache(total, root)
         };
         let padding = PaddingBlocks { first_block: total };
+        // The session such an engine runs on: its step inputs hold `step_rows` rows and
+        // `max_running` tables at the stride of the context cap (here the whole pool).
+        let pool_tokens = total as usize * BLOCK_SIZE;
+        let session = SessionOptions {
+            context: pool_tokens,
+            kv_tokens: pool_tokens,
+            step_rows: config.step_rows,
+            max_running: config.max_running,
+            reserve: 0,
+            reproducible: false,
+            precision: PrecisionConfig::default(),
+        };
+        let geometry = session.step_geometry();
+        let stride = StepInputs::table_stride(geometry.max_model_len);
+        let fits = |batch: &torclm_model::StepBatch| {
+            let layout = BatchLayout::of(batch, pool_tokens, stride).unwrap();
+            StepInputs::check(geometry, &layout, batch.logit_rows().len())
+        };
         let mut steps = 0;
         while !(queue.running.is_empty() && queue.waiting.is_empty()) {
             let plan = schedule(&mut queue, &mut alloc, &config);
@@ -586,12 +604,23 @@ fn padding_blocks_are_outside_the_allocator() {
                     assert!(block < total, "seed {seed}: block {block} of {total}");
                     last_block_used += usize::from(block == total - 1);
                 }
+                assert!(
+                    fits(&batch).is_ok(),
+                    "seed {seed}: a step past the step inputs"
+                );
                 let rows = batch.rows().len();
                 let decode_only = batch.rows().iter().all(|r| r.kind == RowKind::Decode);
                 if let (true, Some(bucket)) = (decode_only, row_bucket(rows, config.max_running)) {
                     let padded = pad_decode_batch(&batch, bucket, padding).unwrap();
                     assert_eq!(padded.rows().len(), bucket);
                     assert_eq!(padded.check_fits(total as usize * BLOCK_SIZE), Ok(()));
+                    assert!(
+                        fits(&padded).is_ok(),
+                        "seed {seed}: {rows} rows padded to {bucket} past the step inputs \
+                         (max_running {}, step_rows {})",
+                        config.max_running,
+                        config.step_rows
+                    );
                     let Tables::Explicit(padded_tables) = padded.tables() else {
                         panic!("seed {seed}: padded tables are explicit")
                     };

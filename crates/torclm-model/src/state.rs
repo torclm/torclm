@@ -126,6 +126,30 @@ impl StateSpec {
     }
 }
 
+/// The token slots of a KV pool a batch is uploaded for: the `planned` pool (what the batch's
+/// blocks are checked against, a padding request's past it) and the `kernel` slots its buffers
+/// hold, the padding blocks included (what the kernels are bound by). [`KvCache::slots`] gives a
+/// cache's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolSlots {
+    /// Slots of the planned pool.
+    pub planned: usize,
+    /// Slots the buffers hold.
+    pub kernel: usize,
+}
+
+impl PoolSlots {
+    /// A planned pool of `planned` slots with the [`PADDING_BLOCKS`] past it, as every
+    /// [`KvCache`] of `planned` slots (a multiple of 16) allocates: for checks that upload
+    /// batches for such a cache without holding it.
+    pub fn with_padding(planned: usize) -> PoolSlots {
+        PoolSlots {
+            planned,
+            kernel: planned.saturating_add(PADDING_BLOCKS * BLOCK_SIZE),
+        }
+    }
+}
+
 /// One layer's pool buffers.
 enum LayerPool {
     Bf16 {
@@ -262,6 +286,14 @@ impl KvCache {
     /// Token slots the buffers hold: `kernel_blocks() * 16`.
     pub fn kernel_capacity(&self) -> usize {
         self.kernel_blocks() * BLOCK_SIZE
+    }
+
+    /// The slots a batch for this cache is uploaded for: the planned pool and the kernels' bound.
+    pub fn slots(&self) -> PoolSlots {
+        PoolSlots {
+            planned: self.capacity(),
+            kernel: self.kernel_capacity(),
+        }
     }
 
     /// The padding blocks: the first is block `blocks()`, just past the planned pool.

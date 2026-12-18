@@ -100,7 +100,7 @@ pub fn forward_marked(
     staged: &mut dyn FnMut(),
     launched: &mut dyn FnMut(),
 ) -> Result<(), ModelError> {
-    run.ws.upload_batch(run.gpu, batch, run.kv.capacity())?;
+    run.ws.upload_batch(run.gpu, batch, run.kv.slots())?;
     staged();
     model.embed(run, batch)?;
     model.layers(run, batch, 0..layer_count)?;

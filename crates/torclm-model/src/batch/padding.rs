@@ -1,8 +1,8 @@
 //! Row buckets and padding rows: how a decode step of any row count runs one of a few fixed
 //! shapes, which CUDA graphs need (design 0.5.0 §3.1).
 //!
-//! A decode step of `r` rows runs the shape of the smallest bucket of [`ROW_BUCKETS`] that holds
-//! it ([`row_bucket`]); [`pad_decode_batch`] fills the bucket with **padding rows**: decode rows
+//! A decode step of `r` rows runs the shape of the smallest bucket that holds it, the buckets
+//! being [`ROW_BUCKETS`] capped at `max_running` ([`row_buckets`], [`row_bucket`]); [`pad_decode_batch`] fills the bucket with **padding rows**: decode rows
 //! of a request of their own ([`PADDING_REQUEST`]) at positions `0, 1, ...` of a table of the two
 //! **padding blocks**, which the KV cache allocates beside its planned pool
 //! ([`KvCache::padding`](crate::KvCache::padding)). A padding row is an ordinary row: it writes
@@ -13,7 +13,7 @@
 //! **Padding never moves a row's route.** A bucket runs the projections on the kernel its real
 //! row count would have run (`blocks::linear_kernel`: 1 row on the GEMV, 2 to 16 on the batched
 //! GEMV, more on the tensor-core GEMM), so a real row's bits are the same padded or not: the
-//! bucket of 1 is 1, the buckets of 2 to 16 stay at or under 16, and 17 to 32 go to 32. The
+//! bucket of 1 is 1, the buckets of 2 to 16 stay at or under 16, and 17 to 32 stay above it. The
 //! bucket of 16 is tied to `gemv::MAX_ROWS` at compile time.
 
 use torclm_cache::BLOCK_SIZE;
@@ -57,20 +57,32 @@ impl PaddingBlocks {
     }
 }
 
+/// The row buckets under a limit of `max_running` requests (design 0.5.0 §3.1: no bucket above
+/// `max_running`): the [`ROW_BUCKETS`] below it, then `max_running` itself, never past 32. With
+/// 8 running requests (the default) 1, 2, 4, 8; with 6, 1, 2, 4, 6. A padded step then never
+/// holds more rows than `max_running` (so never more than `step_rows`, which the engine keeps at
+/// least `max_running`), nor more tables: a step of `r < bucket` rows has at most `r` requests
+/// and the padding request, `r + 1 <= max_running`.
+///
+/// The route is kept for every limit: a bucket is at least its rows and on the same side of 1,
+/// 16 and 32 (`blocks::linear_kernel`), since a limit between two powers of two is a row count
+/// the real steps reach too.
+pub fn row_buckets(max_running: usize) -> Vec<usize> {
+    let top = max_running.min(ROW_BUCKETS[ROW_BUCKETS.len() - 1]);
+    let mut buckets: Vec<usize> = ROW_BUCKETS.into_iter().filter(|&b| b < top).collect();
+    if top > 0 {
+        buckets.push(top);
+    }
+    buckets
+}
+
 /// The bucket a decode step of `rows` rows runs under a limit of `max_running` requests: the
-/// smallest bucket at least `rows`, if it is no larger than `max_running`'s own bucket (the
-/// smallest at least `max_running`, or 32 above it). `None` for no rows or past that bucket: a
-/// step the captured shapes do not hold runs eager. (A resumed request can bring more decode
-/// rows than `max_running`; up to the top bucket they still fit.)
+/// smallest of [`row_buckets`] at least `rows`, `min(next_power_of_two(rows), max_running)`.
+/// `None` for no rows or more rows than the top bucket (a resume step recomputing several decode
+/// rows of a request can bring more rows than `max_running`): such a step runs eager.
 pub fn row_bucket(rows: usize, max_running: usize) -> Option<usize> {
-    let top = ROW_BUCKETS
-        .into_iter()
-        .find(|&b| b >= max_running)
-        .unwrap_or(ROW_BUCKETS[ROW_BUCKETS.len() - 1]);
-    ROW_BUCKETS
-        .into_iter()
-        .find(|&b| b >= rows)
-        .filter(|&b| rows > 0 && b <= top)
+    let top = max_running.min(ROW_BUCKETS[ROW_BUCKETS.len() - 1]);
+    (rows > 0 && rows <= top).then(|| rows.next_power_of_two().min(top))
 }
 
 /// `batch` filled to `bucket` rows with padding rows: `bucket - rows` decode rows of

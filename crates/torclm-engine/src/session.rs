@@ -409,7 +409,7 @@ impl<'g> Session<'g> {
             ws: &mut self.ws,
         };
         if layers.start == 0 {
-            run.ws.upload_batch(self.gpu, batch, run.kv.capacity())?;
+            run.ws.upload_batch(self.gpu, batch, run.kv.slots())?;
             self.model.embed(&mut run, batch)?;
         }
         self.model.layers(&mut run, batch, layers)?;

@@ -8,7 +8,8 @@
 //! the decode attention, `o_proj`, then the head's gather of the logit rows and a 2,048-wide
 //! head. Each step runs twice on fresh pools with the same history, once as it is and once padded:
 //!
-//! - `padded_step_equals_unpadded`: 3 rows padded to 4 and 17 rows padded to 32, on both linear
+//! - `padded_step_equals_unpadded`: 3 rows padded to 4, 5 to 6 (a top bucket at a limit that is
+//!   not a power of two) and 17 to 32, each on step inputs sized for `max_running` = the bucket, on both linear
 //!   routes (the default, where 3 and 4 rows are on `gemv_rows` and 17 and 32 on the GEMM, and
 //!   the reproducible route, all on the GEMM) and on a BF16 and an FP8 pool: every real row's
 //!   q/k/v, attention output, `o_proj` output and logits, and every real KV slot, identical bit
@@ -29,7 +30,8 @@ use torclm_kernels::registry::{Kernels, LinearRoute};
 use torclm_model::blocks::{self, LinearWeight};
 use torclm_model::{
     KvCache, KvDtype, KvHost, LayerState, ModelShape, PADDING_BLOCKS, Projection, RequestId, Row,
-    RowKind, SeqBlocks, StateSpec, StepBatch, Workspace, pad_decode_batch,
+    RowKind, SeqBlocks, StateSpec, StepBatch, StepGeometry, Workspace, pad_decode_batch,
+    row_bucket,
 };
 use torclm_reference::ops;
 
@@ -66,6 +68,8 @@ const SHAPE: ModelShape = ModelShape {
 
 /// The planned pool: 64 blocks; the padding blocks are 64 and 65.
 const POOL_BLOCKS: usize = 64;
+// The largest case's padding rows (32 - 17) fit the padding blocks.
+const _: () = assert!(32 - 17 <= PADDING_BLOCKS * 16);
 const CAPACITY: usize = POOL_BLOCKS * 16;
 
 /// The fused q/k/v width: 32 query heads and 8 key and 8 value heads of 128.
@@ -116,8 +120,7 @@ fn step(
     x: &[f64],
 ) -> Result<StepOut, String> {
     let (rows, hidden) = (batch.rows().len(), SHAPE.hidden);
-    ws.upload_batch(gpu, batch, cache.capacity())
-        .map_err(text)?;
+    ws.upload_batch(gpu, batch, cache.slots()).map_err(text)?;
     let x = upload(gpu, x)?;
     blocks::linear(
         gpu,
@@ -230,6 +233,15 @@ fn pool_bytes(gpu: &Gpu, cache: &KvCache) -> Result<Vec<(Vec<u8>, usize)>, Strin
         .collect())
 }
 
+/// The planned pool's part of a snapshot (its first `CAPACITY` slots, the padding blocks left
+/// out).
+fn planned(snapshot: &[(Vec<u8>, usize)]) -> Vec<Vec<u8>> {
+    snapshot
+        .iter()
+        .map(|(p, per)| p[..CAPACITY * per].to_vec())
+        .collect()
+}
+
 /// The slots whose bytes differ between two snapshots of a pool, in order.
 fn changed_slots(a: &[(Vec<u8>, usize)], b: &[(Vec<u8>, usize)]) -> Vec<usize> {
     let mut slots: Vec<usize> = a
@@ -319,7 +331,20 @@ fn run(gpu: &Gpu, layer: &Layer, case: &Case, padded: bool) -> Result<Run, Strin
     };
     let mut cache = KvCache::new(gpu, &spec, CAPACITY).map_err(text)?;
     let (prompt, decode) = batches(case.rows)?;
-    let mut ws = Workspace::new(gpu, &SHAPE, prompt.rows().len().max(case.bucket)).map_err(text)?;
+    // A session's step inputs for `max_running` = the bucket (the top bucket, as `row_bucket`
+    // caps it): the rows of the history step, `bucket` tables.
+    let geometry = StepGeometry {
+        rows: prompt.rows().len().max(case.bucket),
+        sequences: case.bucket,
+        max_model_len: SHAPE.max_positions,
+    };
+    if row_bucket(case.rows, case.bucket) != Some(case.bucket) {
+        return Err(format!(
+            "{} rows under max_running {} are not in its top bucket",
+            case.rows, case.bucket
+        ));
+    }
+    let mut ws = Workspace::with_geometry(gpu, &SHAPE, geometry).map_err(text)?;
     let hidden = SHAPE.hidden;
     let x_prompt = random_bf16(8100, prompt.rows().len() * hidden, 1.0);
     step(
@@ -344,10 +369,10 @@ fn run(gpu: &Gpu, layer: &Layer, case: &Case, padded: bool) -> Result<Run, Strin
     Ok(Run { out, before, after })
 }
 
-/// The cases: 3 rows to 4 and 17 to 32, both routes, both pools.
+/// The cases: 3 rows to 4, 5 to 6 and 17 to 32, both routes, both pools.
 fn cases() -> Vec<Case> {
     let mut all = Vec::new();
-    for (rows, bucket) in [(3, 4), (17, 32)] {
+    for (rows, bucket) in [(3, 4), (5, 6), (17, 32)] {
         for route in [LinearRoute::GemvForSmallBatches, LinearRoute::MmaAlways] {
             for kv in [KvDtype::Bf16, KvDtype::Fp8E4m3] {
                 all.push(Case {
@@ -399,18 +424,13 @@ fn padded_step_equals_unpadded(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
             ));
         }
         // Every real KV slot: the planned pool after the step, both runs.
-        let planned = |snapshot: &[(Vec<u8>, usize)]| -> Vec<Vec<u8>> {
-            snapshot
-                .iter()
-                .map(|(p, per)| p[..CAPACITY * per].to_vec())
-                .collect()
-        };
         if planned(&plain.after) != planned(&padded.after) {
             return Err(format!("{what}: the real KV slots differ"));
         }
     }
     println!(
-        "INFO padded_step_equals_unpadded: 3 rows to 4 and 17 to 32, default and reproducible \
+        "INFO padded_step_equals_unpadded: 3 rows to 4, 5 to 6 and 17 to 32 (step inputs for \
+         max_running = the bucket), default and reproducible \
          routes, BF16 and FP8 pools: q/k/v, attention, o_proj, logits and KV slots identical"
     );
     Ok(())
@@ -447,7 +467,7 @@ fn padding_rows_write_only_padding_blocks(gpu: &Gpu, _scratch: &Path) -> Result<
         // Padding row `p` at position `p` of the padding table: slot `p` of the padding blocks.
         let pad_rows = case.bucket - case.rows;
         let want_padding: Vec<usize> = (padding_first..padding_first + pad_rows).collect();
-        if outside != want_padding || pad_rows > PADDING_BLOCKS * 16 {
+        if outside != want_padding {
             return Err(format!(
                 "{what}: the padding rows wrote slots {outside:?}, not {want_padding:?}"
             ));
@@ -460,17 +480,12 @@ fn padding_rows_write_only_padding_blocks(gpu: &Gpu, _scratch: &Path) -> Result<
             ));
         }
         // The planned pools after both steps, byte for byte.
-        let n = |s: &[(Vec<u8>, usize)]| -> Vec<Vec<u8>> {
-            s.iter()
-                .map(|(p, per)| p[..CAPACITY * per].to_vec())
-                .collect()
-        };
-        if n(&plain.after) != n(&padded.after) {
+        if planned(&plain.after) != planned(&padded.after) {
             return Err(format!("{what}: the planned pools differ after the step"));
         }
     }
     println!(
-        "INFO padding_rows_write_only_padding_blocks: in 8 cases the padded step changed the \
+        "INFO padding_rows_write_only_padding_blocks: in 12 cases the padded step changed the \
          real rows' slots and its padding rows' slots in the padding blocks (past the {POOL_BLOCKS} \
          planned blocks, the last one in use), nothing else"
     );

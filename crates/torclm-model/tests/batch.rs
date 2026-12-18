@@ -6,7 +6,7 @@ use torclm_model::blocks::linear_kernel;
 use torclm_model::{
     BatchError, BatchLayout, MAX_LOGIT_ROWS, ModelError, PADDING_BLOCKS, PADDING_REQUEST,
     PaddingBlocks, ROW_BUCKETS, RequestId, Row, RowKind, SeqBlocks, StepBatch, StepGeometry,
-    StepInputs, Tables, pad_decode_batch, row_bucket,
+    StepInputs, Tables, pad_decode_batch, row_bucket, row_buckets,
 };
 
 fn row(request: u64, position: u32, token: u32) -> Row {
@@ -438,15 +438,22 @@ fn decode(request: u64, position: u32) -> Row {
 
 #[test]
 fn route_is_kept_by_padding() {
+    // Every limit the engine accepts (1 to 64 running requests) and every row count a bucket
+    // holds under it.
     for route in [LinearRoute::GemvForSmallBatches, LinearRoute::MmaAlways] {
-        for r in 1..=32 {
-            let bucket = row_bucket(r, 32).unwrap();
-            assert!(bucket >= r && ROW_BUCKETS.contains(&bucket));
-            assert_eq!(
-                linear_kernel(bucket, route),
-                linear_kernel(r, route),
-                "{r} rows padded to {bucket} under {route:?}"
-            );
+        for max_running in 1..=MAX_LOGIT_ROWS {
+            for r in 1..=max_running {
+                let Some(bucket) = row_bucket(r, max_running) else {
+                    assert!(r > 32, "{r} rows under {max_running} have no bucket");
+                    continue;
+                };
+                assert!(bucket >= r && bucket <= max_running);
+                assert_eq!(
+                    linear_kernel(bucket, route),
+                    linear_kernel(r, route),
+                    "{r} rows padded to {bucket} under {route:?}, max_running {max_running}"
+                );
+            }
         }
     }
 }
@@ -454,6 +461,32 @@ fn route_is_kept_by_padding() {
 #[test]
 fn row_buckets_stop_at_max_running() {
     assert_eq!(ROW_BUCKETS, [1, 2, 4, 8, 16, 32]);
+    // The powers of two below the limit, then the limit itself (design 0.5.0 §3.1: no bucket
+    // above `max_running`), never past 32.
+    for (max_running, want) in [
+        (1, vec![1]),
+        (3, vec![1, 2, 3]),
+        (5, vec![1, 2, 4, 5]),
+        (6, vec![1, 2, 4, 6]),
+        (7, vec![1, 2, 4, 7]),
+        (8, vec![1, 2, 4, 8]),
+        (12, vec![1, 2, 4, 8, 12]),
+        (16, vec![1, 2, 4, 8, 16]),
+        (20, vec![1, 2, 4, 8, 16, 20]),
+        (32, vec![1, 2, 4, 8, 16, 32]),
+        (40, vec![1, 2, 4, 8, 16, 32]),
+    ] {
+        assert_eq!(row_buckets(max_running), want, "max_running {max_running}");
+        // `row_bucket` is the smallest of them at least the rows.
+        for r in 0..=MAX_LOGIT_ROWS {
+            let smallest = want.iter().copied().find(|&b| b >= r).filter(|_| r > 0);
+            assert_eq!(
+                row_bucket(r, max_running),
+                smallest,
+                "{r} rows, {max_running}"
+            );
+        }
+    }
     assert_eq!(row_bucket(9, 8), None);
     assert_eq!(row_bucket(3, 8), Some(4));
     assert_eq!(row_bucket(8, 8), Some(8));
@@ -461,12 +494,45 @@ fn row_buckets_stop_at_max_running() {
     assert_eq!(row_bucket(17, 32), Some(32));
     assert_eq!(row_bucket(33, 32), None);
     assert_eq!(row_bucket(0, 8), None);
-    // A limit between two buckets keeps its own bucket: 6 running requests use up to 8 rows.
-    assert_eq!(row_bucket(7, 6), Some(8));
-    assert_eq!(row_bucket(9, 6), None);
-    // Above the top bucket, the top bucket.
+    // A limit between two powers of two is its own top bucket: 5 to 6 rows under 6 run 6.
+    assert_eq!(row_bucket(5, 6), Some(6));
+    assert_eq!(row_bucket(7, 6), None);
+    // Above 32 running requests, the top bucket stays 32.
     assert_eq!(row_bucket(32, 64), Some(32));
     assert_eq!(row_bucket(33, 64), None);
+}
+
+#[test]
+fn padded_steps_fit_the_sessions_step_inputs() {
+    // A session's step inputs (`SessionOptions::step_geometry`): `step_rows` rows (at least
+    // `max_running`, the engine's rule; here the least), `max_running` tables. Every decode step
+    // of 1 to `max_running` requests, padded to its bucket, fits them: rows, tables (the real
+    // ones and the padding request's) and logit rows.
+    let max_model_len = 4096;
+    let stride = StepInputs::table_stride(max_model_len);
+    let padding = PaddingBlocks { first_block: 1000 };
+    for max_running in [1, 3, 5, 6, 7, 8, 12, 16] {
+        let geometry = StepGeometry {
+            rows: max_running,
+            sequences: max_running,
+            max_model_len,
+        };
+        for r in 1..=max_running {
+            let rows: Vec<Row> = (0..r as u64).map(|i| decode(i, (i % 16) as u32)).collect();
+            let tables: Vec<SeqBlocks> = (0..r as u64).map(|i| table(i, &[i as u32])).collect();
+            let batch = StepBatch::with_tables(rows, (0..r).collect(), tables).unwrap();
+            let bucket = row_bucket(r, max_running).unwrap();
+            let padded = pad_decode_batch(&batch, bucket, padding).unwrap();
+            assert_eq!(padded.rows().len(), bucket);
+            assert_eq!(padded.check_fits(1000 * 16), Ok(()));
+            let layout = BatchLayout::of(&padded, 1000 * 16, stride).unwrap();
+            assert!(
+                StepInputs::check(geometry, &layout, padded.logit_rows().len()).is_ok(),
+                "{r} rows padded to {bucket} under max_running {max_running}"
+            );
+        }
+        assert_eq!(row_bucket(max_running + 1, max_running), None);
+    }
 }
 
 #[test]

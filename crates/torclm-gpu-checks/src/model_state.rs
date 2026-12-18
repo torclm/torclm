@@ -26,8 +26,8 @@ use torclm_gpu::{
 use torclm_model::plan::{run_request, serve_request};
 use torclm_model::{
     BatchError, KvCache, KvDtype, LayerState, ModelError, ModelShape, PADDING_BLOCKS,
-    PADDING_REQUEST, PromptRun, RequestId, Row, RowKind, SeqBlocks, StateSpec, StepBatch,
-    StepGeometry, Workspace,
+    PADDING_REQUEST, PoolSlots, PromptRun, RequestId, Row, RowKind, SeqBlocks, StateSpec,
+    StepBatch, StepGeometry, Workspace,
 };
 
 use crate::checks::Check;
@@ -116,7 +116,7 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     // A three-row batch reads back equal.
     let batch = StepBatch::new(vec![row(0, 9707), row(1, 11), row(2, 151_935)], vec![2])
         .map_err(|e| text(&e))?;
-    ws.upload_batch(gpu, &batch, kv.capacity())
+    ws.upload_batch(gpu, &batch, kv.slots())
         .map_err(|e| text(&e))?;
     let ids = ws
         .batch
@@ -156,7 +156,7 @@ fn kv_and_workspace_allocate(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         ("an id at the vocabulary size", row(0, SHAPE.vocab as u32)),
     ] {
         let batch = StepBatch::new(vec![bad], vec![0]).map_err(|e| text(&e))?;
-        if ws.upload_batch(gpu, &batch, kv.capacity()).is_ok() {
+        if ws.upload_batch(gpu, &batch, kv.slots()).is_ok() {
             return Err(format!("{what} was accepted"));
         }
     }
@@ -318,7 +318,7 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     batch_rows.extend(rows(2, 40..41, RowKind::Decode));
     batch_rows.extend(rows(3, 0..3, RowKind::Prompt));
     let batch = StepBatch::with_tables(batch_rows, vec![3, 4, 7], tables.clone()).map_err(text)?;
-    ws.upload_batch(gpu, &batch, kv.capacity()).map_err(text)?;
+    ws.upload_batch(gpu, &batch, kv.slots()).map_err(text)?;
 
     let read =
         |buffer: &cuda_core::DeviceBuffer<u32>| buffer.to_host_vec(gpu.stream()).map_err(text);
@@ -379,7 +379,7 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     }];
     let batch =
         StepBatch::with_tables(rows(1, 0..1, RowKind::Prompt), vec![0], past).map_err(text)?;
-    match ws.upload_batch(gpu, &batch, kv.capacity()) {
+    match ws.upload_batch(gpu, &batch, kv.slots()) {
         Err(ModelError::Batch(BatchError::BlockOutOfRange { block: 2048, .. })) => {}
         other => return Err(format!("a block past the pool: {other:?}")),
     }
@@ -397,7 +397,7 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         inside,
     )
     .map_err(text)?;
-    match ws.upload_batch(gpu, &batch, kv.capacity()) {
+    match ws.upload_batch(gpu, &batch, kv.slots()) {
         Err(ModelError::Batch(BatchError::PaddingInsidePool { block: 2047, .. })) => {}
         other => return Err(format!("a padding block inside the pool: {other:?}")),
     }
@@ -435,7 +435,8 @@ fn refused_rows_keep_the_batch(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
         }],
     )
     .map_err(text)?;
-    ws.upload_batch(gpu, &first, capacity).map_err(text)?;
+    ws.upload_batch(gpu, &first, PoolSlots::with_padding(capacity))
+        .map_err(text)?;
     let far = 45_000u32;
     let blocks: Vec<u32> = (0..far / 16 + 1).collect();
     let past_rope = StepBatch::with_tables(
@@ -447,7 +448,7 @@ fn refused_rows_keep_the_batch(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
         }],
     )
     .map_err(text)?;
-    match ws.upload_batch(gpu, &past_rope, capacity) {
+    match ws.upload_batch(gpu, &past_rope, PoolSlots::with_padding(capacity)) {
         Err(ModelError::Gpu(e)) if e.to_string().contains("position 45000") => {}
         other => return Err(format!("a position past the RoPE table: {other:?}")),
     }

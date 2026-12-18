@@ -18,6 +18,7 @@ mod padding;
 
 pub use padding::{
     PADDING_BLOCKS, PADDING_REQUEST, PaddingBlocks, ROW_BUCKETS, pad_decode_batch, row_bucket,
+    row_buckets,
 };
 
 /// The most rows whose logits one step may ask for (logits are `vocab` wide: this bounds the

@@ -11,7 +11,9 @@
 //! [`swap_streams`](Workspace::swap_streams) makes the result the hidden state.
 
 use crate::blocks::A8Scratch;
-use crate::{DeviceBatch, MAX_LOGIT_ROWS, ModelError, ModelShape, StepBatch, StepInputs};
+use crate::{
+    DeviceBatch, MAX_LOGIT_ROWS, ModelError, ModelShape, PoolSlots, StepBatch, StepInputs,
+};
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{Gpu, GpuError, PinnedBuffer};
 use torclm_kernels::Bf16;
@@ -138,7 +140,13 @@ impl Workspace {
         geometry: StepGeometry,
     ) -> Result<Workspace, ModelError> {
         let rows = geometry.rows;
-        let sizes = (rows > 0 && geometry.sequences > 0)
+        if geometry.sequences == 0 {
+            return Err(ModelError::Shape {
+                block: "workspace",
+                detail: format!("step inputs for 0 requests ({geometry:?})"),
+            });
+        }
+        let sizes = (rows > 0)
             .then_some(())
             .and_then(|()| Sizes::new(shape, rows, MAX_LOGIT_ROWS))
             .ok_or_else(|| ModelError::Shape {
@@ -220,8 +228,8 @@ impl Workspace {
         Ok(())
     }
 
-    /// Checks `batch` (positions below `capacity`, the slots of the planned KV pool, and blocks
-    /// inside it, a padding request's on the padding blocks just past it; ids below the
+    /// Checks `batch` (positions below `pool.planned`, the slots of the planned KV pool, and
+    /// blocks inside it, a padding request's on the padding blocks just past it; ids below the
     /// vocabulary; positions inside the model's RoPE table; no more rows than
     /// the workspace holds) and uploads it: ids, slots, block tables ([`Tables::Identity`]
     /// resolved to the whole pool in order, blocks `0..capacity / 16`), the rows by kind and the
@@ -235,9 +243,9 @@ impl Workspace {
         &mut self,
         gpu: &Gpu,
         batch: &StepBatch,
-        capacity: usize,
+        pool: PoolSlots,
     ) -> Result<(), ModelError> {
-        batch.check_fits(capacity)?;
+        batch.check_fits(pool.planned)?;
         batch.check_tokens(self.shape.vocab)?;
         let rows = batch.rows();
         if rows.len() > self.rows {
@@ -254,7 +262,7 @@ impl Workspace {
         // `replace`) leaves the previous batch whole; the decode scratch is kept, never
         // reallocated.
         self.batch
-            .replace(gpu, batch, capacity, self.shape.max_positions)
+            .replace(gpu, batch, pool, self.shape.max_positions)
     }
 
     /// The residual stream as it is now.
