@@ -324,8 +324,31 @@ fn early_read(
     k.early_read(s, dst, out, N)
 }
 
-/// Captures the slow writer then `second` over buffers and kernels of its own.
-fn capture_pair(gpu: &Gpu, second: Second) -> Result<Graph<ProbeKeep>, String> {
+/// Records the slow writer then `second` (a plain `fn`, as `capture` asks of its recorder).
+fn record_pair(s: &CudaStream, kept: &mut ProbeKeep, second: Second) -> Result<(), GpuError> {
+    let (k, b) = kept.parts();
+    {
+        let [src, dst, _, _] = &mut *b;
+        k.slow_writer(s, src, dst, N, DELAY_CYCLES)?;
+    }
+    second(k, b, s)
+}
+
+/// The slow writer, then the contract-form PDL reader.
+fn writer_then_reader(s: &CudaStream, kept: &mut ProbeKeep) -> Result<(), GpuError> {
+    record_pair(s, kept, reader_pdl)
+}
+
+/// The slow writer, then the planted early read.
+fn writer_then_early_read(s: &CudaStream, kept: &mut ProbeKeep) -> Result<(), GpuError> {
+    record_pair(s, kept, early_read)
+}
+
+/// Captures `record` over kernels and buffers of its own.
+fn capture_pair(
+    gpu: &Gpu,
+    record: fn(&CudaStream, &mut ProbeKeep) -> Result<(), GpuError>,
+) -> Result<Graph<ProbeKeep>, String> {
     let stream = gpu.stream();
     let zeroed = || DeviceBuffer::<u32>::zeroed(stream, N).map_err(text);
     let keep = Kept::new(
@@ -333,15 +356,7 @@ fn capture_pair(gpu: &Gpu, second: Second) -> Result<Graph<ProbeKeep>, String> {
         [zeroed()?, zeroed()?, zeroed()?, zeroed()?],
     );
     stream.synchronize().map_err(text)?;
-    capture(stream, keep, |s, kept| {
-        let (k, b) = kept.parts();
-        {
-            let [src, dst, _, _] = &mut *b;
-            k.slow_writer(s, src, dst, N, DELAY_CYCLES)?;
-        }
-        second(k, b, s)
-    })
-    .map_err(text)
+    capture(stream, keep, record).map_err(text)
 }
 
 /// [`tries`] for a graph: each try resets the graph's buffers in place, replays it, and judges
@@ -370,7 +385,7 @@ fn replay_tries(gpu: &Gpu, graph: &mut Graph<ProbeKeep>) -> Result<Vec<(usize, u
 }
 
 pub(super) fn edge_survives_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let graph = capture_pair(gpu, reader_pdl)?;
+    let graph = capture_pair(gpu, writer_then_reader)?;
     let edges = graph.edge_types().map_err(text)?;
     let nodes = graph.kernel_nodes().map_err(text)?;
     println!("INFO proof_pdl_edge_survives_capture: {nodes} kernel nodes, edges {edges:?}");
@@ -385,8 +400,8 @@ pub(super) fn edge_survives_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), St
 }
 
 pub(super) fn order_in_replayed_graph(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let mut ordered = capture_pair(gpu, reader_pdl)?;
-    let mut breached = capture_pair(gpu, early_read)?;
+    let mut ordered = capture_pair(gpu, writer_then_reader)?;
+    let mut breached = capture_pair(gpu, writer_then_early_read)?;
     let kept = replay_tries(gpu, &mut ordered)?;
     let control = replay_tries(gpu, &mut breached)?;
     clean("proof_pdl_order_in_replayed_graph (contract form)", &kept)?;

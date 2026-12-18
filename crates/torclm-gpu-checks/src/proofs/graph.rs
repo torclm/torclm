@@ -31,12 +31,8 @@ const ROUNDS: u64 = 20;
 /// BF16 bits written into the outputs before a replay: a NaN no kernel produces here.
 const POISON_BITS: u16 = 0x7fc1;
 
-/// The three kernels of the chain.
-struct ChainKernels {
-    add: AddKernels,
-    rmsnorm: RmsnormKernels,
-    gemv: GemvKernels,
-}
+/// The three kernels of the chain: the add, the norm, the GEMV.
+type ChainKernels = (AddKernels, RmsnormKernels, GemvKernels);
 
 /// Every buffer the chain reads or writes, allocated once: `a`, `b`, the norm's `weight`, the
 /// projection's `w`, then the outputs `sum`, `normed`, `y` (the indices below).
@@ -64,11 +60,11 @@ fn buffer(gpu: &Gpu, values: &[f64]) -> Result<DeviceBuffer<Bf16>, String> {
 
 fn kernels(gpu: &Gpu) -> Result<ChainKernels, String> {
     let ctx = gpu.context();
-    Ok(ChainKernels {
-        add: AddKernels::load(ctx).map_err(text)?,
-        rmsnorm: RmsnormKernels::load(ctx).map_err(text)?,
-        gemv: GemvKernels::load(ctx).map_err(text)?,
-    })
+    Ok((
+        AddKernels::load(ctx).map_err(text)?,
+        RmsnormKernels::load(ctx).map_err(text)?,
+        GemvKernels::load(ctx).map_err(text)?,
+    ))
 }
 
 fn buffers(gpu: &Gpu) -> Result<Bufs, String> {
@@ -109,10 +105,9 @@ trait ChainOps {
     fn record(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
         self.with(|k, b| {
             let [a, bb, weight, w, sum, normed, y] = b;
-            k.add.add(stream, a, bb, sum, ROWS * K)?;
-            k.rmsnorm
-                .rmsnorm(stream, sum, weight, normed, ROWS, K, EPS)?;
-            k.gemv.rows(stream, normed, w, ROWS, N, K, y)
+            k.0.add(stream, a, bb, sum, ROWS * K)?;
+            k.1.rmsnorm(stream, sum, weight, normed, ROWS, K, EPS)?;
+            k.2.rows(stream, normed, w, ROWS, N, K, y)
         })
     }
 
@@ -260,12 +255,30 @@ pub(super) fn memory(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 /// Captures made while the other thread works.
 const CAPTURES: u64 = 20;
 
+/// Rounds of allocate, copy and free the other thread has made (statics: the recording function
+/// is a plain `fn` and reads nothing else).
+static WORKED: AtomicU64 = AtomicU64::new(0);
+/// Of those, the rounds made while a capture was open.
+static DURING: AtomicU64 = AtomicU64::new(0);
+
+/// Records the chain slowly: a host sleep after the launches widens the capture window (sleeping
+/// is not a driver call, so it is allowed while capturing), and the other thread's rounds made
+/// meanwhile are counted.
+fn record_slowly(s: &CudaStream, c: &mut Shared) -> Result<(), GpuError> {
+    let start = WORKED.load(Ordering::Relaxed);
+    c.record(s)?;
+    std::thread::sleep(Duration::from_millis(2));
+    DURING.fetch_add(WORKED.load(Ordering::Relaxed) - start, Ordering::Relaxed);
+    Ok(())
+}
+
 pub(super) fn capture_beside_retirement(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let mut chain = shared(gpu)?;
     chain.set_inputs(gpu, 99)?;
     let eager = chain.eager(gpu)?;
     let stop = AtomicBool::new(false);
-    let worked = AtomicU64::new(0);
+    WORKED.store(0, Ordering::Relaxed);
+    DURING.store(0, Ordering::Relaxed);
     let context = gpu.context().clone();
     std::thread::scope(|scope| {
         // The other thread: its own stream; allocates, copies to and from the device, and drops
@@ -282,30 +295,22 @@ pub(super) fn capture_beside_retirement(gpu: &Gpu, _scratch: &Path) -> Result<()
                     return Err("the worker's copy came back changed".into());
                 }
                 drop((a, b));
-                worked.fetch_add(1, Ordering::Relaxed);
+                WORKED.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
         });
         let result = (|| -> Result<(), String> {
-            while worked.load(Ordering::Relaxed) < 10 {
+            while WORKED.load(Ordering::Relaxed) < 10 {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let mut during = 0;
             for round in 0..CAPTURES {
-                let graph = capture(gpu.stream(), share(&chain), |s, c| {
-                    let start = worked.load(Ordering::Relaxed);
-                    // Host sleeps between the launches widen the capture window; sleeping is
-                    // not a driver call, so it is allowed while capturing.
-                    c.record(s)?;
-                    std::thread::sleep(Duration::from_millis(2));
-                    during += worked.load(Ordering::Relaxed) - start;
-                    Ok(())
-                })
-                .map_err(|e| format!("capture {round}: {e}"))?;
+                let graph = capture(gpu.stream(), share(&chain), record_slowly)
+                    .map_err(|e| format!("capture {round}: {e}"))?;
                 chain.poison_outputs(gpu)?;
                 graph.launch(gpu.stream()).map_err(text)?;
                 same_bits(round, &chain.outputs(gpu)?, &eager)?;
             }
+            let during = DURING.load(Ordering::Relaxed);
             println!(
                 "INFO proof_capture_beside_retirement: the other thread made {during} rounds of \
                  allocate, copy and free during {CAPTURES} captures"

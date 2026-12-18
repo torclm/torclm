@@ -15,6 +15,40 @@
 //! to replay when one changed (a buffer replaced through `keep_mut`, whose old allocation may be
 //! freed), so safe code cannot make a replay touch freed memory.
 //!
+//! **Nothing from outside `keep`.** The recording function is a plain `fn` pointer, not a
+//! closure, so it can reach no buffer or module but what `keep` holds; a capturing closure is
+//! refused at compile time (a non-capturing one coerces):
+//!
+//! ```compile_fail
+//! # fn f(stream: &cuda_core::CudaStream) {
+//! let outside = vec![0u8; 4];
+//! let _ = torclm_gpu::capture(stream, (), |_, _| {
+//!     let _ = outside.len();
+//!     Ok(())
+//! });
+//! # }
+//! ```
+//!
+//! ```no_run
+//! # fn f(stream: &cuda_core::CudaStream) {
+//! let _ = torclm_gpu::capture(stream, (), |_, _| Ok(()));
+//! # }
+//! ```
+//!
+//! Modules in a [`Kept`] must be [`KernelModules`], which a module behind a `RefCell` (or any
+//! interior mutability) is not:
+//!
+//! ```compile_fail
+//! fn keep<T: torclm_gpu::GraphKeep>() {}
+//! keep::<torclm_gpu::Kept<std::cell::RefCell<()>, ()>>();
+//! ```
+//!
+//! ```
+//! fn keep<T: torclm_gpu::GraphKeep>() {}
+//! keep::<torclm_gpu::Kept<(), ()>>();
+//! keep::<torclm_gpu::Kept<std::rc::Rc<((), ())>, ()>>();
+//! ```
+//!
 //! **One thread at a time.** The driver does not synchronize calls on one graph, queries
 //! included, so a [`Graph`] is `Send` (when `K` is) but not `Sync`:
 //!
@@ -36,7 +70,7 @@
 //! synchronize), but other threads may, so cuda-core's retirement thread, which frees dropped
 //! buffers on its own thread, cannot invalidate a capture. The capturing thread must allocate
 //! and drop nothing while it records. The capture is ended on every path: an error, and a panic
-//! in the closure too (a guard ends it while the panic unwinds), so a stream is never left
+//! in the recording function too (a guard ends it while the panic unwinds), so a stream is never left
 //! capturing.
 
 use std::cell::RefCell;
@@ -159,17 +193,42 @@ unsafe impl<T: DeviceData> GraphKeep for Rc<RefCell<T>> {
     }
 }
 
+/// Loaded kernel modules a graph may keep: their function handles are baked into the graph.
+///
+/// # Safety
+///
+/// No module reachable from a value of the type can be replaced, unloaded or dropped through a
+/// shared or a mutable reference to it: no interior mutability (`Cell`, `RefCell`, `Mutex`, ...)
+/// around a module, and no method that swaps one. The loaded-kernel structs of
+/// `torclm-kernels` (a private loaded module each) implement it there; `()`, `&T`, `Rc<T>`,
+/// `Arc<T>` and tuples of such types here.
+pub unsafe trait KernelModules {}
+
+// SAFETY: no module.
+unsafe impl KernelModules for () {}
+// SAFETY: a shared reference gives only `&T`, and `T` keeps its modules through `&T`; the
+// borrow keeps them alive.
+unsafe impl<T: KernelModules + ?Sized> KernelModules for &T {}
+// SAFETY: `Rc` gives only `&T` (`get_mut` only to the sole owner, and a graph keeping a clone
+// makes it not the sole one); `T` keeps its modules through `&T`.
+unsafe impl<T: KernelModules + ?Sized> KernelModules for Rc<T> {}
+// SAFETY: as for `Rc`.
+unsafe impl<T: KernelModules + ?Sized> KernelModules for Arc<T> {}
+// SAFETY: each part keeps its modules.
+unsafe impl<A: KernelModules, B: KernelModules> KernelModules for (A, B) {}
+// SAFETY: each part keeps its modules.
+unsafe impl<A: KernelModules, B: KernelModules, C: KernelModules> KernelModules for (A, B, C) {}
+
 /// What a graph keeps when its launches need kernel modules: the modules `M` (moved in, then
-/// reachable only through `&M`, so never replaced or dropped while the graph lives) and the
-/// device data `B` (reachable mutably, its addresses checked on every launch). `M` must not offer
-/// to replace a module through `&M` (no `RefCell` or `Mutex` around a module): the kernels'
-/// loaded-module types do not.
+/// reachable only through `&M`, and [`KernelModules`], so never replaced or dropped while the
+/// graph lives) and the device data `B` (reachable mutably, its addresses checked on every
+/// launch).
 pub struct Kept<M, B> {
     modules: M,
     buffers: B,
 }
 
-impl<M, B: DeviceData> Kept<M, B> {
+impl<M: KernelModules, B: DeviceData> Kept<M, B> {
     /// The modules and the device data a graph will keep.
     pub fn new(modules: M, buffers: B) -> Self {
         Self { modules, buffers }
@@ -197,8 +256,9 @@ impl<M, B: DeviceData> Kept<M, B> {
 }
 
 // SAFETY: the device data's allocations are listed as `B: DeviceData` lists them; the modules are
-// private and reachable only through `&M`, so `&mut Kept` cannot replace or drop them.
-unsafe impl<M, B: DeviceData> GraphKeep for Kept<M, B> {
+// private and reachable only through `&M`, and `M: KernelModules` cannot replace or drop a
+// module through `&M`, so neither `&Kept` nor `&mut Kept` can.
+unsafe impl<M: KernelModules, B: DeviceData> GraphKeep for Kept<M, B> {
     fn addresses(&self) -> Vec<u64> {
         self.buffers.addresses()
     }
@@ -286,7 +346,8 @@ impl Drop for Capturing<'_> {
 /// Records what `record` queues on `stream` over `keep` and instantiates it; the graph owns
 /// `keep` from then on.
 ///
-/// The capture is thread-local (see the module notes): `record` must queue launches and
+/// `record` is a plain function, not a closure: it reaches only what `keep` holds (see the
+/// module notes). The capture is thread-local: `record` must queue launches and
 /// asynchronous copies on `stream` only, and allocate, free and synchronize nothing. `record`
 /// gets `keep` mutably because the typed launchers take their outputs as `&mut DeviceBuffer`;
 /// it must not replace or reallocate what `keep` owns. The capture is ended on every path, an
@@ -297,7 +358,7 @@ impl Drop for Capturing<'_> {
 pub fn capture<K: GraphKeep>(
     stream: &CudaStream,
     mut keep: K,
-    record: impl FnOnce(&CudaStream, &mut K) -> Result<(), GpuError>,
+    record: fn(&CudaStream, &mut K) -> Result<(), GpuError>,
 ) -> Result<Graph<K>, GpuError> {
     let context = stream.context().clone();
     context
