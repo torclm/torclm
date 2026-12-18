@@ -413,14 +413,17 @@ impl Step for Session<'_> {
             torclm_model::forward(self.model.as_ref(), &mut run, batch, layers)?;
             return Ok(self.ws.logits_to_host(self.gpu, batch.logit_rows().len())?);
         }
-        // `torclm_model::forward`'s calls in its order, a clock reading between them.
+        // The same body (`forward_marked`), a clock reading at each mark.
         let started = Instant::now();
-        run.ws.upload_batch(run.gpu, batch, run.kv.capacity())?;
-        let staged = Instant::now();
-        self.model.embed(&mut run, batch)?;
-        self.model.layers(&mut run, batch, 0..layers)?;
-        self.model.head(&mut run, batch)?;
-        let launched = Instant::now();
+        let (mut staged, mut launched) = (started, started);
+        torclm_model::forward_marked(
+            self.model.as_ref(),
+            &mut run,
+            batch,
+            layers,
+            &mut || staged = Instant::now(),
+            &mut || launched = Instant::now(),
+        )?;
         let logits = self.ws.logits_to_host(self.gpu, batch.logit_rows().len())?;
         self.last_phases = Some(StepPhases {
             stage: staged - started,

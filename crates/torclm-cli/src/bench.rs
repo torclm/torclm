@@ -272,8 +272,17 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     .ok_or_else(|| CliError::failed("no prefix cache root"))?;
     let sampling = sampling_defaults(dir)?;
     let (checkpoint, revision) = checkpoint_line(model)?;
+    let date = utc_now()?;
+    let prompts = prompts(dir, &workloads)?;
+
+    let gpu = Gpu::open(0)?;
+    info!("measuring the memory ceiling and the tensor-core peak");
+    let yardstick = Yardstick::measure(&gpu)?;
+    let before_load = mem_available_bytes()?;
+    let family = torclm_families::open_with(dir, &options.hf_overrides)?;
+    let mut session = Session::open_with(&gpu, dir, family, &session_options, &mut log_open())?;
     let run = RunInfo {
-        date: utc_now()?,
+        date,
         commit: version().to_string(),
         revision,
         mode: if options.reproducible {
@@ -288,24 +297,13 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         max_model_len: context,
         precision: precision.config.to_string(),
         weights: weights.name().to_string(),
-        launch: String::new(),
-    };
-    let prompts = prompts(dir, &workloads)?;
-
-    let gpu = Gpu::open(0)?;
-    info!("measuring the memory ceiling and the tensor-core peak");
-    let yardstick = Yardstick::measure(&gpu)?;
-    let before_load = mem_available_bytes()?;
-    let family = torclm_families::open_with(dir, &options.hf_overrides)?;
-    let mut session = Session::open_with(&gpu, dir, family, &session_options, &mut log_open())?;
-    let run = RunInfo {
         launch: session.launch_mode().to_string(),
-        ..run
     };
 
     println!("torclm bench {}", version());
     println!("date: {}", run.date);
     println!("{}", weights.line());
+    println!("launch {}", run.launch);
     for line in &precision.lines {
         println!("{line}");
     }

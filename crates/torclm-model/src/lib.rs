@@ -35,7 +35,9 @@ pub use batch::{
     BatchError, MAX_LOGIT_ROWS, RequestId, Row, RowKind, SeqBlocks, StepBatch, Tables,
 };
 pub use device_batch::{BatchLayout, DeviceBatch, PromptRun};
-pub use family::{Family, FamilyEntry, Forward, ModelShape, OpenFamily, Run, forward, read_config};
+pub use family::{
+    Family, FamilyEntry, Forward, ModelShape, OpenFamily, Run, forward, forward_marked, read_config,
+};
 pub use precision::{
     AttentionP, AutoDefaults, GemmInput, GemmInputChoice, KvCacheChoice, PrecisionConfig,
     PrecisionRequest, Projection,

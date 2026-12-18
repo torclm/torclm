@@ -86,10 +86,27 @@ pub fn forward(
     batch: &StepBatch,
     layer_count: usize,
 ) -> Result<(), ModelError> {
+    forward_marked(model, run, batch, layer_count, &mut || {}, &mut || {})
+}
+
+/// [`forward`] with two marks, for the bench's phase times: `staged` is called once the batch is
+/// uploaded, `launched` once the head's launches are queued. They only read a clock; this is
+/// the one body of the step, so a timed step and a served one cannot differ.
+pub fn forward_marked(
+    model: &dyn Forward,
+    run: &mut Run<'_>,
+    batch: &StepBatch,
+    layer_count: usize,
+    staged: &mut dyn FnMut(),
+    launched: &mut dyn FnMut(),
+) -> Result<(), ModelError> {
     run.ws.upload_batch(run.gpu, batch, run.kv.capacity())?;
+    staged();
     model.embed(run, batch)?;
     model.layers(run, batch, 0..layer_count)?;
-    model.head(run, batch)
+    model.head(run, batch)?;
+    launched();
+    Ok(())
 }
 
 /// A model family.

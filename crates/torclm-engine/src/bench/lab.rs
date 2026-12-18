@@ -208,11 +208,13 @@ pub fn decode_window<S: Step>(
     let started = Instant::now();
     let ran = step_until(core, &mut live, |live| {
         live.iter().zip(&start).all(|(l, s)| l.tokens - s >= steps)
-    })?;
+    });
+    let phases = core.phase_times().unwrap_or_default().per_step();
+    // Off before an error leaves: the next window on this session starts clean.
+    core.set_phase_timing(false);
+    let ran = ran?;
     let seconds = started.elapsed().as_secs_f64();
     let launches = torclm_kernels::launches::count() - launched;
-    let phases = core.phase_times().unwrap_or_default().per_step();
-    core.set_phase_timing(false);
     let tokens: usize = live.iter().zip(&start).map(|(l, s)| l.tokens - s).sum();
     end(core, &live)?;
     let ids_at_start = start.iter().sum::<usize>() as f64 / start.len().max(1) as f64;

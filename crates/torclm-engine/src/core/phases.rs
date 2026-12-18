@@ -38,7 +38,8 @@ impl PhaseTimes {
         }
     }
 
-    /// The mean of `times`, field by field (an empty list gives zeros).
+    /// The mean of `times`, field by field (an empty list gives zeros); `steps` and `replays`
+    /// are integer means, truncated when the windows differ.
     pub fn mean(times: &[PhaseTimes]) -> PhaseTimes {
         let n = u32::try_from(times.len().max(1)).unwrap_or(u32::MAX);
         let sum = |f: fn(&PhaseTimes) -> Duration| times.iter().map(f).sum::<Duration>() / n;
@@ -96,5 +97,27 @@ impl Lap {
             }
             None => Duration::ZERO,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_without_phases_counts_all_its_step_as_launch() {
+        let ms = Duration::from_millis;
+        let mut t = PhaseTimes::default();
+        t.record(ms(1), ms(10), None, ms(2));
+        let inner = StepPhases {
+            stage: ms(1),
+            launch: ms(2),
+            wait: ms(3),
+            replayed: true,
+        };
+        t.record(ms(1), ms(6), Some(inner), ms(2));
+        assert_eq!((t.steps, t.replays), (2, 1));
+        assert_eq!((t.schedule, t.sampling), (ms(2), ms(4)));
+        assert_eq!((t.stage, t.launch, t.wait), (ms(1), ms(12), ms(3)));
     }
 }
