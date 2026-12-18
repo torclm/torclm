@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use cuda_core::{CudaStream, DeviceBuffer};
-use torclm_gpu::{EdgeType, Gpu, GpuError, capture, mem_available_bytes};
+use torclm_gpu::{EdgeType, Gpu, GpuError, GraphKeep, capture, mem_available_bytes};
 use torclm_kernels::Bf16;
 use torclm_kernels::add::AddKernels;
 use torclm_kernels::gemv::GemvKernels;
@@ -133,6 +133,24 @@ impl Chain {
         self.poison_outputs(gpu)?;
         self.record(gpu.stream()).map_err(text)?;
         self.outputs(gpu)
+    }
+}
+
+/// Every buffer the chain's launches use (the kernels' modules hold no step data).
+impl GraphKeep for Chain {
+    fn addresses(&self) -> Vec<u64> {
+        [
+            &self.a,
+            &self.b,
+            &self.weight,
+            &self.w,
+            &self.sum,
+            &self.normed,
+            &self.y,
+        ]
+        .into_iter()
+        .flat_map(GraphKeep::addresses)
+        .collect()
     }
 }
 
@@ -316,4 +334,32 @@ pub(super) fn panic_ends_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
     graph.keep_mut().poison_outputs(gpu)?;
     graph.launch(stream).map_err(text)?;
     same_bits(0, &graph.keep().outputs(gpu)?, &eager)
+}
+
+pub(super) fn refuses_moved_buffer(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let stream = gpu.stream();
+    let mut graph = capture(stream, Chain::new(gpu)?, |s, c| c.record(s))
+        .map_err(text)?
+        .named("three-launch chain");
+    graph.launch(stream).map_err(text)?;
+    stream.synchronize().map_err(text)?;
+    graph.keep_mut().poison_outputs(gpu)?;
+    // Replace input `a` with a new buffer of the same size: the captured one is freed.
+    let fresh = buffer(gpu, &random_bf16(77, ROWS * K, 2.0))?;
+    drop(std::mem::replace(&mut graph.keep_mut().a, fresh));
+    match graph.launch(stream) {
+        Err(GpuError::GraphKeepMoved { name, detail }) => {
+            println!("INFO proof_graph_refuses_moved_buffer: refused: graph `{name}`: {detail}");
+        }
+        Err(e) => return Err(format!("refused for another reason: {e}")),
+        Ok(()) => return Err("the graph replayed over a replaced (freed) buffer".into()),
+    }
+    let untouched = graph.keep().outputs(gpu)?;
+    match untouched.iter().position(|&b| b != POISON_BITS) {
+        None => Ok(()),
+        Some(i) => Err(format!(
+            "output value {i} changed after the refused launch: {:#06x}",
+            untouched[i]
+        )),
+    }
 }

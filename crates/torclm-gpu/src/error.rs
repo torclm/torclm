@@ -73,6 +73,16 @@ pub enum GpuError {
         detail: String,
     },
 
+    /// A graph was not replayed: what it keeps no longer has the device addresses its captured
+    /// launches use (a buffer replaced since the capture).
+    #[error("graph `{name}` not replayed: {detail}")]
+    GraphKeepMoved {
+        /// The graph's name.
+        name: String,
+        /// Which address changed.
+        detail: String,
+    },
+
     /// A kernel ran but its result is wrong (a check of the result failed, not the launch).
     #[error("kernel `{kernel}` gave a wrong result: {detail}")]
     ResultMismatch {

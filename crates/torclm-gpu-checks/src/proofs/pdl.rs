@@ -11,7 +11,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use cuda_core::{CudaStream, DeviceBuffer};
-use torclm_gpu::{EdgeType, Gpu, GpuError, Graph, capture};
+use torclm_gpu::{EdgeType, Gpu, GpuError, Graph, GraphKeep, capture};
 use torclm_kernels::launches;
 use torclm_kernels::pdl_probe::PdlProbeKernels;
 
@@ -34,6 +34,16 @@ struct Probe {
     out: DeviceBuffer<u32>,
     /// A second buffer for the middle kernel of a chain.
     middle: DeviceBuffer<u32>,
+}
+
+/// Every buffer the probe's launches use.
+impl GraphKeep for Probe {
+    fn addresses(&self) -> Vec<u64> {
+        [&self.src, &self.dst, &self.out, &self.middle]
+            .into_iter()
+            .flat_map(GraphKeep::addresses)
+            .collect()
+    }
 }
 
 /// The source pattern of try `t`: distinct per try and value, never the poison.

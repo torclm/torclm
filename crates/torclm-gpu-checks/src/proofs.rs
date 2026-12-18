@@ -32,6 +32,10 @@ pub fn all() -> Vec<Check> {
             "proof_graph_replay_changed_inputs",
             graph::replay_changed_inputs,
         ),
+        (
+            "proof_graph_refuses_moved_buffer",
+            graph::refuses_moved_buffer,
+        ),
         ("proof_graph_memory", graph::memory),
         (
             "proof_capture_beside_retirement",

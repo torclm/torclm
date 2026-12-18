@@ -9,9 +9,10 @@
 //! [`Graph<K>`] keeps it and drops it only after the driver objects are destroyed. So no buffer a
 //! replay reads or writes can be freed while the graph can still launch, and [`Graph::launch`] is
 //! safe. [`Graph::keep_mut`] changes the contents between replays (new inputs in place), never
-//! the addresses: `K` must not move or reallocate the device memory it owns (a `DeviceBuffer`
-//! never does; replacing a buffer through `keep_mut` would free the captured one, which the
-//! graph's next replay would then use — `K` that allows that must not expose it).
+//! the addresses. `K` implements [`GraphKeep`], which lists the device addresses it owns:
+//! [`capture`] stores them, and [`Graph::launch`] compares them with the current ones and refuses
+//! to replay when one changed (a buffer replaced through `keep_mut`, whose old allocation may be
+//! freed), so safe code cannot make a replay touch freed memory.
 //!
 //! **One thread at a time.** The driver does not synchronize calls on one graph, queries
 //! included, so a [`Graph`] is `Send` (when `K` is) but not `Sync`:
@@ -37,10 +38,12 @@
 //! in the closure too (a guard ends it while the panic unwinds), so a stream is never left
 //! capturing.
 
+use std::cell::RefCell;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::Arc;
 
-use cuda_core::{CudaContext, CudaStream, DriverError, IntoResult, sys};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, DeviceCopy, DriverError, IntoResult, sys};
 
 use crate::GpuError;
 
@@ -70,6 +73,83 @@ impl EdgeType {
     }
 }
 
+/// What a graph keeps, as the device addresses its captured launches use: every allocation it
+/// owns, in a fixed order. A replay is refused when the list differs from the one taken at
+/// capture. Implement it by listing every device buffer of the type (the kernels' modules hold
+/// no step data); an implementation that leaves a buffer out lets that buffer be replaced
+/// unseen.
+pub trait GraphKeep {
+    /// The device addresses (and sizes, where they matter) of what `self` owns, in a fixed order.
+    fn addresses(&self) -> Vec<u64>;
+}
+
+impl GraphKeep for () {
+    fn addresses(&self) -> Vec<u64> {
+        Vec::new()
+    }
+}
+
+impl<T: DeviceCopy> GraphKeep for DeviceBuffer<T> {
+    fn addresses(&self) -> Vec<u64> {
+        vec![self.cu_deviceptr(), self.num_bytes() as u64]
+    }
+}
+
+impl<T: GraphKeep> GraphKeep for Vec<T> {
+    fn addresses(&self) -> Vec<u64> {
+        self.iter().flat_map(GraphKeep::addresses).collect()
+    }
+}
+
+impl<A: GraphKeep, B: GraphKeep> GraphKeep for (A, B) {
+    fn addresses(&self) -> Vec<u64> {
+        let mut all = self.0.addresses();
+        all.extend(self.1.addresses());
+        all
+    }
+}
+
+impl<A: GraphKeep, B: GraphKeep, C: GraphKeep> GraphKeep for (A, B, C) {
+    fn addresses(&self) -> Vec<u64> {
+        let mut all = self.0.addresses();
+        all.extend(self.1.addresses());
+        all.extend(self.2.addresses());
+        all
+    }
+}
+
+/// Shared by several graphs. While another borrow holds it mutably, its addresses cannot be read,
+/// and the list holds one value no address is ([`UNREADABLE`]), so a launch then refuses.
+impl<T: GraphKeep> GraphKeep for Rc<RefCell<T>> {
+    fn addresses(&self) -> Vec<u64> {
+        self.try_borrow()
+            .map_or_else(|_| vec![UNREADABLE], |t| t.addresses())
+    }
+}
+
+/// The address list of a [`GraphKeep`] that cannot be read at the moment.
+pub const UNREADABLE: u64 = u64::MAX;
+
+/// Why `now` is not the address list taken at capture, or `None` when it is.
+pub fn moved(captured: &[u64], now: &[u64]) -> Option<String> {
+    if now.contains(&UNREADABLE) {
+        return Some("what it keeps is borrowed mutably elsewhere".into());
+    }
+    if captured.len() != now.len() {
+        return Some(format!(
+            "it kept {} address values at capture and keeps {} now",
+            captured.len(),
+            now.len()
+        ));
+    }
+    captured.iter().zip(now).position(|(c, n)| c != n).map(|i| {
+        format!(
+            "value {i} was {:#x} at capture and is {:#x} now",
+            captured[i], now[i]
+        )
+    })
+}
+
 /// A captured and instantiated graph, and `keep`, what its launches read and write. Dropping it
 /// destroys the executable graph and the graph, then drops `keep`.
 ///
@@ -82,6 +162,10 @@ pub struct Graph<K> {
     exec: sys::CUgraphExec,
     /// Dropped after the handles (fields drop after `Drop::drop` runs).
     keep: K,
+    /// `keep.addresses()` once recorded: what every replay must still find.
+    addresses: Vec<u64>,
+    /// Named in a refusal.
+    name: String,
 }
 
 // SAFETY: the two handles are opaque driver objects of `context`, which is shared across threads
@@ -133,7 +217,7 @@ impl Drop for Capturing<'_> {
 /// error from `record` is returned as it is (and `keep` dropped); a capture the driver
 /// invalidated (a forbidden call in `record`) or an instantiation that fails is
 /// [`GpuError::Driver`].
-pub fn capture<K>(
+pub fn capture<K: GraphKeep>(
     stream: &CudaStream,
     mut keep: K,
     record: impl FnOnce(&CudaStream, &mut K) -> Result<(), GpuError>,
@@ -172,11 +256,14 @@ pub fn capture<K>(
         destroy_graph(graph);
         return Err(GpuError::driver("instantiating a captured graph")(e));
     }
+    let addresses = keep.addresses();
     Ok(Graph {
         context,
         graph,
         exec,
         keep,
+        addresses,
+        name: "graph".into(),
     })
 }
 
@@ -188,23 +275,38 @@ fn destroy_graph(graph: sys::CUgraph) {
     }
 }
 
-impl<K> Graph<K> {
+impl<K: GraphKeep> Graph<K> {
+    /// Names the graph in a refused launch's error (`graph` until named).
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
     /// What the graph's launches read and write.
     pub fn keep(&self) -> &K {
         &self.keep
     }
 
     /// What the graph's launches read and write, to change contents between replays (new inputs
-    /// in place). Replacing or reallocating a buffer the capture used is not allowed: the next
-    /// replay would use the old address (see the module notes). Queued replays read and write
+    /// in place). Replacing or reallocating a buffer the capture used makes every later
+    /// [`launch`](Self::launch) refuse ([`GpuError::GraphKeepMoved`]): the graph would still use
+    /// the old address. Queued replays read and write
     /// these buffers too: changes are ordered with them by the stream, as for any launch.
     pub fn keep_mut(&mut self) -> &mut K {
         &mut self.keep
     }
 
     /// Replays the graph on `stream`. Asynchronous: ordered on `stream` like a kernel launch.
-    /// `stream` must belong to the graph's context.
+    /// `stream` must belong to the graph's context. Refused, with nothing launched
+    /// ([`GpuError::GraphKeepMoved`]), when what the graph keeps no longer has the addresses it
+    /// had at capture.
     pub fn launch(&self, stream: &CudaStream) -> Result<(), GpuError> {
+        if let Some(detail) = moved(&self.addresses, &self.keep.addresses()) {
+            return Err(GpuError::GraphKeepMoved {
+                name: self.name.clone(),
+                detail,
+            });
+        }
         if stream.context().as_ref() != self.context.as_ref() {
             return Err(GpuError::Driver {
                 context: "launching a graph on a stream of another context",
@@ -308,6 +410,32 @@ impl<K> Drop for Graph<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moved_address_is_named_and_the_same_list_passes() {
+        assert_eq!(moved(&[1, 2, 3], &[1, 2, 3]), None);
+        assert_eq!(moved(&[], &().addresses()), None);
+        let changed = moved(&[0x100, 64, 0x200, 64], &[0x100, 64, 0x300, 64]).unwrap();
+        assert!(
+            changed.contains("value 2 was 0x200") && changed.contains("is 0x300"),
+            "{changed}"
+        );
+        assert!(
+            moved(&[1, 2], &[1, 2, 3, 4])
+                .unwrap()
+                .contains("2 address values")
+        );
+        assert!(moved(&[1, 2], &[UNREADABLE]).unwrap().contains("borrowed"));
+    }
+
+    #[test]
+    fn a_shared_keep_borrowed_mutably_is_unreadable() {
+        let shared = Rc::new(RefCell::new(((), ())));
+        assert_eq!(shared.addresses(), Vec::<u64>::new());
+        let held = shared.borrow_mut();
+        assert_eq!(shared.addresses(), [UNREADABLE]);
+        drop(held);
+    }
 
     #[test]
     fn edge_types_follow_the_driver_numbers() {
