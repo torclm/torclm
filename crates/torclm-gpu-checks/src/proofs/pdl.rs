@@ -242,36 +242,56 @@ pub(super) fn planted_early_store(gpu: &Gpu, _scratch: &Path) -> Result<(), Stri
     caught("proof_pdl_planted_early_store", &results)
 }
 
+/// A = the slow writer, B = one block of the planted kernel that exits before its wait, C after
+/// it.
+///
+/// What an early exit breaks, as measured on this machine (`research/2026-12-18-0.5.0-t2-proofs`):
+/// B completes at once, so C is launched while A still runs; a C that reads before its own wait
+/// then reads A's poison, where behind a contract-form B (whose trigger comes after its wait) it
+/// never does. That is the breach this proof demands. A contract-form C was never seen to read
+/// A's poison behind the planted B: its wait also covered A, still in flight. The contract does
+/// not rely on that (a wait is documented against the kernel just ahead), so the SASS gate keeps
+/// refusing any `EXIT` before the wait; the count is printed for the record.
 pub(super) fn planted_exit_chain(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let mut probe = Probe::new(gpu)?;
-    // A = the slow writer, B = one block that exits before its wait, C = the contract-form
-    // reader of A's output. C waits for B only, and B for nothing.
-    let breached = tries(
-        gpu,
-        &mut probe,
-        &mut |p, s| {
-            p.writer(s)?;
-            p.kernels.exit_before_wait(s, &p.src, &mut p.middle, N, 1)?;
-            p.reader(s, true)
-        },
-        out,
-    )?;
-    // The control: B in the contract form keeps the chain, so C never sees the poison.
-    let kept = tries(
-        gpu,
-        &mut probe,
-        &mut |p, s| {
-            p.writer(s)?;
-            p.kernels.reader(s, &p.src, &mut p.middle, N, true)?;
-            p.reader(s, true)
-        },
-        out,
-    )?;
+    let chain = |probe: &mut Probe, b_exits: bool, c_waits_first: bool| {
+        tries(
+            gpu,
+            probe,
+            &mut |p, s| {
+                p.writer(s)?;
+                if b_exits {
+                    p.kernels.exit_before_wait(s, &p.src, &mut p.middle, N, 1)?;
+                } else {
+                    p.kernels.reader(s, &p.src, &mut p.middle, N, true)?;
+                }
+                if c_waits_first {
+                    p.reader(s, true)
+                } else {
+                    p.early_read(s)
+                }
+            },
+            out,
+        )
+    };
+    let breached = chain(&mut probe, true, false)?;
+    let kept = chain(&mut probe, false, false)?;
+    let covered = chain(&mut probe, true, true)?;
+    let (bad, poisoned, other) = summary(&covered);
+    println!(
+        "INFO proof_pdl_planted_exit_chain record: behind the planted B, a contract-form C read \
+         A's poison in {bad} of {TRIES} tries ({poisoned} values; {other} other)"
+    );
     clean(
-        "proof_pdl_planted_exit_chain control (B in contract form)",
+        "proof_pdl_planted_exit_chain control (B in contract form: C, reading before its wait, \
+         does not start while A runs)",
         &kept,
     )?;
-    caught("proof_pdl_planted_exit_chain", &breached)
+    caught(
+        "proof_pdl_planted_exit_chain (B exits before its wait: C, reading before its wait, \
+         starts while A runs)",
+        &breached,
+    )
 }
 
 /// Captures the slow writer then `second` on the stream.

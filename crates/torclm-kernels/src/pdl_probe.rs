@@ -20,7 +20,8 @@
 //!   wait (it sees the writer's poison), [`pdl_probe_early_store_pdl`](kernels::pdl_probe_early_store_pdl)
 //!   stores into the writer's source before the wait (the writer copies the corruption), and
 //!   [`pdl_probe_exit_before_wait_pdl`](kernels::pdl_probe_exit_before_wait_pdl) returns from
-//!   block 0 before the wait (a kernel after it is no longer ordered behind the writer).
+//!   block 0 before the wait (launched as one block, it completes at once, so the kernel after it
+//!   starts while the writer still runs).
 
 use std::sync::Arc;
 
@@ -179,8 +180,8 @@ mod kernels {
     }
 
     /// Planted: block 0 returns before the wait; the other blocks wait, then copy `src[t]` to
-    /// `dst[t]` for `t < n`. Launched with one block it waits for nothing, so the kernel after it
-    /// is no longer ordered behind the kernel before it. Never on a serving path.
+    /// `dst[t]` for `t < n`. Launched with one block it waits for nothing and completes at once,
+    /// so the kernel after it starts while the kernel before it still runs. Never on a serving path.
     #[kernel]
     #[launch_contract(
         domain = 1,

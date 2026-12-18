@@ -6,8 +6,9 @@
 //!   copies and frees; and what a small graph costs in memory (information for the reserve).
 //! - [`pdl`]: a PDL reader in the contract form, behind a slow writer that really overlaps it,
 //!   gives the plain pair's bits and never sees the writer's poison, while each planted breach
-//!   (a read before the wait, a store before the wait, an exit before the wait in a chain) does
-//!   go wrong; the programmatic edge survives capture and the same holds inside a replayed graph.
+//!   goes wrong (a read before the wait sees the poison, a store before the wait corrupts the
+//!   writer's input, an exit before the wait lets the kernel after it start while the writer
+//!   runs); the programmatic edge survives capture and the same holds inside a replayed graph.
 //! - [`copy`]: basalt's stale-read test on this machine with pinned staging, two areas used in
 //!   turn and an event before each rewrite: no synchronize per copy, and no stale read.
 //! - `pdl_sass_gate`: the [SASS gate](crate::sass) over the `sass` stage's listing.
