@@ -77,7 +77,30 @@ The first six columns name the run, so rows of several runs appended to one file
 
 Speed is a target, never a gate on its own: what blocks a change is being slower than the release before it on these workloads. A claim of a few percent is measured A-B-B-A (the old build, the new, the new, the old) with nothing else running on the GPU, and a run that overlapped other GPU work is redone. The GPU checks' speed receipts (`--only speed`, [checks](checks.md)) are built on the same code (`torclm_engine::bench`).
 
-## FP8 weights: receipts of 0.3.0's code
+## Receipts by release
+
+Each release's speed, measured on the release's code before it shipped, against the release before it. The README shows the current release only; the earlier figures stay here. 0.1.0's figures over HTTP (the prefix cache's next turn, long contexts with YaRN) are in [serving](serving.md#the-prefix-cache) and [long contexts](serving.md#long-contexts-yarn), its release checks in the [changelog](../CHANGELOG.md).
+
+### BF16, faster: receipts of 0.2.0's code (M4a)
+
+`torclm bench` on a DGX Spark on 8 December 2026: `main` at `2b7bd42`, where Qwen3-8B runs the same kernels as in 0.2.0, against the build before M4a's kernel work (`29ccce1`, 0.1.0's kernels), in A-B-B-A order, each in a fresh process, median of 5 runs (32K: 3; 120K: one run each); decode on the engine core.
+
+| What | Before M4a | 0.2.0 | Target for M4a |
+| --- | --- | --- | --- |
+| First token of a 4,000-token prompt | 1.49 s | 0.96 s | ≤ 1.1 s |
+| First token of a 32,000-token prompt, cold | 44.3 s | 13.3 s | ≤ 20 s |
+| First token of a 120,000-token prompt, cold (YaRN on) | 9.1 min | 1.9 min | ≤ 3 min |
+| Decode, one request, short prompt | 14.04 tokens/s (86.6 % of the memory ceiling) | 14.41 tokens/s (90.7 %) | ≥ 93 % of the ceiling |
+| Decode, one request, at 4K context | 13.71 tokens/s | 13.88 tokens/s | |
+| Decode, 4 requests at 1K context, in total | 53.9 tokens/s | 54.4 tokens/s | ≥ 58 |
+| Decode, 8 requests at 1K context, in total | 101.1 tokens/s | 103.0 tokens/s | |
+| Prompt projections, share of the tensor cores' peak (4K prompt) | | about 64 % | ≥ 70 % |
+
+On the release's own code (commit `e0a714a` of the release pull request), on the same machine on 8 December 2026, two more runs of each workload, each in a fresh process, stayed within 1.1 % of these figures: 0.96 s to the first token of a 4,000-token prompt, 13.2 s at 32,000 tokens and 1.9 min at 120,000; 14.40 tokens/s for one request after a short prompt; 55.0 tokens/s for four at 1K and 103.2 for eight.
+
+Met: the three time-to-first-token targets. Missed: the prompt projections' share of the peak (about 64 % against 70 %) and the decode targets. A batch-1 decode step reads 15.1 GB of weights, which takes about 62 ms at the day's ceiling; 93 % of the ceiling would be a step of about 66 ms, and the step takes 69.4 ms. Reading the weights is 65.9 ms of it (a profile of the step); the rest is the small kernels and the GPU idling between launches (1.3 ms a step median, 2.5 ms mean); CUDA graphs and programmatic dependent launch, planned for 0.5.0, address the part spent between queued kernels and in launches. Fewer bytes a token (FP8 weights, in 0.3.0, below) is what moves the floor itself. The memory ceiling measured 237 to 246 GB/s from process to process that day. `--exact` keeps 0.1.0's FP32 prompt attention ([precision](serving.md#precision)).
+
+### FP8 weights: receipts of 0.3.0's code
 
 `torclm bench` on `main` at `32444e2` (the code of 0.3.0), on a DGX Spark on 11 December 2026, no CI job running, nothing else on the GPU but an idle server holding memory, each round two fresh processes (`--workloads ttft`, then `--workloads decode`), two rounds a checkpoint, median of 5 runs (32K: 3; 120K: one run). The BF16 column is the mean of the same day's two runs of `main` in the A-B-B-A against 0.2.0 ([checks](checks.md)). Each decode line's share is of its own process's memory ceiling (246 to 249 GB/s that evening), with the weights counted as stored (8.19 GB a step for FP8, 15.14 for BF16, plus the KV cache read); each prompt's share is of the BF16 tensor-core peak (117 TFLOP/s), since the products still multiply BF16 values.
 
@@ -96,7 +119,11 @@ Speed is a target, never a gate on its own: what blocks a change is being slower
 
 FP8 figures are the mean of the two runs where one number is given. Against the design's targets: one request at least 22 tokens/s, met (26.5); a 4K prompt within 10 % of 0.2.0's 0.962 s, that is at most 1.058 s, met (1.005 to 1.008 s). The design expected 23 to 26 tokens/s for one request and about 90 and 180 tokens/s for four at 1K and eight short requests. A prompt takes about 2 % longer than in BF16: the FP8 GEMM is slower than the BF16 one at most prompt sizes ([kernels](kernels.md#fp8-in-030-what-fell-short)). Batches of 8 read a smaller share of the ceiling than one request, because the batched FP8 GEMV is bound by its arithmetic at 8 rows (same section).
 
-## FP8 KV cache and FP8 activations: receipts of 0.4.0's code
+On the release's own code (commit `f111dca` of the release pull request), on the same machine on 12 December 2026, two more runs of each workload on each checkpoint, each in a fresh process, came out no more than 1 % slower than these figures on average, but one request at 4K on NVIDIA's checkpoint (24.54 and 24.00 tokens/s; a third run gave 24.50); the BF16 prompts came out 2 to 3 % faster (0.96 s at 4K, 13.2 s at 32K). The GPU checks gave the same results, figure for figure.
+
+Decode reads about 8.2 GB a token instead of 15.1, so one request is 1.8 times faster; prompts stay bound by the tensor cores, which still multiply BF16 values, and take about 2 % longer than in BF16. With the KV pool sized from what is left (`--gpu-memory-utilization`), the smaller weights hold about 47,000 more tokens of KV cache ([serving](serving.md#fp8-checkpoints)). On the BF16 checkpoint nothing is slower than in 0.2.0 (A-B-B-A against the 0.2.0 release binary, two rounds), and the tokens are the same. Two kernel targets were missed and are stated with their figures in [kernels](kernels.md#fp8-in-030-what-fell-short): the batched FP8 GEMV at 8 and 16 rows, and the FP8 prompt GEMM on the down projection at 1,024 rows. One more shortfall is stated there: the FP8 GEMM on decode batches in `--reproducible` meets its time target (0.86 to 1.03 of the BF16 kernel's time) but reads 37 to 44 % of the ceiling against BF16's 71 to 79 %. Each checkpoint's quality against the BF16 model (top-1 agreement 98.8 and 99.0 % on the oracle prompts) is in [checkpoints](checkpoints.md#fp8-checkpoints).
+
+### FP8 KV cache and FP8 activations: receipts of 0.4.0's code
 
 `torclm bench` on `main` at `b4f4414` (the code of 0.4.0), on a DGX Spark on 17 December 2026, CI idle and no other process on the GPU for every run, each run two fresh processes (`--workloads ttft`, then the nine decode workloads 0.3.0 has), median of 5 runs (32K: 3; 120K: one run). A is the 0.3.0 binary, rebuilt from `v0.3.0`. On each FP8 checkpoint the order was A, nothing on, the default, the default, nothing on, A ("nothing on" is `--kv-cache-dtype bf16 --gemm-a bf16`); each option alone was run twice more, and `decode-b1-32k`, which 0.3.0 does not have, in a palindrome of the four configurations. The figures are the mean of a configuration's two runs.
 
@@ -127,6 +154,8 @@ FP8 figures are the mean of the two runs where one number is given. Against the 
 NVIDIA's combined 32K figure misses because FP8 KV makes prompt attention slower, by about 1.5 % of the whole 32K prompt here (0.862 against 0.848 for W8A8 alone), the prompt-attention kernel's cost on an FP8 pool ([kernels](kernels.md#040-what-fell-short)). The same cost shows on a prompt that reads a long cache: with FP8 KV alone a 32K prompt takes 1.4 % longer, a 120K prompt 2.7 % longer, and a 32K prompt found in the prefix cache (warm) 3.9 % (Qwen) and 4.4 % (NVIDIA) longer, against nothing on. With BF16 weights and FP8 KV (an opt-in) one request decodes at 11.91 tokens/s at 32K against 10.69 (+11.4 %), eight requests at 4K at 93.6 against 84.6 (+10.7 %).
 
 **Where the time goes** (`nsys`, `Qwen/Qwen3-8B-FP8`, same build). A 4K prompt: 705 ms a run at the default against 997 ms with nothing on; the projections take 494 ms instead of 785 (`gemm_w8a8_large` 361, `gemm_w8a8_deep` 123, the standalone quantizer for `o` 4.4), attention 112 ms instead of 110, the row kernels that now write the FP8 codes 97 ms instead of 100. One request at 32K: 55.4 ms a step against 64.1, decode attention 14.3 ms instead of 22.8 (the KV it reads halved), the FP8 projections 30.3 ms and the BF16 `lm_head` 5.3 ms in both.
+
+On the release's own code (commit `eb4233d` of the release pull request), on 18 December 2026, one more A-B-B-A round against the 0.3.0 binary put every workload at the defaults within 1.3 % of these figures (0.9954 to 1.0125), and the GPU checks gave the same verdict lines, figure for figure.
 
 ## vLLM on the same machine, for information
 
