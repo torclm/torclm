@@ -203,7 +203,7 @@ impl Fused<'_> {
         let x: Vec<Bf16> = (0..rows * k)
             .map(|_| Bf16::from_f32(stream.next(1.0) as f32))
             .collect();
-        DeviceBuffer::from_host(self.gpu.stream(), &x).map_err(text)
+        torclm_gpu::alloc::from_host(self.gpu.stream(), &x).map_err(text)
     }
 
     /// `x · wᵀ` for the FP8 region `region` (`[n][k]`) and the device grid `grid`, as host bits.
@@ -215,7 +215,7 @@ impl Fused<'_> {
         (rows, n, k): (usize, usize, usize),
     ) -> Result<Vec<u16>, String> {
         let w = self.arena.view_as::<u8>(self.gpu, region).map_err(text)?;
-        let mut y = DeviceBuffer::<Bf16>::zeroed(self.gpu.stream(), rows * n).map_err(text)?;
+        let mut y = torclm_gpu::alloc::zeroed::<Bf16>(self.gpu.stream(), rows * n).map_err(text)?;
         let weight = LinearWeight::Fp8 {
             w: &w,
             scales: grid,
@@ -294,7 +294,7 @@ impl Fused<'_> {
                 k,
             )
             .map_err(text)?;
-            let grid = DeviceBuffer::from_host(self.gpu.stream(), &grid).map_err(text)?;
+            let grid = torclm_gpu::alloc::from_host(self.gpu.stream(), &grid).map_err(text)?;
             parts.push((n, self.product(x, region, &grid, (rows, n, k))?));
         }
         let widths: Vec<usize> = parts.iter().map(|(n, _)| *n).collect();
@@ -357,8 +357,8 @@ impl Fused<'_> {
         let (want, widths) = self.members_side_by_side(&x, &members, 1, k)?;
         let n: usize = widths.iter().sum();
         let q = scalar(self.ckpt, &members[0])?;
-        let one_band =
-            DeviceBuffer::from_host(self.gpu.stream(), &vec![q; grid_cells(n, k)]).map_err(text)?;
+        let one_band = torclm_gpu::alloc::from_host(self.gpu.stream(), &vec![q; grid_cells(n, k)])
+            .map_err(text)?;
         let got = self.product(&x, &region, &one_band, (1, n, k))?;
         let k_band = widths[0]..widths[0] + widths[1];
         match k_band.clone().find(|&j| got[j] != want[j]) {

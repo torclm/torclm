@@ -198,8 +198,9 @@ unsafe impl<T: DeviceData> GraphKeep for Rc<RefCell<T>> {
 /// # Safety
 ///
 /// No module reachable from a value of the type can be replaced, unloaded or dropped through a
-/// shared or a mutable reference to it: no interior mutability (`Cell`, `RefCell`, `Mutex`, ...)
-/// around a module, and no method that swaps one. The loaded-kernel structs of
+/// shared reference to it: no interior mutability (`Cell`, `RefCell`, `Mutex`, ...) around a
+/// module, and no `&self` method that swaps one. (Through a mutable reference anything can be
+/// replaced; that is why a graph reaches its modules only through `&M`.) The loaded-kernel structs of
 /// `torclm-kernels` (a private loaded module each) implement it there; `()`, `&T`, `Rc<T>`,
 /// `Arc<T>` and tuples of such types here.
 pub unsafe trait KernelModules {}
@@ -346,8 +347,9 @@ impl Drop for Capturing<'_> {
 /// Records what `record` queues on `stream` over `keep` and instantiates it; the graph owns
 /// `keep` from then on.
 ///
-/// `record` is a plain function, not a closure: it reaches only what `keep` holds (see the
-/// module notes). The capture is thread-local: `record` must queue launches and
+/// `record` is a plain function, not a closure: it captures nothing, so the buffers it launches
+/// over come from `keep` (see the module notes). A plain `fn` can still reach statics, or load a
+/// module and drop it inside `record`; neither is caught here, and the callers do neither. The capture is thread-local: `record` must queue launches and
 /// asynchronous copies on `stream` only, and allocate, free and synchronize nothing. `record`
 /// gets `keep` mutably because the typed launchers take their outputs as `&mut DeviceBuffer`;
 /// it must not replace or reallocate what `keep` owns. The capture is ended on every path, an

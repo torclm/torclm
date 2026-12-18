@@ -365,3 +365,52 @@ fn public_and_placeholder_homes_are_not_flagged() {
     );
     assert_eq!(t.rules(), []);
 }
+
+#[test]
+fn device_allocations_go_through_torclm_gpu() {
+    // A planted allocation in a model file is reported, turbofish or not.
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-model/src/workspace.rs",
+        "fn f() { let b = DeviceBuffer::zeroed(s, 4); }\n",
+    );
+    t.file(
+        "models/family/src/forward.rs",
+        "fn f() { let b = DeviceBuffer::<u32>::from_host(s, &h); }\n",
+    );
+    t.file(
+        "crates/torclm-kernels/src/paged.rs",
+        "fn f() { let b = DeviceBuffer::<Vec<u8>>::uninitialized_async(s, 4); }\n",
+    );
+    t.file(
+        "crates/torclm-engine/src/session.rs",
+        "fn f() { let b = DeviceBuffer::zeroed(s, 4); }\n",
+    );
+    let v = check(t.root());
+    assert_eq!(
+        v.iter().map(|v| v.rule).collect::<Vec<_>>(),
+        [Rule::DeviceAlloc; 4]
+    );
+    assert!(v[0].detail.contains("device-alloc-through-torclm-gpu"));
+
+    // The GPU crates, the checks, tests, comments and the counted functions are exempt.
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-gpu/src/upload.rs",
+        "fn f() { DeviceBuffer::zeroed(s, 4); }\n",
+    );
+    t.file(
+        "crates/torclm-gpu-checks/src/kit.rs",
+        "fn f() { DeviceBuffer::from_host(s, &h); }\n",
+    );
+    t.file(
+        "crates/torclm-model/tests/batch.rs",
+        "fn f() { DeviceBuffer::zeroed(s, 4); }\n",
+    );
+    t.file(
+        "crates/torclm-model/src/state.rs",
+        "// DeviceBuffer::zeroed(s, 4)\nfn f() { torclm_gpu::alloc::zeroed::<u8>(s, 4); }\n\
+         fn g(b: &MyDeviceBuffer::zeroed) {}\n",
+    );
+    assert_eq!(t.rules(), []);
+}

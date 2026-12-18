@@ -529,8 +529,7 @@ pub fn measure_peak_of(gpu: &Gpu, kind: PeakKind) -> Result<Peak, GpuError> {
     let kernels = MmaProbeKernels::load(gpu.context())?;
     let threads = gpu.info().sm_count * PEAK_BLOCKS_PER_SM * PEAK_THREADS;
     let stream = gpu.stream();
-    let mut out = DeviceBuffer::<f32>::zeroed(stream, threads as usize)
-        .map_err(GpuError::driver("allocating the peak probe's output"))?;
+    let mut out = torclm_gpu::alloc::zeroed::<f32>(stream, threads as usize)?;
     let event = || {
         gpu.context()
             .new_event()

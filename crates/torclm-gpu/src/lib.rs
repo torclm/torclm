@@ -7,9 +7,10 @@
 //!
 //! Layers, each in its own file: [`memory`] and [`arena`] are pure arithmetic and bookkeeping
 //! (testable without a GPU); [`device`], [`arena::Arena`], [`copy`], [`resources`],
-//! [`probe_alloc`], [`prefix`], [`upload`], [`pinned`] and [`graph`] are the only places that call
-//! the CUDA driver.
+//! [`probe_alloc`], [`prefix`], [`upload`], [`pinned`], [`staging`], [`alloc`] and [`graph`] are
+//! the only places that call the CUDA driver.
 
+pub mod alloc;
 pub mod arena;
 pub mod copy;
 pub mod device;
@@ -21,6 +22,7 @@ pub mod prefix;
 pub mod probe_alloc;
 pub mod resources;
 mod segments;
+pub mod staging;
 pub mod upload;
 
 pub use arena::{
@@ -39,4 +41,5 @@ pub use prefix::{Prefix, PrefixMut, prefix, prefix_mut};
 pub use probe_alloc::{probe_allocatable, probe_allocatable_then};
 pub use resources::{KernelResources, kernel_resources};
 pub use segments::{Segment, Stager};
+pub use staging::{FixedInput, Staging, StagingArea};
 pub use upload::UploadBuffer;

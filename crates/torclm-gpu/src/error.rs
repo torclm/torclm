@@ -144,6 +144,11 @@ pub enum GpuError {
         available: usize,
     },
 
+    /// A step input was staged while a view of the values staged before was still alive: the
+    /// caller drops the last step's views first (`staging`).
+    #[error("a fixed input was staged while a view of its last values was still alive")]
+    StagedViewAlive,
+
     /// The device memory probe was asked for something it cannot do.
     #[error("the device memory probe cannot run: {detail}")]
     MemoryProbe {

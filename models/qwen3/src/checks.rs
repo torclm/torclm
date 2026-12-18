@@ -256,6 +256,12 @@ pub(crate) fn write_tiny_model(dir: &Path, config: &serde_json::Value) -> Result
     safetensors::serialize_to_file(views, None, &dir.join("model.safetensors")).map_err(text)
 }
 
+/// The tiny model of these checks (untied), written as a checkpoint into `dir`, for checks
+/// outside this crate.
+pub fn write_tiny_checkpoint(dir: &Path) -> Result<(), String> {
+    write_tiny_model(dir, &tiny_config(false))
+}
+
 /// A tiny random model, written as a real checkpoint and loaded as one: seven prompt rows (the
 /// GEMM path), then two decode steps (the GEMV path), each step's logits against the float64
 /// forward of the whole sequence. Planted: the reference with every position + 1 must fail.

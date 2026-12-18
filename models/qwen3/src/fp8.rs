@@ -14,7 +14,7 @@
 //! bound half-checked.
 
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Gpu, GpuError};
+use torclm_gpu::Gpu;
 use torclm_model::fp8::{FP8_BLOCK, grid_cells, scale_grid, stack_grids};
 use torclm_model::{ModelError, TensorInfo, WeightMap};
 
@@ -142,10 +142,7 @@ pub fn upload_grids(
     let host: Vec<HostGrids> = (0..c.num_hidden_layers)
         .map(|layer| host_grids(c, layer, read))
         .collect::<Result<_, _>>()?;
-    let upload = |values: &[f32]| {
-        DeviceBuffer::from_host(gpu.stream(), values)
-            .map_err(GpuError::driver("uploading an FP8 scale grid"))
-    };
+    let upload = |values: &[f32]| torclm_gpu::alloc::from_host(gpu.stream(), values);
     host.iter()
         .map(|g| {
             Ok(LayerGrids {

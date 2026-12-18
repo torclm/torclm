@@ -3,10 +3,10 @@
 //! tile never crosses from one request into another.
 
 use cuda_core::{CudaStream, DeviceBuffer};
-use torclm_gpu::{GpuError, UploadBuffer};
+use torclm_gpu::{FixedInput, GpuError, StagingArea, UploadBuffer};
 
 use super::ROW_TILE;
-use crate::paged::{RowSet, Uploader, check_row_set, fresh};
+use crate::paged::{RowSet, Uploader, check_row_set, fresh, waited};
 
 /// The tiles of `rows` (entries of a row set; `seq[r]` the sequence of launch row `r`), as
 /// `(first entry, entries)` pairs, flattened: a new tile starts at the first entry, at an entry
@@ -46,8 +46,9 @@ impl PrefillRows {
     pub fn new(stream: &CudaStream, rows: &[u32], seq: &[u32]) -> Result<Self, GpuError> {
         Self::check(rows, seq)?;
         let set = RowSet::new(stream, rows, seq.len())?;
-        let up = &mut |_: usize, host: &[u32]| fresh(stream, host, "uploading prefill tiles");
-        Self::upload(stream, set, rows, seq, up)
+        let up = &mut |_: usize, host: &[u32]| fresh(stream, host);
+        let uploaded = Self::upload(set, rows, seq, up)?;
+        waited(stream, uploaded, "waiting for prefill tiles")
     }
 
     /// [`new`](Self::new), uploading into `buffers` (the rows, then the tiles) instead of fresh
@@ -61,8 +62,27 @@ impl PrefillRows {
         Self::check(rows, seq)?;
         let [set_buffer, tiles_buffer] = buffers;
         let set = RowSet::new_in(stream, set_buffer, rows, seq.len())?;
-        Self::upload(stream, set, rows, seq, &mut |_, host| {
+        let uploaded = Self::upload(set, rows, seq, &mut |_, host| {
             tiles_buffer.upload(stream, host)
+        })?;
+        waited(stream, uploaded, "waiting for prefill tiles")
+    }
+
+    /// The same checks as [`new`](Self::new), then the rows and the tiles staged into `inputs`
+    /// (the rows, then the tiles) through `area` ([`FixedInput::stage`]): queued on `stream`,
+    /// **not waited for**.
+    pub fn staged(
+        stream: &CudaStream,
+        inputs: (&mut FixedInput<u32>, &mut FixedInput<u32>),
+        area: &mut StagingArea<'_>,
+        rows: &[u32],
+        seq: &[u32],
+    ) -> Result<Self, GpuError> {
+        Self::check(rows, seq)?;
+        let (set_input, tiles_input) = inputs;
+        let set = RowSet::staged(stream, set_input, area, rows, seq.len())?;
+        Self::upload(set, rows, seq, &mut |_, host| {
+            tiles_input.stage(stream, area, host)
         })
     }
 
@@ -74,24 +94,14 @@ impl PrefillRows {
     }
 
     /// Plans the tiles of a checked, uploaded set and uploads them with `up` (a private closure
-    /// of this type's constructors).
-    fn upload(
-        stream: &CudaStream,
-        set: RowSet,
-        rows: &[u32],
-        seq: &[u32],
-        up: Uploader<'_>,
-    ) -> Result<Self, GpuError> {
+    /// of this type's constructors); waits for nothing.
+    fn upload(set: RowSet, rows: &[u32], seq: &[u32], up: Uploader<'_>) -> Result<Self, GpuError> {
         let tiles = plan_tiles(rows, seq);
-        let uploaded = Self {
+        Ok(Self {
             set,
             tile_count: tiles.len() / 2,
             tiles: up(0, &tiles)?,
-        };
-        stream
-            .synchronize()
-            .map_err(GpuError::driver("waiting for prefill tiles"))?;
-        Ok(uploaded)
+        })
     }
 
     /// The rows.

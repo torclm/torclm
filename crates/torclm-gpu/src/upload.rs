@@ -61,7 +61,7 @@ impl<T: DeviceCopy + AnyBitPattern> UploadBuffer<T> {
     pub fn upload(&mut self, stream: &CudaStream, host: &[T]) -> Result<DeviceBuffer<T>, GpuError> {
         let driver = || GpuError::driver("uploading to a reused buffer");
         if host.is_empty() {
-            return DeviceBuffer::from_host(stream, host).map_err(driver());
+            return crate::alloc::from_host(stream, host);
         }
         if !self.reusable() || host.len() > self.capacity() {
             let capacity = if host.len() > self.capacity() {
@@ -70,10 +70,7 @@ impl<T: DeviceCopy + AnyBitPattern> UploadBuffer<T> {
                 self.capacity()
             };
             // The old allocation, if any, is freed once its last upload is dropped.
-            self.buffer = Some(
-                DeviceBuffer::zeroed(stream, capacity)
-                    .map_err(GpuError::driver("allocating an upload buffer"))?,
-            );
+            self.buffer = Some(crate::alloc::zeroed(stream, capacity)?);
         }
         let whole = self.buffer.as_ref().expect("allocated just above");
         let storage = whole

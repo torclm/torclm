@@ -10,7 +10,6 @@
 //! weight is a matrix of small integers, so every sum is exact in FP32 and the CPU computes
 //! each output with no tolerance.
 
-use cuda_core::DeviceBuffer;
 use cuda_device::vector::U32x4;
 use torclm_gpu::{Gpu, GpuError};
 
@@ -125,8 +124,7 @@ pub fn measure_streaming(
     let stream = gpu.stream();
     let host: Vec<u32> = (0..(config.bytes / 4) as u64).map(word).collect();
     let want = host.iter().fold(0, |a, w| a ^ w);
-    let src = DeviceBuffer::from_host(stream, &host)
-        .map_err(GpuError::driver("uploading the probe data"))?
+    let src = torclm_gpu::alloc::from_host(stream, &host)?
         .cast_chunks::<U32x4>()
         .map_err(|_| GpuError::KernelLaunch {
             kernel: "probe",
@@ -150,8 +148,7 @@ pub fn measure_streaming(
     for (kernel, prepare) in STREAMING_KERNELS {
         for blocks_per_sm in BLOCKS_PER_SM {
             let threads = (gpu.info().sm_count * blocks_per_sm * BLOCK_THREADS) as usize;
-            let mut out = DeviceBuffer::<u32>::zeroed(stream, threads)
-                .map_err(GpuError::driver("allocating the probe output"))?;
+            let mut out = torclm_gpu::alloc::zeroed::<u32>(stream, threads)?;
             // Prepared once, so the timed window holds the kernel and little else.
             let launch = prepare(&kernels, threads)?;
             let mut times_ms = Vec::with_capacity(config.runs);
@@ -229,12 +226,10 @@ fn measure_gemv(gpu: &Gpu, config: StreamingConfig) -> Result<StreamingRun, GpuE
         }
         want.push(to_bf16(sum));
     }
-    let w = DeviceBuffer::from_host(stream, &host)
-        .map_err(GpuError::driver("uploading the GEMV weight"))?;
-    let x = DeviceBuffer::from_host(stream, &x.iter().copied().map(to_bf16).collect::<Vec<_>>())
-        .map_err(GpuError::driver("uploading the GEMV input"))?;
-    let mut y = DeviceBuffer::<Bf16>::zeroed(stream, n)
-        .map_err(GpuError::driver("allocating the GEMV output"))?;
+    let w = torclm_gpu::alloc::from_host(stream, &host)?;
+    let x =
+        torclm_gpu::alloc::from_host(stream, &x.iter().copied().map(to_bf16).collect::<Vec<_>>())?;
+    let mut y = torclm_gpu::alloc::zeroed::<Bf16>(stream, n)?;
     // GB10 copy rule: synchronize before the data is used.
     stream
         .synchronize()

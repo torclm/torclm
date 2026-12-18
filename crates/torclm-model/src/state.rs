@@ -12,7 +12,7 @@
 
 use cuda_core::DeviceBuffer;
 use torclm_cache::{BLOCK_SIZE, blocks_for};
-use torclm_gpu::{Gpu, GpuError};
+use torclm_gpu::{Gpu, GpuError, alloc};
 use torclm_kernels::Bf16;
 
 use crate::ModelError;
@@ -207,23 +207,22 @@ impl KvCache {
             let overflow = || refused(format!("layer {index}: the size overflows"));
             let rows = slots.checked_mul(kv_heads).ok_or_else(overflow)?;
             let len = rows.checked_mul(head_dim).ok_or_else(overflow)?;
-            let driver = || GpuError::driver("allocating the KV cache");
             layers.push(match dtype {
                 KvDtype::Bf16 => {
-                    let alloc = || DeviceBuffer::<Bf16>::zeroed(gpu.stream(), len);
+                    let values = || alloc::zeroed::<Bf16>(gpu.stream(), len);
                     LayerPool::Bf16 {
-                        k: alloc().map_err(driver())?,
-                        v: alloc().map_err(driver())?,
+                        k: values()?,
+                        v: values()?,
                     }
                 }
                 KvDtype::Fp8E4m3 => {
-                    let codes = || DeviceBuffer::<u8>::zeroed(gpu.stream(), len);
-                    let scales = || DeviceBuffer::<f32>::zeroed(gpu.stream(), rows);
+                    let codes = || alloc::zeroed::<u8>(gpu.stream(), len);
+                    let scales = || alloc::zeroed::<f32>(gpu.stream(), rows);
                     LayerPool::Fp8 {
-                        k: codes().map_err(driver())?,
-                        k_scales: scales().map_err(driver())?,
-                        v: codes().map_err(driver())?,
-                        v_scales: scales().map_err(driver())?,
+                        k: codes()?,
+                        k_scales: scales()?,
+                        v: codes()?,
+                        v_scales: scales()?,
                     }
                 }
             });

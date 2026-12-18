@@ -72,6 +72,7 @@ pub fn all() -> Vec<Check> {
     checks.extend(crate::kernels_kv_fp8::all());
     checks.extend(crate::model_state::all());
     checks.extend(crate::proofs::all());
+    checks.extend(crate::staging::all());
     checks
 }
 
@@ -114,6 +115,11 @@ impl PrivateDir {
 
     pub(crate) fn open(&self, name: &str) -> Result<File, String> {
         File::open(self.0.join(name)).map_err(|e| format!("open {name}: {e}"))
+    }
+
+    /// The directory's path.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
     }
 }
 

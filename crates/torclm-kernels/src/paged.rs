@@ -22,7 +22,7 @@
 //! disjoint sets write disjoint rows of the output.
 
 use cuda_core::{CudaStream, DeviceBuffer};
-use torclm_gpu::{GpuError, UploadBuffer};
+use torclm_gpu::{FixedInput, GpuError, StagingArea, UploadBuffer};
 
 /// Token slots per block, for device code. The host's one definition is
 /// `torclm_cache::BLOCK_SIZE`; this crate keeps a copy because its kernels cannot depend on a
@@ -132,14 +132,9 @@ impl PagedRows {
         pool_blocks: usize,
     ) -> Result<Self, GpuError> {
         check_paged_rows(positions, seq, tables, table_width, pool_blocks).map_err(refusal)?;
-        let up = &mut |_: usize, host: &[u32]| fresh(stream, host, "uploading paged rows");
-        Self::upload(
-            stream,
-            (positions, seq, tables),
-            table_width,
-            pool_blocks,
-            up,
-        )
+        let up = &mut |_: usize, host: &[u32]| fresh(stream, host);
+        let rows = Self::upload((positions, seq, tables), table_width, pool_blocks, up)?;
+        waited(stream, rows, "waiting for paged rows")
     }
 
     /// [`new`](Self::new), uploading into `buffers` (positions, sequences, tables) instead of
@@ -154,13 +149,33 @@ impl PagedRows {
     ) -> Result<Self, GpuError> {
         check_paged_rows(positions, seq, tables, table_width, pool_blocks).map_err(refusal)?;
         let up = &mut |i: usize, host: &[u32]| buffers[i].upload(stream, host);
-        Self::upload(
-            stream,
-            (positions, seq, tables),
-            table_width,
-            pool_blocks,
-            up,
-        )
+        let rows = Self::upload((positions, seq, tables), table_width, pool_blocks, up)?;
+        waited(stream, rows, "waiting for paged rows")
+    }
+
+    /// The same checks as [`new`](Self::new), then each field staged into its fixed input
+    /// (positions, sequences, tables) through `area` ([`FixedInput::stage`]): queued on `stream`,
+    /// **not waited for**. The kernels queued after it on `stream` read the staged values.
+    pub fn staged(
+        stream: &CudaStream,
+        inputs: (
+            &mut FixedInput<u32>,
+            &mut FixedInput<u32>,
+            &mut FixedInput<u32>,
+        ),
+        area: &mut StagingArea<'_>,
+        (positions, seq, tables): (&[u32], &[u32], &[u32]),
+        table_width: usize,
+        pool_blocks: usize,
+    ) -> Result<Self, GpuError> {
+        check_paged_rows(positions, seq, tables, table_width, pool_blocks).map_err(refusal)?;
+        let (a, b, c) = inputs;
+        let up = &mut |i: usize, host: &[u32]| match i {
+            0 => a.stage(stream, area, host),
+            1 => b.stage(stream, area, host),
+            _ => c.stage(stream, area, host),
+        };
+        Self::upload((positions, seq, tables), table_width, pool_blocks, up)
     }
 
     /// Like [`new`](Self::new) but accepting table entries and sequences the kernels must ignore,
@@ -176,38 +191,28 @@ impl PagedRows {
         pool_blocks: usize,
     ) -> Result<Self, GpuError> {
         check_shape(positions, seq, tables, table_width).map_err(refusal)?;
-        let up = &mut |_: usize, host: &[u32]| fresh(stream, host, "uploading paged rows");
-        Self::upload(
-            stream,
-            (positions, seq, tables),
-            table_width,
-            pool_blocks,
-            up,
-        )
+        let up = &mut |_: usize, host: &[u32]| fresh(stream, host);
+        let rows = Self::upload((positions, seq, tables), table_width, pool_blocks, up)?;
+        waited(stream, rows, "waiting for paged rows")
     }
 
     /// Uploads checked rows with `up` (given the field's index and its values; it returns a
     /// buffer holding exactly those values: a private closure of this type's constructors).
+    /// Waits for nothing: the constructors that promise the copies done wait after it.
     fn upload(
-        stream: &CudaStream,
         (positions, seq, tables): (&[u32], &[u32], &[u32]),
         table_width: usize,
         pool_blocks: usize,
         up: Uploader<'_>,
     ) -> Result<Self, GpuError> {
-        let rows = Self {
+        Ok(Self {
             positions: up(0, positions)?,
             seq: up(1, seq)?,
             tables: up(2, tables)?,
             table_width,
             pool_blocks,
             positions_end: positions.iter().map(|&p| p as usize + 1).max().unwrap_or(0),
-        };
-        // The copies must finish before a kernel reads (GB10 copy rule).
-        stream
-            .synchronize()
-            .map_err(GpuError::driver("waiting for paged rows"))?;
-        Ok(rows)
+        })
     }
 
     /// The number of rows.
@@ -284,8 +289,9 @@ impl RowSet {
     /// rule). Refused with [`GpuError::KernelLaunch`] naming the entry.
     pub fn new(stream: &CudaStream, rows: &[u32], batch_rows: usize) -> Result<Self, GpuError> {
         check_row_set(rows, batch_rows).map_err(refusal)?;
-        let up = &mut |_: usize, host: &[u32]| fresh(stream, host, "uploading a row set");
-        Self::upload(stream, rows, batch_rows, up)
+        let up = &mut |_: usize, host: &[u32]| fresh(stream, host);
+        let set = Self::upload(rows, batch_rows, up)?;
+        waited(stream, set, "waiting for a row set")
     }
 
     /// [`new`](Self::new), uploading into `buffer` instead of a fresh allocation. The same check.
@@ -296,26 +302,32 @@ impl RowSet {
         batch_rows: usize,
     ) -> Result<Self, GpuError> {
         check_row_set(rows, batch_rows).map_err(refusal)?;
-        Self::upload(stream, rows, batch_rows, &mut |_, host| {
-            buffer.upload(stream, host)
+        let set = Self::upload(rows, batch_rows, &mut |_, host| buffer.upload(stream, host))?;
+        waited(stream, set, "waiting for a row set")
+    }
+
+    /// The same check as [`new`](Self::new), then the rows staged into `input` through `area`
+    /// ([`FixedInput::stage`]): queued on `stream`, **not waited for**.
+    pub fn staged(
+        stream: &CudaStream,
+        input: &mut FixedInput<u32>,
+        area: &mut StagingArea<'_>,
+        rows: &[u32],
+        batch_rows: usize,
+    ) -> Result<Self, GpuError> {
+        check_row_set(rows, batch_rows).map_err(refusal)?;
+        Self::upload(rows, batch_rows, &mut |_, host| {
+            input.stage(stream, area, host)
         })
     }
 
-    /// Uploads a checked set with `up` (a private closure of this type's constructors).
-    fn upload(
-        stream: &CudaStream,
-        rows: &[u32],
-        batch_rows: usize,
-        up: Uploader<'_>,
-    ) -> Result<Self, GpuError> {
-        let set = Self {
+    /// Uploads a checked set with `up` (a private closure of this type's constructors); waits
+    /// for nothing.
+    fn upload(rows: &[u32], batch_rows: usize, up: Uploader<'_>) -> Result<Self, GpuError> {
+        Ok(Self {
             rows: up(0, rows)?,
             batch_rows,
-        };
-        stream
-            .synchronize()
-            .map_err(GpuError::driver("waiting for a row set"))?;
-        Ok(set)
+        })
     }
 
     /// The number of rows in the set.
@@ -348,16 +360,20 @@ fn refusal(detail: String) -> GpuError {
 
 /// How the checked row types upload their fields: given a field's index and its values, a
 /// buffer holding exactly those values. Only the types' own constructors make one (a fresh
-/// allocation, or an [`UploadBuffer`], which never overwrites a live upload), so the values a
-/// type checked on the host are the values its kernels read.
+/// allocation, an [`UploadBuffer`], which never overwrites a live upload, or a [`FixedInput`],
+/// which refuses to while a view of its last values is alive), so the values a type checked on
+/// the host are the values its kernels read.
 pub(crate) type Uploader<'a> =
     &'a mut dyn FnMut(usize, &[u32]) -> Result<DeviceBuffer<u32>, GpuError>;
 
 /// `host` in a fresh device allocation, the copy waited for.
-pub(crate) fn fresh(
-    stream: &CudaStream,
-    host: &[u32],
-    what: &'static str,
-) -> Result<DeviceBuffer<u32>, GpuError> {
-    DeviceBuffer::from_host(stream, host).map_err(GpuError::driver(what))
+pub(crate) fn fresh(stream: &CudaStream, host: &[u32]) -> Result<DeviceBuffer<u32>, GpuError> {
+    torclm_gpu::alloc::from_host(stream, host)
+}
+
+/// `value` once the work queued on `stream` has run: the copies of the constructors that wait
+/// (the GB10 copy rule before 0.5.0's staging; kept for checks and tests).
+pub(crate) fn waited<T>(stream: &CudaStream, value: T, what: &'static str) -> Result<T, GpuError> {
+    stream.synchronize().map_err(GpuError::driver(what))?;
+    Ok(value)
 }
