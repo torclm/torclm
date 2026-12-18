@@ -107,8 +107,10 @@ RUN curl -fsSL --retry 3 -o /tmp/about.tar.gz \
     && rm -rf /tmp/about.tar.gz "/tmp/cargo-about-${ABOUT_VERSION}-aarch64-unknown-linux-musl" \
     && cargo-about --version
 
-# cuobjdump, for the SASS gate of programmatic dependent launch (0.5.0): `cargo xtask gpu-checks`
-# lists the SASS of the built cubins and checks what each PDL kernel does before its wait.
+# cuobjdump (and nvdisasm, which it runs for `-sass`), for the SASS gate of programmatic dependent
+# launch (0.5.0): `cargo xtask gpu-checks` lists the SASS of the built cubins and checks what each
+# PDL kernel does before its wait.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cuda-cuobjdump-13-5=13.5.37-1 \
+         cuda-nvdisasm-13-5=13.5.37-1 \
     && rm -rf /var/lib/apt/lists/*

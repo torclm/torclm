@@ -248,31 +248,31 @@ local_bytes = 0
 shared_bytes = 16560
 
 [pdl_probe_slow_writer]
-registers = 0
+registers = 8
 local_bytes = 0
 shared_bytes = 0
 
 [pdl_probe_reader_pdl]
-registers = 0
+registers = 8
 local_bytes = 0
 shared_bytes = 0
 
 [pdl_probe_reader]
-registers = 0
+registers = 8
 local_bytes = 0
 shared_bytes = 0
 
 [pdl_probe_early_read_pdl]
-registers = 0
+registers = 10
 local_bytes = 0
 shared_bytes = 0
 
 [pdl_probe_early_store_pdl]
-registers = 0
+registers = 10
 local_bytes = 0
 shared_bytes = 0
 
 [pdl_probe_exit_before_wait_pdl]
-registers = 0
+registers = 8
 local_bytes = 0
 shared_bytes = 0
