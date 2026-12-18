@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use cuda_core::{CudaStream, DeviceBuffer};
-use torclm_gpu::{EdgeType, Gpu, GpuError, GraphKeep, capture, mem_available_bytes};
+use torclm_gpu::{EdgeType, Gpu, GpuError, Kept, capture, mem_available_bytes};
 use torclm_kernels::Bf16;
 use torclm_kernels::add::AddKernels;
 use torclm_kernels::gemv::GemvKernels;
@@ -31,19 +31,26 @@ const ROUNDS: u64 = 20;
 /// BF16 bits written into the outputs before a replay: a NaN no kernel produces here.
 const POISON_BITS: u16 = 0x7fc1;
 
-/// The three kernels and every buffer they read or write, allocated once.
-struct Chain {
+/// The three kernels of the chain.
+struct ChainKernels {
     add: AddKernels,
     rmsnorm: RmsnormKernels,
     gemv: GemvKernels,
-    a: DeviceBuffer<Bf16>,
-    b: DeviceBuffer<Bf16>,
-    weight: DeviceBuffer<Bf16>,
-    w: DeviceBuffer<Bf16>,
-    sum: DeviceBuffer<Bf16>,
-    normed: DeviceBuffer<Bf16>,
-    y: DeviceBuffer<Bf16>,
 }
+
+/// Every buffer the chain reads or writes, allocated once: `a`, `b`, the norm's `weight`, the
+/// projection's `w`, then the outputs `sum`, `normed`, `y` (the indices below).
+type Bufs = [DeviceBuffer<Bf16>; 7];
+const A: usize = 0;
+const B: usize = 1;
+const SUM: usize = 4;
+const NORMED: usize = 5;
+const Y: usize = 6;
+
+/// A chain a graph owns: its kernels and its buffers.
+type Chain = Kept<ChainKernels, Bufs>;
+/// A chain several graphs share (each keeps the kernels and the buffers alive).
+type Shared = Kept<Rc<ChainKernels>, Rc<RefCell<Bufs>>>;
 
 fn bf16s(values: &[f64]) -> Vec<Bf16> {
     values.iter().map(|&v| Bf16::from_f32(v as f32)).collect()
@@ -55,77 +62,95 @@ fn buffer(gpu: &Gpu, values: &[f64]) -> Result<DeviceBuffer<Bf16>, String> {
     Ok(buffer)
 }
 
-impl Chain {
-    fn new(gpu: &Gpu) -> Result<Self, String> {
-        let ctx = gpu.context();
-        Ok(Self {
-            add: AddKernels::load(ctx).map_err(text)?,
-            rmsnorm: RmsnormKernels::load(ctx).map_err(text)?,
-            gemv: GemvKernels::load(ctx).map_err(text)?,
-            a: buffer(gpu, &random_bf16(1, ROWS * K, 2.0))?,
-            b: buffer(gpu, &random_bf16(2, ROWS * K, 2.0))?,
-            weight: buffer(gpu, &random_bf16(3, K, 1.0))?,
-            w: buffer(gpu, &random_bf16(4, N * K, 0.05))?,
-            sum: buffer(gpu, &vec![0.0; ROWS * K])?,
-            normed: buffer(gpu, &vec![0.0; ROWS * K])?,
-            y: buffer(gpu, &vec![0.0; ROWS * N])?,
-        })
-    }
+fn kernels(gpu: &Gpu) -> Result<ChainKernels, String> {
+    let ctx = gpu.context();
+    Ok(ChainKernels {
+        add: AddKernels::load(ctx).map_err(text)?,
+        rmsnorm: RmsnormKernels::load(ctx).map_err(text)?,
+        gemv: GemvKernels::load(ctx).map_err(text)?,
+    })
+}
+
+fn buffers(gpu: &Gpu) -> Result<Bufs, String> {
+    Ok([
+        buffer(gpu, &random_bf16(1, ROWS * K, 2.0))?,
+        buffer(gpu, &random_bf16(2, ROWS * K, 2.0))?,
+        buffer(gpu, &random_bf16(3, K, 1.0))?,
+        buffer(gpu, &random_bf16(4, N * K, 0.05))?,
+        buffer(gpu, &vec![0.0; ROWS * K])?,
+        buffer(gpu, &vec![0.0; ROWS * K])?,
+        buffer(gpu, &vec![0.0; ROWS * N])?,
+    ])
+}
+
+fn chain(gpu: &Gpu) -> Result<Chain, String> {
+    Ok(Kept::new(kernels(gpu)?, buffers(gpu)?))
+}
+
+fn shared(gpu: &Gpu) -> Result<Shared, String> {
+    Ok(Kept::new(
+        Rc::new(kernels(gpu)?),
+        Rc::new(RefCell::new(buffers(gpu)?)),
+    ))
+}
+
+/// Another handle on the same shared chain.
+fn share(chain: &Shared) -> Shared {
+    Kept::new(Rc::clone(chain.modules()), Rc::clone(chain.buffers()))
+}
+
+/// The chain's work, on an owned or a shared chain.
+trait ChainOps {
+    /// Runs `f` on the kernels and the buffers.
+    fn with<R>(&mut self, f: impl FnOnce(&ChainKernels, &mut Bufs) -> R) -> R;
 
     /// Queues the three launches on `stream`: `sum = a + b`, `normed = rmsnorm(sum)`,
     /// `y = normed . w^T`.
     fn record(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
-        self.add
-            .add(stream, &self.a, &self.b, &mut self.sum, ROWS * K)?;
-        self.rmsnorm.rmsnorm(
-            stream,
-            &self.sum,
-            &self.weight,
-            &mut self.normed,
-            ROWS,
-            K,
-            EPS,
-        )?;
-        self.gemv
-            .rows(stream, &self.normed, &self.w, ROWS, N, K, &mut self.y)
+        self.with(|k, b| {
+            let [a, bb, weight, w, sum, normed, y] = b;
+            k.add.add(stream, a, bb, sum, ROWS * K)?;
+            k.rmsnorm
+                .rmsnorm(stream, sum, weight, normed, ROWS, K, EPS)?;
+            k.gemv.rows(stream, normed, w, ROWS, N, K, y)
+        })
     }
 
     /// New inputs `a` and `b` in place (same addresses), from `seed`; waits for the copy.
     fn set_inputs(&mut self, gpu: &Gpu, seed: u64) -> Result<(), String> {
-        let stream = gpu.stream();
-        self.a
-            .copy_from_host(stream, &bf16s(&random_bf16(seed * 2 + 10, ROWS * K, 2.0)))
-            .map_err(text)?;
-        self.b
-            .copy_from_host(stream, &bf16s(&random_bf16(seed * 2 + 11, ROWS * K, 2.0)))
-            .map_err(text)
+        self.with(|_, b| {
+            let stream = gpu.stream();
+            b[A].copy_from_host(stream, &bf16s(&random_bf16(seed * 2 + 10, ROWS * K, 2.0)))
+                .map_err(text)?;
+            b[B].copy_from_host(stream, &bf16s(&random_bf16(seed * 2 + 11, ROWS * K, 2.0)))
+                .map_err(text)
+        })
     }
 
     /// Writes [`POISON_BITS`] into every output, so a replay that wrote nothing is seen.
     fn poison_outputs(&mut self, gpu: &Gpu) -> Result<(), String> {
-        let stream = gpu.stream();
-        let poison = |n| vec![Bf16::from_bits(POISON_BITS); n];
-        self.sum
-            .copy_from_host(stream, &poison(ROWS * K))
-            .map_err(text)?;
-        self.normed
-            .copy_from_host(stream, &poison(ROWS * K))
-            .map_err(text)?;
-        self.y
-            .copy_from_host(stream, &poison(ROWS * N))
-            .map_err(text)
+        self.with(|_, b| {
+            let stream = gpu.stream();
+            for (i, n) in [(SUM, ROWS * K), (NORMED, ROWS * K), (Y, ROWS * N)] {
+                b[i].copy_from_host(stream, &vec![Bf16::from_bits(POISON_BITS); n])
+                    .map_err(text)?;
+            }
+            Ok(())
+        })
     }
 
     /// The bits of every output, once the queued work is done.
-    fn outputs(&self, gpu: &Gpu) -> Result<Vec<u16>, String> {
-        let stream = gpu.stream();
-        let mut bits = Vec::with_capacity(2 * ROWS * K + ROWS * N);
-        for out in [&self.sum, &self.normed, &self.y] {
-            let host = out.to_host_vec(stream).map_err(text)?;
-            bits.extend(host.iter().map(|v| v.to_bits()));
-        }
-        stream.synchronize().map_err(text)?;
-        Ok(bits)
+    fn outputs(&mut self, gpu: &Gpu) -> Result<Vec<u16>, String> {
+        self.with(|_, b| {
+            let stream = gpu.stream();
+            let mut bits = Vec::with_capacity(2 * ROWS * K + ROWS * N);
+            for i in [SUM, NORMED, Y] {
+                let host = b[i].to_host_vec(stream).map_err(text)?;
+                bits.extend(host.iter().map(|v| v.to_bits()));
+            }
+            stream.synchronize().map_err(text)?;
+            Ok(bits)
+        })
     }
 
     /// The eager chain's bits for the current inputs.
@@ -136,21 +161,17 @@ impl Chain {
     }
 }
 
-/// Every buffer the chain's launches use (the kernels' modules hold no step data).
-impl GraphKeep for Chain {
-    fn addresses(&self) -> Vec<u64> {
-        [
-            &self.a,
-            &self.b,
-            &self.weight,
-            &self.w,
-            &self.sum,
-            &self.normed,
-            &self.y,
-        ]
-        .into_iter()
-        .flat_map(GraphKeep::addresses)
-        .collect()
+impl ChainOps for Chain {
+    fn with<R>(&mut self, f: impl FnOnce(&ChainKernels, &mut Bufs) -> R) -> R {
+        let (k, b) = self.parts();
+        f(k, b)
+    }
+}
+
+impl ChainOps for Shared {
+    fn with<R>(&mut self, f: impl FnOnce(&ChainKernels, &mut Bufs) -> R) -> R {
+        let (k, b) = self.parts();
+        f(k, &mut b.borrow_mut())
     }
 }
 
@@ -167,7 +188,7 @@ fn same_bits(round: u64, replay: &[u16], eager: &[u16]) -> Result<(), String> {
 
 pub(super) fn replay_changed_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     // The graph owns the chain: its buffers live as long as it can launch over them.
-    let mut graph = capture(gpu.stream(), Chain::new(gpu)?, |s, c| c.record(s)).map_err(text)?;
+    let mut graph = capture(gpu.stream(), chain(gpu)?, |s, c| c.record(s)).map_err(text)?;
     let nodes = graph.kernel_nodes().map_err(text)?;
     let edges = graph.edge_types().map_err(text)?;
     println!("INFO proof_graph_replay_changed_inputs: {nodes} kernel nodes, edges {edges:?}");
@@ -187,7 +208,7 @@ pub(super) fn replay_changed_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), St
         }
         chain.poison_outputs(gpu)?;
         graph.launch(gpu.stream()).map_err(text)?;
-        let replay = graph.keep().outputs(gpu)?;
+        let replay = graph.keep_mut().outputs(gpu)?;
         same_bits(round, &replay, &eager)?;
         previous = Some(eager);
     }
@@ -199,10 +220,10 @@ const MEASURED_GRAPHS: usize = 32;
 
 pub(super) fn memory(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     // Every graph shares one chain (each keeps it alive), so only graphs are measured.
-    let chain = Rc::new(RefCell::new(Chain::new(gpu)?));
-    let record = |s: &CudaStream, c: &mut Rc<RefCell<Chain>>| c.borrow_mut().record(s);
+    let chain = shared(gpu)?;
+    let record = |s: &CudaStream, c: &mut Shared| c.record(s);
     // One graph first, so module loads and first-capture costs are outside the measure.
-    let warm = capture(gpu.stream(), Rc::clone(&chain), record).map_err(text)?;
+    let warm = capture(gpu.stream(), share(&chain), record).map_err(text)?;
     warm.launch(gpu.stream()).map_err(text)?;
     gpu.stream().synchronize().map_err(text)?;
     let read = || -> Result<(u64, u64), String> {
@@ -213,7 +234,7 @@ pub(super) fn memory(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let before = read()?;
     let mut graphs = Vec::with_capacity(MEASURED_GRAPHS);
     for _ in 0..MEASURED_GRAPHS {
-        let graph = capture(gpu.stream(), Rc::clone(&chain), record).map_err(text)?;
+        let graph = capture(gpu.stream(), share(&chain), record).map_err(text)?;
         // The first launch uploads the graph to the device: counted with it.
         graph.launch(gpu.stream()).map_err(text)?;
         graphs.push(graph);
@@ -240,9 +261,9 @@ pub(super) fn memory(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 const CAPTURES: u64 = 20;
 
 pub(super) fn capture_beside_retirement(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let chain = Rc::new(RefCell::new(Chain::new(gpu)?));
-    chain.borrow_mut().set_inputs(gpu, 99)?;
-    let eager = chain.borrow_mut().eager(gpu)?;
+    let mut chain = shared(gpu)?;
+    chain.set_inputs(gpu, 99)?;
+    let eager = chain.eager(gpu)?;
     let stop = AtomicBool::new(false);
     let worked = AtomicU64::new(0);
     let context = gpu.context().clone();
@@ -271,19 +292,19 @@ pub(super) fn capture_beside_retirement(gpu: &Gpu, _scratch: &Path) -> Result<()
             }
             let mut during = 0;
             for round in 0..CAPTURES {
-                let graph = capture(gpu.stream(), Rc::clone(&chain), |s, c| {
+                let graph = capture(gpu.stream(), share(&chain), |s, c| {
                     let start = worked.load(Ordering::Relaxed);
                     // Host sleeps between the launches widen the capture window; sleeping is
                     // not a driver call, so it is allowed while capturing.
-                    c.borrow_mut().record(s)?;
+                    c.record(s)?;
                     std::thread::sleep(Duration::from_millis(2));
                     during += worked.load(Ordering::Relaxed) - start;
                     Ok(())
                 })
                 .map_err(|e| format!("capture {round}: {e}"))?;
-                chain.borrow_mut().poison_outputs(gpu)?;
+                chain.poison_outputs(gpu)?;
                 graph.launch(gpu.stream()).map_err(text)?;
-                same_bits(round, &chain.borrow().outputs(gpu)?, &eager)?;
+                same_bits(round, &chain.outputs(gpu)?, &eager)?;
             }
             println!(
                 "INFO proof_capture_beside_retirement: the other thread made {during} rounds of \
@@ -304,12 +325,12 @@ pub(super) fn capture_beside_retirement(gpu: &Gpu, _scratch: &Path) -> Result<()
 
 pub(super) fn panic_ends_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let stream = gpu.stream();
-    let chain = Chain::new(gpu)?;
+    let planted = chain(gpu)?;
     // A planted panic after the first launches were recorded; its message is kept off the log.
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        capture(stream, chain, |s, c| {
+        capture(stream, planted, |s, c| {
             c.record(s)?;
             panic!("a planted panic inside a capture");
         })
@@ -327,18 +348,18 @@ pub(super) fn panic_ends_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
     if probe.to_host_vec(stream).map_err(text)? != [1, 2, 3] {
         return Err("a copy on the stream after the panic came back changed".into());
     }
-    let mut graph = capture(stream, Chain::new(gpu)?, |s, c| c.record(s))
+    let mut graph = capture(stream, chain(gpu)?, |s, c| c.record(s))
         .map_err(|e| format!("a capture after the panic: {e}"))?;
     graph.keep_mut().set_inputs(gpu, 7)?;
     let eager = graph.keep_mut().eager(gpu)?;
     graph.keep_mut().poison_outputs(gpu)?;
     graph.launch(stream).map_err(text)?;
-    same_bits(0, &graph.keep().outputs(gpu)?, &eager)
+    same_bits(0, &graph.keep_mut().outputs(gpu)?, &eager)
 }
 
 pub(super) fn refuses_moved_buffer(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let stream = gpu.stream();
-    let mut graph = capture(stream, Chain::new(gpu)?, |s, c| c.record(s))
+    let mut graph = capture(stream, chain(gpu)?, |s, c| c.record(s))
         .map_err(text)?
         .named("three-launch chain");
     graph.launch(stream).map_err(text)?;
@@ -346,7 +367,10 @@ pub(super) fn refuses_moved_buffer(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
     graph.keep_mut().poison_outputs(gpu)?;
     // Replace input `a` with a new buffer of the same size: the captured one is freed.
     let fresh = buffer(gpu, &random_bf16(77, ROWS * K, 2.0))?;
-    drop(std::mem::replace(&mut graph.keep_mut().a, fresh));
+    drop(std::mem::replace(
+        &mut graph.keep_mut().buffers_mut()[A],
+        fresh,
+    ));
     match graph.launch(stream) {
         Err(GpuError::GraphKeepMoved { name, detail }) => {
             println!("INFO proof_graph_refuses_moved_buffer: refused: graph `{name}`: {detail}");
@@ -354,7 +378,7 @@ pub(super) fn refuses_moved_buffer(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
         Err(e) => return Err(format!("refused for another reason: {e}")),
         Ok(()) => return Err("the graph replayed over a replaced (freed) buffer".into()),
     }
-    let untouched = graph.keep().outputs(gpu)?;
+    let untouched = graph.keep_mut().outputs(gpu)?;
     match untouched.iter().position(|&b| b != POISON_BITS) {
         None => Ok(()),
         Some(i) => Err(format!(

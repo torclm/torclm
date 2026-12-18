@@ -6,12 +6,10 @@
 //! so a dependent that reads or writes before its wait meets the writer mid-flight: the planted
 //! breaches must be caught at least once in [`TRIES`], the contract form never.
 
-use std::cell::RefCell;
 use std::path::Path;
-use std::rc::Rc;
 
 use cuda_core::{CudaStream, DeviceBuffer};
-use torclm_gpu::{EdgeType, Gpu, GpuError, Graph, GraphKeep, capture};
+use torclm_gpu::{EdgeType, Gpu, GpuError, Graph, Kept, capture};
 use torclm_kernels::launches;
 use torclm_kernels::pdl_probe::PdlProbeKernels;
 
@@ -34,16 +32,6 @@ struct Probe {
     out: DeviceBuffer<u32>,
     /// A second buffer for the middle kernel of a chain.
     middle: DeviceBuffer<u32>,
-}
-
-/// Every buffer the probe's launches use.
-impl GraphKeep for Probe {
-    fn addresses(&self) -> Vec<u64> {
-        [&self.src, &self.dst, &self.out, &self.middle]
-            .into_iter()
-            .flat_map(GraphKeep::addresses)
-            .collect()
-    }
 }
 
 /// The source pattern of try `t`: distinct per try and value, never the poison.
@@ -307,34 +295,82 @@ pub(super) fn planted_exit_chain(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
     )
 }
 
-/// A probe shared by several graphs, each keeping it alive.
-type Shared = Rc<RefCell<Probe>>;
+/// What a probe graph owns: the kernels and the buffers `src`, `dst`, `out`, `middle`.
+type ProbeKeep = Kept<PdlProbeKernels, [DeviceBuffer<u32>; 4]>;
+const SRC: usize = 0;
+const DST: usize = 1;
+const OUT: usize = 2;
+const MIDDLE: usize = 3;
 
-/// Captures the slow writer then `second` on the stream, over the shared probe.
-fn capture_pair(
-    gpu: &Gpu,
-    probe: &Shared,
-    second: fn(&mut Probe, &CudaStream) -> Result<(), GpuError>,
-) -> Result<Graph<Shared>, String> {
-    capture(gpu.stream(), Rc::clone(probe), |s, p| {
-        let mut p = p.borrow_mut();
-        p.writer(s)?;
-        second(&mut p, s)
+/// The second launch of a captured pair, over the kernels and the buffers.
+type Second =
+    fn(&PdlProbeKernels, &mut [DeviceBuffer<u32>; 4], &CudaStream) -> Result<(), GpuError>;
+
+fn reader_pdl(
+    k: &PdlProbeKernels,
+    b: &mut [DeviceBuffer<u32>; 4],
+    s: &CudaStream,
+) -> Result<(), GpuError> {
+    let [_, dst, out, _] = b;
+    k.reader(s, dst, out, N, true)
+}
+
+fn early_read(
+    k: &PdlProbeKernels,
+    b: &mut [DeviceBuffer<u32>; 4],
+    s: &CudaStream,
+) -> Result<(), GpuError> {
+    let [_, dst, out, _] = b;
+    k.early_read(s, dst, out, N)
+}
+
+/// Captures the slow writer then `second` over buffers and kernels of its own.
+fn capture_pair(gpu: &Gpu, second: Second) -> Result<Graph<ProbeKeep>, String> {
+    let stream = gpu.stream();
+    let zeroed = || DeviceBuffer::<u32>::zeroed(stream, N).map_err(text);
+    let keep = Kept::new(
+        PdlProbeKernels::load(gpu.context()).map_err(text)?,
+        [zeroed()?, zeroed()?, zeroed()?, zeroed()?],
+    );
+    stream.synchronize().map_err(text)?;
+    capture(stream, keep, |s, kept| {
+        let (k, b) = kept.parts();
+        {
+            let [src, dst, _, _] = &mut *b;
+            k.slow_writer(s, src, dst, N, DELAY_CYCLES)?;
+        }
+        second(k, b, s)
     })
     .map_err(text)
 }
 
-fn reader_pdl(p: &mut Probe, s: &CudaStream) -> Result<(), GpuError> {
-    p.reader(s, true)
-}
-
-fn early_read(p: &mut Probe, s: &CudaStream) -> Result<(), GpuError> {
-    p.early_read(s)
+/// [`tries`] for a graph: each try resets the graph's buffers in place, replays it, and judges
+/// its `out`.
+fn replay_tries(gpu: &Gpu, graph: &mut Graph<ProbeKeep>) -> Result<Vec<(usize, usize)>, String> {
+    let stream = gpu.stream();
+    (0..TRIES)
+        .map(|t| {
+            let want = pattern(t);
+            let b = graph.keep_mut().buffers_mut();
+            b[SRC].copy_from_host(stream, &want).map_err(text)?;
+            b[DST]
+                .copy_from_host(stream, &vec![POISON; N])
+                .map_err(text)?;
+            b[OUT].copy_from_host(stream, &vec![0; N]).map_err(text)?;
+            b[MIDDLE]
+                .copy_from_host(stream, &vec![0; N])
+                .map_err(text)?;
+            graph.launch(stream).map_err(text)?;
+            Ok(damage(
+                &Probe::read(gpu, &graph.keep().buffers()[OUT])?,
+                &want,
+            ))
+        })
+        .collect()
 }
 
 pub(super) fn edge_survives_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let probe = Rc::new(RefCell::new(Probe::new(gpu)?));
-    let graph = capture_pair(gpu, &probe, reader_pdl)?;
+    let graph = capture_pair(gpu, reader_pdl)?;
     let edges = graph.edge_types().map_err(text)?;
     let nodes = graph.kernel_nodes().map_err(text)?;
     println!("INFO proof_pdl_edge_survives_capture: {nodes} kernel nodes, edges {edges:?}");
@@ -349,19 +385,10 @@ pub(super) fn edge_survives_capture(gpu: &Gpu, _scratch: &Path) -> Result<(), St
 }
 
 pub(super) fn order_in_replayed_graph(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
-    let probe = Rc::new(RefCell::new(Probe::new(gpu)?));
-    let ordered = capture_pair(gpu, &probe, reader_pdl)?;
-    let breached = capture_pair(gpu, &probe, early_read)?;
-    let replays = |graph: &Graph<Shared>| {
-        tries(
-            gpu,
-            &mut probe.borrow_mut(),
-            &mut |_, s| graph.launch(s),
-            out,
-        )
-    };
-    let kept = replays(&ordered)?;
-    let control = replays(&breached)?;
+    let mut ordered = capture_pair(gpu, reader_pdl)?;
+    let mut breached = capture_pair(gpu, early_read)?;
+    let kept = replay_tries(gpu, &mut ordered)?;
+    let control = replay_tries(gpu, &mut breached)?;
     clean("proof_pdl_order_in_replayed_graph (contract form)", &kept)?;
     caught(
         "proof_pdl_order_in_replayed_graph control (early read)",
@@ -369,8 +396,6 @@ pub(super) fn order_in_replayed_graph(gpu: &Gpu, _scratch: &Path) -> Result<(), 
     )
 }
 
-/// Every refusal of the probe's launchers (a buffer shorter than `n`, `n` zero, zero blocks)
-/// returns `KernelLaunch` and launches nothing.
 pub(super) fn probe_refusals_launch_nothing(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let mut p = Probe::new(gpu)?;
     let s = gpu.stream();

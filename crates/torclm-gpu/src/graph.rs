@@ -9,7 +9,8 @@
 //! [`Graph<K>`] keeps it and drops it only after the driver objects are destroyed. So no buffer a
 //! replay reads or writes can be freed while the graph can still launch, and [`Graph::launch`] is
 //! safe. [`Graph::keep_mut`] changes the contents between replays (new inputs in place), never
-//! the addresses. `K` implements [`GraphKeep`], which lists the device addresses it owns:
+//! the addresses. `K` implements [`GraphKeep`] (an `unsafe` trait, implemented here only for
+//! device data and [`Kept`]), which lists the device addresses it owns:
 //! [`capture`] stores them, and [`Graph::launch`] compares them with the current ones and refuses
 //! to replay when one changed (a buffer replaced through `keep_mut`, whose old allocation may be
 //! freed), so safe code cannot make a replay touch freed memory.
@@ -73,35 +74,70 @@ impl EdgeType {
     }
 }
 
-/// What a graph keeps, as the device addresses its captured launches use: every allocation it
-/// owns, in a fixed order. A replay is refused when the list differs from the one taken at
-/// capture. Implement it by listing every device buffer of the type (the kernels' modules hold
-/// no step data); an implementation that leaves a buffer out lets that buffer be replaced
-/// unseen.
-pub trait GraphKeep {
-    /// The device addresses (and sizes, where they matter) of what `self` owns, in a fixed order.
+/// What a graph keeps, as the device addresses its captured launches use, in a fixed order. A
+/// replay is refused when the list differs from the one taken at capture.
+///
+/// # Safety
+///
+/// [`addresses`](Self::addresses) must return the address (and size) of every device
+/// allocation the captured work reads or writes, so that replacing any of them changes the list.
+/// The kernel modules the graph's launches use must not be replaceable or droppable through
+/// `&mut Self` (or through `&Self`): a graph keeps their function handles. The implementations
+/// here keep both rules: device data ([`DeviceData`]: buffers and plain collections of them,
+/// which hold no module) and [`Kept`], which holds its modules where no `&mut` reaches them.
+pub unsafe trait GraphKeep {
+    /// The device addresses and sizes of what `self` owns, in a fixed order.
     fn addresses(&self) -> Vec<u64>;
 }
 
-impl GraphKeep for () {
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Device buffers and plain collections of them: no kernel module inside, so any of it may be
+/// reachable mutably (a replaced buffer changes the address list). Sealed: implemented here only.
+pub trait DeviceData: GraphKeep + sealed::Sealed {}
+
+impl sealed::Sealed for () {}
+impl DeviceData for () {}
+// SAFETY: no device allocation and no module.
+unsafe impl GraphKeep for () {
     fn addresses(&self) -> Vec<u64> {
         Vec::new()
     }
 }
 
-impl<T: DeviceCopy> GraphKeep for DeviceBuffer<T> {
+impl<T: DeviceCopy> sealed::Sealed for DeviceBuffer<T> {}
+impl<T: DeviceCopy> DeviceData for DeviceBuffer<T> {}
+// SAFETY: one allocation, listed by address and size; no module.
+unsafe impl<T: DeviceCopy> GraphKeep for DeviceBuffer<T> {
     fn addresses(&self) -> Vec<u64> {
         vec![self.cu_deviceptr(), self.num_bytes() as u64]
     }
 }
 
-impl<T: GraphKeep> GraphKeep for Vec<T> {
+impl<T: DeviceData> sealed::Sealed for Vec<T> {}
+impl<T: DeviceData> DeviceData for Vec<T> {}
+// SAFETY: every element's allocations, in order (a changed length changes the list's length).
+unsafe impl<T: DeviceData> GraphKeep for Vec<T> {
     fn addresses(&self) -> Vec<u64> {
         self.iter().flat_map(GraphKeep::addresses).collect()
     }
 }
 
-impl<A: GraphKeep, B: GraphKeep> GraphKeep for (A, B) {
+impl<T: DeviceData, const N: usize> sealed::Sealed for [T; N] {}
+impl<T: DeviceData, const N: usize> DeviceData for [T; N] {}
+// SAFETY: every element's allocations, in order; no module.
+unsafe impl<T: DeviceData, const N: usize> GraphKeep for [T; N] {
+    fn addresses(&self) -> Vec<u64> {
+        self.iter().flat_map(GraphKeep::addresses).collect()
+    }
+}
+
+impl<A: DeviceData, B: DeviceData> sealed::Sealed for (A, B) {}
+impl<A: DeviceData, B: DeviceData> DeviceData for (A, B) {}
+// SAFETY: both parts' allocations, in order; no module.
+unsafe impl<A: DeviceData, B: DeviceData> GraphKeep for (A, B) {
     fn addresses(&self) -> Vec<u64> {
         let mut all = self.0.addresses();
         all.extend(self.1.addresses());
@@ -109,21 +145,62 @@ impl<A: GraphKeep, B: GraphKeep> GraphKeep for (A, B) {
     }
 }
 
-impl<A: GraphKeep, B: GraphKeep, C: GraphKeep> GraphKeep for (A, B, C) {
-    fn addresses(&self) -> Vec<u64> {
-        let mut all = self.0.addresses();
-        all.extend(self.1.addresses());
-        all.extend(self.2.addresses());
-        all
-    }
-}
-
-/// Shared by several graphs. While another borrow holds it mutably, its addresses cannot be read,
-/// and the list holds one value no address is ([`UNREADABLE`]), so a launch then refuses.
-impl<T: GraphKeep> GraphKeep for Rc<RefCell<T>> {
+impl<T: DeviceData> sealed::Sealed for Rc<RefCell<T>> {}
+impl<T: DeviceData> DeviceData for Rc<RefCell<T>> {}
+/// Device data shared by several graphs (and the code that changes their inputs). While another
+/// borrow holds it mutably, its addresses cannot be read, and the list holds one value no address
+/// is ([`UNREADABLE`]), so a launch then refuses.
+// SAFETY: `T: DeviceData` holds no module, so replacing the whole value through the `RefCell`
+// only changes addresses, which `launch` sees; its allocations are listed as `T` lists them.
+unsafe impl<T: DeviceData> GraphKeep for Rc<RefCell<T>> {
     fn addresses(&self) -> Vec<u64> {
         self.try_borrow()
             .map_or_else(|_| vec![UNREADABLE], |t| t.addresses())
+    }
+}
+
+/// What a graph keeps when its launches need kernel modules: the modules `M` (moved in, then
+/// reachable only through `&M`, so never replaced or dropped while the graph lives) and the
+/// device data `B` (reachable mutably, its addresses checked on every launch). `M` must not offer
+/// to replace a module through `&M` (no `RefCell` or `Mutex` around a module): the kernels'
+/// loaded-module types do not.
+pub struct Kept<M, B> {
+    modules: M,
+    buffers: B,
+}
+
+impl<M, B: DeviceData> Kept<M, B> {
+    /// The modules and the device data a graph will keep.
+    pub fn new(modules: M, buffers: B) -> Self {
+        Self { modules, buffers }
+    }
+
+    /// The kernel modules, to launch.
+    pub fn modules(&self) -> &M {
+        &self.modules
+    }
+
+    /// The device data.
+    pub fn buffers(&self) -> &B {
+        &self.buffers
+    }
+
+    /// The device data, to change contents in place (a replaced buffer makes launches refuse).
+    pub fn buffers_mut(&mut self) -> &mut B {
+        &mut self.buffers
+    }
+
+    /// The modules and the device data mutably at once, to record or run launches.
+    pub fn parts(&mut self) -> (&M, &mut B) {
+        (&self.modules, &mut self.buffers)
+    }
+}
+
+// SAFETY: the device data's allocations are listed as `B: DeviceData` lists them; the modules are
+// private and reachable only through `&M`, so `&mut Kept` cannot replace or drop them.
+unsafe impl<M, B: DeviceData> GraphKeep for Kept<M, B> {
+    fn addresses(&self) -> Vec<u64> {
+        self.buffers.addresses()
     }
 }
 
