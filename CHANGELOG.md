@@ -4,7 +4,9 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
-Planned as 0.4.0: an FP8 KV cache and FP8 activations for prompts (W8A8), both on by default for the FP8 checkpoints and both off for the BF16 one. With either FP8 checkpoint the first token of a 4,000-token prompt comes in 0.71 to 0.74 s instead of 1.00, the KV cache holds 254,192 tokens instead of 131,072 in the same 18 GiB, and one request decodes about 16 % faster at a 32,000-token context; at short contexts decode is unchanged. Each option is a lossy mode held to its own references, made before the engine first ran it. Qwen's checkpoint keeps one diagnosed exception on one prompt. `--exact`, and `--kv-cache-dtype bf16 --gemm-a bf16`, still give 0.3.0's results line for line ([precision](docs/serving.md#precision), [measuring speed](docs/bench.md#fp8-kv-cache-and-fp8-activations-receipts-of-040s-code)).
+## [0.4.0] - 2026-12-18
+
+An FP8 KV cache and FP8 activations for prompts (W8A8), both on by default for the FP8 checkpoints and both off for the BF16 one. With either FP8 checkpoint the first token of a 4,000-token prompt comes in 0.71 to 0.74 s instead of 1.00, the KV cache holds 254,192 tokens instead of 131,072 in the same 18 GiB, and one request decodes about 16 % faster at a 32,000-token context; at short contexts decode is unchanged. Each option is a lossy mode held to its own references, made before the engine first ran it. Qwen's checkpoint keeps one diagnosed exception on one prompt. `--exact`, and `--kv-cache-dtype bf16 --gemm-a bf16`, still give 0.3.0's results line for line ([precision](docs/serving.md#precision), [measuring speed](docs/bench.md#fp8-kv-cache-and-fp8-activations-receipts-of-040s-code)).
 
 ### Added
 
@@ -28,6 +30,7 @@ Measured on a DGX Spark on 17 December 2026 on `main` at `b4f4414` (the 0.4.0 wo
 - **Targets met**: the pool (254,192 tokens, about 254,000 planned); decode at 32K at least 10 % faster (+16.5 %, +16.3 %; the design's estimate was about 20 %); decode at short contexts within 3 % (0.991 to 1.009); W8A8 alone at least 15 % faster to the first token at 4K and 32K on both checkpoints, decode within 3 % (Qwen 0.703 and 0.836, NVIDIA with `qkv` kept 0.735 and 0.848, decode 0.986 to 1.002); a 4K prompt in 0.65 to 0.75 s.
 - **Missed, stated**: with both options on, NVIDIA's 32K first token is 13.8 % faster than 0.3.0, not 15 %: FP8 KV adds about 1.5 % to prompt attention (0.862 against 0.848 for W8A8 alone). The prompt-attention kernel on an FP8 pool takes 1.023 to 1.025 of the BF16 kernel's time at 4K and 1.031 to 1.032 at 32K, against a 3 % target. The W8A8 GEMM with its standalone quantizer is 1.53 to 1.55 times faster than the FP8-weights GEMM on gate/up, 1.35 to 1.48 on q/k/v, `o` and `down`, against 1.5; in the model the norm and SwiGLU write the codes for q/k/v, gate/up and `down` ([kernels](docs/kernels.md#040-what-fell-short)). A prompt that finds 32K tokens in the prefix cache takes 2.8 % (Qwen) and 4.4 % (NVIDIA) longer with FP8 KV (0.138 and 0.139 s against 0.134 and 0.133).
 - The GPU checks, both passes: BF16 191 pass; `Qwen/Qwen3-8B-FP8` 191 pass and two lines fail as diagnosed (below); `nvidia/Qwen3-8B-FP8` 194 pass. Corpus NLL difference against each configuration's references: Qwen 0.003500 (limit 0.010606), 0.013290 with YaRN (0.025890); NVIDIA 0.000202 (0.015098), 0.002934 (0.016123). FP8 KV alone and FP8 activations alone (NVIDIA's with `qkv` kept) pass their own references on each FP8 checkpoint, both passes, with no failing line.
+- **On the release's own code** (commit `eb4233d` of the release pull request; its later commits change only documentation), on the same machine on 17 and 18 December 2026, CI idle and no other process on the GPU: the GPU checks give the same verdict lines as `b4f4414`'s, figure for figure, in both passes, on every configuration above (the three defaults, FP8 KV and FP8 activations each alone, nothing on, BF16's FP8 KV opt-in), under `--exact` on the three checkpoints and on the long sets; the only failing lines are the diagnosed ones stated below. compute-sanitizer finds no error on the kernels changed since 0.3.0 (memcheck, racecheck and synccheck on the reduced cases of the FP8 KV store and read, FP8 decode and prompt attention, the W8A8 GEMM and its quantizers, and the FP8 accumulation probe). One more A-B-B-A round against the 0.3.0 binary at the defaults put every workload on every checkpoint within 1.3 % of the figures above (0.9954 to 1.0125), and decode at 32K at 18.6 tokens/s on both FP8 checkpoints.
 - vLLM 0.35.0 on the same machine with an FP8 KV cache, for information: a 4K prompt's first token in 0.48 to 0.56 s, one request at 22.6 to 24.9 tokens/s after a short prompt and 18.2 to 19.9 at 32K ([measuring speed](docs/bench.md#vllm-on-the-same-machine-for-information)).
 
 ### Limits
@@ -217,7 +220,8 @@ Honest limits of 0.1.0:
 - **No proxy support for hub downloads**: `HTTPS_PROXY` and the like are ignored; behind a proxy, download with `hf download` and run TorcLM on the cache (`--offline`).
 - **No packages**: one archive for aarch64 Linux, `sm_121a`; other machines build from source.
 
-[Unreleased]: https://github.com/torclm/torclm/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/torclm/torclm/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/torclm/torclm/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/torclm/torclm/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/torclm/torclm/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/torclm/torclm/releases/tag/v0.1.0
