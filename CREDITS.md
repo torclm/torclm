@@ -51,5 +51,6 @@ Format: `repo@sha:path`, the repository, the commit that was read, and the file.
 | Decode CUDA graphs keyed by a bucketed context length (TorcLM's split bucket), captured at start-up, a capture that fails turning graphs off and saying so | `EricLBuehler/mistral.rs@3de766de0d2742f8362eef532d76f2be354bf9aa:docs/src/content/docs/developer/inference-runtime.md`, `antirez/ds4@f9d70f7b2b962523c4d93624d1ff1651153031df:ds4_cuda.cu` |
 | A graph per batch shape with the launch bounds in its key, the step's positions staged on the device so one graph replays at any position | `jesdga95/basalt@b8ff2114e7ca8837f008a5ecd1ef718a49990c3f:docs/architecture/batching.md` |
 | Full graphs for decode-only steps padded up to a captured size, and the `--enforce-eager` switch that turns them off | `vllm-project/vllm@1a183c90e455653c58c45b25d4c6c8baf73681b6:docs/design/cuda_graphs.md` |
+| Prefetching a projection's weights into the L2 before the programmatic-dependent-launch wait: weights are constant for the session, so the prefetch cannot read a stale value, and the weight stream starts during the previous kernel's tail | `bitemyapp/inferrous@405bfd3d6add76d615609e7540ac48831af4979a:docs/qwen3-8b-w8a8/benchmarks.md` |
 
 Thanks to the people behind these projects, and to NVIDIA for [cuda-oxide](https://github.com/NVIDIA/cuda-rust), on which the kernels are built.

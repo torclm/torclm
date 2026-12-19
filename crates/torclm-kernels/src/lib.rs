@@ -34,6 +34,7 @@ pub mod mma_tile;
 pub mod paged;
 pub mod pdl;
 pub mod pdl_probe;
+pub mod prefetch;
 pub mod probe;
 pub mod qk_norm_rope;
 pub mod registry;

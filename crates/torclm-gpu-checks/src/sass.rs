@@ -7,8 +7,9 @@
 //! non-coherent path, and the wait carries no memory clobber), so the source is not enough: the
 //! gate reads `cuobjdump -sass` of the compiled cubins and fails an entry that, before its first
 //! wait, has a global load, a global store or reduction, an `EXIT` or the trigger, whose wait is
-//! predicated or jumped over, or that has no wait. Planted kernels must show their breach, which
-//! proves the gate can fail. The idea is TensorFold's early-load check (see `CREDITS.md`).
+//! predicated or jumped over, or that has no wait. An L2 prefetch above the wait is allowed and
+//! named on the entry's line ([`PREFETCH_OPCODES`], 0.5.0 T7). Planted kernels must show their
+//! breach, which proves the gate can fail. The idea is TensorFold's early-load check (see `CREDITS.md`).
 //!
 //! On `sm_121a`, `griddepcontrol.wait` is spelled `ACQBULK` and `griddepcontrol.launch_dependents`
 //! `PREEXIT` (the spellings are recorded with the first run of the gate; a wrong spelling makes
@@ -34,6 +35,14 @@ const LOAD_OPCODES: &[&str] = &["LDG", "LD", "LDGSTS", "UTMALDG", "UBLKCP"];
 /// Opcodes that write global memory: stores (`STG`, the generic `ST`), reductions and atomics on
 /// global or generic addresses (`ATOMS` and `STS` are shared memory, not listed).
 const STORE_OPCODES: &[&str] = &["STG", "ST", "RED", "REDG", "ATOM", "ATOMG", "UTMASTG"];
+
+/// Opcodes (before the first `.`) of the L2 prefetches allowed before the wait (0.5.0 T7): the
+/// bulk tensor prefetch (`UTMAPF`, what the GEMVs' twins compile to), the bulk prefetch and the
+/// cache-control prefetch. They bring lines into the L2 and return nothing to a register, so the
+/// gate's rule stays absolute: any load above the wait still fails it. The gate does not see
+/// *what* a prefetch reads; that it is the kernel's own weights is the kernel's to keep
+/// (`torclm_kernels::prefetch`).
+pub const PREFETCH_OPCODES: &[&str] = &["UTMAPF", "UBLKPF", "CCTL"];
 
 /// What a PDL entry does before its wait that the contract forbids. Each carries the offending
 /// SASS instruction.
@@ -232,6 +241,23 @@ pub fn pdl_violations(body: &str) -> Vec<SassViolation> {
     found
 }
 
+/// The prefetches ([`PREFETCH_OPCODES`]) a PDL entry's body issues before its first wait, as
+/// written in the listing (empty when it has none, or no wait).
+pub fn prefetches_before_wait(body: &str) -> Vec<String> {
+    let (code, _) = instructions(body);
+    let Some(wait) = code
+        .iter()
+        .position(|i| i.may_run() && WAIT_OPCODES.contains(&i.base()))
+    else {
+        return Vec::new();
+    };
+    code[..wait]
+        .iter()
+        .filter(|i| i.may_run() && PREFETCH_OPCODES.contains(&i.base()))
+        .map(|i| i.text.to_string())
+        .collect()
+}
+
 /// True for an entry the gate checks: a `*_pdl` entry or one of `extra` (the PDL kernels of the
 /// serving path, from 0.5.0 T4).
 fn checked(name: &str, extra: &[&str]) -> bool {
@@ -248,12 +274,18 @@ pub fn gate(sass: &str, extra: &[&str]) -> (Vec<String>, Vec<String>) {
     for (name, body) in all.iter().filter(|(name, _)| checked(name, extra)) {
         let violations = pdl_violations(body);
         let shown: Vec<String> = violations.iter().map(ToString::to_string).collect();
+        let prefetches = prefetches_before_wait(body);
         lines.push(format!(
-            "{name}: {}",
+            "{name}: {}{}",
             if shown.is_empty() {
                 "keeps the contract".to_string()
             } else {
                 shown.join("; ")
+            },
+            if prefetches.is_empty() {
+                String::new()
+            } else {
+                format!(" (prefetch before the wait: {})", prefetches.join("; "))
             }
         ));
         match PLANTED.iter().find(|(entry, _)| entry == name) {
@@ -329,6 +361,9 @@ mod tests {
 
     const CLEAN: &str = include_str!("sass/fixtures/clean.sass");
     const VIOLATIONS: &str = include_str!("sass/fixtures/violations.sass");
+    /// `gemv_rows_pdl`'s listing up to just past its wait (0.5.0 T7's build), and the same with a
+    /// planted load beside the prefetch.
+    const PREFETCH: &str = include_str!("sass/fixtures/prefetch.sass");
 
     fn body(sass: &str, name: &str) -> String {
         functions(sass)
@@ -424,6 +459,38 @@ mod tests {
         for (name, want) in cases {
             assert_eq!(pdl_violations(&body(VIOLATIONS, name)), [want], "{name}");
         }
+    }
+
+    #[test]
+    fn sass_allows_prefetch_only() {
+        // The bulk tensor prefetch of the block's weight rows, predicated on thread 0, above the
+        // wait: the contract holds, and the prefetch is named.
+        let clean = body(PREFETCH, "gemv_rows_pdl");
+        assert_eq!(pdl_violations(&clean), []);
+        assert_eq!(
+            prefetches_before_wait(&clean),
+            ["@!UP0 UTMAPF.L2.2D [UR4], [UR6]"]
+        );
+        // A load beside it is still a violation.
+        assert_eq!(
+            pdl_violations(&body(PREFETCH, "planted_prefetch_and_load_pdl")),
+            [SassViolation::LoadBeforeWait(
+                "LDG.E.CONSTANT R7, desc[UR4][R2.64]".into()
+            )]
+        );
+        // No prefetch opcode is a load or a store opcode.
+        for opcode in PREFETCH_OPCODES {
+            assert!(!LOAD_OPCODES.contains(opcode) && !STORE_OPCODES.contains(opcode));
+        }
+        // The gate names the prefetch on the entry's line.
+        let (_, lines) = gate(PREFETCH, &[]);
+        assert!(
+            lines.contains(
+                &"gemv_rows_pdl: keeps the contract (prefetch before the wait: \
+              @!UP0 UTMAPF.L2.2D [UR4], [UR6])"
+                    .to_string()
+            )
+        );
     }
 
     #[test]

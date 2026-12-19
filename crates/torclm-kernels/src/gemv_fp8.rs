@@ -22,10 +22,14 @@
 //! `bounds::dot_output(want, gemv::accumulation_depth(k), sum_abs)`. The dequantized weights are
 //! BF16 values, so each product is a BF16 × BF16 product, exact in FP32, and the additions are
 //! the BF16 GEMV's, the same depth.
+//!
+//! The PDL twins ask the L2 for the start of the block's weight rows before their wait, as the
+//! BF16 GEMV's do ([`prefetch`](crate::prefetch)).
 
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::tma::TmaDescriptor;
 use cuda_device::vector::{U32x2, U32x4};
 use cuda_device::{
     DisjointSlice, SharedArray, cuda_module, kernel, launch_contract,
@@ -91,7 +95,9 @@ mod kernels {
         reference_body(x, w, scales, n, k, &mut y);
     }
 
-    /// `gemv_fp8_reference` launched with programmatic dependent launch: the same body.
+    /// `gemv_fp8_reference` launched with programmatic dependent launch: the same body, after the
+    /// L2 prefetch of the block's FP8 weight rows through `w_map`, the map of `w`
+    /// ([`prefetch`](crate::prefetch)).
     #[kernel]
     #[launch_contract(
         domain = 1,
@@ -105,6 +111,7 @@ mod kernels {
     )]
     #[programmatic_dependent_launch]
     pub fn gemv_fp8_reference_pdl(
+        #[grid_constant] w_map: &TmaDescriptor,
         x: &[Bf16],
         w: &[u8],
         scales: &[f32],
@@ -112,6 +119,7 @@ mod kernels {
         k: u64,
         mut y: DisjointSlice<Bf16>,
     ) {
+        crate::prefetch::weight_rows(w_map);
         reference_body(x, w, scales, n, k, &mut y);
     }
 
@@ -203,7 +211,8 @@ mod kernels {
         rows_body(x, w, scales, m, n, k, &mut y);
     }
 
-    /// `gemv_fp8_rows` launched with programmatic dependent launch: the same body.
+    /// `gemv_fp8_rows` launched with programmatic dependent launch: the same body, after the L2
+    /// prefetch of the block's weight rows, as `gemv_fp8_reference_pdl`.
     #[kernel]
     #[launch_contract(
         domain = 1,
@@ -217,7 +226,9 @@ mod kernels {
         )
     )]
     #[programmatic_dependent_launch]
+    #[allow(clippy::too_many_arguments)]
     pub fn gemv_fp8_rows_pdl(
+        #[grid_constant] w_map: &TmaDescriptor,
         x: &[Bf16],
         w: &[u8],
         scales: &[f32],
@@ -226,6 +237,7 @@ mod kernels {
         k: u64,
         mut y: DisjointSlice<Bf16>,
     ) {
+        crate::prefetch::weight_rows(w_map);
         rows_body(x, w, scales, m, n, k, &mut y);
     }
 
@@ -402,7 +414,8 @@ impl GemvFp8Kernels {
             [prepare_gemv_fp8_reference, gemv_fp8_reference],
             [prepare_gemv_fp8_reference_pdl, gemv_fp8_reference_pdl],
             stream,
-            (x, w, scales, n as u64, k as u64, y,)
+            (x, w, scales, n as u64, k as u64, y,),
+            prefetch(crate::prefetch::weight_map(KERNEL, w.cu_deviceptr(), n, k))
         )
     }
 
@@ -444,7 +457,8 @@ impl GemvFp8Kernels {
             [prepare_gemv_fp8_rows, gemv_fp8_rows],
             [prepare_gemv_fp8_rows_pdl, gemv_fp8_rows_pdl],
             stream,
-            (x, w, scales, m as u64, n as u64, k as u64, y,)
+            (x, w, scales, m as u64, n as u64, k as u64, y,),
+            prefetch(crate::prefetch::weight_map(KERNEL, w.cu_deviceptr(), n, k))
         )
     }
 

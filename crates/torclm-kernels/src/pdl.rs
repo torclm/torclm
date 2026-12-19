@@ -94,8 +94,35 @@ pub(crate) fn trigger(on: bool) {
 
 /// Launches a kernel or its PDL twin: `launch_entry!(module, pdl, config, fail,
 /// [prepare_plain, plain], [prepare_twin, twin], stream, (args...))`, recording the launch
-/// ([`launches`](crate::launches)) and mapping a driver error through `fail`.
+/// ([`launches`](crate::launches)) and mapping a driver error through `fail`. With a trailing
+/// `prefetch(map)` (the GEMVs, [`prefetch`](crate::prefetch)), the twin takes the weight's tensor
+/// map first, by value: `map` is a `Result` evaluated only when the twin is launched.
 macro_rules! launch_entry {
+    (
+        $module:expr, $pdl:expr, $config:expr, $fail:expr,
+        [$prepare:ident, $launch:ident], [$prepare_pdl:ident, $launch_pdl:ident],
+        $stream:expr, ($($arg:expr),* $(,)?), prefetch($map:expr)
+    ) => {{
+        if $pdl {
+            let map = $map?;
+            let prepared = $module.$prepare_pdl($config).map_err(|e| $fail(e.to_string()))?;
+            crate::launches::record();
+            crate::launches::record_pdl();
+            // SAFETY: the generated launcher is unsafe only for its grid-constant parameter, the
+            // tensor map: it holds the address and shape of the weight passed beside it (encoded
+            // from that buffer by the launcher), so it is valid exactly as long as that argument
+            // is, and the kernel only prefetches through it (`prefetch::weight_rows`), never
+            // loads.
+            unsafe { $module.$launch_pdl($stream, &prepared, map, $($arg),*) }
+                .map_err(|e| $fail(e.to_string()))
+        } else {
+            let prepared = $module.$prepare($config).map_err(|e| $fail(e.to_string()))?;
+            crate::launches::record();
+            $module
+                .$launch($stream, &prepared, $($arg),*)
+                .map_err(|e| $fail(e.to_string()))
+        }
+    }};
     (
         $module:expr, $pdl:expr, $config:expr, $fail:expr,
         [$prepare:ident, $launch:ident], [$prepare_pdl:ident, $launch_pdl:ident],

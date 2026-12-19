@@ -1,0 +1,39 @@
+
+	code for sm_121a
+		Function : gemv_rows_pdl
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R46, SR_TID.X ;
+        /*0020*/                   LDC.64 R4, c[0x0][0x420] ;
+        /*0030*/                   UMOV UR4, URZ ;
+        /*0040*/                   S2R R3, SR_CTAID.X ;
+        /*0050*/                   S2UR UR5, SR_CTAID.X ;
+        /*0060*/                   ISETP.NE.U32.AND P0, PT, R46, RZ, PT ;
+        /*0070*/                   VOTEU.ALL UP0, P0 ;
+        /*0080*/                   ISETP.GT.U64.AND P0, PT, R4, 0x10, PT ;
+        /*0090*/                   @!UP0 LDCU.64 UR6, c[0x0][0x348] ;
+        /*00a0*/                   @!UP0 USHF.L.U32 UR5, UR5, 0x3, URZ ;
+        /*00b0*/                   @!UP0 UTMAPF.L2.2D [UR4], [UR6] ;
+        /*00c0*/                   ACQBULK ;
+        /*00d0*/               @P0 EXIT ;
+		..........
+
+
+		Function : planted_prefetch_and_load_pdl
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R46, SR_TID.X ;
+        /*0020*/                   LDC.64 R4, c[0x0][0x420] ;
+        /*0030*/                   UMOV UR4, URZ ;
+        /*0040*/                   S2R R3, SR_CTAID.X ;
+        /*0050*/                   S2UR UR5, SR_CTAID.X ;
+        /*0060*/                   ISETP.NE.U32.AND P0, PT, R46, RZ, PT ;
+        /*0070*/                   VOTEU.ALL UP0, P0 ;
+        /*0080*/                   ISETP.GT.U64.AND P0, PT, R4, 0x10, PT ;
+        /*0090*/                   @!UP0 LDCU.64 UR6, c[0x0][0x348] ;
+        /*00a0*/                   @!UP0 USHF.L.U32 UR5, UR5, 0x3, URZ ;
+        /*00b0*/                   @!UP0 UTMAPF.L2.2D [UR4], [UR6] ;
+        /*00b8*/                   LDG.E.CONSTANT R7, desc[UR4][R2.64] ;
+        /*00c0*/                   ACQBULK ;
+        /*00d0*/               @P0 EXIT ;
+		..........

@@ -30,10 +30,14 @@
 //!
 //! Accumulation depth, for the error bound of an output (`bounds::dot_output`), the same for both
 //! kernels: see [`accumulation_depth`].
+//!
+//! The PDL twins (`gemv_reference_pdl`, `gemv_rows_pdl`) ask the L2 for the start of the block's
+//! weight rows before their wait ([`prefetch`](crate::prefetch)); the computation is the same.
 
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::tma::TmaDescriptor;
 use cuda_device::vector::U32x4;
 use cuda_device::{
     DisjointSlice, SharedArray, cuda_module, kernel, launch_contract,
@@ -131,7 +135,9 @@ mod kernels {
         reference_body(x, w, n, k, &mut y);
     }
 
-    /// `gemv_reference` launched with programmatic dependent launch: the same body.
+    /// `gemv_reference` launched with programmatic dependent launch: the same body, after the
+    /// L2 prefetch of the block's weight rows through `w_map`, the map of `w`
+    /// ([`prefetch`](crate::prefetch)).
     #[kernel]
     #[launch_contract(
         domain = 1,
@@ -139,7 +145,15 @@ mod kernels {
         requires = (x.len() >= k, w.len() >= n * k, y.len() >= n)
     )]
     #[programmatic_dependent_launch]
-    pub fn gemv_reference_pdl(x: &[Bf16], w: &[Bf16], n: u64, k: u64, mut y: DisjointSlice<Bf16>) {
+    pub fn gemv_reference_pdl(
+        #[grid_constant] w_map: &TmaDescriptor,
+        x: &[Bf16],
+        w: &[Bf16],
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16>,
+    ) {
+        crate::prefetch::weight_rows(w_map);
         reference_body(x, w, n, k, &mut y);
     }
 
@@ -212,7 +226,8 @@ mod kernels {
         rows_body(x, w, m, n, k, &mut y);
     }
 
-    /// `gemv_rows` launched with programmatic dependent launch: the same body.
+    /// `gemv_rows` launched with programmatic dependent launch: the same body, after the L2
+    /// prefetch of the block's weight rows, as `gemv_reference_pdl`.
     #[kernel]
     #[launch_contract(
         domain = 1,
@@ -221,6 +236,7 @@ mod kernels {
     )]
     #[programmatic_dependent_launch]
     pub fn gemv_rows_pdl(
+        #[grid_constant] w_map: &TmaDescriptor,
         x: &[Bf16],
         w: &[Bf16],
         m: u64,
@@ -228,6 +244,7 @@ mod kernels {
         k: u64,
         mut y: DisjointSlice<Bf16>,
     ) {
+        crate::prefetch::weight_rows(w_map);
         rows_body(x, w, m, n, k, &mut y);
     }
 
@@ -386,7 +403,8 @@ impl GemvKernels {
             [prepare_gemv_reference, gemv_reference],
             [prepare_gemv_reference_pdl, gemv_reference_pdl],
             stream,
-            (x, w, n as u64, k as u64, y,)
+            (x, w, n as u64, k as u64, y,),
+            prefetch(weight_map("gemv_reference", w, n, k))
         )
     }
 
@@ -428,7 +446,8 @@ impl GemvKernels {
             [prepare_gemv_rows, gemv_rows],
             [prepare_gemv_rows_pdl, gemv_rows_pdl],
             stream,
-            (x, w, m as u64, n as u64, k as u64, y,)
+            (x, w, m as u64, n as u64, k as u64, y,),
+            prefetch(weight_map("gemv_rows", w, n, k))
         )
     }
 
@@ -486,6 +505,16 @@ fn launch_config(
     let blocks = u32::try_from(n.div_ceil(ROWS_PER_BLOCK))
         .map_err(|_| launch_error(format!("{n} rows do not fit one grid")))?;
     Ok(Some(LaunchConfig1D::new(blocks, BLOCK_THREADS, 0)))
+}
+
+/// The tensor map of the PDL entries' prefetch: `w` as `n` rows of `k` BF16 values.
+fn weight_map(
+    kernel: &'static str,
+    w: &DeviceBuffer<Bf16>,
+    n: usize,
+    k: usize,
+) -> Result<TmaDescriptor, GpuError> {
+    crate::prefetch::weight_map(kernel, w.cu_deviceptr(), n, k * size_of::<Bf16>())
 }
 
 /// True when a device address is not on a 16-byte boundary: the GEMV's refusal, and the
