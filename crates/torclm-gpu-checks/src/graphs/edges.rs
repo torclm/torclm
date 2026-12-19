@@ -90,7 +90,7 @@ pub(super) fn run(
         &HfOverrides::default(),
         (4096, 32, pool, history),
     )?;
-    let mut blocks = Blocks::new(history, pool);
+    let mut blocks = Blocks::new(history, pool, 4096);
     let conversations = (0..32)
         .map(|r| blocks.conversation(3000 + 3 * r))
         .collect::<Result<_, _>>()?;

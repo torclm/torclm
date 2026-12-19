@@ -123,7 +123,7 @@ pub fn run(
     if !main.is_empty() {
         match open(gpu, model_dir, &none, (CONTEXT, 8, POOL, HISTORY)) {
             Ok(mut session) => {
-                let mut blocks = Blocks::new(HISTORY, POOL);
+                let mut blocks = Blocks::new(HISTORY, POOL, CONTEXT);
                 for name in &main {
                     let result = match *name {
                         "graphs_equal_eager_every_bucket" => {
@@ -265,5 +265,5 @@ fn longest_with_yarn(gpu: &Gpu, model_dir: &Path) -> Result<(), String> {
     if keys != 36 {
         return Err(format!("YaRN: {keys} graphs captured, 36 expected"));
     }
-    longest(&mut session, &mut Blocks::new(history, pool), YARN)
+    longest(&mut session, &mut Blocks::new(history, pool, YARN), YARN)
 }

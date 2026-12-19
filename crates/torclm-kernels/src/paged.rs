@@ -170,8 +170,13 @@ impl PagedRows {
     /// `table_stride` entries a sequence (one strided copy of the `table_width` entries used,
     /// [`FixedInput::stage_2d`]), which is the matrix width the kernels are given: the entries
     /// past `table_width` keep what they held, and no row reads them (a row reads entries up to
-    /// `position / 16`, below `table_width`, checked). A fixed stride keeps the kernels'
-    /// arguments the same from one step to the next, which a captured graph needs.
+    /// `position / 16`, below `table_width`, checked). The table view holds every table the
+    /// fixed input has room for, not only this step's (the tables past them keep what they
+    /// held, and no row's sequence reaches them, checked): a fixed stride and a fixed matrix
+    /// length keep the kernels' arguments the same from one step to the next, which a captured
+    /// graph needs (the decode split kernel ignores a row whose sequence is past the matrix it
+    /// was given, so a graph captured over one table and replayed over two lost the second row's
+    /// attention before 0.5.0 T5 fixed the length).
     pub fn staged(
         stream: &CudaStream,
         inputs: (

@@ -44,6 +44,8 @@ pub(super) struct Graphs {
     wanted: bool,
     /// The check hook: the capture fails.
     fail_for_test: bool,
+    /// The check hook: the measured memory is not held to the reserve.
+    unchecked_memory: bool,
     /// Why graphs are off, when they were asked for.
     off: Option<String>,
     /// Every key the session can need.
@@ -70,6 +72,7 @@ impl Graphs {
             set: None,
             wanted,
             fail_for_test: options.launch.fail_capture_for_test,
+            unchecked_memory: options.launch.unchecked_graph_memory_for_test,
             off: None,
             reserved: if wanted { graph_bytes(keys.len()) } else { 0 },
             keys,
@@ -175,7 +178,9 @@ impl Session<'_> {
             .map_err(|e| format!("the first replays failed: {e}"))?;
         let after = mem_available_bytes().map_err(|e| e.to_string())?;
         let bytes = before.saturating_sub(after);
-        check_graph_memory(bytes, self.graphs.reserved)?;
+        if !self.graphs.unchecked_memory {
+            check_graph_memory(bytes, self.graphs.reserved)?;
+        }
         self.graphs.bytes = bytes;
         self.graphs.set = Some(captured);
         Ok(())
@@ -198,14 +203,14 @@ impl Session<'_> {
             ws: &mut self.ws,
         };
         let graphs = &mut self.graphs;
-        let key = graphs
-            .set
-            .as_ref()
-            .and_then(|_| DecodeGraphs::key_of(batch, self.max_running, graphs.max_splits))
-            // An identity table (one request over the whole pool) has no room for padding rows.
-            .filter(|k| {
-                !matches!(batch.tables(), Tables::Identity) || batch.rows().len() == k.rows
-            });
+        let key = graphs.set.as_ref().and_then(|set| {
+            DecodeGraphs::key_of(batch, self.max_running, graphs.max_splits).filter(|k| {
+                // An identity table (one request over the whole pool) has no room for padding
+                // rows; a key not captured (none is missing when the capture succeeded) runs eager.
+                set.graph(*k).is_some()
+                    && (!matches!(batch.tables(), Tables::Identity) || batch.rows().len() == k.rows)
+            })
+        });
         let (Some(set), Some(key)) = (&graphs.set, key) else {
             let layers = self.family.shape().layers;
             forward_marked(

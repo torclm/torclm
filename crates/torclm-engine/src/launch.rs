@@ -38,6 +38,12 @@ pub struct LaunchOptions {
     /// check sees graphs turned off and every step eager.
     #[doc(hidden)]
     pub fail_capture_for_test: bool,
+    /// For checks only: the memory the graphs take is measured and printed but not held to the
+    /// plan's reserve. For runs under compute-sanitizer, whose own allocations during the first
+    /// replays land in the measurement (2,342 MiB for the tiny model's two graphs, against about
+    /// 3 MiB a graph of the 8B outside it).
+    #[doc(hidden)]
+    pub unchecked_graph_memory_for_test: bool,
 }
 
 impl Default for LaunchOptions {
@@ -47,6 +53,7 @@ impl Default for LaunchOptions {
             graphs: true,
             pdl: true,
             fail_capture_for_test: false,
+            unchecked_graph_memory_for_test: false,
         }
     }
 }
@@ -57,6 +64,7 @@ impl LaunchOptions {
         graphs: false,
         pdl: false,
         fail_capture_for_test: false,
+        unchecked_graph_memory_for_test: false,
     };
 }
 
@@ -208,6 +216,7 @@ mod tests {
             graphs: false,
             pdl: false,
             fail_capture_for_test: false,
+            unchecked_graph_memory_for_test: false,
         };
         assert_eq!(LaunchOptions::PLAIN, plain);
     }

@@ -37,6 +37,8 @@ pub(crate) fn launch_options() -> LaunchOptions {
     LaunchOptions {
         graphs: !given("--enforce-eager"),
         pdl: !given("--no-pdl"),
+        // Under compute-sanitizer its own allocations land in the graphs' measured memory.
+        unchecked_graph_memory_for_test: under_sanitizer(),
         ..LaunchOptions::default()
     }
 }

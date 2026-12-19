@@ -74,16 +74,20 @@ pub(super) struct Blocks {
     history: u32,
     /// The planned pool's blocks.
     pool: u32,
+    /// Entries of a table: the session's stride, `ceil(context / 16)`.
+    entries: u32,
 }
 
 impl Blocks {
-    /// Conversations past a history of `history` blocks, in a planned pool of `pool` blocks.
-    pub(super) fn new(history: u32, pool: u32) -> Blocks {
+    /// Conversations past a history of `history` blocks, in a planned pool of `pool` blocks, for
+    /// a session of `context` positions (no table wider than its stride).
+    pub(super) fn new(history: u32, pool: u32, context: usize) -> Blocks {
         Blocks {
             next_block: history,
             next_request: 1,
             history,
             pool,
+            entries: torclm_model::StepInputs::table_stride(context) as u32,
         }
     }
 
@@ -104,7 +108,8 @@ impl Blocks {
     }
 
     /// A conversation whose first decode row is at `position`: the history's blocks below it,
-    /// then three of its own. Refused when the history is too short or the pool too small.
+    /// then three of its own (fewer at the end of the context: a table is never wider than the
+    /// stride). Refused when the history is too short or the pool too small.
     pub(super) fn conversation(&mut self, position: u32) -> Result<Conversation, String> {
         let shared = position / 16;
         if shared > self.history {
@@ -113,12 +118,16 @@ impl Blocks {
                 self.history
             ));
         }
-        if self.next_block + OWN_BLOCKS > self.pool {
-            return Err(format!("the pool of {} blocks is used up", self.pool));
+        let own = OWN_BLOCKS.min(self.entries.saturating_sub(shared));
+        if own == 0 || self.next_block + own > self.pool {
+            return Err(format!(
+                "no room for a conversation at {position} (pool of {} blocks, tables of {})",
+                self.pool, self.entries
+            ));
         }
         let mut table: Vec<u32> = (0..shared).collect();
-        table.extend(self.next_block..self.next_block + OWN_BLOCKS);
-        self.next_block += OWN_BLOCKS;
+        table.extend(self.next_block..self.next_block + own);
+        self.next_block += own;
         self.next_request += 1;
         Ok(Conversation {
             request: RequestId(self.next_request),
@@ -350,4 +359,31 @@ pub(super) fn graphs_equal_eager(
         return Err(d);
     }
     Ok((steps, slots.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The engine's table stride for a context: `ceil(context / 16)` (`StepInputs::table_stride`).
+    fn stride(context: usize) -> usize {
+        torclm_model::StepInputs::table_stride(context)
+    }
+
+    #[test]
+    fn a_conversation_at_the_last_position_fits_the_stride() {
+        // The 8B's context: a conversation whose 20 rows end at position 40,959 needs entries up
+        // to 2,559, and its table must not be wider than the stride of 2,560.
+        let mut blocks = Blocks::new(2559, 4000, 40_960);
+        let conv = blocks.conversation(40_940).unwrap();
+        assert!(
+            conv.table.len() <= stride(40_960),
+            "{} entries",
+            conv.table.len()
+        );
+        assert!(conv.table.len() > 40_959 / 16);
+        // Away from the edge a conversation keeps its three blocks.
+        let conv = blocks.conversation(1000).unwrap();
+        assert_eq!(conv.table.len(), 1000 / 16 + OWN_BLOCKS as usize);
+    }
 }

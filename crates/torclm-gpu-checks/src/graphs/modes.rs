@@ -244,10 +244,13 @@ pub(super) fn pdl_edges(session: &mut Session<'_>, blocks: &mut Blocks) -> Resul
 /// `capture_failure_runs_eager`: a session whose capture fails (the hook) against one with
 /// graphs, the same steps from the same history.
 pub(super) fn capture_failure(gpu: &Gpu, model_dir: &Path) -> Result<(), String> {
+    // A context of the pool's 1,024 positions: the history (512) and three conversations of
+    // 10 steps from 300, 340 and 380.
+    const CONTEXT: usize = 1024;
     let (history, pool) = (32u32, 64u32);
     let opened = |fail: bool| -> Result<Session<'_>, String> {
         let options = SessionOptions {
-            context: 4096,
+            context: CONTEXT,
             kv_tokens: pool as usize * 16,
             step_rows: 512,
             max_running: 8,
@@ -287,17 +290,23 @@ pub(super) fn capture_failure(gpu: &Gpu, model_dir: &Path) -> Result<(), String>
             return Err(format!("with the hook the launch line is `{line}`"));
         }
         println!("INFO capture_failure_runs_eager: with the hook: `{line}`");
-        run(&mut session, &case(&mut Blocks::new(history, pool))?)?
+        run(
+            &mut session,
+            &case(&mut Blocks::new(history, pool, CONTEXT))?,
+        )?
     };
     let mut session = opened(false)?;
-    let graphed = run(&mut session, &case(&mut Blocks::new(history, pool))?)?;
+    let graphed = run(
+        &mut session,
+        &case(&mut Blocks::new(history, pool, CONTEXT))?,
+    )?;
     if failed.replays != 0 || graphed.replays != 10 {
         return Err(format!(
             "{} steps replayed with the hook (want 0), {} with graphs (want 10)",
             failed.replays, graphed.replays
         ));
     }
-    let mut reference = case(&mut Blocks::new(history, pool))?;
+    let mut reference = case(&mut Blocks::new(history, pool, CONTEXT))?;
     reference.replayed = 10;
     match super::cases::differ(&reference, &graphed, &failed) {
         None => Ok(()),

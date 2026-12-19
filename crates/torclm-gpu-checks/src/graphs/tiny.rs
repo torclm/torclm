@@ -6,6 +6,7 @@ use std::path::Path;
 
 use torclm_engine::{Session, SessionOptions};
 use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu};
+use torclm_model::PrecisionConfig;
 
 use super::cases::{Blocks, Case, graphs_equal_eager, step};
 use crate::checks::{Check, PrivateDir};
@@ -31,7 +32,9 @@ fn replay_equals_eager(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
         max_running: 2,
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
-        precision: crate::precision(),
+        // The tiny model's weights are BF16: the default precision, whatever the run's flags
+        // resolve to for the checkpoint under test.
+        precision: PrecisionConfig::default(),
         launch: crate::launch_options(),
     };
     let mut session = Session::open(gpu, dir.path(), family, &options).map_err(text)?;
@@ -42,7 +45,7 @@ fn replay_equals_eager(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
             session.launch_line()
         ));
     }
-    let mut blocks = Blocks::new(0, 16);
+    let mut blocks = Blocks::new(0, 16, 64);
     let mut conversations = vec![blocks.fresh(4)?, blocks.fresh(4)?];
     let mut case = Case {
         label: "tiny, 1 and 2 rows".to_string(),
