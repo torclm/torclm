@@ -21,6 +21,7 @@ mod family;
 pub mod fp8;
 mod fused;
 pub mod generation;
+pub mod graphs;
 mod load;
 mod overrides;
 pub mod plan;
@@ -38,7 +39,8 @@ pub use batch::{
 };
 pub use device_batch::{BatchLayout, DeviceBatch, PromptRun, StepInputs};
 pub use family::{
-    Family, FamilyEntry, Forward, ModelShape, OpenFamily, Run, forward, forward_marked, read_config,
+    Family, FamilyEntry, Forward, ModelShape, OpenFamily, Run, forward, forward_marked, launch,
+    read_config, stage,
 };
 pub use precision::{
     AttentionP, AutoDefaults, GemmInput, GemmInputChoice, KvCacheChoice, PrecisionConfig,

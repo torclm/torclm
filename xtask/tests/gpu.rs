@@ -58,6 +58,7 @@ fn options_are_read() {
             gemm_a: None,
             cross_precision_info: false,
             no_pdl: false,
+            enforce_eager: false,
         }
     );
 }
@@ -410,6 +411,7 @@ fn quoting_survives_a_single_quote() {
         gemm_a: None,
         cross_precision_info: false,
         no_pdl: false,
+        enforce_eager: false,
     };
     assert!(lock_script(&o).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
@@ -545,6 +547,7 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         gemm_a: None,
         cross_precision_info: false,
         no_pdl: false,
+        enforce_eager: false,
     };
     let script = remote_script(&o, &manifest());
     assert_eq!(
@@ -704,6 +707,7 @@ fn options() -> Options {
         gemm_a: None,
         cross_precision_info: false,
         no_pdl: false,
+        enforce_eager: false,
     }
 }
 
@@ -1339,6 +1343,23 @@ fn no_pdl_is_passed_to_both_passes() {
     }
     let plain = remote_script(&parse_args(&args(&["--host", "h"])).unwrap(), &manifest());
     assert!(!plain.contains("--no-pdl"));
+}
+
+#[test]
+fn enforce_eager_is_passed_to_both_passes() {
+    let o = parse_args(&args(&["--host", "h", "--enforce-eager", "--no-pdl"])).unwrap();
+    assert!(o.enforce_eager && o.no_pdl);
+    let script = remote_script(&o, &manifest());
+    let passes: Vec<&str> = script
+        .lines()
+        .filter(|l| l.contains("torclm-gpu-checks --scratch-dir"))
+        .collect();
+    assert_eq!(passes.len(), 2);
+    for pass in passes {
+        assert!(pass.contains(" --enforce-eager --no-pdl"), "{pass}");
+    }
+    let plain = remote_script(&parse_args(&args(&["--host", "h"])).unwrap(), &manifest());
+    assert!(!plain.contains("--enforce-eager"));
 }
 
 #[test]

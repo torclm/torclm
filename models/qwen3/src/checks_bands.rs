@@ -53,6 +53,7 @@ pub fn fused_bands_match(gpu: &Gpu, model_dir: &Path) -> Result<Option<String>, 
         weights: family.planned_weight_bytes(&ckpt),
         state: 0,
         workspace: 1 << 30,
+        graphs: 0,
     };
     let available = mem_available_bytes().map_err(text)?;
     plan(available, DEFAULT_HOST_RESERVE_BYTES, request).map_err(text)?;

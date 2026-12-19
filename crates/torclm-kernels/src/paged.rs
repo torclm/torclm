@@ -36,7 +36,7 @@ pub const NO_BLOCK: u32 = u32::MAX;
 /// that differ, a table matrix that is not whole rows of `table_width`, a row whose sequence
 /// has no table, a position past its table's width, or a table entry the row reads (entries
 /// `0..=position / 16`) that is not a block of a pool of `pool_blocks`.
-#[doc(hidden)] // the pure check behind `PagedRows::new`, public so the CPU tests can run it
+#[doc(hidden)] // the pure check behind `PagedRows::new`, public for the CPU tests and a graph replay
 pub fn check_paged_rows(
     positions: &[u32],
     seq: &[u32],
@@ -275,7 +275,7 @@ impl PagedRows {
 
 /// The first problem with a set of rows of a launch of `batch_rows` rows, if any: an index
 /// that is not a row of the launch, or a row twice.
-#[doc(hidden)] // the pure check behind `RowSet::new`, public so the CPU tests can run it
+#[doc(hidden)] // the pure check behind `RowSet::new`, public for the CPU tests and a graph replay
 pub fn check_row_set(rows: &[u32], batch_rows: usize) -> Result<(), String> {
     let mut seen = vec![false; batch_rows];
     for (i, &row) in rows.iter().enumerate() {

@@ -216,7 +216,7 @@ pub(crate) fn rotate_second(a: f32, b: f32, cos: f32, sin: f32) -> Bf16 {
 /// The first problem with the rows of a RoPE launch, if any, as text naming the row: lengths
 /// that differ, a position at or past `table_positions`, a slot at or past `slot_capacity`, or a
 /// slot already used by an earlier row.
-#[doc(hidden)] // the pure check behind `RopeRows::new`, public so the CPU tests can run it
+#[doc(hidden)] // the pure check behind `RopeRows::new`, public for the CPU tests and a graph replay
 pub fn check_rope_rows(
     positions: &[u32],
     slots: &[u32],
@@ -431,7 +431,7 @@ impl RopeRows {
     }
 
     /// Each row's position, on the device.
-    pub(crate) fn positions(&self) -> &DeviceBuffer<u32> {
+    pub fn positions(&self) -> &DeviceBuffer<u32> {
         &self.positions
     }
 }

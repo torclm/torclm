@@ -9,7 +9,8 @@
 //! The check demands, in every one of [`TRIES`] tries, the PDL entry's bits equal to the plain
 //! entry's over the whole carving, eagerly and, for the kernels whose launch reads only buffers,
 //! inside a replayed graph (the writer then the kernel captured, the programmatic edge between
-//! them). In the same configuration the three planted breaches of `pdl_probe` must each be
+//! them; for every kernel, a graph over index structures it does not own too, [`graph`], with
+//! its programmatic edges counted). In the same configuration the three planted breaches of `pdl_probe` must each be
 //! caught at least once (an early read, an early store, an exit before the wait), so the check
 //! had power when it ran (under `--under-sanitizer`, which serializes kernels, they are reported
 //! only). The weights a kernel reads are plain buffers outside the carving: they
@@ -17,6 +18,7 @@
 
 mod attention;
 mod gemv;
+mod graph;
 mod rows;
 
 use std::path::Path;
@@ -325,10 +327,16 @@ pub(crate) fn check<O: Order>(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
         }
     }
     controls(gpu, &plain, &mut data)?;
+    let (edges, pdl) = graph::baked_tries::<O>(gpu, &O::build(gpu)?, &want)?;
+    println!(
+        "INFO pdl_order_{}: {n} words, {TRIES} replays of a graph over borrowed indices equal to \
+         the plain launch; {edges} edges, {pdl} programmatic for {pdl} PDL launches",
+        O::KERNEL
+    );
     if !O::GRAPH {
         println!(
             "INFO pdl_order_{}: {n} words, {TRIES} eager tries equal to the plain launch (the \
-             launch reads index structures, so no graph form)",
+             launch reads index structures, so no owned-graph form)",
             O::KERNEL
         );
         return Ok(());
@@ -344,7 +352,10 @@ pub(crate) fn check<O: Order>(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
             (graph_data.parts, fresh.fixed),
         ),
     );
+    let before = torclm_kernels::launches::pdl_count();
     let mut graph: Graph<Keep> = capture(gpu.stream(), keep, record::<O>).map_err(text)?;
+    let pdl = torclm_kernels::launches::pdl_count() - before;
+    graph::edges_ok(&graph.edge_types().map_err(text)?, pdl)?;
     for t in 0..TRIES {
         {
             let ((src, whole), _) = graph.keep_mut().buffers_mut();

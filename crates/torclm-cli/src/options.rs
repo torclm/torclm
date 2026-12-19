@@ -384,9 +384,6 @@ pub struct VllmOnly {
     /// Always on: a long prompt is prefilled in chunks.
     #[arg(long)]
     enable_chunked_prefill: bool,
-    /// Always so: there is no graph capture.
-    #[arg(long)]
-    enforce_eager: bool,
 }
 
 impl VllmOnly {
@@ -401,7 +398,6 @@ impl VllmOnly {
         flag(self.enable_auto_tool_choice, "--enable-auto-tool-choice");
         flag(self.trust_remote_code, "--trust-remote-code");
         flag(self.enable_chunked_prefill, "--enable-chunked-prefill");
-        flag(self.enforce_eager, "--enforce-eager");
         for (name, value) in [
             ("--tool-call-parser", &self.tool_call_parser),
             ("--reasoning-parser", &self.reasoning_parser),
@@ -558,14 +554,14 @@ mod tests {
         let given = VllmOnly {
             enable_auto_tool_choice: true,
             tool_call_parser: Some("hermes".to_string()),
-            enforce_eager: true,
+            enable_chunked_prefill: true,
             ..VllmOnly::default()
         };
         assert_eq!(
             given.note().as_deref(),
             Some(
                 "vLLM options accepted, no effect (TorcLM already does this): \
-                 --enable-auto-tool-choice, --enforce-eager, --tool-call-parser hermes"
+                 --enable-auto-tool-choice, --enable-chunked-prefill, --tool-call-parser hermes"
             )
         );
     }

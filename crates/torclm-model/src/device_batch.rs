@@ -24,7 +24,7 @@ use std::cell::{RefCell, RefMut};
 
 use cuda_core::DeviceBuffer;
 use torclm_cache::BLOCK_SIZE;
-use torclm_gpu::Gpu;
+use torclm_gpu::{Fingerprint, Gpu};
 use torclm_kernels::attention_prefill::PrefillRows;
 use torclm_kernels::paged::{NO_BLOCK, PagedRows, RowSet};
 use torclm_kernels::rope::RopeRows;
@@ -201,6 +201,7 @@ struct Staged {
     logit_rows: DeviceBuffer<u32>,
     prompt_runs: Vec<PromptRun>,
     rows: usize,
+    splits: Option<usize>,
 }
 
 impl DeviceBatch {
@@ -229,13 +230,14 @@ impl DeviceBatch {
     /// whole. Then the previous batch is dropped and `batch` staged (only a driver error there
     /// leaves no batch, and every launch refuses until the next upload). The copies are queued
     /// on the GPU's stream and **not waited for**: the kernels queued after them read the staged
-    /// values. The decode scratch is kept.
+    /// values. The decode scratch is kept. `splits`, when given, is the decode grid the step's
+    /// attention launches ([`forced_splits`](Self::forced_splits)), checked by the caller.
     pub(crate) fn replace(
         &mut self,
         gpu: &Gpu,
         batch: &StepBatch,
         pool: PoolSlots,
-        table_positions: usize,
+        (table_positions, splits): (usize, Option<usize>),
     ) -> Result<(), ModelError> {
         if pool.kernel < pool.planned {
             return Err(ModelError::Shape {
@@ -309,10 +311,17 @@ impl DeviceBatch {
             logit_rows: logit_in.stage(stream, &mut area, &logit_rows)?,
             prompt_runs: layout.prompt_runs,
             rows: ids.len(),
+            splits,
         };
         area.close(stream)?;
         self.staged = Some(staged);
         Ok(())
+    }
+
+    /// Lists the fixed inputs and the decode scratch (what a captured decode graph bakes in).
+    pub(crate) fn fingerprint<'a>(&'a self, fp: &mut Fingerprint<'a>) {
+        self.inputs.fingerprint(fp);
+        fp.cell(&self.decode_scratch);
     }
 
     /// The fixed inputs the batches are staged into.
@@ -371,6 +380,13 @@ impl DeviceBatch {
                 block: "attention",
                 detail: "the decode scratch is already in use".to_string(),
             })
+    }
+
+    /// The decode grid the staged batch's attention must launch, when it was staged for a graph
+    /// capture (`torclm_model::stage`); `None` for every other step, whose grid is the split
+    /// bucket of its longest context.
+    pub fn forced_splits(&self) -> Option<usize> {
+        self.staged.as_ref().and_then(|s| s.splits)
     }
 
     /// The prompt rows as runs of consecutive rows of one request.

@@ -1,0 +1,164 @@
+//! The graph set's pure parts: keys, the kernel choice, the replay's contract checks.
+
+use torclm_kernels::attention_decode::{max_splits, scratch_len};
+
+use super::*;
+use crate::{AttentionP, BatchLayout, GemmInput, PADDING_BLOCKS, RequestId};
+
+/// The served 8B shape's decode scratch at `positions`: its splits a row.
+fn splits_8b(positions: usize) -> usize {
+    max_splits(32, scratch_len(32, 128, positions).unwrap())
+}
+
+#[test]
+fn keys_cover_every_bucket() {
+    assert_eq!(splits_8b(40_960), 80);
+    assert_eq!(splits_8b(131_072), 256);
+    assert_eq!(
+        DecodeGraphs::split_buckets(80),
+        [1, 2, 4, 8, 16, 32, 64, 80]
+    );
+    assert_eq!(DecodeGraphs::split_buckets(256).len(), 9);
+    assert_eq!(DecodeGraphs::split_buckets(1), [1]);
+    let keys = DecodeGraphs::keys(8, 80);
+    assert_eq!(keys.len(), 32);
+    assert_eq!(DecodeGraphs::keys(8, 256).len(), 36);
+    assert_eq!(DecodeGraphs::keys(32, 80).len(), 48);
+    // Every decode step of up to 8 rows at any context up to 40,960 has its key in the set.
+    for rows in 1..=8 {
+        for end in [1, 511, 512, 513, 1024, 1025, 32_768, 32_769, 40_960] {
+            let batch = decode_batch(rows, end - 1);
+            let key = DecodeGraphs::key_of(&batch, 8, 80).unwrap();
+            assert!(keys.contains(&key), "{rows} rows to {end}: {key:?}");
+            assert_eq!(key.rows, rows.next_power_of_two());
+        }
+    }
+    // Past the top bucket, a prompt row, or a context the scratch cannot hold: eager.
+    assert_eq!(DecodeGraphs::key_of(&decode_batch(9, 10), 8, 80), None);
+    assert_eq!(DecodeGraphs::key_of(&decode_batch(2, 40_960), 8, 80), None);
+    let mut prompt = decode_batch(2, 10).rows().to_vec();
+    prompt[0].kind = RowKind::Prompt;
+    let tables = tables_of(&prompt);
+    let prompt = StepBatch::with_tables(prompt, vec![1], tables).unwrap();
+    assert_eq!(DecodeGraphs::key_of(&prompt, 8, 80), None);
+    // The grid at the edges of a split: 512 positions take 1 split, 513 take 2.
+    let key = |end: usize| DecodeGraphs::key_of(&decode_batch(1, end - 1), 8, 80).unwrap();
+    assert_eq!(
+        (key(511).splits, key(512).splits, key(513).splits),
+        (1, 1, 2)
+    );
+    assert_eq!((key(32_768).splits, key(32_769).splits), (64, 80));
+}
+
+#[test]
+fn graph_key_names_the_kernel_choice() {
+    let base = KernelChoice {
+        route: LinearRoute::default(),
+        precision: PrecisionConfig::default(),
+        pdl: true,
+    };
+    let others = [
+        KernelChoice {
+            route: LinearRoute::MmaAlways,
+            ..base
+        },
+        KernelChoice { pdl: false, ..base },
+        KernelChoice {
+            precision: PrecisionConfig {
+                kv: KvDtype::Fp8E4m3,
+                ..base.precision
+            },
+            ..base
+        },
+        KernelChoice {
+            precision: PrecisionConfig {
+                gemm_a: GemmInput::Fp8 { keep_bf16: None },
+                ..base.precision
+            },
+            ..base
+        },
+        KernelChoice {
+            precision: PrecisionConfig {
+                attention_p: AttentionP::F32,
+                ..base.precision
+            },
+            ..base
+        },
+    ];
+    for other in others {
+        assert_ne!(other, base, "{other:?} is another set of graphs");
+    }
+    assert_eq!(base, KernelChoice { ..base });
+}
+
+#[test]
+fn replay_refuses_a_contract_breaking_batch() {
+    let limits = ReplayLimits {
+        max_model_len: 4096,
+        kernel_capacity: (160 + PADDING_BLOCKS) * 16,
+        max_splits: 80,
+        vocab: 1000,
+        step_rows: 64,
+    };
+    let key = GraphKey { rows: 4, splits: 2 };
+    let batch = decode_batch(4, 600);
+    let good = BatchLayout::of(&batch, 160 * 16, 256).unwrap();
+    let logits = [0, 1, 2, 3];
+    check_replay(&good, &logits, key, &limits).unwrap();
+    let refusal = |layout: &BatchLayout, logits: &[usize], key: GraphKey| {
+        check_replay(layout, logits, key, &limits)
+            .unwrap_err()
+            .to_string()
+    };
+    // A position at the context cap.
+    let mut at_cap = good.clone();
+    at_cap.positions[1] = 4096;
+    assert!(refusal(&at_cap, &logits, key).contains("position 4096"));
+    // A slot twice.
+    let mut twice = good.clone();
+    twice.slots[2] = twice.slots[0];
+    assert!(refusal(&twice, &logits, key).contains("also the slot of row 0"));
+    // A slot at the kernels' bound.
+    let mut outside = good.clone();
+    outside.slots[3] = limits.kernel_capacity as u32;
+    assert!(refusal(&outside, &logits, key).contains("slot capacity"));
+    // A context the key's grid does not cover: 601 positions need 2 splits, not 1.
+    assert!(refusal(&good, &logits, GraphKey { rows: 4, splits: 1 }).contains("a grid of 1"));
+    // Not the key's rows; a logit row outside the batch; a table entry outside the pool.
+    assert!(refusal(&good, &logits, GraphKey { rows: 8, splits: 2 }).contains("4 rows"));
+    assert!(refusal(&good, &[0, 4], key).contains("logit row 4"));
+    let mut table = good.clone();
+    table.tables[0] = (limits.kernel_capacity / 16) as u32;
+    assert!(refusal(&table, &logits, key).contains("not a block"));
+}
+
+/// `rows` decode rows of one request each, the last at `position` (the others 3 apart below
+/// it), on tables of their own blocks.
+fn decode_batch(rows: usize, position: usize) -> StepBatch {
+    let all: Vec<Row> = (0..rows)
+        .map(|r| Row {
+            request: RequestId(r as u64),
+            position: position.saturating_sub(3 * r) as u32,
+            token: 7,
+            kind: RowKind::Decode,
+        })
+        .collect();
+    let tables = tables_of(&all);
+    StepBatch::with_tables(all, (0..rows).collect(), tables).unwrap()
+}
+
+/// A table for each row's request: blocks of its own, numbered after the earlier tables'.
+fn tables_of(rows: &[Row]) -> Vec<SeqBlocks> {
+    let mut next = 0u32;
+    rows.iter()
+        .map(|r| {
+            let blocks = r.position / 16 + 1;
+            let table = SeqBlocks {
+                request: r.request,
+                blocks: (next..next + blocks).collect(),
+            };
+            next += blocks;
+            table
+        })
+        .collect()
+}

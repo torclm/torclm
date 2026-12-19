@@ -63,7 +63,20 @@ pub fn serve_request(
         workspace: Workspace::bytes(shape, steps, MAX_LOGIT_ROWS)
             .saturating_add(rope_table_bytes(shape.head_dim, shape.max_positions))
             .saturating_add(a8_bytes),
+        graphs: 0,
     }
+}
+
+/// The bytes the memory plan reserves for one captured decode graph (0.5.0): the reserve of a
+/// session with graphs is [`graph_bytes`]. Provisional until the decode graphs' size is measured
+/// on the GPU (then that size with a margin of two); the session measures what its capture takes
+/// and turns graphs off when it is over the reserve.
+pub const GRAPH_BYTES_EACH: u64 = 16 << 20;
+
+/// The bytes reserved for `graphs` captured decode graphs: `graphs · GRAPH_BYTES_EACH`,
+/// saturating (an overflow is a size no plan accepts).
+pub fn graph_bytes(graphs: usize) -> u64 {
+    (graphs as u64).saturating_mul(GRAPH_BYTES_EACH)
 }
 
 /// Refuses a context of zero tokens or one longer than the model's `max_positions`.

@@ -48,5 +48,8 @@ Format: `repo@sha:path`, the repository, the commit that was read, and the file.
 | The stale-read test of host-to-device copies on an integrated GPU (several hundred rounds of copy then kernel read), reproduced with pinned staging before relying on it | `jesdga95/basalt@584bf07c217abd88571b939c795c22b1d0a345de:include/basalt/core/device_copy.hpp` |
 | A thin CUDA graph wrapper over the driver for cuda-oxide (capture, instantiate, launch, destroy on drop) | `midagedev/bloomery@2b883bd7047c3e999cdfd605690daa5309f647a9:crates/gpu/src/graph.rs` |
 | Padding rows of a captured shape that write into reserved padding slots beside the pool, rather than every kernel learning a "no slot" sentinel | `sgl-project/sglang@07dc270445bbab3e4ebe514476ad28f4eee50cfb:python/sglang/srt/managers/overlap_utils.py` |
+| Decode CUDA graphs keyed by a bucketed context length (TorcLM's split bucket), captured at start-up, a capture that fails turning graphs off and saying so | `EricLBuehler/mistral.rs@3de766de0d2742f8362eef532d76f2be354bf9aa:docs/src/content/docs/developer/inference-runtime.md`, `antirez/ds4@f9d70f7b2b962523c4d93624d1ff1651153031df:ds4_cuda.cu` |
+| A graph per batch shape with the launch bounds in its key, the step's positions staged on the device so one graph replays at any position | `jesdga95/basalt@b8ff2114e7ca8837f008a5ecd1ef718a49990c3f:docs/architecture/batching.md` |
+| Full graphs for decode-only steps padded up to a captured size, and the `--enforce-eager` switch that turns them off | `vllm-project/vllm@1a183c90e455653c58c45b25d4c6c8baf73681b6:docs/design/cuda_graphs.md` |
 
 Thanks to the people behind these projects, and to NVIDIA for [cuda-oxide](https://github.com/NVIDIA/cuda-rust), on which the kernels are built.

@@ -12,7 +12,7 @@
 
 use cuda_core::DeviceBuffer;
 use torclm_cache::{BLOCK_SIZE, blocks_for};
-use torclm_gpu::{Gpu, GpuError, alloc};
+use torclm_gpu::{Fingerprint, Gpu, GpuError, alloc};
 use torclm_kernels::Bf16;
 
 use crate::{ModelError, PADDING_BLOCKS, PaddingBlocks};
@@ -377,6 +377,22 @@ impl KvCache {
                     .map_err(read("reading the KV cache"))?,
             },
         })
+    }
+
+    /// Lists every buffer of the pool, padding blocks included, layer by layer (what a captured
+    /// decode graph bakes in).
+    pub(crate) fn fingerprint<'a>(&'a self, fp: &mut Fingerprint<'a>) {
+        for layer in &self.layers {
+            match layer {
+                LayerPool::Bf16 { k, v } => fp.buffer(k).buffer(v),
+                LayerPool::Fp8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                } => fp.buffer(k).buffer(k_scales).buffer(v).buffer(v_scales),
+            };
+        }
     }
 
     /// Layer `i`'s state, to write (panics if there is no such layer).

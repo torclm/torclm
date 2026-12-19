@@ -299,7 +299,9 @@ pub fn attention(
         } => {
             if !decode.is_empty() {
                 let mut scratch = batch.decode_scratch()?;
-                let splits = decode_splits(paged, heads, scratch.len());
+                let splits = batch
+                    .forced_splits()
+                    .unwrap_or_else(|| decode_splits(paged, heads, scratch.len()));
                 kernels.attention_decode.attention(
                     s,
                     q,
@@ -344,7 +346,9 @@ pub fn attention(
             };
             if !decode.is_empty() {
                 let mut scratch = batch.decode_scratch()?;
-                let splits = decode_splits(paged, heads, scratch.len());
+                let splits = batch
+                    .forced_splits()
+                    .unwrap_or_else(|| decode_splits(paged, heads, scratch.len()));
                 kernels.attention_decode.attention_fp8(
                     s,
                     q,
@@ -372,7 +376,9 @@ pub fn attention(
 
 /// The decode grid of a step: the split bucket ([`split_bucket`]) of the splits its longest
 /// context needs, under the scratch's maximum. Every decode launch takes it, eager or not, so an
-/// eager step and a graph replay of its bucket launch the same arguments (design 0.5.0 §3.3).
+/// eager step and a graph replay of its bucket launch the same arguments (design 0.5.0 §3.3);
+/// a batch staged for a capture forces its key's grid instead (`DeviceBatch::forced_splits`),
+/// which for a step of that key is this same value.
 fn decode_splits(paged: &PagedRows, heads: usize, scratch_len: usize) -> usize {
     split_bucket(
         paged.positions_end().div_ceil(SPLIT),

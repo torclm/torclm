@@ -15,9 +15,9 @@ use crate::{
     DeviceBatch, MAX_LOGIT_ROWS, ModelError, ModelShape, PoolSlots, StepBatch, StepInputs,
 };
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Gpu, GpuError, PinnedBuffer};
+use torclm_gpu::{Fingerprint, Gpu, GpuError, PinnedBuffer};
 use torclm_kernels::Bf16;
-use torclm_kernels::attention_decode::scratch_len;
+use torclm_kernels::attention_decode::{check_decode_grid, max_splits, scratch_len};
 
 /// What a workspace's step inputs are sized for: steps of up to `rows` rows, of up to
 /// `sequences` requests, each request's positions below `max_model_len`.
@@ -245,6 +245,31 @@ impl Workspace {
         batch: &StepBatch,
         pool: PoolSlots,
     ) -> Result<(), ModelError> {
+        self.upload_batch_with_splits(gpu, batch, pool, None)
+    }
+
+    /// [`upload_batch`](Workspace::upload_batch), the decode attention's grid forced to `splits`
+    /// when given (a graph capture stages a batch of short contexts for a key of wider grids;
+    /// `DeviceBatch::forced_splits`): refused, before anything is staged, when that grid does not
+    /// cover the batch's longest context or is wider than the decode scratch
+    /// (`attention_decode::check_decode_grid`).
+    pub fn upload_batch_with_splits(
+        &mut self,
+        gpu: &Gpu,
+        batch: &StepBatch,
+        pool: PoolSlots,
+        splits: Option<usize>,
+    ) -> Result<(), ModelError> {
+        if let Some(splits) = splits {
+            let end = batch.rows().iter().map(|r| r.position as usize + 1).max();
+            let max = max_splits(self.shape.heads, self.batch.decode_scratch()?.len());
+            check_decode_grid(end.unwrap_or(0), splits, max).map_err(|detail| {
+                ModelError::Shape {
+                    block: "workspace",
+                    detail: format!("a forced decode grid: {detail}"),
+                }
+            })?;
+        }
         batch.check_fits(pool.planned)?;
         batch.check_tokens(self.shape.vocab)?;
         let rows = batch.rows();
@@ -262,7 +287,31 @@ impl Workspace {
         // `replace`) leaves the previous batch whole; the decode scratch is kept, never
         // reallocated.
         self.batch
-            .replace(gpu, batch, pool, self.shape.max_positions)
+            .replace(gpu, batch, pool, (self.shape.max_positions, splits))
+    }
+
+    /// Lists every device buffer of the workspace, the two residual streams in their present
+    /// order, then the step's fixed inputs, the decode scratch and the W8A8 scratch (what a
+    /// captured decode graph bakes in; the logits' pinned copy is read after the graph, never in
+    /// it).
+    pub(crate) fn fingerprint<'a>(&'a self, fp: &mut Fingerprint<'a>) {
+        for buffer in [
+            &self.stream_a,
+            &self.stream_b,
+            &self.normed,
+            &self.proj,
+            &self.qkv,
+            &self.q,
+            &self.attn,
+            &self.gate_up,
+            &self.act,
+            &self.logit_in,
+            &self.logits,
+        ] {
+            fp.buffer(buffer);
+        }
+        self.batch.fingerprint(fp);
+        fp.buffer(&self.a8.codes).buffer(&self.a8.scales);
     }
 
     /// The residual stream as it is now.

@@ -104,6 +104,7 @@ macro_rules! launch_entry {
         if $pdl {
             let prepared = $module.$prepare_pdl($config).map_err(|e| $fail(e.to_string()))?;
             crate::launches::record();
+            crate::launches::record_pdl();
             $module
                 .$launch_pdl($stream, &prepared, $($arg),*)
                 .map_err(|e| $fail(e.to_string()))

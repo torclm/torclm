@@ -18,6 +18,10 @@ use torclm_model::{
 use crate::launch::{LaunchMode, LaunchOptions};
 use crate::{EngineError, Step, StepPhases};
 
+mod graphs;
+
+use graphs::Graphs;
+
 /// The chunk the memory probe allocates at a time: 1 GiB.
 pub const PROBE_CHUNK_BYTES: u64 = 1 << 30;
 
@@ -156,6 +160,9 @@ fn a8_bytes(family: &dyn Family, options: &SessionOptions) -> u64 {
 /// slots, in steps of up to `step_rows` rows. The core names no model: the family, chosen by the
 /// caller (the registry), writes the forward pass.
 pub struct Session<'g> {
+    /// The decode steps' CUDA graphs. Declared first, so dropped first: before the weights, the
+    /// pool, the workspace and the kernels whose addresses and functions they bake in.
+    graphs: Graphs,
     gpu: &'g Gpu,
     family: Box<dyn Family>,
     arena: Arena,
@@ -207,7 +214,7 @@ impl<'g> Session<'g> {
         let ckpt = family.loadable(&ckpt)?;
         let spec = family.state_spec().with_kv(options.precision.kv);
         // The weights: the arena, and what the family allocates at bind (FP8 scale grids).
-        let request = serve_request(
+        let mut request = serve_request(
             family.planned_weight_bytes(&ckpt),
             &spec,
             family.shape(),
@@ -215,6 +222,7 @@ impl<'g> Session<'g> {
             options.step_geometry(),
             a8_bytes(family.as_ref(), options),
         );
+        request.graphs = Graphs::planned(options, family.shape()).reserved();
         let available = mem_available_bytes()?;
         // The host's figure first: a run it refuses is not worth a probe.
         plan(available, options.reserve, request)?;
@@ -256,7 +264,7 @@ impl<'g> Session<'g> {
         check_context(family.shape(), options.context)?;
         options.check()?;
         check_gemm_a(family.as_ref(), &options.precision)?;
-        let request = serve_request(
+        let mut request = serve_request(
             family.bound_bytes(),
             &family.state_spec().with_kv(options.precision.kv),
             family.shape(),
@@ -264,6 +272,7 @@ impl<'g> Session<'g> {
             options.step_geometry(),
             a8_bytes(family.as_ref(), options),
         );
+        request.graphs = Graphs::planned(options, family.shape()).reserved();
         let plan = plan(mem_available_bytes()?, options.reserve, request)?;
         let load = LoadStats {
             bytes: 0,
@@ -327,7 +336,8 @@ impl<'g> Session<'g> {
             name: "KV pool and workspace allocated",
             seconds: allocating.elapsed().as_secs_f64(),
         });
-        Ok(Session {
+        let mut session = Session {
+            graphs: Graphs::planned(options, family.shape()),
             gpu,
             family,
             arena,
@@ -342,7 +352,9 @@ impl<'g> Session<'g> {
             load,
             phase_timing: false,
             last_phases: None,
-        })
+        };
+        session.capture_graphs(observe);
+        Ok(session)
     }
 
     /// Turns the reproducible mode on or off ([`SessionOptions::reproducible`]) between steps:
@@ -353,20 +365,31 @@ impl<'g> Session<'g> {
     /// The mode changes a prompt row's K and V bits, so it is part of the prefix cache's chain
     /// root ([`prefix_root`](crate::prefix_root)): never switch it under a live
     /// [`EngineCore`](crate::EngineCore) with the cache on.
+    ///
+    /// The route is part of the kernel choice the graphs were captured for: a change drops them
+    /// and captures them again for the new route (when graphs are on).
     pub fn set_reproducible(&mut self, on: bool) {
-        self.kernels.linear_route = if on {
+        let route = if on {
             LinearRoute::MmaAlways
         } else {
             LinearRoute::default()
         };
+        if route != self.kernels.linear_route {
+            self.kernels.linear_route = route;
+            self.recapture();
+        }
     }
 
     /// Launches the decode path's kernels with programmatic dependent launch from now on when
     /// `on`, plainly when off ([`SessionOptions::launch`]), between steps. For the checks, which
-    /// compare both on one load: PDL changes when a kernel may start, no computed bit.
+    /// compare both on one load: PDL changes when a kernel may start, no computed bit. A change
+    /// drops the graphs and captures them again with the new launches (when graphs are on).
     #[doc(hidden)]
     pub fn set_pdl(&mut self, on: bool) {
-        self.kernels.set_pdl(on);
+        if on != self.kernels.pdl() {
+            self.kernels.set_pdl(on);
+            self.recapture();
+        }
     }
 
     /// Whether the reproducible mode is on ([`set_reproducible`](Session::set_reproducible)).
@@ -380,11 +403,12 @@ impl<'g> Session<'g> {
         PrecisionConfig::of(&self.kernels, self.kv.dtype())
     }
 
-    /// How the session launches its steps: every kernel launched from the host, one step at a
-    /// time, the decode path's kernels with programmatic dependent launch unless the options
-    /// turned it off ([`SessionOptions::launch`]).
+    /// How the session launches its steps: decode steps replay their graphs when they were
+    /// captured (else every kernel is launched from the host), the decode path's kernels with
+    /// programmatic dependent launch unless the options turned it off ([`SessionOptions::launch`]).
     pub fn launch_mode(&self) -> LaunchMode {
         LaunchMode {
+            graphs: self.graphs.on(),
             pdl: self.kernels.pdl(),
             ..LaunchMode::PLAIN
         }
@@ -441,35 +465,22 @@ impl<'g> Session<'g> {
 
 impl Step for Session<'_> {
     fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
-        let mut run = Run {
-            gpu: self.gpu,
-            kernels: &self.kernels,
-            arena: &self.arena,
-            kv: &mut self.kv,
-            ws: &mut self.ws,
-        };
-        let layers = self.family.shape().layers;
         if !self.phase_timing {
-            torclm_model::forward(self.model.as_ref(), &mut run, batch, layers)?;
+            self.launch_step(batch, &mut || {}, &mut || {})?;
             return Ok(self.ws.logits_to_host(self.gpu, batch.logit_rows().len())?);
         }
-        // The same body (`forward_marked`), a clock reading at each mark.
+        // The same body (`launch_step`), a clock reading at each mark.
         let started = Instant::now();
         let (mut staged, mut launched) = (started, started);
-        torclm_model::forward_marked(
-            self.model.as_ref(),
-            &mut run,
-            batch,
-            layers,
-            &mut || staged = Instant::now(),
-            &mut || launched = Instant::now(),
-        )?;
+        let replayed = self.launch_step(batch, &mut || staged = Instant::now(), &mut || {
+            launched = Instant::now()
+        })?;
         let logits = self.ws.logits_to_host(self.gpu, batch.logit_rows().len())?;
         self.last_phases = Some(StepPhases {
             stage: staged - started,
             launch: launched - staged,
             wait: launched.elapsed(),
-            replayed: false,
+            replayed,
         });
         Ok(logits)
     }
