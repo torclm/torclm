@@ -75,6 +75,7 @@ pub fn all() -> Vec<Check> {
     checks.extend(crate::proofs::all());
     checks.extend(crate::pdl_order::all());
     checks.extend(crate::staging::all());
+    checks.extend(crate::graphs::tiny_checks());
     checks
 }
 

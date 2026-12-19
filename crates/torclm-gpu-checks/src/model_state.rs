@@ -327,8 +327,11 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let slots = read(rope_rows.slots())?;
     let want_slots = [1614, 1615, 80, 81, 536, 24_000, 24_001, 24_002];
     let (seq, staged) = (read(paged.seq())?, read(paged.tables())?);
-    // Three tables at the fixed stride, of which the first 3 entries were copied.
+    // Three tables at the fixed stride, of which the first 3 entries were copied; the view is
+    // the whole matrix the step inputs hold (a table for each of their 64 sequences), whatever
+    // the tables staged, so a kernel's slice argument is the same at every step (0.5.0 T5).
     let stride = SHAPE.max_positions / 16;
+    let whole = ws.batch.inputs().geometry().sequences * stride;
     let matrix: Vec<u32> = (0..3)
         .flat_map(|s| {
             staged
@@ -356,7 +359,7 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     if slots != want_slots
         || seq != [0, 0, 0, 0, 1, 2, 2, 2]
         || matrix != want_matrix
-        || staged.len() != 3 * stride
+        || staged.len() != whole
         || paged.table_width() != stride
         || paged.pool_blocks() != 2048 + PADDING_BLOCKS
         || decode != [4]
@@ -364,8 +367,9 @@ fn kv_pool_allocates(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         || ws.batch.prompt_runs() != runs
     {
         return Err(format!(
-            "read back slots {slots:?}, sequences {seq:?}, tables {matrix:?}, decode rows \
-             {decode:?}, prompt rows {prompt:?}, runs {:?}",
+            "read back slots {slots:?}, sequences {seq:?}, tables {matrix:?} in a matrix of {} \
+             entries (want {whole}), decode rows {decode:?}, prompt rows {prompt:?}, runs {:?}",
+            staged.len(),
             ws.batch.prompt_runs()
         ));
     }

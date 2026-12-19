@@ -110,6 +110,12 @@ impl StagingArea<'_> {
     }
 }
 
+/// The values a matrix view of an allocation of `capacity` values holds at a row pitch of `pitch`
+/// ([`FixedInput::stage_2d`]): every whole row, whatever the rows staged.
+pub fn matrix_len(capacity: usize, pitch: usize) -> usize {
+    capacity.checked_div(pitch).unwrap_or(0) * pitch
+}
+
 /// A step input's device allocation: `capacity` values, made once, never grown or replaced.
 pub struct FixedInput<T: DeviceCopy> {
     whole: DeviceBuffer<T>,
@@ -157,9 +163,13 @@ impl<T: DeviceCopy + Pod> FixedInput<T> {
 
     /// [`stage`](Self::stage) for a matrix: `host` is rows of `width` values, copied into rows
     /// of `pitch` values at the start of the allocation with one strided copy
-    /// (`cuMemcpy2DAsync`). The view holds `rows * pitch` values; the `pitch - width` after each
-    /// row keep what they held. Refused as `stage`, and ([`GpuError::CopyRange`]) when `width` is
-    /// zero or above `pitch`, or `host` is not whole rows of `width`.
+    /// (`cuMemcpy2DAsync`). The `pitch - width` after each row, and the rows past the copied
+    /// ones, keep what they held. The view holds **every whole row of `pitch` the allocation
+    /// has** ([`matrix_len`]), not only the rows copied: its length is the same at every step,
+    /// so a kernel given it (a slice argument carries its length) gets the same argument from a
+    /// step of one table and from one of eight, as a captured graph, which bakes the length in,
+    /// needs. Refused as `stage`, and ([`GpuError::CopyRange`]) when `width` is zero or above
+    /// `pitch`, or `host` is not whole rows of `width`.
     pub fn stage_2d(
         &mut self,
         stream: &CudaStream,
@@ -191,7 +201,7 @@ impl<T: DeviceCopy + Pod> FixedInput<T> {
                 &mut self.whole,
             )?;
         }
-        self.view(len)
+        self.view(matrix_len(self.capacity(), pitch))
     }
 
     fn check_unique(&self) -> Result<(), GpuError> {
@@ -221,5 +231,18 @@ impl<T: DeviceCopy + Pod> FixedInput<T> {
         //   copies do.
         unsafe { DeviceBuffer::<T>::from_storage_copy(storage, len) }
             .map_err(GpuError::driver("viewing a fixed input"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matrix_len;
+
+    #[test]
+    fn a_matrix_view_holds_every_whole_row_whatever_the_rows_staged() {
+        // 8 tables of a stride of 2,560: the view is the 8 tables, for a step of 1 table or 8.
+        assert_eq!(matrix_len(8 * 2560, 2560), 8 * 2560);
+        assert_eq!(matrix_len(8 * 2560 + 7, 2560), 8 * 2560);
+        assert_eq!(matrix_len(100, 0), 0);
     }
 }

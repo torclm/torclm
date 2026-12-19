@@ -62,6 +62,11 @@
 //! moved::<torclm_gpu::Graph<()>>();
 //! ```
 //!
+//! **Graphs over memory they do not own.** A decode step's graphs share the session's weights,
+//! KV pool and workspace with its eager steps; [`capture_baked`] and [`BakedGraph`] keep a
+//! fingerprint of that memory instead of the memory, and launch only when shown it again
+//! (`baked`).
+//!
 //! Only five driver operations are used (design §7): capture (begin and end), instantiate,
 //! launch, destroy, and the edge query. No node is patched, disabled or updated in place.
 //!
@@ -81,6 +86,10 @@ use std::sync::Arc;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, DeviceCopy, DriverError, IntoResult, sys};
 
 use crate::GpuError;
+
+mod baked;
+
+pub use baked::{Baked, BakedGraph, Fingerprint, capture_baked};
 
 /// The kind of a dependency between two nodes of a captured graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,6 +371,28 @@ pub fn capture<K: GraphKeep>(
     mut keep: K,
     record: fn(&CudaStream, &mut K) -> Result<(), GpuError>,
 ) -> Result<Graph<K>, GpuError> {
+    let (context, graph, exec) = record_graph(stream, |s| record(s, &mut keep))?;
+    let addresses = keep.addresses();
+    Ok(Graph {
+        context,
+        graph,
+        exec,
+        keep,
+        addresses,
+        name: "graph".into(),
+    })
+}
+
+/// The handles of a recorded and instantiated graph, with their context.
+type Recorded = (Arc<CudaContext>, sys::CUgraph, sys::CUgraphExec);
+
+/// The body of [`capture`] and [`capture_baked`]: begins a thread-local capture on `stream`,
+/// runs `record`, ends the capture on every path (a panic too, through `Capturing`) and
+/// instantiates the graph. An error from `record` comes back as it is.
+fn record_graph<E: From<GpuError>>(
+    stream: &CudaStream,
+    record: impl FnOnce(&CudaStream) -> Result<(), E>,
+) -> Result<Recorded, E> {
     let context = stream.context().clone();
     context
         .bind_to_thread()
@@ -378,7 +409,7 @@ pub fn capture<K: GraphKeep>(
     }
     .map_err(GpuError::driver("beginning a stream capture"))?;
     let mut capturing = Capturing { stream, open: true };
-    let recorded = record(stream, &mut keep);
+    let recorded = record(stream);
     let (graph, ended) = capturing.end();
     if let Err(e) = recorded {
         destroy_graph(graph);
@@ -386,7 +417,7 @@ pub fn capture<K: GraphKeep>(
     }
     if let Err(e) = ended {
         destroy_graph(graph);
-        return Err(GpuError::driver("ending a stream capture")(e));
+        return Err(GpuError::driver("ending a stream capture")(e).into());
     }
     let mut exec: sys::CUgraphExec = ptr::null_mut();
     // SAFETY: `graph` is the valid graph the capture just returned; `exec` is a valid place for
@@ -394,17 +425,9 @@ pub fn capture<K: GraphKeep>(
     let instantiated = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0).result() };
     if let Err(e) = instantiated {
         destroy_graph(graph);
-        return Err(GpuError::driver("instantiating a captured graph")(e));
+        return Err(GpuError::driver("instantiating a captured graph")(e).into());
     }
-    let addresses = keep.addresses();
-    Ok(Graph {
-        context,
-        graph,
-        exec,
-        keep,
-        addresses,
-        name: "graph".into(),
-    })
+    Ok((context, graph, exec))
 }
 
 /// Destroys a graph handle the capture returned, if any (best effort, on an error path).
@@ -548,39 +571,4 @@ impl<K> Drop for Graph<K> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_moved_address_is_named_and_the_same_list_passes() {
-        assert_eq!(moved(&[1, 2, 3], &[1, 2, 3]), None);
-        assert_eq!(moved(&[], &().addresses()), None);
-        let changed = moved(&[0x100, 64, 0x200, 64], &[0x100, 64, 0x300, 64]).unwrap();
-        assert!(
-            changed.contains("value 2 was 0x200") && changed.contains("is 0x300"),
-            "{changed}"
-        );
-        assert!(
-            moved(&[1, 2], &[1, 2, 3, 4])
-                .unwrap()
-                .contains("2 address values")
-        );
-        assert!(moved(&[1, 2], &[UNREADABLE]).unwrap().contains("borrowed"));
-    }
-
-    #[test]
-    fn a_shared_keep_borrowed_mutably_is_unreadable() {
-        let shared = Rc::new(RefCell::new(((), ())));
-        assert_eq!(shared.addresses(), Vec::<u64>::new());
-        let held = shared.borrow_mut();
-        assert_eq!(shared.addresses(), [UNREADABLE]);
-        drop(held);
-    }
-
-    #[test]
-    fn edge_types_follow_the_driver_numbers() {
-        assert_eq!(EdgeType::from_driver(0), EdgeType::Full);
-        assert_eq!(EdgeType::from_driver(1), EdgeType::Programmatic);
-        assert_eq!(EdgeType::from_driver(7), EdgeType::Other(7));
-    }
-}
+mod tests;

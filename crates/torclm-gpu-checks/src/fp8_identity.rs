@@ -161,6 +161,7 @@ fn load_both(
         weights: fp8.saturating_add(copy),
         state: 0,
         workspace: compare::sessions_bytes(family),
+        graphs: 0,
     };
     let available = mem_available_bytes().map_err(text)?;
     plan(available, DEFAULT_HOST_RESERVE_BYTES, request).map_err(text)?;

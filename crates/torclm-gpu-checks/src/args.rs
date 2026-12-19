@@ -30,11 +30,15 @@ pub(crate) fn cross_precision_info() -> bool {
         .any(|a| a == oracle_match::CROSS_PRECISION_INFO)
 }
 
-/// What the checks that open the model launch their steps with: PDL on unless `--no-pdl` (the
-/// commands' switch), graphs as the commands' default.
+/// What the checks that open the model launch their steps with: graphs on unless
+/// `--enforce-eager`, PDL on unless `--no-pdl` (the commands' switches).
 pub(crate) fn launch_options() -> LaunchOptions {
+    let given = |flag: &str| std::env::args().skip(1).any(|a| a == flag);
     LaunchOptions {
-        pdl: !std::env::args().skip(1).any(|a| a == "--no-pdl"),
+        graphs: !given("--enforce-eager"),
+        pdl: !given("--no-pdl"),
+        // Under compute-sanitizer its own allocations land in the graphs' measured memory.
+        unchecked_graph_memory_for_test: under_sanitizer(),
         ..LaunchOptions::default()
     }
 }
@@ -46,10 +50,13 @@ pub(crate) fn under_sanitizer() -> bool {
     std::env::args().skip(1).any(|a| a == "--under-sanitizer")
 }
 
-/// The launch mode [`launch_options`] opens a session in (eager until graphs land).
+/// The launch mode [`launch_options`] asks a session for (a session whose capture fails runs
+/// eager, and says so).
 pub(crate) fn launch_mode() -> LaunchMode {
+    let options = launch_options();
     LaunchMode {
-        pdl: launch_options().pdl,
+        graphs: options.graphs,
+        pdl: options.pdl,
         ..LaunchMode::PLAIN
     }
 }

@@ -1,8 +1,12 @@
-//! `pdl_tokens_on_and_off`: programmatic dependent launch against the plain loop on the whole
-//! model (0.5.0). Every reference prompt, the standard set and the YaRN set (each on its own
-//! session, the YaRN one with the references' `--hf-overrides`), runs alone and greedy, once with
-//! PDL and once without, on one load; the generated ids and every logit the steps return (the
-//! prompt's last row, then each decode row) must be the same, bit for bit.
+//! A launch mechanism on and off on the whole model (0.5.0): `pdl_tokens_on_and_off`
+//! (programmatic dependent launch against the plain launches) and `graphs_tokens_on_and_off`
+//! (decode steps replaying CUDA graphs against `--enforce-eager`). Every reference prompt, the
+//! standard set and the YaRN set (each on its own session, the YaRN one with the references'
+//! `--hf-overrides`), runs alone and greedy, once with the mechanism and once without, on one
+//! load; the generated ids and every logit the steps return (the prompt's last row, then each
+//! decode row) must be the same, bit for bit. The mechanism must have been in use (PDL on; for
+//! graphs, decode steps replayed), and a folder with no prompt fails: neither check can pass
+//! by comparing nothing.
 
 use std::path::Path;
 
@@ -15,8 +19,25 @@ use torclm_oracle::read_dir;
 
 use crate::oracle_match::{Geometry, SETS, open_session, overrides_of};
 
-/// The check's name.
+/// The PDL check's name.
 pub const NAME: &str = "pdl_tokens_on_and_off";
+
+/// The graphs check's name.
+pub const GRAPHS: &str = "graphs_tokens_on_and_off";
+
+/// Both checks.
+pub const NAMES: [&str; 2] = [NAME, GRAPHS];
+
+/// Turns the mechanism of the check `name` on or off on `session`; whether it is in use after.
+fn switch(session: &mut Session<'_>, name: &str, on: bool) -> bool {
+    if name == GRAPHS {
+        session.set_graphs(on);
+        session.launch_mode().graphs
+    } else {
+        session.set_pdl(on);
+        session.launch_mode().pdl
+    }
+}
 
 /// A session that keeps every logit row its steps return.
 struct Recording<'s, 'g> {
@@ -72,6 +93,7 @@ fn run(
 
 /// The first difference between two runs, if any.
 fn differ(on: &Run, off: &Run) -> Option<String> {
+    let (on_name, off_name) = ("on", "off");
     if on.0 != off.0 {
         let i =
             on.0.iter()
@@ -79,14 +101,14 @@ fn differ(on: &Run, off: &Run) -> Option<String> {
                 .position(|(a, b)| a != b)
                 .unwrap_or(on.0.len().min(off.0.len()));
         return Some(format!(
-            "ids differ at {i} ({} ids with PDL, {} without)",
+            "ids differ at {i} ({} ids {on_name}, {} {off_name})",
             on.0.len(),
             off.0.len()
         ));
     }
     if on.1.len() != off.1.len() {
         return Some(format!(
-            "{} logit rows with PDL, {} without",
+            "{} logit rows {on_name}, {} {off_name}",
             on.1.len(),
             off.1.len()
         ));
@@ -98,7 +120,7 @@ fn differ(on: &Run, off: &Run) -> Option<String> {
             .position(|(x, y)| x.to_bits() != y.to_bits())
         {
             return Some(format!(
-                "logit row {r}, id {j}: {:e} with PDL, {:e} without",
+                "logit row {r}, id {j}: {:e} {on_name}, {:e} {off_name}",
                 a[j], b[j]
             ));
         }
@@ -107,14 +129,18 @@ fn differ(on: &Run, off: &Run) -> Option<String> {
 }
 
 /// The set in `folder` on a session of the family `model_dir` opens with the references'
-/// overrides: every prompt with PDL then without. Returns the failures and the rows compared.
+/// overrides: every prompt with the mechanism of the check `name`, then every prompt without.
+/// Returns the failures, the prompts and the rows compared.
 fn set(
     gpu: &Gpu,
-    label: &str,
+    (name, label): (&str, &str),
     model_dir: &Path,
     folder: &Path,
 ) -> Result<(Vec<String>, usize, usize), String> {
     let (manifest, references) = read_dir(folder).map_err(|e| format!("{label}: {e}"))?;
+    if references.is_empty() {
+        return Err(format!("{label}: {} holds no prompt", folder.display()));
+    }
     let overrides = overrides_of(&manifest)?;
     let Geometry {
         context,
@@ -138,14 +164,33 @@ fn set(
         eos: manifest.eos_token_ids.clone(),
         top_logprobs: 0,
     };
-    let was = session.launch_mode().pdl;
+    let was = if name == GRAPHS {
+        session.launch_mode().graphs
+    } else {
+        session.launch_mode().pdl
+    };
+    let mut runs = [Vec::new(), Vec::new()];
+    for (pass, on) in [(0, true), (1, false)] {
+        if switch(&mut session, name, on) != on {
+            return Err(format!(
+                "{label}: the mechanism could not be turned {}: {}",
+                if on { "on" } else { "off" },
+                session.launch_line()
+            ));
+        }
+        let replays = session.replays();
+        for reference in &references {
+            runs[pass].push(run(&mut session, &reference.input_ids, &generate_options));
+        }
+        if name == GRAPHS && on && session.replays() == replays {
+            return Err(format!("{label}: no decode step replayed a graph"));
+        }
+    }
+    switch(&mut session, name, was);
+    let [with, without] = runs;
     let mut failures = Vec::new();
     let mut rows = 0;
-    for reference in &references {
-        session.set_pdl(true);
-        let on = run(&mut session, &reference.input_ids, &generate_options);
-        session.set_pdl(false);
-        let off = run(&mut session, &reference.input_ids, &generate_options);
+    for ((reference, on), off) in references.iter().zip(with).zip(without) {
         match (on, off) {
             (Ok(on), Ok(off)) => match differ(&on, &off) {
                 None => rows += on.1.len(),
@@ -154,13 +199,13 @@ fn set(
             (Err(e), _) | (_, Err(e)) => failures.push(format!("{label} {}: {e}", reference.id)),
         }
     }
-    session.set_pdl(was);
     Ok((failures, references.len(), rows))
 }
 
-/// The check over the standard references in `oracle_dir` and the YaRN set beside them.
+/// The check `name` over the standard references in `oracle_dir` and the YaRN set beside them.
 pub fn check(
     gpu: &Gpu,
+    name: &str,
     model_dir: &Path,
     oracle_dir: &Path,
     tolerances: &Path,
@@ -173,9 +218,9 @@ pub fn check(
     );
     let mut failures = Vec::new();
     for (label, folder) in [("standard", oracle_dir.to_path_buf()), ("yarn", yarn)] {
-        let (f, prompts, rows) = set(gpu, label, model_dir, &folder)?;
+        let (f, prompts, rows) = set(gpu, (name, label), model_dir, &folder)?;
         println!(
-            "INFO {NAME} {label} ({}): {prompts} prompts alone, PDL on then off: {} of {prompts} \
+            "INFO {name} {label} ({}): {prompts} prompts alone, on then off: {} of {prompts} \
              bit-identical ({rows} rows of logits)",
             folder.display(),
             prompts - f.len()

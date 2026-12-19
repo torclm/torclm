@@ -183,6 +183,12 @@ impl Arena {
         self.layout.regions()
     }
 
+    /// The arena's one device allocation: its address and its bytes (what a captured graph over
+    /// the weights bakes in, `graph::Fingerprint::arena`).
+    pub fn allocation(&self) -> (u64, u64) {
+        (self.buffer.cu_deviceptr(), self.buffer.num_bytes() as u64)
+    }
+
     /// The device address of the start of `region`.
     ///
     /// Fails if `region` does not lie inside this arena, so the address is always one the arena

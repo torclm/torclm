@@ -52,16 +52,16 @@ The weights are counted as stored: `b` is 2 for BF16 projections and 1 for FP8 o
 
 A decode line also gives the **kernel launches a step**: the launches the window's steps made (every launcher of `torclm-kernels` counts its launch, `torclm_kernels::launches`), divided by the steps. Each launch costs a gap on the GPU between kernels, so the count is what the fused kernels and, later, CUDA graphs bring down. For Qwen3-8B the count is 365 at batch 1, 4 and 8 with the fused row kernels (`add_rmsnorm_rows`, `qk_norm_rope_store`: [the kernels](kernels.md)): 10 a layer (the decode attention is two, its split and its merge), the first layer's input norm, the embedding, the logit-row gather, the final norm and `lm_head`. Before them it was 14 a layer, 508 (counted from the forward pass, not measured: the counter came with them). Fewer launches did not make batch-1 decode faster (71.6 ms a step both ways, M4a S5): the host queues kernels ahead of the GPU, so the gaps a step shows come from elsewhere than the launch count.
 
-Every line names the **launch mode** (`launch eager`: `eager` or `graphs`, then `+pdl`, then `+async`) and the CSV gives a decode line's **host phase times** a step. The launch mode is how the session sends a step to the GPU; this build always runs the plain loop (`eager`), and every line and CSV row carries it so two runs are never compared without it. The bench alone switches the phase times on (`torclm serve` and `torclm chat` read no clock for them), and each is the mean over the window's steps, in milliseconds:
+Every line names the **launch mode** (`launch graphs+pdl`: `eager` or `graphs`, then `+pdl`, then `+async`), followed by the session's `launch:` line (the graphs' shapes and memory, or why they are off), and the CSV gives a decode line's **host phase times** a step. The launch mode is how the session sends a step to the GPU (`--enforce-eager` and `--no-pdl` turn its mechanisms off: all off is 0.4.0's plain loop), and every line and CSV row carries it so two runs are never compared without it. The bench alone switches the phase times on (`torclm serve` and `torclm chat` read no clock for them), and each is the mean over the window's steps, in milliseconds:
 
 | Column | What it covers |
 | --- | --- |
 | `host_sampling_ms` | choosing each request's next id, sending the events, the stops and the endings |
 | `host_schedule_ms` | the cancels, `schedule`, `build_batch` and the write check (`check_writes`) |
-| `host_stage_ms` | laying out the step's inputs and copying them to the device |
-| `host_launch_ms` | the host launching the kernels (with graphs, replaying the graph) |
+| `host_stage_ms` | laying out the step's inputs and copying them to the device (for a replay, filling the step to its row bucket and running the launch contract's checks first) |
+| `host_launch_ms` | the host launching the kernels, or, for a step that replays a graph, launching the graph (one call) |
 | `host_wait_ms` | waiting for the logits to reach the host: the GPU's work not yet finished when the launches ended |
-| `replays_per_step` | the share of steps that replayed a captured graph (0 until graphs exist) |
+| `replays_per_step` | the share of steps that replayed a captured graph: 1 for a decode line with graphs on (every step is a decode step of at most `--max-num-seqs` rows), 0 with `--enforce-eager` |
 
 The five phases cover the engine's step end to end except the bench's own reading of the events; their sum is below the step's wall time. A model that does not report its inner phases (a test's fake does; the session does when the bench asks) counts all of its step as `host_launch_ms`. Timing adds a few clock readings a step; the bench's figures with it on are the ones published.
 

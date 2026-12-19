@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use torclm_cache::BLOCK_SIZE;
 use torclm_cache::BlockHash;
-use torclm_engine::launch::{LaunchMode, LaunchOptions};
+use torclm_engine::launch::LaunchOptions;
 use torclm_engine::{
     EngineConfig, EngineHandle, Session, SessionOptions, checkpoint_name, prefix_root,
     rope_settings, spawn,
@@ -70,7 +70,7 @@ pub struct Options {
     /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved once the
     /// checkpoint's weight format is known.
     pub precision: PrecisionRequest,
-    /// What the steps launch with (`--no-pdl`).
+    /// What the steps launch with (`--enforce-eager`, `--no-pdl`).
     pub launch: LaunchOptions,
     /// The prefix cache (`--enable-prefix-caching`, the default).
     pub prefix_caching: bool,
@@ -104,8 +104,9 @@ pub struct Started {
     /// The lines naming the precision the model is served with (`precision …`, what `auto`
     /// chose, the KV cache's type).
     pub precision_lines: Vec<String>,
-    /// How the session launches its steps (the `launch:` line).
-    pub launch: LaunchMode,
+    /// How the session launches its steps: the `launch:` line, with the graphs' shapes and
+    /// memory, or why they are off.
+    pub launch: String,
     /// Seconds from the call to ready.
     pub seconds: f64,
 }
@@ -150,7 +151,7 @@ pub fn start_engine(
             *session.load_stats(),
             shape,
             session.geometry(),
-            session.launch_mode(),
+            session.launch_line(),
         ));
         inbox.run(session)
     })?;
@@ -212,7 +213,7 @@ pub fn print_started(started: &Started, context: usize) {
     for line in &started.precision_lines {
         println!("{line}");
     }
-    println!("{}", started.launch.line());
+    println!("{}", started.launch);
     println!("ready in {:.1} s", started.seconds);
 }
 

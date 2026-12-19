@@ -100,13 +100,39 @@ pub fn forward_marked(
     staged: &mut dyn FnMut(),
     launched: &mut dyn FnMut(),
 ) -> Result<(), ModelError> {
-    run.ws.upload_batch(run.gpu, batch, run.kv.slots())?;
+    stage(run, batch, None)?;
     staged();
-    model.embed(run, batch)?;
-    model.layers(run, batch, 0..layer_count)?;
-    model.head(run, batch)?;
+    launch(model, run, batch, layer_count)?;
     launched();
     Ok(())
+}
+
+/// The first half of a step: checks `batch` against the pool and uploads it into the fixed step
+/// inputs ([`Workspace::upload_batch_with_splits`]), the decode attention's grid forced to
+/// `splits` when given (a graph capture's key; `None` for a step, whose grid follows its
+/// longest context). Copies queued on the stream, nothing launched.
+pub fn stage(
+    run: &mut Run<'_>,
+    batch: &StepBatch,
+    splits: Option<usize>,
+) -> Result<(), ModelError> {
+    run.ws
+        .upload_batch_with_splits(run.gpu, batch, run.kv.slots(), splits)
+}
+
+/// The second half of a step: the launches over the staged `batch` (embed, the first
+/// `layer_count` layers, the head). What a decode graph captures: it reads the batch only
+/// through the fixed step inputs, so a replay over a newly staged batch of the same shape runs
+/// the same launches on the new values.
+pub fn launch(
+    model: &dyn Forward,
+    run: &mut Run<'_>,
+    batch: &StepBatch,
+    layer_count: usize,
+) -> Result<(), ModelError> {
+    model.embed(run, batch)?;
+    model.layers(run, batch, 0..layer_count)?;
+    model.head(run, batch)
 }
 
 /// A model family.

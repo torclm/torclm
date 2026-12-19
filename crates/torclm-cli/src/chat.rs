@@ -53,7 +53,7 @@ pub struct Options {
     /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved once the
     /// checkpoint's weight format is known.
     pub precision: PrecisionRequest,
-    /// What the steps launch with (`--no-pdl`).
+    /// What the steps launch with (`--enforce-eager`, `--no-pdl`).
     pub launch: LaunchOptions,
 }
 

@@ -202,6 +202,7 @@ impl Checkpoint {
             weights: self.device_bytes(),
             state: 0,
             workspace: 0,
+            graphs: 0,
         }
     }
 

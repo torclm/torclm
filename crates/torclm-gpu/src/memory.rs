@@ -19,14 +19,17 @@ pub struct MemoryRequest {
     pub state: u64,
     /// Scratch space for activations.
     pub workspace: u64,
+    /// The captured CUDA graphs of the decode steps (0 when they are off).
+    pub graphs: u64,
 }
 
 impl MemoryRequest {
-    /// The sum of the three parts, saturating.
+    /// The sum of the four parts, saturating.
     pub fn total(&self) -> u64 {
         self.weights
             .saturating_add(self.state)
             .saturating_add(self.workspace)
+            .saturating_add(self.graphs)
     }
 }
 

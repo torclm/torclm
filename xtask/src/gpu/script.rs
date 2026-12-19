@@ -209,6 +209,9 @@ pub fn remote_script(options: &Options, manifest: &Manifest) -> String {
     if options.cross_precision_info {
         model += " --cross-precision-info";
     }
+    if options.enforce_eager {
+        model += " --enforce-eager";
+    }
     if options.no_pdl {
         model += " --no-pdl";
     }

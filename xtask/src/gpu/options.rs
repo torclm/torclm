@@ -50,12 +50,15 @@ pub struct Options {
     /// `--no-pdl`: the checks that open the model launch without programmatic dependent launch
     /// (the commands' switch); with PDL without it.
     pub no_pdl: bool,
+    /// `--enforce-eager`: the checks that open the model run every step eagerly, without CUDA
+    /// graphs (the commands' switch); with graphs without it.
+    pub enforce_eager: bool,
 }
 
 const USAGE: &str = "usage: cargo xtask gpu-checks --host <ssh target> [--lock <file>]... [--remote-dir <dir>] \
      [--mount-ro <dir>]... [--model-dir <dir>] [--oracle-dir <repository folder>] [--tolerances <repository file>] \
      [--hidden-reference <file inside a mount>] [--rope-reference <folder inside a mount>] [--only <prefix>] [--exact] [--cross-checkpoint-info] \
-     [--kv-cache-dtype auto|bf16|fp8] [--gemm-a auto|bf16|fp8|fp8:keep=<projection>] [--cross-precision-info] [--no-pdl]";
+     [--kv-cache-dtype auto|bf16|fp8] [--gemm-a auto|bf16|fp8|fp8:keep=<projection>] [--cross-precision-info] [--enforce-eager] [--no-pdl]";
 
 /// The values `--kv-cache-dtype` takes (the checks' own refuse any other first; refused here too,
 /// so a typo fails before the copy).
@@ -90,6 +93,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut gemm_a = None;
     let mut cross_precision_info = false;
     let mut no_pdl = false;
+    let mut enforce_eager = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || {
@@ -114,6 +118,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--gemm-a" => gemm_a = Some(one_of(flag, value()?, &GEMM_A)?),
             "--cross-precision-info" => cross_precision_info = true,
             "--no-pdl" => no_pdl = true,
+            "--enforce-eager" => enforce_eager = true,
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -169,6 +174,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         gemm_a,
         cross_precision_info,
         no_pdl,
+        enforce_eager,
     })
 }
 

@@ -33,7 +33,10 @@ pub use carving::Carving;
 pub use copy::{CopyStats, copy_buffer_to_region, copy_file_to_device, copy_to_host, gb_per_s};
 pub use device::{DeviceInfo, Gpu, check_device};
 pub use error::{GpuError, cuda_version};
-pub use graph::{DeviceData, EdgeType, Graph, GraphKeep, Kept, KernelModules, capture};
+pub use graph::{
+    Baked, BakedGraph, DeviceData, EdgeType, Fingerprint, Graph, GraphKeep, Kept, KernelModules,
+    capture, capture_baked,
+};
 pub use memory::{
     DEFAULT_HOST_RESERVE_BYTES, MemoryPlan, MemoryRequest, PlanError, mem_available_bytes,
     mem_total_bytes, parse_mem_available, parse_mem_total, plan, plan_with_device,

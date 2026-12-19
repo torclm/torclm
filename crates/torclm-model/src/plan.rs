@@ -63,7 +63,23 @@ pub fn serve_request(
         workspace: Workspace::bytes(shape, steps, MAX_LOGIT_ROWS)
             .saturating_add(rope_table_bytes(shape.head_dim, shape.max_positions))
             .saturating_add(a8_bytes),
+        graphs: 0,
     }
+}
+
+/// The bytes the memory plan reserves for one captured decode graph (0.5.0): the reserve of a
+/// session with graphs is [`graph_bytes`]. From the measured size of the 8B's graphs (each about
+/// 365 kernels), times two, rounded up. The measurement is `MemAvailable` before and after the
+/// capture and a first replay of each graph, a figure of the whole machine: for 32 graphs it read
+/// 36.7 to 114.2 MiB in four sessions, and later 0.0 to 108.6 (it also rose), so a graph takes
+/// at most a few MiB, below what the figure can resolve. The session turns graphs off only when
+/// the measurement passes the reserve by more than its noise (`MEASUREMENT_SLACK` in the engine).
+pub const GRAPH_BYTES_EACH: u64 = 8 << 20;
+
+/// The bytes reserved for `graphs` captured decode graphs: `graphs · GRAPH_BYTES_EACH`,
+/// saturating (an overflow is a size no plan accepts).
+pub fn graph_bytes(graphs: usize) -> u64 {
+    (graphs as u64).saturating_mul(GRAPH_BYTES_EACH)
 }
 
 /// Refuses a context of zero tokens or one longer than the model's `max_positions`.

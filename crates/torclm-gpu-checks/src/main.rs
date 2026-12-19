@@ -8,6 +8,7 @@ mod engine_smoke;
 mod fp8_identity;
 mod gate;
 mod gemm_inputs;
+mod graphs;
 mod hidden;
 mod kernels_attention;
 mod kernels_attention_fast;
@@ -86,13 +87,18 @@ fn main() -> ExitCode {
             true
         }
     };
+    let switches = [
+        ("--enforce-eager", !launch_options().graphs),
+        ("--no-pdl", !launch_options().pdl),
+    ];
+    let given: Vec<&str> = switches.iter().filter(|s| s.1).map(|s| s.0).collect();
     println!(
-        "INFO {} for the checks that open the model{}",
+        "INFO {} asked for the checks that open the model{}",
         launch_mode().line(),
-        if launch_options().pdl {
-            ""
+        if given.is_empty() {
+            String::new()
         } else {
-            " (--no-pdl)"
+            format!(" ({})", given.join(" "))
         }
     );
     if under_sanitizer() {
@@ -347,21 +353,29 @@ fn main() -> ExitCode {
             }
         }
     }
-    // PDL against the plain loop on the whole model, the standard and YaRN references.
-    if selected(pdl_tokens::NAME) {
+    // PDL and graphs against the plain loop on the whole model, the standard and YaRN references.
+    for name in pdl_tokens::NAMES.into_iter().filter(|n| selected(n)) {
         match (&model_dir, &oracle_dir, &tolerances) {
             (Some(model), Some(oracles), Some(tol)) => {
-                let result =
-                    pdl_tokens::check(&gpu, Path::new(model), Path::new(oracles), Path::new(tol));
-                let (line, fails) = plain(pdl_tokens::NAME, &result);
+                let (model, oracles, tol) = (Path::new(model), Path::new(oracles), Path::new(tol));
+                let (line, fails) =
+                    plain(name, &pdl_tokens::check(&gpu, name, model, oracles, tol));
                 failed |= fails;
                 println!("{line}");
             }
-            _ => println!(
-                "INFO {} skipped: needs --model-dir, --oracle-dir and --tolerances",
-                pdl_tokens::NAME
-            ),
+            _ => println!("INFO {name} skipped: needs --model-dir, --oracle-dir and --tolerances"),
         }
+    }
+    // Graph replays against eager steps on the checkpoint (0.5.0 T5).
+    match &model_dir {
+        Some(model) => graphs::run(&gpu, Path::new(model), &selected, &mut |name, result| {
+            let (line, fails) = plain(name, &result);
+            failed |= fails;
+            println!("{line}");
+        }),
+        None => graphs::NAMES.iter().filter(|n| selected(n)).for_each(|n| {
+            println!("INFO {n} skipped: needs --model-dir");
+        }),
     }
     // The speed receipts (decision 4): minutes long, so only when `--only` names them.
     let explicitly = |name: &str| speed_selected(only.as_deref(), name);
@@ -457,13 +471,9 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
     names
         .iter()
         .copied()
-        .chain([
-            LOAD_CHECK,
-            ORACLE_MATCH,
-            ENGINE_SMOKE,
-            HIDDEN_REPORT,
-            pdl_tokens::NAME,
-        ])
+        .chain([LOAD_CHECK, ORACLE_MATCH, ENGINE_SMOKE, HIDDEN_REPORT])
+        .chain(pdl_tokens::NAMES)
+        .chain(graphs::NAMES)
         .chain(fp8_identity::NAMES)
         .chain(oracle_match::SETS.iter().map(|set| set.name))
         .any(|name| name.starts_with(prefix))

@@ -22,6 +22,7 @@ fn plan_refuses_with_numbers() {
         weights,
         state: 3 * GIB,
         workspace: GIB,
+        graphs: 0,
     };
     let err = plan(40 * GIB, 8 * GIB, request(30 * GIB)).unwrap_err();
     assert_eq!(
@@ -51,6 +52,7 @@ fn plan_across_machine_sizes() {
         weights: 12 * GIB,
         state: 3 * GIB,
         workspace: GIB,
+        graphs: 0,
     };
     for available_gib in [20u64, 28, 44, 60, 90, 120] {
         let available = available_gib * GIB;
@@ -83,6 +85,7 @@ fn available_below_reserve_is_refused_not_wrapped() {
         weights: GIB,
         state: 0,
         workspace: 0,
+        graphs: 0,
     };
     let err = plan(4 * GIB, 8 * GIB, request).unwrap_err();
     assert_eq!(
@@ -101,6 +104,7 @@ fn need(gib: u64) -> MemoryRequest {
         weights: gib * GIB - 2 * GIB,
         state: GIB,
         workspace: GIB,
+        graphs: 0,
     }
 }
 

@@ -12,7 +12,8 @@
 //!   with a longer spin (0.5, 2, 8 s).
 //! - `engine_steps_allocate_nothing`: a tiny model through the engine's session, a thousand
 //!   steps after the first (decode steps of 1 to 8 rows, prompt chunks, mixed steps): the
-//!   process's device allocation count does not move.
+//!   process's device allocation count does not move, and with graphs on every decode step
+//!   replayed a graph (none with `--enforce-eager`).
 
 use std::path::Path;
 use std::time::Instant;
@@ -316,6 +317,7 @@ fn engine_steps_allocate_nothing(gpu: &Gpu, scratch: &Path) -> Result<(), String
     let mut session = Session::open(gpu, dir.path(), family, &options).map_err(text)?;
     session.step(&step_batch(0)?).map_err(text)?;
     let before = device_allocations();
+    let replays_before = session.replays();
     let (mut rows, mut kinds) = (0usize, [0usize; 3]);
     for s in 1..=ROUNDS {
         let batch = step_batch(s)?;
@@ -331,11 +333,31 @@ fn engine_steps_allocate_nothing(gpu: &Gpu, scratch: &Path) -> Result<(), String
         }
     }
     let made = device_allocations() - before;
+    let replays = session.replays() - replays_before;
     println!(
         "INFO engine_steps_allocate_nothing: {ROUNDS} steps after the first ({} decode, {} \
-         prompt, {} mixed; {rows} rows): {made} device allocations",
-        kinds[0], kinds[1], kinds[2]
+         prompt, {} mixed; {rows} rows; {replays} replayed a graph; {}): {made} device \
+         allocations",
+        kinds[0],
+        kinds[1],
+        kinds[2],
+        session.launch_line()
     );
+    // Every decode step (1 to 8 rows, at most `max_running`) replays when graphs are on, none
+    // with --enforce-eager: the count says which path the steps took, so the check cannot pass
+    // by running eager when graphs were asked for.
+    let want = if crate::launch_options().graphs {
+        kinds[0] as u64
+    } else {
+        0
+    };
+    if replays != want {
+        return Err(format!(
+            "{replays} of {} decode steps replayed a graph, {want} expected ({})",
+            kinds[0],
+            session.launch_line()
+        ));
+    }
     if made == 0 {
         Ok(())
     } else {

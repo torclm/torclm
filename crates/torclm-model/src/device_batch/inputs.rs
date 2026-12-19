@@ -3,7 +3,7 @@
 //! batch into.
 
 use torclm_cache::BLOCK_SIZE;
-use torclm_gpu::{FixedInput, Gpu, Staging};
+use torclm_gpu::{Fingerprint, FixedInput, Gpu, Staging};
 
 use crate::{BatchLayout, MAX_LOGIT_ROWS, ModelError, StepGeometry};
 
@@ -149,6 +149,24 @@ impl StepInputs {
     /// [`check`](StepInputs::check) against this set.
     pub fn check_fits(&self, layout: &BatchLayout, logit_rows: usize) -> Result<(), ModelError> {
         Self::check(self.geometry, layout, logit_rows)
+    }
+
+    /// Lists every input's allocation, in the order of the fields (what a captured decode graph
+    /// bakes in; the staging areas are host memory the graph never reads).
+    pub(crate) fn fingerprint<'a>(&'a self, fp: &mut Fingerprint<'a>) {
+        let [rope_positions, rope_slots] = &self.rope;
+        let [paged_positions, paged_seq, paged_tables] = &self.paged;
+        let [prompt_set, prompt_tiles] = &self.prompt_rows;
+        fp.fixed(&self.ids)
+            .fixed(rope_positions)
+            .fixed(rope_slots)
+            .fixed(paged_positions)
+            .fixed(paged_seq)
+            .fixed(paged_tables)
+            .fixed(&self.decode_rows)
+            .fixed(prompt_set)
+            .fixed(prompt_tiles)
+            .fixed(&self.logit_rows);
     }
 
     /// What the set is sized for.

@@ -58,7 +58,7 @@ pub struct Options {
     /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved once the
     /// checkpoint's weight format is known.
     pub precision: PrecisionRequest,
-    /// What the steps launch with (`--no-pdl`).
+    /// What the steps launch with (`--enforce-eager`, `--no-pdl`).
     pub launch: LaunchOptions,
     /// `--workloads` (`None`: all).
     pub workloads: Option<String>,
@@ -309,6 +309,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     println!("date: {}", run.date);
     println!("{}", weights.line());
     println!("launch {}", run.launch);
+    println!("{}", session.launch_line());
     for line in &precision.lines {
         println!("{line}");
     }
