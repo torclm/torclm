@@ -349,7 +349,7 @@ const MEMORY_WAIT: Duration = Duration::from_secs(120);
 
 /// Opens a session over the family `make_family` gives, after synchronizing the device; a plan
 /// refused for memory is retried, re-reading `/proc/meminfo`, for up to [`MEMORY_WAIT`].
-fn open_session<'g>(
+pub(crate) fn open_session<'g>(
     gpu: &'g Gpu,
     model_dir: &Path,
     make_family: &dyn Fn() -> Result<Box<dyn Family>, String>,

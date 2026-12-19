@@ -7,8 +7,8 @@
 //!
 //! Layers, each in its own file: [`memory`] and [`arena`] are pure arithmetic and bookkeeping
 //! (testable without a GPU); [`device`], [`arena::Arena`], [`copy`], [`resources`],
-//! [`probe_alloc`], [`prefix`], [`upload`], [`pinned`], [`staging`], [`alloc`] and [`graph`] are
-//! the only places that call the CUDA driver.
+//! [`probe_alloc`], [`prefix`], [`upload`], [`pinned`], [`staging`], [`alloc`], [`graph`] and
+//! [`carving`] are the only places that call the CUDA driver.
 
 pub mod alloc;
 pub mod arena;

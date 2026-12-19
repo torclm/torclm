@@ -8,6 +8,9 @@
 //! and [`Arena::view_as`](crate::Arena::view_as) make them): no copy, the same access tracker,
 //! and the memory freed once, when the last of them is dropped.
 //!
+//! Made for the checks (the order checks of `torclm-gpu-checks`); nothing on the serving path uses
+//! it.
+//!
 //! The buffers alias: a launch writing the whole changes what the parts read. Every element type
 //! is `AnyBitPattern`, so any write through any of them leaves every view's values valid; the
 //! order of the writes and reads is the stream's, as for any two buffers.
@@ -28,14 +31,7 @@ impl Carving {
     /// A zeroed allocation holding parts of `sizes` bytes, each at the next 256-byte boundary,
     /// the total rounded up to a whole number of 32-bit words. Waits for the zeroing.
     pub fn new(gpu: &Gpu, sizes: &[usize]) -> Result<Carving, GpuError> {
-        let mut parts = Vec::with_capacity(sizes.len());
-        let mut next = 0usize;
-        for &bytes in sizes {
-            let offset = next.next_multiple_of(ALIGNMENT as usize);
-            parts.push((offset, bytes));
-            next = offset + bytes;
-        }
-        let total = next.next_multiple_of(4).max(4);
+        let (parts, total) = layout(sizes);
         let stream = gpu.stream();
         let buffer = DeviceBuffer::<u8>::zeroed(stream, total)
             .map_err(GpuError::driver("allocating a carving"))?;
@@ -74,10 +70,9 @@ impl Carving {
         &self,
         i: usize,
     ) -> Result<DeviceBuffer<T>, GpuError> {
-        let &(offset, bytes) = self.parts.get(i).ok_or(GpuError::RegionNotTyped {
-            offset: 0,
-            bytes: 0,
-            elem: size_of::<T>() as u64,
+        let &(offset, bytes) = self.parts.get(i).ok_or(GpuError::NoSuchPart {
+            index: i,
+            parts: self.parts.len(),
         })?;
         let elem = size_of::<T>();
         if elem == 0 || !bytes.is_multiple_of(elem) {
@@ -93,6 +88,20 @@ impl Carving {
             .map_err(GpuError::driver("carving a part"))?;
         view(storage, bytes / elem)
     }
+}
+
+/// Each part's byte offset and length for parts of `sizes` bytes, each at the next 256-byte
+/// boundary, and the allocation's bytes: the end of the last part rounded up to a whole number of
+/// 32-bit words, at least one word.
+fn layout(sizes: &[usize]) -> (Vec<(usize, usize)>, usize) {
+    let mut parts = Vec::with_capacity(sizes.len());
+    let mut next = 0usize;
+    for &bytes in sizes {
+        let offset = next.next_multiple_of(ALIGNMENT as usize);
+        parts.push((offset, bytes));
+        next = offset + bytes;
+    }
+    (parts, next.next_multiple_of(4).max(4))
 }
 
 /// `len` values of `T` over `storage`.
@@ -113,4 +122,23 @@ fn view<T: DeviceCopy + AnyBitPattern>(
     // the last handle is dropped.
     unsafe { DeviceBuffer::<T>::from_storage_copy(storage, len) }
         .map_err(GpuError::driver("viewing a carving"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::layout;
+
+    #[test]
+    fn parts_start_on_256_byte_boundaries_and_the_whole_is_words() {
+        assert_eq!(
+            layout(&[10, 300, 4]),
+            (vec![(0, 10), (256, 300), (768, 4)], 772)
+        );
+        assert_eq!(layout(&[6]), (vec![(0, 6)], 8));
+        assert_eq!(
+            layout(&[256, 0, 1]),
+            (vec![(0, 256), (256, 0), (256, 1)], 260)
+        );
+        assert_eq!(layout(&[]), (vec![], 4));
+    }
 }

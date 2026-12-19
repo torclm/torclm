@@ -281,8 +281,8 @@ fn controls(gpu: &Gpu, k: &Kernels, data: &mut Data) -> Result<(), String> {
     match seen.iter().position(|c| *c == 0) {
         Some(c) if crate::under_sanitizer() => {
             println!(
-                "INFO pdl_order controls: the planted {} not caught under the sanitizer, which \
-                 serializes kernels (no overlap to catch); the bits are judged alone",
+                "INFO pdl_order controls (--under-sanitizer): the planted {} not caught; the \
+                 sanitizer serializes kernels (no overlap to catch), so the bits are judged alone",
                 ["early read", "early store", "exit before the wait"][c]
             );
             Ok(())

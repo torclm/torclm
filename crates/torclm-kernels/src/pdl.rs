@@ -18,7 +18,9 @@
 //! launch attribute), so each kernel has a twin, `<name>_pdl`: both are thin entries over one
 //! `#[inline(always)]` body, and the launcher picks the twin when its module's switch is on
 //! ([`Kernels::set_pdl`](crate::registry::Kernels::set_pdl)). In a plain launch the wait returns
-//! at once and the trigger does nothing, so the plain entry is the 0.4.0 kernel (`--no-pdl`).
+//! at once and the trigger does nothing, so the plain entry (`--no-pdl`) computes 0.4.0's bits.
+//! It is not 0.4.0's machine code: it carries the wait and the trigger, and seven kernels' register
+//! counts moved with the body (`resources.toml`).
 //!
 //! The check that the form holds in the compiled code is the SASS gate of the GPU checks
 //! (`pdl_sass_gate`: no load, store or exit above the wait in any `_pdl` entry), and its dynamic

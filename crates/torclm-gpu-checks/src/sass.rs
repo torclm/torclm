@@ -22,6 +22,10 @@ pub const WAIT_OPCODES: &[&str] = &["ACQBULK"];
 /// The SASS opcodes of `griddepcontrol.launch_dependents`.
 pub const TRIGGER_OPCODES: &[&str] = &["PREEXIT"];
 
+/// Control transfers the gate cannot follow before the wait: calls and returns, indirect jumps
+/// and branches, absolute jumps (a direct `BRA` is followed: it must not jump past the wait).
+pub const CONTROL_OPCODES: &[&str] = &["CALL", "RET", "BRX", "BRXU", "JMX", "JMXU", "JMP"];
+
 /// Opcodes (before the first `.`) that read global memory: `LDG` with any cache hint, the generic
 /// `LD` (which may address global memory), the global-to-shared asynchronous copy and the bulk
 /// tensor load.
@@ -45,6 +49,9 @@ pub enum SassViolation {
     ExitBeforeWait(String),
     /// `launch_dependents` before the wait.
     TriggerBeforeWait(String),
+    /// A call, a return, or an indirect or absolute jump before the wait: code the gate cannot
+    /// follow (a subroutine that loads, a jump past the wait) runs before it.
+    ControlBeforeWait(String),
     /// The wait is predicated, or a branch before it jumps past it: not every thread waits.
     PredicatedWait(String),
     /// The entry has no wait at all.
@@ -59,6 +66,7 @@ impl SassViolation {
             SassViolation::StoreBeforeWait(_) => "StoreBeforeWait",
             SassViolation::ExitBeforeWait(_) => "ExitBeforeWait",
             SassViolation::TriggerBeforeWait(_) => "TriggerBeforeWait",
+            SassViolation::ControlBeforeWait(_) => "ControlBeforeWait",
             SassViolation::PredicatedWait(_) => "PredicatedWait",
             SassViolation::NoWait => "NoWait",
         }
@@ -73,6 +81,7 @@ impl std::fmt::Display for SassViolation {
             | SassViolation::StoreBeforeWait(line)
             | SassViolation::ExitBeforeWait(line)
             | SassViolation::TriggerBeforeWait(line)
+            | SassViolation::ControlBeforeWait(line)
             | SassViolation::PredicatedWait(line) => write!(f, "{} `{line}`", self.kind()),
         }
     }
@@ -213,6 +222,8 @@ pub fn pdl_violations(body: &str) -> Vec<SassViolation> {
             found.push(SassViolation::ExitBeforeWait(line));
         } else if TRIGGER_OPCODES.contains(&base) {
             found.push(SassViolation::TriggerBeforeWait(line));
+        } else if CONTROL_OPCODES.contains(&base) {
+            found.push(SassViolation::ControlBeforeWait(line));
         } else if base == "BRA" && branch_target(i, &labels).is_none_or(|to| to > wait_at) {
             // A jump past the wait (or to where the gate cannot tell) skips it for some threads.
             found.push(SassViolation::PredicatedWait(line));
@@ -342,6 +353,11 @@ mod tests {
                 "planted_predicated_pdl",
                 "planted_branch_over_pdl",
                 "planted_no_wait_pdl",
+                "planted_call_pdl",
+                "planted_indirect_branch_pdl",
+                "planted_indirect_jump_pdl",
+                "planted_jump_pdl",
+                "planted_return_pdl",
             ]
         );
         // A body holds its own instructions only.
@@ -384,6 +400,26 @@ mod tests {
                 SassViolation::PredicatedWait("@P0 BRA 0x40".into()),
             ),
             ("planted_no_wait_pdl", SassViolation::NoWait),
+            (
+                "planted_call_pdl",
+                SassViolation::ControlBeforeWait("CALL.REL.NOINC 0x80".into()),
+            ),
+            (
+                "planted_indirect_branch_pdl",
+                SassViolation::ControlBeforeWait("BRX R2 -0x20".into()),
+            ),
+            (
+                "planted_indirect_jump_pdl",
+                SassViolation::ControlBeforeWait("JMX R2".into()),
+            ),
+            (
+                "planted_jump_pdl",
+                SassViolation::ControlBeforeWait("JMP 0x80".into()),
+            ),
+            (
+                "planted_return_pdl",
+                SassViolation::ControlBeforeWait("RET.REL.NODEC R20 0x0".into()),
+            ),
         ];
         for (name, want) in cases {
             assert_eq!(pdl_violations(&body(VIOLATIONS, name)), [want], "{name}");
@@ -394,7 +430,7 @@ mod tests {
     fn the_gate_needs_the_planted_entries_and_the_contract_form() {
         // The fixtures hold neither the probe's planted entries nor all checked entries clean.
         let (problems, lines) = gate(&format!("{CLEAN}{VIOLATIONS}"), &[]);
-        assert_eq!(lines.len(), 9, "{lines:?}");
+        assert_eq!(lines.len(), 14, "{lines:?}");
         for (name, _) in PLANTED {
             assert!(
                 problems
