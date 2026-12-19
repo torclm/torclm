@@ -12,7 +12,8 @@
 //!   runs); the programmatic edge survives capture and the same holds inside a replayed graph.
 //! - [`copy`]: basalt's stale-read test on this machine with pinned staging, two areas used in
 //!   turn and an event before each rewrite: no synchronize per copy, and no stale read.
-//! - `pdl_sass_gate`: the [SASS gate](crate::sass) over the `sass` stage's listing.
+//! - `pdl_sass_gate`: the [SASS gate](crate::sass) over the `sass` stage's listing: the probe's
+//!   entries and the `_pdl` entry of every kernel of `PDL_KERNELS` (0.5.0 T4).
 
 mod copy;
 mod graph;
@@ -21,6 +22,7 @@ mod pdl;
 use std::path::Path;
 
 use torclm_gpu::Gpu;
+use torclm_kernels::pdl::{PDL_KERNELS, twin};
 
 use crate::checks::Check;
 use crate::sass;
@@ -76,7 +78,10 @@ pub const SASS_DIR: &str = "sass";
 /// SASS spelling of the wait and the trigger in the contract-form reader.
 fn pdl_sass_gate(_gpu: &Gpu, scratch: &Path) -> Result<(), String> {
     let text = sass::read_dir(&scratch.join(SASS_DIR))?;
-    let (problems, lines) = sass::gate(&text, &[]);
+    // Every PDL entry of the decode path, named, so a missing one fails the gate.
+    let twins: Vec<String> = PDL_KERNELS.iter().map(|k| twin(k)).collect();
+    let extra: Vec<&str> = twins.iter().map(String::as_str).collect();
+    let (problems, lines) = sass::gate(&text, &extra);
     for line in &lines {
         println!("INFO pdl_sass_gate {line}");
     }

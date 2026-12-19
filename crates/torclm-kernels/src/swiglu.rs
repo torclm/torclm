@@ -19,8 +19,11 @@
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::thread::ThreadIndex;
 use cuda_device::vector::U32x2;
-use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread};
+use cuda_device::{
+    DisjointSlice, cuda_module, kernel, launch_contract, programmatic_dependent_launch, thread,
+};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
@@ -35,7 +38,12 @@ pub const BLOCK_THREADS: u32 = 256;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "swiglu",
-    kernels: &["swiglu_apply", "swiglu_apply_a8"],
+    kernels: &[
+        "swiglu_apply",
+        "swiglu_apply_a8",
+        "swiglu_apply_pdl",
+        "swiglu_apply_a8_pdl",
+    ],
 };
 
 /// Blocks of 128 values a block of `swiglu_apply_a8` quantizes, one a warp.
@@ -55,7 +63,32 @@ mod kernels {
         requires = (gate_up.len() >= rows * inter * 2, out.len() >= rows * inter)
     )]
     pub fn swiglu_apply(gate_up: &[Bf16], rows: u64, inter: u64, mut out: DisjointSlice<Bf16>) {
-        let idx = thread::index_1d();
+        apply_body(gate_up, rows, inter, thread::index_1d(), &mut out);
+    }
+
+    /// `swiglu_apply` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (gate_up.len() >= rows * inter * 2, out.len() >= rows * inter)
+    )]
+    #[programmatic_dependent_launch]
+    pub fn swiglu_apply_pdl(gate_up: &[Bf16], rows: u64, inter: u64, mut out: DisjointSlice<Bf16>) {
+        apply_body(gate_up, rows, inter, thread::index_1d(), &mut out);
+    }
+
+    /// The body of `swiglu_apply` and its twin: waits first ([PDL contract](crate::pdl)), lets
+    /// the kernel after it start once the value is made.
+    #[inline(always)]
+    fn apply_body(
+        gate_up: &[Bf16],
+        rows: u64,
+        inter: u64,
+        idx: ThreadIndex<'_>,
+        out: &mut DisjointSlice<Bf16>,
+    ) {
+        crate::pdl::wait();
         let t = idx.get();
         let (rows, inter) = (rows as usize, inter as usize);
         if inter == 0 || t >= rows * inter {
@@ -71,6 +104,7 @@ mod kernels {
             )
         };
         let silu = Bf16::from_f32(g / (1.0 + (-g).exp())).to_f32();
+        crate::pdl::trigger(crate::pdl::TRIGGER_ROWS);
         // Each thread writes only the slot of its own index.
         if let Some(slot) = out.get_mut(idx) {
             *slot = Bf16::from_f32(silu * u);
@@ -99,6 +133,42 @@ mod kernels {
         mut codes: DisjointSlice<u8>,
         mut scales: DisjointSlice<f32>,
     ) {
+        a8_body(gate_up, rows, inter, &mut codes, &mut scales);
+    }
+
+    /// `swiglu_apply_a8` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            gate_up.len() >= rows * inter * 2,
+            codes.len() >= rows * inter,
+            scales.len() * 128 >= rows * inter
+        )
+    )]
+    #[programmatic_dependent_launch]
+    pub fn swiglu_apply_a8_pdl(
+        gate_up: &[Bf16],
+        rows: u64,
+        inter: u64,
+        mut codes: DisjointSlice<u8>,
+        mut scales: DisjointSlice<f32>,
+    ) {
+        a8_body(gate_up, rows, inter, &mut codes, &mut scales);
+    }
+
+    /// The body of `swiglu_apply_a8` and its twin: waits first ([PDL contract](crate::pdl)), lets
+    /// the kernel after it start once the block's values are made.
+    #[inline(always)]
+    fn a8_body(
+        gate_up: &[Bf16],
+        rows: u64,
+        inter: u64,
+        codes: &mut DisjointSlice<u8>,
+        scales: &mut DisjointSlice<f32>,
+    ) {
+        crate::pdl::wait();
         let tid = thread::threadIdx_x() as usize;
         let (rows, inter) = (rows as usize, inter as usize);
         let row_blocks = inter / BLOCK;
@@ -123,13 +193,14 @@ mod kernels {
         };
         let mut v = [0.0f32; 4];
         let mut j = 0usize;
-        #[unroll]
         while j < 4 {
+            crate::pdl::unroll!();
             // `swiglu_apply`'s two roundings, the same operations in the same order.
             let silu = Bf16::from_f32(g[j] / (1.0 + (-g[j]).exp())).to_f32();
             v[j] = Bf16::from_f32(silu * u[j]).to_f32();
             j += 1;
         }
+        crate::pdl::trigger(crate::pdl::TRIGGER_ROWS);
         let (pairs, scale) = quantize_four(v);
         let at = q * BLOCK + 4 * lane;
         // SAFETY: at + 3 < rows * inter <= codes.len() and q < rows * inter / 128 <=
@@ -150,6 +221,7 @@ mod kernels {
 /// The SwiGLU kernel, loaded on a device.
 pub struct SwigluKernels {
     module: kernels::LoadedModule,
+    pdl: bool,
 }
 
 impl SwigluKernels {
@@ -160,7 +232,13 @@ impl SwigluKernels {
         let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
             detail: e.to_string(),
         })?;
-        Ok(Self { module })
+        Ok(Self { module, pdl: false })
+    }
+
+    /// Launches the PDL entries (`swiglu_apply_pdl`, `swiglu_apply_a8_pdl`) from now on when `on`, the plain ones when off (the
+    /// default).
+    pub fn set_pdl(&mut self, on: bool) {
+        self.pdl = on;
     }
 
     /// `out[r][c] = round(round(silu(gate_up[r][c])) * gate_up[r][inter + c])` for `rows` rows
@@ -190,14 +268,16 @@ impl SwigluKernels {
             return Ok(());
         }
         let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
-        let prepared = self
-            .module
-            .prepare_swiglu_apply(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .swiglu_apply(stream, &prepared, gate_up, rows as u64, inter as u64, out)
-            .map_err(|e| launch_error(e.to_string()))
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_swiglu_apply, swiglu_apply],
+            [prepare_swiglu_apply_pdl, swiglu_apply_pdl],
+            stream,
+            (gate_up, rows as u64, inter as u64, out,)
+        )
     }
 
     /// `swiglu`'s values quantized for the W8A8 product that reads them (`swiglu_apply_a8`):
@@ -232,22 +312,16 @@ impl SwigluKernels {
             return Ok(());
         };
         let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
-        let prepared = self
-            .module
-            .prepare_swiglu_apply_a8(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .swiglu_apply_a8(
-                stream,
-                &prepared,
-                gate_up,
-                rows as u64,
-                inter as u64,
-                codes,
-                scales,
-            )
-            .map_err(|e| launch_error(e.to_string()))
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_swiglu_apply_a8, swiglu_apply_a8],
+            [prepare_swiglu_apply_a8_pdl, swiglu_apply_a8_pdl],
+            stream,
+            (gate_up, rows as u64, inter as u64, codes, scales,)
+        )
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].

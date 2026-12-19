@@ -225,6 +225,7 @@ fn session_options(kv_tokens: usize) -> SessionOptions {
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: crate::precision(),
+        launch: crate::launch_options(),
     }
 }
 

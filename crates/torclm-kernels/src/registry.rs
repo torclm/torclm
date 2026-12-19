@@ -135,6 +135,9 @@ pub struct Kernels {
     /// `gemm_mma_fp8`), or [`GemmInput::Fp8`] (W8A8, `gemm_w8a8`) for the projections it names
     /// (`blocks::linear`).
     pub gemm_a: GemmInput,
+    /// Whether the kernels of [`PDL_KERNELS`](crate::pdl::PDL_KERNELS) launch with programmatic
+    /// dependent launch ([`set_pdl`](Self::set_pdl)).
+    pdl: bool,
 }
 
 /// How `blocks::linear` chooses a projection's kernel.
@@ -251,7 +254,8 @@ impl GemmInput {
 
 impl Kernels {
     /// Loads every module from the artifact compiled into this program, with
-    /// [`LinearRoute::GemvForSmallBatches`], [`AttentionP::Bf16`] and [`GemmInput::Bf16`].
+    /// [`LinearRoute::GemvForSmallBatches`], [`AttentionP::Bf16`], [`GemmInput::Bf16`] and plain
+    /// launches (no PDL, [`set_pdl`](Self::set_pdl)).
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
         Ok(Self {
             probe: ProbeKernels::load(ctx)?,
@@ -280,7 +284,30 @@ impl Kernels {
             linear_route: LinearRoute::GemvForSmallBatches,
             attention_p: AttentionP::Bf16,
             gemm_a: GemmInput::Bf16,
+            pdl: false,
         })
+    }
+
+    /// Launches every kernel of [`PDL_KERNELS`](crate::pdl::PDL_KERNELS) with programmatic
+    /// dependent launch (its `_pdl` entry) from now on when `on`, plainly when off; the other
+    /// kernels always launch plainly. The bits are the same either way: only when a kernel may
+    /// start changes (`pdl_order_*`, `pdl_tokens_on_and_off`).
+    pub fn set_pdl(&mut self, on: bool) {
+        self.pdl = on;
+        self.embed.set_pdl(on);
+        self.rmsnorm.set_pdl(on);
+        self.add_rmsnorm.set_pdl(on);
+        self.gemv.set_pdl(on);
+        self.gemv_fp8.set_pdl(on);
+        self.qk_norm_rope.set_pdl(on);
+        self.attention_decode.set_pdl(on);
+        self.swiglu.set_pdl(on);
+        self.add.set_pdl(on);
+    }
+
+    /// Whether the kernels of [`PDL_KERNELS`](crate::pdl::PDL_KERNELS) launch with PDL.
+    pub fn pdl(&self) -> bool {
+        self.pdl
     }
 
     /// The registers, local and shared memory of every kernel of every module.

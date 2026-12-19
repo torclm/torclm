@@ -222,10 +222,11 @@ At 120,000 tokens, a turn adding 6,500 to 7,100 tokens (prompts of 126,400 to 12
 | `--exact` | off | every lossy [precision](#precision) choice off: `attention_p=f32 kv=bf16 gemm_a=bf16` |
 | `--kv-cache-dtype` | `auto` | the KV cache's type, `auto`, `bf16` or `fp8` ([precision](#precision)) |
 | `--gemm-a` | `auto` | the GEMM's activations for FP8 weights, `auto`, `bf16`, `fp8` or `fp8:keep=<projection>` ([precision](#precision)) |
+| `--no-pdl` | off (PDL on) | launch the decode path's kernels without programmatic dependent launch, each starting once the one before it has finished, as in 0.4.0 ([launch](#launch)); the answers are the same bit for bit either way |
 | `--enable-prefix-caching`, `--no-enable-prefix-caching` | on | the [prefix cache](#the-prefix-cache), vLLM's flags (the last one given wins) |
 | `--log-level` | `info` | accepted anywhere on the line |
 
-`chat` and `inspect` take `--max-model-len` (default 4,096 there, also for `auto` and `-1`), `--hf-overrides` and the three precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`; `inspect` plans the KV cache in the type they resolve to); `chat` takes the prefix cache's flags too (the cache on by default).
+`chat` and `inspect` take `--max-model-len` (default 4,096 there, also for `auto` and `-1`), `--hf-overrides`, `--no-pdl` and the three precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`; `inspect` plans the KV cache in the type they resolve to); `chat` takes the prefix cache's flags too (the cache on by default).
 
 Some vLLM options are accepted so a pasted command still starts, and one start-up line says they have no effect: `--enable-auto-tool-choice`, `--tool-call-parser hermes`, `--reasoning-parser qwen3` (TorcLM always parses Qwen3's tool calls and reasoning), `--trust-remote-code` (TorcLM never runs code from a checkpoint), and, at the value TorcLM already uses and no other, `--dtype auto|bfloat16`, `--tensor-parallel-size 1`, `--block-size 16`, `--enable-chunked-prefill`, `--enforce-eager`. Any other option is unknown.
 
@@ -361,6 +362,12 @@ Refused with exit code 64, before anything is allocated: `--exact` with `--kv-ca
 | `attention_p` | `bf16` | `f32` | Prompt rows' attention runs on the tensor cores (`attention_prefill_mma_flash`, FlashAttention-2's structure) with the softmax weights rounded to BF16 before they multiply the values, as FlashAttention and `transformers`' eager attention in BF16 do; `f32` keeps the CUDA-core kernel, weights in FP32 (`attention_prefill_tiled`). Decode rows are unchanged (FP32). A mode that loses some precision: it is held to references made with the same rounding and to tolerances derived from them beforehand by the usual method, `--exact` to the references it always had ([checks](checks.md)). Gain and quality: [kernels](kernels.md#tensor-core-prompt-attention-attention_prefill_mma_flash). |
 | `kv` | `auto`: `bf16` on BF16 weights, `fp8` on FP8 weights | `bf16` | `fp8` stores the keys and values as e4m3 codes with an FP32 scale per position and KV head; each value reads back as `bf16(e4m3 × scale)`, the product in FP32. |
 | `gemm_a` | `auto`: `bf16` on BF16 weights, `fp8` on block-scaled FP8, `fp8-except-qkv` on per-tensor FP8 | `bf16` | `fp8` quantizes the GEMM's BF16 input per row and 128 values before the FP8 tensor-core product (W8A8), FP8 weights only; spelled `fp8-except-<projection>` if one projection must stay BF16. |
+
+## Launch
+
+How a step reaches the GPU is printed at start-up (`launch: eager, pdl`) and on every [`torclm bench`](bench.md) line and CSV row (`eager+pdl`). None of it changes a computed bit; each mechanism has a switch, on by default, and all off is 0.4.0's plain loop.
+
+- **Programmatic dependent launch** (0.5.0): the decode path's kernels (the embedding and the logit gather, the norms, the GEMV of up to 16 rows, the fused norm, RoPE and KV store, the decode attention, SwiGLU, the residual add; `torclm_kernels::pdl::PDL_KERNELS`) are launched so that each may start while the one before it finishes, and wait inside for it before touching the step's data: the launch's latency and the next kernel's ramp hide behind the previous kernel's tail. The tensor-core GEMM (prompt rows, more than 16 rows, the reproducible mode) stays plain. `--no-pdl` (on `serve`, `chat`, `bench`, `inspect` and the GPU checks) launches every kernel plainly. The contract each kernel keeps and the checks that hold it: [kernels](kernels.md#programmatic-dependent-launch).
 
 ## The reproducible mode
 

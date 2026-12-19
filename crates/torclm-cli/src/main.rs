@@ -40,8 +40,8 @@ use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
 use crate::options::{
-    AUTO_LEN, HfOverridesArg, ModelArg, PrecisionArgs, PrefixCaching, VllmOnly, fraction_arg,
-    generation_override_arg, kv_bytes_arg, max_model_len_arg, positive_arg,
+    AUTO_LEN, HfOverridesArg, LaunchArgs, ModelArg, PrecisionArgs, PrefixCaching, VllmOnly,
+    fraction_arg, generation_override_arg, kv_bytes_arg, max_model_len_arg, positive_arg,
 };
 use torclm_model::generation::GenerationOverride;
 
@@ -121,6 +121,8 @@ enum Command {
         hf_overrides: HfOverridesArg,
         #[command(flatten)]
         precision: PrecisionArgs,
+        #[command(flatten)]
+        launch: LaunchArgs,
     },
     /// Load a checkpoint onto the GPU and check three tensors against the files.
     Load {
@@ -180,6 +182,8 @@ enum Command {
         hf_overrides: HfOverridesArg,
         #[command(flatten)]
         precision: PrecisionArgs,
+        #[command(flatten)]
+        launch: LaunchArgs,
     },
     /// Serve the model over HTTP: OpenAI's Chat Completions (`/v1/chat/completions`), with
     /// `/v1/models` and `/health`.
@@ -247,6 +251,8 @@ enum Command {
         #[command(flatten)]
         precision: PrecisionArgs,
         #[command(flatten)]
+        launch: LaunchArgs,
+        #[command(flatten)]
         prefix_caching: PrefixCaching,
         #[command(flatten)]
         vllm: Box<VllmOnly>,
@@ -272,6 +278,8 @@ enum Command {
         reproducible: bool,
         #[command(flatten)]
         precision: PrecisionArgs,
+        #[command(flatten)]
+        launch: LaunchArgs,
         /// The workloads, comma separated: names such as `decode-b1-short` or `ttft-32k-warm`,
         /// or the groups `all` (the default), `decode`, `ttft`. `ttft-120k-cold` needs YaRN
         /// (`--hf-overrides`); `all` holds it when YaRN is on.
@@ -334,6 +342,7 @@ fn run(command: Command) -> Result<(), CliError> {
             max_model_len,
             hf_overrides,
             precision,
+            launch,
         } => {
             let precision = precision.request()?;
             let config = Config::from_env()?;
@@ -342,7 +351,7 @@ fn run(command: Command) -> Result<(), CliError> {
                 &model.dir,
                 or_default(max_model_len),
                 &hf_overrides.get(),
-                precision,
+                (precision, launch),
                 &config,
             )
         }
@@ -379,6 +388,7 @@ fn run(command: Command) -> Result<(), CliError> {
             prefix_caching,
             hf_overrides,
             precision,
+            launch,
         } => {
             let precision = precision.request()?;
             let config = Config::from_env()?;
@@ -394,6 +404,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     prefix_caching: prefix_caching.on(),
                     hf_overrides: hf_overrides.get(),
                     precision,
+                    launch: launch.options(),
                 },
                 &config,
             )
@@ -406,6 +417,7 @@ fn run(command: Command) -> Result<(), CliError> {
             hf_overrides,
             reproducible,
             precision,
+            launch,
             workloads,
             csv,
             note,
@@ -421,6 +433,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     hf_overrides: hf_overrides.get(),
                     reproducible,
                     precision,
+                    launch: launch.options(),
                     workloads,
                     csv,
                     note,
@@ -446,6 +459,7 @@ fn run(command: Command) -> Result<(), CliError> {
             long_prefill_token_threshold,
             reproducible,
             precision,
+            launch,
             prefix_caching,
             vllm,
         } => {
@@ -473,6 +487,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     long_prefill_token_threshold,
                     reproducible,
                     precision,
+                    launch: launch.options(),
                     prefix_caching: prefix_caching.on(),
                     vllm_note: vllm.note(),
                 },

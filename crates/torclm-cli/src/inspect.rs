@@ -14,7 +14,7 @@ use torclm_model::{
 use crate::config::Config;
 use crate::error::CliError;
 use crate::fmt::size;
-use crate::options::resolve_precision;
+use crate::options::{LaunchArgs, resolve_precision};
 
 /// The context the commands plan for unless `--max-model-len` says otherwise.
 pub const DEFAULT_CONTEXT: usize = 4096;
@@ -186,7 +186,7 @@ pub fn run(
     dir: &Path,
     context: usize,
     overrides: &HfOverrides,
-    precision: PrecisionRequest,
+    (precision, launch): (PrecisionRequest, LaunchArgs),
     config: &Config,
 ) -> Result<(), CliError> {
     let ckpt = Checkpoint::open(dir)?;
@@ -205,6 +205,7 @@ pub fn run(
             for line in &precision.lines {
                 println!("{line}");
             }
+            println!("{}", launch.line());
             if family.tied_embeddings() {
                 println!("head: tied to the embedding table, loaded once");
                 for name in family.skipped_tensors() {

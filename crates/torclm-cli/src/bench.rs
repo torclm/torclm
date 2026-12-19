@@ -18,6 +18,7 @@ use torclm_engine::bench::{
     Bench, CSV_HEADER, Costs, DECODE_STEPS, GpuState, Outcome, PromptSize, Prompts, RunInfo,
     Workload, Yardstick, needs, parse_workloads,
 };
+use torclm_engine::launch::LaunchOptions;
 use torclm_engine::{EngineConfig, Session, SessionOptions};
 use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
 use torclm_model::generation::sampling_defaults;
@@ -57,6 +58,8 @@ pub struct Options {
     /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved once the
     /// checkpoint's weight format is known.
     pub precision: PrecisionRequest,
+    /// What the steps launch with (`--no-pdl`).
+    pub launch: LaunchOptions,
     /// `--workloads` (`None`: all).
     pub workloads: Option<String>,
     /// Where to write the CSV, if anywhere.
@@ -259,6 +262,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         reserve: config.host_reserve_bytes,
         reproducible: options.reproducible,
         precision: precision.config,
+        launch: options.launch,
     };
     session_options
         .check()

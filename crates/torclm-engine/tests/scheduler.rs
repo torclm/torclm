@@ -582,6 +582,7 @@ fn padding_blocks_are_outside_the_allocator() {
             reserve: 0,
             reproducible: false,
             precision: PrecisionConfig::default(),
+            launch: torclm_engine::launch::LaunchOptions::default(),
         };
         let geometry = session.step_geometry();
         let stride = StepInputs::table_stride(geometry.max_model_len);

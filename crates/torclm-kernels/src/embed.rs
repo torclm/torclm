@@ -7,8 +7,10 @@
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig2D};
-use cuda_device::thread::Runtime2DIndex;
-use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread};
+use cuda_device::thread::{Runtime2DIndex, ThreadIndex};
+use cuda_device::{
+    DisjointSlice, cuda_module, kernel, launch_contract, programmatic_dependent_launch, thread,
+};
 use cuda_host::RowWidth;
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
@@ -25,7 +27,7 @@ pub const MAX_ROWS: u32 = 65_535;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "embed",
-    kernels: &["embed_gather_rows"],
+    kernels: &["embed_gather_rows", "embed_gather_rows_pdl"],
 };
 
 #[cuda_module]
@@ -53,7 +55,48 @@ mod kernels {
         ids: &[u32],
         mut out: DisjointSlice<Bf16, Runtime2DIndex>,
     ) {
-        let Some(idx) = thread::index_2d_runtime(&out) else {
+        // The wait before the cell's index: `index_2d_runtime` branches on the output's row
+        // width, and a branch the compiler placed before a wait inside the body could skip it.
+        crate::pdl::wait();
+        let idx = thread::index_2d_runtime(&out);
+        body(table, width, rows_in_table, ids, idx, &mut out);
+    }
+
+    /// `embed_gather_rows` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[launch_contract(
+        domain = 2,
+        block = (256, 1, 1),
+        requires = (table.len() >= rows_in_table * width, out.len() >= ids.len() * width)
+    )]
+    #[programmatic_dependent_launch]
+    pub fn embed_gather_rows_pdl(
+        table: &[Bf16],
+        width: u64,
+        rows_in_table: u64,
+        ids: &[u32],
+        mut out: DisjointSlice<Bf16, Runtime2DIndex>,
+    ) {
+        // The wait before the cell's index: `index_2d_runtime` branches on the output's row
+        // width, and a branch the compiler placed before a wait inside the body could skip it.
+        crate::pdl::wait();
+        let idx = thread::index_2d_runtime(&out);
+        body(table, width, rows_in_table, ids, idx, &mut out);
+    }
+
+    /// The body of both entries, called right after the wait ([PDL contract](crate::pdl)): lets
+    /// the kernel after it start once the value is read. `idx` is the thread's cell, `None` past
+    /// the output.
+    #[inline(always)]
+    fn body(
+        table: &[Bf16],
+        width: u64,
+        rows_in_table: u64,
+        ids: &[u32],
+        idx: Option<ThreadIndex<'_, Runtime2DIndex>>,
+        out: &mut DisjointSlice<Bf16, Runtime2DIndex>,
+    ) {
+        let Some(idx) = idx else {
             return;
         };
         let (row, col) = (idx.row(), idx.col());
@@ -68,6 +111,7 @@ mod kernels {
         // SAFETY: id < rows_in_table and col < width, so id * width + col < rows_in_table * width
         // <= table.len() (launch contract).
         let value = unsafe { *table.get_unchecked((id * width) as usize + col) };
+        crate::pdl::trigger(crate::pdl::TRIGGER_ROWS);
         // Each thread owns the cell (row, col); `None` past the end of `out`.
         if let Some(cell) = out.get_mut(idx) {
             *cell = value;
@@ -78,6 +122,7 @@ mod kernels {
 /// The embedding kernels, loaded on a device.
 pub struct EmbedKernels {
     module: kernels::LoadedModule,
+    pdl: bool,
 }
 
 impl EmbedKernels {
@@ -88,7 +133,13 @@ impl EmbedKernels {
         let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
             detail: e.to_string(),
         })?;
-        Ok(Self { module })
+        Ok(Self { module, pdl: false })
+    }
+
+    /// Launches the PDL entries (`embed_gather_rows_pdl`) from now on when `on`, the plain ones when off (the
+    /// default).
+    pub fn set_pdl(&mut self, on: bool) {
+        self.pdl = on;
     }
 
     /// Copies row `ids[r]` of `table` (`rows_in_table` rows of `width` values) to row `r` of
@@ -130,22 +181,22 @@ impl EmbedKernels {
         }
         let blocks_across = row_width.div_ceil(BLOCK_THREADS);
         let config = LaunchConfig2D::new((blocks_across, rows), (BLOCK_THREADS, 1), 0);
-        let prepared = self
-            .module
-            .prepare_embed_gather_rows(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .embed_gather_rows(
-                stream,
-                &prepared,
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_embed_gather_rows, embed_gather_rows],
+            [prepare_embed_gather_rows_pdl, embed_gather_rows_pdl],
+            stream,
+            (
                 table,
                 width as u64,
                 rows_in_table as u64,
                 ids,
                 RowWidth::new(out, row_width),
             )
-            .map_err(|e| launch_error(e.to_string()))
+        )
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].

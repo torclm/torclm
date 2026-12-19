@@ -24,7 +24,10 @@
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
-use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread, warp};
+use cuda_device::{
+    DisjointSlice, SharedArray, cuda_module, kernel, launch_contract,
+    programmatic_dependent_launch, thread, warp,
+};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::registry::ModuleInfo;
@@ -39,7 +42,7 @@ const WARPS: usize = BLOCK_THREADS as usize / 32;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "rmsnorm",
-    kernels: &["rmsnorm_rows"],
+    kernels: &["rmsnorm_rows", "rmsnorm_rows_pdl"],
 };
 
 /// Values one thread squares and adds for a row of `width`: `ceil(width / 256)`.
@@ -87,9 +90,59 @@ mod kernels {
         eps: f32,
         mut out: DisjointSlice<Bf16>,
     ) {
+        rows_body(
+            x, weight, width, tokens, group, x_stride, x_offset, eps, &mut out,
+        );
+    }
+
+    /// `rmsnorm_rows` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            x.len() + x_stride >= x_offset + tokens * x_stride + group * width,
+            weight.len() >= width,
+            out.len() >= tokens * group * width
+        )
+    )]
+    #[programmatic_dependent_launch]
+    pub fn rmsnorm_rows_pdl(
+        x: &[Bf16],
+        weight: &[Bf16],
+        width: u64,
+        tokens: u64,
+        group: u64,
+        x_stride: u64,
+        x_offset: u64,
+        eps: f32,
+        mut out: DisjointSlice<Bf16>,
+    ) {
+        rows_body(
+            x, weight, width, tokens, group, x_stride, x_offset, eps, &mut out,
+        );
+    }
+
+    /// The body of both entries. It waits first ([PDL contract](crate::pdl)), and lets the
+    /// kernel after it start once the row's sum is made.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn rows_body(
+        x: &[Bf16],
+        weight: &[Bf16],
+        width: u64,
+        tokens: u64,
+        group: u64,
+        x_stride: u64,
+        x_offset: u64,
+        eps: f32,
+        out: &mut DisjointSlice<Bf16>,
+    ) {
         /// One partial sum per warp.
         static mut WARP_SUMS: SharedArray<f32, WARPS> = SharedArray::UNINIT;
 
+        crate::pdl::wait();
         let row = thread::blockIdx_x() as u64;
         // The same for every thread of the block, so the barrier below is reached by all.
         if group == 0 || row >= tokens * group {
@@ -125,6 +178,7 @@ mod kernels {
             w += 1;
         }
         let inv = 1.0 / (total / width as f32 + eps).sqrt();
+        crate::pdl::trigger(crate::pdl::TRIGGER_ROWS);
 
         let mut j = tid;
         while j < width {
@@ -147,6 +201,7 @@ mod kernels {
 /// The RMSNorm kernel, loaded on a device.
 pub struct RmsnormKernels {
     module: kernels::LoadedModule,
+    pdl: bool,
 }
 
 impl RmsnormKernels {
@@ -157,7 +212,13 @@ impl RmsnormKernels {
         let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
             detail: e.to_string(),
         })?;
-        Ok(Self { module })
+        Ok(Self { module, pdl: false })
+    }
+
+    /// Launches the PDL entry (`rmsnorm_rows_pdl`) from now on when `on`, the plain one when off
+    /// (the default).
+    pub fn set_pdl(&mut self, on: bool) {
+        self.pdl = on;
     }
 
     /// Normalizes `rows` rows of `width` values of `x` into `out`, scaled by `weight` (`width`
@@ -223,15 +284,15 @@ impl RmsnormKernels {
             return Ok(());
         }
         let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
-        let prepared = self
-            .module
-            .prepare_rmsnorm_rows(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .rmsnorm_rows(
-                stream,
-                &prepared,
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_rmsnorm_rows, rmsnorm_rows],
+            [prepare_rmsnorm_rows_pdl, rmsnorm_rows_pdl],
+            stream,
+            (
                 x,
                 weight,
                 width as u64,
@@ -242,7 +303,7 @@ impl RmsnormKernels {
                 eps,
                 out,
             )
-            .map_err(|e| launch_error(e.to_string()))
+        )
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].

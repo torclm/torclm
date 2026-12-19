@@ -57,6 +57,7 @@ pub fn check(model_dir: &Path, oracle_dir: &Path) -> Result<(), String> {
         reserve: DEFAULT_HOST_RESERVE_BYTES,
         reproducible: false,
         precision: crate::precision(),
+        launch: crate::launch_options(),
     };
     let dir = model_dir.to_path_buf();
     let started = Instant::now();

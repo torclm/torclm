@@ -32,6 +32,7 @@ pub mod launches;
 pub mod mma_probe;
 pub mod mma_tile;
 pub mod paged;
+pub mod pdl;
 pub mod pdl_probe;
 pub mod probe;
 pub mod qk_norm_rope;

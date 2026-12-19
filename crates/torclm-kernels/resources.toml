@@ -22,11 +22,21 @@ local_bytes = 0
 shared_bytes = 0
 
 [embed_gather_rows]
-registers = 14
+registers = 12
+local_bytes = 0
+shared_bytes = 0
+
+[embed_gather_rows_pdl]
+registers = 12
 local_bytes = 0
 shared_bytes = 0
 
 [add_apply]
+registers = 12
+local_bytes = 0
+shared_bytes = 0
+
+[add_apply_pdl]
 registers = 12
 local_bytes = 0
 shared_bytes = 0
@@ -36,13 +46,28 @@ registers = 18
 local_bytes = 0
 shared_bytes = 0
 
+[swiglu_apply_pdl]
+registers = 18
+local_bytes = 0
+shared_bytes = 0
+
 [swiglu_apply_a8]
-registers = 30
+registers = 27
+local_bytes = 0
+shared_bytes = 0
+
+[swiglu_apply_a8_pdl]
+registers = 27
 local_bytes = 0
 shared_bytes = 0
 
 [rmsnorm_rows]
-registers = 22
+registers = 21
+local_bytes = 0
+shared_bytes = 32
+
+[rmsnorm_rows_pdl]
+registers = 21
 local_bytes = 0
 shared_bytes = 32
 
@@ -56,12 +81,27 @@ registers = 20
 local_bytes = 0
 shared_bytes = 32
 
+[add_rmsnorm_rows_pdl]
+registers = 20
+local_bytes = 0
+shared_bytes = 32
+
 [add_rmsnorm_rows_a8]
-registers = 38
+registers = 36
+local_bytes = 0
+shared_bytes = 32
+
+[add_rmsnorm_rows_a8_pdl]
+registers = 36
 local_bytes = 0
 shared_bytes = 32
 
 [qk_norm_rope_store]
+registers = 38
+local_bytes = 0
+shared_bytes = 0
+
+[qk_norm_rope_store_pdl]
 registers = 38
 local_bytes = 0
 shared_bytes = 0
@@ -82,12 +122,22 @@ local_bytes = 0
 shared_bytes = 2176
 
 [gemv_reference]
-registers = 36
+registers = 34
+local_bytes = 0
+shared_bytes = 0
+
+[gemv_reference_pdl]
+registers = 34
 local_bytes = 0
 shared_bytes = 0
 
 [gemv_rows]
-registers = 58
+registers = 64
+local_bytes = 0
+shared_bytes = 16384
+
+[gemv_rows_pdl]
+registers = 64
 local_bytes = 0
 shared_bytes = 16384
 
@@ -167,7 +217,17 @@ registers = 48
 local_bytes = 0
 shared_bytes = 16560
 
+[attention_decode_split_pdl]
+registers = 48
+local_bytes = 0
+shared_bytes = 16560
+
 [attention_decode_merge]
+registers = 40
+local_bytes = 0
+shared_bytes = 0
+
+[attention_decode_merge_pdl]
 registers = 40
 local_bytes = 0
 shared_bytes = 0
@@ -178,11 +238,21 @@ local_bytes = 0
 shared_bytes = 0
 
 [gemv_fp8_reference]
-registers = 38
+registers = 37
+local_bytes = 0
+shared_bytes = 0
+
+[gemv_fp8_reference_pdl]
+registers = 37
 local_bytes = 0
 shared_bytes = 0
 
 [gemv_fp8_rows]
+registers = 72
+local_bytes = 0
+shared_bytes = 16384
+
+[gemv_fp8_rows_pdl]
 registers = 72
 local_bytes = 0
 shared_bytes = 16384
@@ -242,7 +312,17 @@ registers = 39
 local_bytes = 0
 shared_bytes = 0
 
+[qk_norm_rope_store_fp8_pdl]
+registers = 39
+local_bytes = 0
+shared_bytes = 0
+
 [attention_decode_split_fp8]
+registers = 48
+local_bytes = 0
+shared_bytes = 16560
+
+[attention_decode_split_fp8_pdl]
 registers = 48
 local_bytes = 0
 shared_bytes = 16560

@@ -11,6 +11,7 @@ fn options(context: usize, kv_tokens: usize, step_rows: usize) -> SessionOptions
         reserve: 0,
         reproducible: false,
         precision: torclm_model::PrecisionConfig::default(),
+        launch: torclm_engine::launch::LaunchOptions::default(),
     }
 }
 

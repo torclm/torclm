@@ -1,6 +1,7 @@
 //! GPU checks: what needs a real GPU. Prints `PASS name` or `FAIL name: detail` per check and
 //! exits 1 if any fails. Run through `cargo xtask gpu-checks`.
 
+mod args;
 mod checks;
 mod engine_equality;
 mod engine_smoke;
@@ -28,6 +29,8 @@ mod load_check;
 mod model_state;
 mod oracle_match;
 mod padding;
+mod pdl_order;
+mod pdl_tokens;
 mod probe;
 mod proofs;
 mod sass;
@@ -35,6 +38,11 @@ mod speed;
 mod staging;
 
 use std::path::Path;
+
+pub(crate) use args::{
+    arg_value, cross_checkpoint_info, cross_precision_info, launch_mode, launch_options,
+    scratch_dir, under_sanitizer,
+};
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
@@ -78,6 +86,21 @@ fn main() -> ExitCode {
             true
         }
     };
+    println!(
+        "INFO {} for the checks that open the model{}",
+        launch_mode().line(),
+        if launch_options().pdl {
+            ""
+        } else {
+            " (--no-pdl)"
+        }
+    );
+    if under_sanitizer() {
+        println!(
+            "INFO --under-sanitizer: the PDL order checks' planted breaches are information, \
+             only the bits are judged (for compute-sanitizer runs, which serialize kernels)"
+        );
+    }
     let scratch = scratch_dir();
     let gpu = match Gpu::open(0) {
         Ok(gpu) => gpu,
@@ -324,6 +347,22 @@ fn main() -> ExitCode {
             }
         }
     }
+    // PDL against the plain loop on the whole model, the standard and YaRN references.
+    if selected(pdl_tokens::NAME) {
+        match (&model_dir, &oracle_dir, &tolerances) {
+            (Some(model), Some(oracles), Some(tol)) => {
+                let result =
+                    pdl_tokens::check(&gpu, Path::new(model), Path::new(oracles), Path::new(tol));
+                let (line, fails) = plain(pdl_tokens::NAME, &result);
+                failed |= fails;
+                println!("{line}");
+            }
+            _ => println!(
+                "INFO {} skipped: needs --model-dir, --oracle-dir and --tolerances",
+                pdl_tokens::NAME
+            ),
+        }
+    }
     // The speed receipts (decision 4): minutes long, so only when `--only` names them.
     let explicitly = |name: &str| speed_selected(only.as_deref(), name);
     if speed::names().any(explicitly) {
@@ -418,37 +457,18 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
     names
         .iter()
         .copied()
-        .chain([LOAD_CHECK, ORACLE_MATCH, ENGINE_SMOKE, HIDDEN_REPORT])
+        .chain([
+            LOAD_CHECK,
+            ORACLE_MATCH,
+            ENGINE_SMOKE,
+            HIDDEN_REPORT,
+            pdl_tokens::NAME,
+        ])
         .chain(fp8_identity::NAMES)
         .chain(oracle_match::SETS.iter().map(|set| set.name))
         .any(|name| name.starts_with(prefix))
         || engine_equality::names().any(|name| name.starts_with(prefix))
         || speed::names().any(|name| name.starts_with(prefix))
-}
-
-/// Where checks put temporary files: `--scratch-dir <dir>`, else the system temporary directory.
-fn scratch_dir() -> std::path::PathBuf {
-    arg_value("--scratch-dir").map_or_else(std::env::temp_dir, Into::into)
-}
-
-/// True with `--cross-checkpoint-info`: the verdicts that compare with the references (the oracle
-/// match, its sets, E1) may use references of another checkpoint than the model folder's, and
-/// each becomes an `INFO` line that fails nothing. Refused with the checkpoint's own references;
-/// refusals and the other checks block as always.
-pub(crate) fn cross_checkpoint_info() -> bool {
-    std::env::args()
-        .skip(1)
-        .any(|a| a == oracle_match::CROSS_CHECKPOINT_INFO)
-}
-
-/// True with `--cross-precision-info`: the same verdicts may use references made for another
-/// `kv` or `gemm_a` than the run's (an FP8 KV cache against the BF16-cache references, say), and
-/// each becomes an `INFO` line that fails nothing. Refused with the configuration's own
-/// references; every other refusal and check blocks as always.
-pub(crate) fn cross_precision_info() -> bool {
-    std::env::args()
-        .skip(1)
-        .any(|a| a == oracle_match::CROSS_PRECISION_INFO)
 }
 
 /// `PASS name` or `FAIL name: detail`, and whether it fails the run.
@@ -488,17 +508,6 @@ fn resolved_precision() -> Result<&'static (PrecisionConfig, Option<String>), &'
             Ok((config, PrecisionConfig::auto_line(request, weights)))
         })
         .as_ref()
-}
-
-/// The value after `flag` on the command line, if the flag is there.
-fn arg_value(flag: &str) -> Option<String> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == flag {
-            return args.next();
-        }
-    }
-    None
 }
 
 /// The path of the driver library this process loaded, from its memory map: which driver ran.

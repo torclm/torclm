@@ -57,6 +57,7 @@ fn options_are_read() {
             kv_cache_dtype: None,
             gemm_a: None,
             cross_precision_info: false,
+            no_pdl: false,
         }
     );
 }
@@ -408,6 +409,7 @@ fn quoting_survives_a_single_quote() {
         kv_cache_dtype: None,
         gemm_a: None,
         cross_precision_info: false,
+        no_pdl: false,
     };
     assert!(lock_script(&o).contains(r"exec 8>>'/tmp/it'\''s.lock'"));
 }
@@ -542,6 +544,7 @@ fn both_passes_mount_read_only_and_get_the_model_dir() {
         kv_cache_dtype: None,
         gemm_a: None,
         cross_precision_info: false,
+        no_pdl: false,
     };
     let script = remote_script(&o, &manifest());
     assert_eq!(
@@ -700,6 +703,7 @@ fn options() -> Options {
         kv_cache_dtype: None,
         gemm_a: None,
         cross_precision_info: false,
+        no_pdl: false,
     }
 }
 
@@ -1318,6 +1322,23 @@ fn cross_checkpoint_info_is_passed_to_both_passes() {
     );
     let plain = parse_args(&args(&["--host", "h"])).unwrap();
     assert!(!remote_script(&plain, &manifest()).contains("--cross-checkpoint-info"));
+}
+
+#[test]
+fn no_pdl_is_passed_to_both_passes() {
+    let o = parse_args(&args(&["--host", "h", "--no-pdl"])).unwrap();
+    assert!(o.no_pdl);
+    let script = remote_script(&o, &manifest());
+    let passes: Vec<&str> = script
+        .lines()
+        .filter(|l| l.contains("torclm-gpu-checks --scratch-dir"))
+        .collect();
+    assert_eq!(passes.len(), 2);
+    for pass in passes {
+        assert!(pass.contains(" --no-pdl"), "{pass}");
+    }
+    let plain = remote_script(&parse_args(&args(&["--host", "h"])).unwrap(), &manifest());
+    assert!(!plain.contains("--no-pdl"));
 }
 
 #[test]

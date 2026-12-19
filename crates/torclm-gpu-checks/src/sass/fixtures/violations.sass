@@ -69,3 +69,45 @@
         /*0010*/                   STG.E desc[UR4][R4.64], R7 ;
         /*0020*/                   EXIT ;
 		..........
+
+
+		Function : planted_call_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   CALL.REL.NOINC 0x80 ;
+        /*0010*/                   ACQBULK ;
+        /*0020*/                   EXIT ;
+		..........
+
+
+		Function : planted_indirect_branch_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   BRX R2 -0x20 ;
+        /*0010*/                   ACQBULK ;
+        /*0020*/                   EXIT ;
+		..........
+
+
+		Function : planted_indirect_jump_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   JMX R2 ;
+        /*0010*/                   ACQBULK ;
+        /*0020*/                   EXIT ;
+		..........
+
+
+		Function : planted_jump_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   JMP 0x80 ;
+        /*0010*/                   ACQBULK ;
+        /*0020*/                   EXIT ;
+		..........
+
+
+		Function : planted_return_pdl
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM121 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM121)"
+        /*0000*/                   RET.REL.NODEC R20 0x0 ;
+        /*0010*/                   ACQBULK ;
+        /*0020*/                   EXIT ;
+		..........
+
+

@@ -135,6 +135,15 @@ pub enum GpuError {
         capacity: u64,
     },
 
+    /// A part a carving does not have (`Carving::part`).
+    #[error("the carving has {parts} parts; there is no part {index}")]
+    NoSuchPart {
+        /// The part asked for.
+        index: usize,
+        /// The parts of the carving.
+        parts: usize,
+    },
+
     /// A copy of the first `len` elements of a buffer that holds fewer.
     #[error("cannot copy the first {len} elements of a buffer that holds {available}")]
     CopyRange {

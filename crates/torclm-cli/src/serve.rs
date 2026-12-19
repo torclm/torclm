@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use torclm_cache::BLOCK_SIZE;
 use torclm_cache::BlockHash;
+use torclm_engine::launch::{LaunchMode, LaunchOptions};
 use torclm_engine::{
     EngineConfig, EngineHandle, Session, SessionOptions, checkpoint_name, prefix_root,
     rope_settings, spawn,
@@ -69,6 +70,8 @@ pub struct Options {
     /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved once the
     /// checkpoint's weight format is known.
     pub precision: PrecisionRequest,
+    /// What the steps launch with (`--no-pdl`).
+    pub launch: LaunchOptions,
     /// The prefix cache (`--enable-prefix-caching`, the default).
     pub prefix_caching: bool,
     /// The start-up line naming the vLLM-only options given, if any.
@@ -101,6 +104,8 @@ pub struct Started {
     /// The lines naming the precision the model is served with (`precision …`, what `auto`
     /// chose, the KV cache's type).
     pub precision_lines: Vec<String>,
+    /// How the session launches its steps (the `launch:` line).
+    pub launch: LaunchMode,
     /// Seconds from the call to ready.
     pub seconds: f64,
 }
@@ -145,10 +150,11 @@ pub fn start_engine(
             *session.load_stats(),
             shape,
             session.geometry(),
+            session.launch_mode(),
         ));
         inbox.run(session)
     })?;
-    let (plan, load, shape, geometry) = facts_rx
+    let (plan, load, shape, geometry, launch) = facts_rx
         .recv()
         .map_err(|_| CliError::failed("the engine started without describing its model"))?;
     let seconds = started.elapsed().as_secs_f64();
@@ -163,6 +169,7 @@ pub fn start_engine(
         weights,
         weight_notes,
         precision_lines,
+        launch,
         seconds,
     })
 }
@@ -205,6 +212,7 @@ pub fn print_started(started: &Started, context: usize) {
     for line in &started.precision_lines {
         println!("{line}");
     }
+    println!("{}", started.launch.line());
     println!("ready in {:.1} s", started.seconds);
 }
 
@@ -326,6 +334,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         reserve: config.host_reserve_bytes,
         reproducible: options.reproducible,
         precision: precision.config,
+        launch: options.launch,
     };
     // Refused here, before the port and the load, when this build cannot serve the precision.
     session

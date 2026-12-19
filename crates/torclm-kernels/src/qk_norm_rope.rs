@@ -29,7 +29,10 @@
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
-use cuda_device::{DisjointSlice, cuda_module, kernel, launch_contract, thread, warp};
+use cuda_device::{
+    DisjointSlice, cuda_module, kernel, launch_contract, programmatic_dependent_launch, thread,
+    warp,
+};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::attention::HEAD_DIM;
@@ -52,7 +55,12 @@ const LANE_PAIRS: usize = HEAD_DIM / 64;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "qk_norm_rope",
-    kernels: &["qk_norm_rope_store", "qk_norm_rope_store_fp8"],
+    kernels: &[
+        "qk_norm_rope_store",
+        "qk_norm_rope_store_fp8",
+        "qk_norm_rope_store_pdl",
+        "qk_norm_rope_store_fp8_pdl",
+    ],
 };
 
 /// Where a token's queries, keys and values are in the rows of one buffer: row `r` of each starts
@@ -142,6 +150,117 @@ mod kernels {
         mut k_cache: DisjointSlice<Bf16>,
         mut v_cache: DisjointSlice<Bf16>,
     ) {
+        store_body(
+            qkv,
+            q_weight,
+            k_weight,
+            positions,
+            slots,
+            table,
+            rows,
+            heads,
+            kv_heads,
+            table_positions,
+            slot_capacity,
+            stride,
+            q_offset,
+            k_offset,
+            v_offset,
+            eps,
+            &mut q_out,
+            &mut k_cache,
+            &mut v_cache,
+        );
+    }
+
+    /// `qk_norm_rope_store` launched with programmatic dependent launch: the same body.
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qkv.len() + stride >= q_offset + rows * stride + heads * 128,
+            qkv.len() + stride >= k_offset + rows * stride + kv_heads * 128,
+            qkv.len() + stride >= v_offset + rows * stride + kv_heads * 128,
+            q_weight.len() >= 128,
+            k_weight.len() >= 128,
+            table.len() >= table_positions * 128,
+            q_out.len() >= rows * heads * 128,
+            k_cache.len() >= slot_capacity * kv_heads * 128,
+            v_cache.len() >= slot_capacity * kv_heads * 128
+        )
+    )]
+    #[programmatic_dependent_launch]
+    pub fn qk_norm_rope_store_pdl(
+        qkv: &[Bf16],
+        q_weight: &[Bf16],
+        k_weight: &[Bf16],
+        positions: &[u32],
+        slots: &[u32],
+        table: &[Bf16],
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        table_positions: u64,
+        slot_capacity: u64,
+        stride: u64,
+        q_offset: u64,
+        k_offset: u64,
+        v_offset: u64,
+        eps: f32,
+        mut q_out: DisjointSlice<Bf16>,
+        mut k_cache: DisjointSlice<Bf16>,
+        mut v_cache: DisjointSlice<Bf16>,
+    ) {
+        store_body(
+            qkv,
+            q_weight,
+            k_weight,
+            positions,
+            slots,
+            table,
+            rows,
+            heads,
+            kv_heads,
+            table_positions,
+            slot_capacity,
+            stride,
+            q_offset,
+            k_offset,
+            v_offset,
+            eps,
+            &mut q_out,
+            &mut k_cache,
+            &mut v_cache,
+        );
+    }
+
+    /// The body of `qk_norm_rope_store` and its twin: waits first ([PDL contract](crate::pdl)), lets the kernel after it start once the head's norm is made.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn store_body(
+        qkv: &[Bf16],
+        q_weight: &[Bf16],
+        k_weight: &[Bf16],
+        positions: &[u32],
+        slots: &[u32],
+        table: &[Bf16],
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        table_positions: u64,
+        slot_capacity: u64,
+        stride: u64,
+        q_offset: u64,
+        k_offset: u64,
+        v_offset: u64,
+        eps: f32,
+        q_out: &mut DisjointSlice<Bf16>,
+        k_cache: &mut DisjointSlice<Bf16>,
+        v_cache: &mut DisjointSlice<Bf16>,
+    ) {
+        crate::pdl::wait();
         let per_row = heads + kv_heads;
         let tid = thread::threadIdx_x() as usize;
         let warp_head = thread::blockIdx_x() as u64 * HEADS_PER_BLOCK as u64 + (tid / 32) as u64;
@@ -194,11 +313,12 @@ mod kernels {
         let s3 = warp::reduce_sum_f32(x[3] * x[3]);
         let total = 0.0f32 + s0 + s1 + s2 + s3;
         let inv = 1.0 / (total / HEAD_DIM as f32 + eps).sqrt();
+        crate::pdl::trigger(crate::pdl::TRIGGER_ATTENTION);
 
         let mut e = 0usize;
         // Unrolled, so `x` stays in registers (indexed by a constant in each copy).
-        #[unroll]
         while e < LANE_PAIRS {
+            crate::pdl::unroll!();
             // Pair `i = lane + 32 e`: values `i` (x[e]) and `i + 64` (x[e + 2]).
             let i = lane + 32 * e;
             // SAFETY: i + 64 < 128 <= weight.len() (launch contract); position < table_positions
@@ -329,6 +449,7 @@ fn check_store(
 pub struct QkNormRopeKernels {
     module: kernels::LoadedModule,
     fp8: fp8::Fp8Module,
+    pdl: bool,
 }
 
 impl QkNormRopeKernels {
@@ -342,7 +463,14 @@ impl QkNormRopeKernels {
         Ok(Self {
             module,
             fp8: fp8::Fp8Module::load(ctx)?,
+            pdl: false,
         })
+    }
+
+    /// Launches the PDL entries (`qk_norm_rope_store_pdl`, `qk_norm_rope_store_fp8_pdl`) from now on when `on`, the plain ones when off (the
+    /// default).
+    pub fn set_pdl(&mut self, on: bool) {
+        self.pdl = on;
     }
 
     /// Normalizes each of the `heads` query heads (by `q_weight`) and `kv_heads` key heads (by
@@ -411,15 +539,15 @@ impl QkNormRopeKernels {
         let (table_positions, slot_capacity) =
             (rope_rows.table_positions(), rope_rows.slot_capacity());
         let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
-        let prepared = self
-            .module
-            .prepare_qk_norm_rope_store(config)
-            .map_err(|e| launch_error(e.to_string()))?;
-        crate::launches::record();
-        self.module
-            .qk_norm_rope_store(
-                stream,
-                &prepared,
+        crate::pdl::launch_entry!(
+            self.module,
+            self.pdl,
+            config,
+            launch_error,
+            [prepare_qk_norm_rope_store, qk_norm_rope_store],
+            [prepare_qk_norm_rope_store_pdl, qk_norm_rope_store_pdl],
+            stream,
+            (
                 qkv,
                 q_weight,
                 k_weight,
@@ -440,7 +568,7 @@ impl QkNormRopeKernels {
                 k_cache,
                 v_cache,
             )
-            .map_err(|e| launch_error(e.to_string()))
+        )
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].

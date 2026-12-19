@@ -83,6 +83,8 @@ pub fn check_decode_grid(
 pub struct AttentionDecodeKernels {
     module: kernels::LoadedModule,
     pub(super) fp8: super::fp8::Fp8Module,
+    /// Whether the PDL entries are launched ([`set_pdl`](Self::set_pdl)).
+    pub(super) pdl: bool,
 }
 
 /// The launch of one group's split kernel, BF16 or FP8: it writes the group's partial results
@@ -118,7 +120,14 @@ impl AttentionDecodeKernels {
         Ok(Self {
             module,
             fp8: super::fp8::Fp8Module::load(ctx)?,
+            pdl: false,
         })
+    }
+
+    /// Launches the PDL entries (`attention_decode_split_pdl`, `attention_decode_split_fp8_pdl`, `attention_decode_merge_pdl`) from now on when `on`, the plain ones when off (the
+    /// default).
+    pub fn set_pdl(&mut self, on: bool) {
+        self.pdl = on;
     }
 
     /// Attention for the decode rows of `rows`, written to their rows of `out` (the other rows
@@ -172,15 +181,18 @@ impl AttentionDecodeKernels {
             out,
             &mut |group, scratch| {
                 let config = LaunchConfig1D::new(group.blocks, SPLIT_THREADS, 0);
-                let prepared = self
-                    .module
-                    .prepare_attention_decode_split(config)
-                    .map_err(|e| fail(e.to_string()))?;
-                crate::launches::record();
-                self.module
-                    .attention_decode_split(
-                        stream,
-                        &prepared,
+                crate::pdl::launch_entry!(
+                    self.module,
+                    self.pdl,
+                    config,
+                    fail,
+                    [prepare_attention_decode_split, attention_decode_split],
+                    [
+                        prepare_attention_decode_split_pdl,
+                        attention_decode_split_pdl
+                    ],
+                    stream,
+                    (
                         q,
                         k_cache,
                         v_cache,
@@ -202,7 +214,7 @@ impl AttentionDecodeKernels {
                         scale,
                         scratch,
                     )
-                    .map_err(|e| fail(e.to_string()))
+                )
             },
         )
     }
@@ -261,15 +273,18 @@ impl AttentionDecodeKernels {
                 kernel: "attention_decode_merge",
                 detail,
             };
-            let prepared = self
-                .module
-                .prepare_attention_decode_merge(config)
-                .map_err(|e| merge_fail(e.to_string()))?;
-            crate::launches::record();
-            self.module
-                .attention_decode_merge(
-                    stream,
-                    &prepared,
+            crate::pdl::launch_entry!(
+                self.module,
+                self.pdl,
+                config,
+                merge_fail,
+                [prepare_attention_decode_merge, attention_decode_merge],
+                [
+                    prepare_attention_decode_merge_pdl,
+                    attention_decode_merge_pdl
+                ],
+                stream,
+                (
                     paged.positions(),
                     rows.rows(),
                     first as u64,
@@ -281,7 +296,7 @@ impl AttentionDecodeKernels {
                     &*scratch,
                     &mut *out,
                 )
-                .map_err(|e| merge_fail(e.to_string()))?;
+            )?;
             first += group_rows;
         }
         Ok(())

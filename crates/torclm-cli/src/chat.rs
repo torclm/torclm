@@ -17,6 +17,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use torclm_api::{Message, RenderOptions};
+use torclm_engine::launch::LaunchOptions;
 use torclm_engine::{
     EngineConfig, EngineHandle, Event, FinishReason, RequestOptions, Sampling, SamplingRequest,
     SessionOptions, fallback_seed,
@@ -52,6 +53,8 @@ pub struct Options {
     /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved once the
     /// checkpoint's weight format is known.
     pub precision: PrecisionRequest,
+    /// What the steps launch with (`--no-pdl`).
+    pub launch: LaunchOptions,
 }
 
 /// The text side of a model folder: how a conversation becomes ids and ids become text.
@@ -123,6 +126,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     // blocks), the whole prompt in one step.
     let session = SessionOptions {
         precision: precision.config,
+        launch: options.launch,
         ..SessionOptions::single_request(options.context, config.host_reserve_bytes)
     };
     let engine = EngineConfig {
