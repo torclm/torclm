@@ -87,6 +87,17 @@ impl Graphs {
         self.reserved
     }
 
+    /// Asks for graphs (`on`) or not, from now on. Turned on in a session planned without them
+    /// (a check's `set_graphs` on an `--enforce-eager` session), they are judged against the
+    /// reserve their keys would have had: the plan did not count it, but the check does not
+    /// expect 0 bytes either.
+    pub(super) fn want(&mut self, on: bool) {
+        self.wanted = on;
+        if on && self.reserved == 0 {
+            self.reserved = graph_bytes(self.keys.len());
+        }
+    }
+
     /// Whether the graphs are captured (steps replay them).
     pub(super) fn on(&self) -> bool {
         self.set.is_some()
@@ -111,14 +122,25 @@ fn span(values: impl Iterator<Item = usize> + Clone) -> (usize, usize) {
     (values.clone().min().unwrap_or(0), values.max().unwrap_or(0))
 }
 
-/// Refuses graphs that took more than the plan reserved, naming both figures.
+/// How far the measured memory may pass the reserve before graphs are turned off: the noise of
+/// the measurement. It is `MemAvailable` before and after, a figure of the whole machine, which
+/// moves by hundreds of MiB in a few seconds with nothing of the session's allocating: run 3 of
+/// 0.5.0 T5 read 0.0 MiB (it rose) for 32 graphs, 108.6 for 32 and 214.9 for 8, against a few
+/// MiB a graph. Judged strictly against the reserve, a start-up could fall back to eager by
+/// chance; the check is there to catch a blow-up of gigabytes, which the slack still does.
+pub(super) const MEASUREMENT_SLACK: u64 = 512 << 20;
+
+/// Refuses graphs that took more than the plan reserved plus [`MEASUREMENT_SLACK`], naming the
+/// figures.
 pub(super) fn check_graph_memory(measured: u64, reserved: u64) -> Result<(), String> {
     let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
-    if measured > reserved {
+    if measured > reserved.saturating_add(MEASUREMENT_SLACK) {
         return Err(format!(
-            "they took {:.1} MiB, more than the {:.1} MiB the memory plan reserved",
+            "they took {:.1} MiB, more than the {:.1} MiB the memory plan reserved (and the \
+             {:.0} MiB the measurement may stray)",
             mib(measured),
-            mib(reserved)
+            mib(reserved),
+            mib(MEASUREMENT_SLACK)
         ));
     }
     Ok(())
@@ -259,7 +281,7 @@ impl Session<'_> {
     /// or captures them for the present kernel choice (`on` true), between steps.
     #[doc(hidden)]
     pub fn set_graphs(&mut self, on: bool) {
-        self.graphs.wanted = on;
+        self.graphs.want(on);
         self.capture_graphs(&mut |_| {});
     }
 
@@ -295,6 +317,8 @@ mod tests {
     use crate::launch::LaunchOptions;
     use torclm_model::plan::GRAPH_BYTES_EACH;
 
+    const MIB: u64 = 1 << 20;
+
     #[test]
     fn graph_memory_over_the_reserve_turns_graphs_off() {
         // The 8B at 40,960 positions, 8 requests: 32 graphs reserved, none with --enforce-eager.
@@ -321,9 +345,37 @@ mod tests {
         assert_eq!(Graphs::planned(&options, &shape).reserved(), 0);
         assert!(check_graph_memory(reserved, reserved).is_ok());
         assert!(check_graph_memory(0, reserved).is_ok());
-        let over = check_graph_memory(reserved + 1, reserved).unwrap_err();
+        // The measurement is a machine-wide difference that moves by hundreds of MiB on its own
+        // (run 3: 0.0 to 214.9 MiB for sets of 8 to 48 graphs): within the slack it is noise.
+        assert!(check_graph_memory(reserved + 215 * MIB, reserved).is_ok());
+        assert!(check_graph_memory(reserved + MEASUREMENT_SLACK, reserved).is_ok());
+        let over = check_graph_memory(reserved + MEASUREMENT_SLACK + 1, reserved).unwrap_err();
         assert!(over.contains("more than the"), "{over}");
-        // Nothing reserved (graphs not asked for): any measured byte is over.
-        assert!(check_graph_memory(1, 0).is_err());
+        // A blow-up of gigabytes (the sanitizer's 2,342 MiB for two tiny graphs) is caught.
+        assert!(check_graph_memory(2342 * MIB, 2 * GRAPH_BYTES_EACH).is_err());
+    }
+
+    #[test]
+    fn graphs_turned_on_later_are_held_to_their_own_reserve() {
+        // A session opened with --enforce-eager reserves nothing; a check that turns graphs on
+        // (set_graphs) judges them against the reserve their keys would have had, not 0.
+        let shape = ModelShape {
+            hidden: 4096,
+            layers: 36,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 12_288,
+            vocab: 151_936,
+            max_positions: 40_960,
+        };
+        let mut options = SessionOptions::single_request(4096, 0);
+        options.launch.graphs = false;
+        let mut graphs = Graphs::planned(&options, &shape);
+        assert_eq!(graphs.reserved(), 0);
+        graphs.want(true);
+        assert_eq!(graphs.reserved(), 8 * GRAPH_BYTES_EACH);
+        graphs.want(false);
+        assert_eq!(graphs.reserved(), 8 * GRAPH_BYTES_EACH);
     }
 }

@@ -68,11 +68,12 @@ pub fn serve_request(
 }
 
 /// The bytes the memory plan reserves for one captured decode graph (0.5.0): the reserve of a
-/// session with graphs is [`graph_bytes`]. Measured on the GB10 for the 8B's 32 graphs (each
-/// about 365 kernels): 36.7 to 114.2 MiB in four sessions (`MemAvailable` before and after the
-/// capture and a first replay of each; the figure moves with the rest of the machine), at most
-/// 3.6 MiB a graph; reserved with a margin of two, rounded up. The session measures what its
-/// capture takes and turns graphs off when it is over the reserve.
+/// session with graphs is [`graph_bytes`]. From the measured size of the 8B's graphs (each about
+/// 365 kernels), times two, rounded up. The measurement is `MemAvailable` before and after the
+/// capture and a first replay of each graph, a figure of the whole machine: for 32 graphs it read
+/// 36.7 to 114.2 MiB in four sessions, and later 0.0 to 108.6 (it also rose), so a graph takes
+/// at most a few MiB, below what the figure can resolve. The session turns graphs off only when
+/// the measurement passes the reserve by more than its noise (`MEASUREMENT_SLACK` in the engine).
 pub const GRAPH_BYTES_EACH: u64 = 8 << 20;
 
 /// The bytes reserved for `graphs` captured decode graphs: `graphs · GRAPH_BYTES_EACH`,
