@@ -43,11 +43,11 @@ Release 0.5.0 on a DGX Spark, measured with `torclm bench` on 20 December 2026 o
 
 | Workload | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` | 0.4.0, FP8 | `Qwen/Qwen3-8B`, BF16 |
 | --- | --- | --- | --- | --- |
-| First token of a 4,000-token prompt | 0.707 s | 0.743 s | 0.71-0.74 s | BF16_TTFT4K |
-| First token of a 32,000-token prompt, cold | 11.5 s | 11.7 s | 11.6-11.7 s | BF16_TTFT32K |
-| Decode, one request, short prompt | 26.8 tokens/s | 26.8 tokens/s | 26.0-26.1 tokens/s | BF16_B1 |
-| Decode, one request, at 32K context | 19.2 tokens/s | 19.2 tokens/s | 18.8 tokens/s | BF16_B132K |
-| Decode, 8 requests at 4K context, in total | 140.3 tokens/s | 140.3 tokens/s | 137.8-138.0 tokens/s | BF16_B84K |
+| First token of a 4,000-token prompt | 0.707 s | 0.743 s | 0.71-0.74 s | 0.967 s |
+| First token of a 32,000-token prompt, cold | 11.5 s | 11.7 s | 11.6-11.7 s | 13.36 s |
+| Decode, one request, short prompt | 26.8 tokens/s | 26.8 tokens/s | 26.0-26.1 tokens/s | 14.65 tokens/s |
+| Decode, one request, at 32K context | 19.2 tokens/s | 19.2 tokens/s | 18.8 tokens/s | 10.88 tokens/s |
+| Decode, 8 requests at 4K context, in total | 140.3 tokens/s | 140.3 tokens/s | 137.8-138.0 tokens/s | 86.2 tokens/s |
 | KV cache tokens in the default 18 GiB pool | 254,192 | 254,192 | 254,192 | 131,072 |
 | Weights in memory | 9.44 GB | 9.44 GB | 9.44 GB | 16.38 GB |
 
@@ -127,7 +127,7 @@ Only the Qwen3 family, at two levels. **Checked against `transformers`** means t
 
 | Checkpoint | Level of checking | Decode, one request |
 | --- | --- | --- |
-| `Qwen/Qwen3-8B` | checked against `transformers`; the model the engine is tuned on | BF16_B1 (receipts of 0.5.0) |
+| `Qwen/Qwen3-8B` | checked against `transformers`; the model the engine is tuned on | 14.65 tokens/s (receipts of 0.5.0) |
 | `Qwen/Qwen3-8B-FP8`, `nvidia/Qwen3-8B-FP8` | checked against `transformers`: by default against references made with their FP8 KV cache and FP8 activations, and under `--exact` bit for bit their dequantized BF16 copy; a diagnosed exception on each, stated in [checks](docs/checks.md) | 26.8 tokens/s (receipts of 0.5.0) |
 | `Qwen/Qwen3-4B` | checked against `transformers` under `--exact`, with its own, looser tolerances | 25 tokens/s ² |
 | `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B` | runs | 119, 54 tokens/s ² |
