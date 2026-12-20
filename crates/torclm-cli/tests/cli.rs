@@ -287,7 +287,9 @@ fn the_new_names_and_the_vllm_forms_are_accepted() {
             "16",
             "--enable-chunked-prefill",
             "--enforce-eager",
+            "--async-scheduling",
         ],
+        vec!["serve", dir.as_str(), "--no-async-scheduling"],
         vec!["serve", dir.as_str(), "--gpu-memory-utilization", "0.9"],
         vec![
             "serve",

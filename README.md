@@ -26,34 +26,34 @@
 
 ## What it is
 
-TorcLM runs a language model on one NVIDIA DGX Spark (or another GB10 machine), kernels included, and serves it to one person and a few coding agents through OpenAI's Chat Completions API. It is written in Rust, GPU kernels too, and it is pre-alpha: release 0.4.0 serves the Qwen3 family, tuned on Qwen3-8B.
+TorcLM runs a language model on one NVIDIA DGX Spark (or another GB10 machine), kernels included, and serves it to one person and a few coding agents through OpenAI's Chat Completions API. It is written in Rust, GPU kernels too, and it is pre-alpha: release 0.5.0 serves the Qwen3 family, tuned on Qwen3-8B.
 
-What 0.4.0 gives today:
+What 0.5.0 gives today:
 
 - **A server for coding agents.** `torclm serve` answers OpenAI's Chat Completions, streamed or not, with reasoning and tool calls parsed from the model's text; OpenCode and other OpenAI-compatible clients connect to it.
 - **Several requests at once.** Requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, requests beyond capacity wait instead of being refused, and a prefix cache reuses a conversation's earlier turns.
 - **Qwen3-8B in BF16 and in its two FP8 checkpoints**, `Qwen/Qwen3-8B-FP8` and `nvidia/Qwen3-8B-FP8`, served as published. On the FP8 checkpoints the KV cache and the prompts' activations are FP8 by default (W8A8); `--exact` turns every lossy mode off.
 - **Long contexts**: up to 131,072 positions with YaRN, off unless asked for.
-- **Kernels in Rust**, compiled ahead of time for `sm_121a`, each with a slower reference beside it.
+- **Kernels in Rust**, compiled ahead of time for `sm_121a`, each with a slower reference beside it. Decode steps replay a CUDA graph and launch their kernels with programmatic dependent launch, both checked to give the same bits as launching kernels one by one.
 - **Checked against Hugging Face `transformers`**, alone and batched, under tolerances committed before the engine first ran; `--reproducible` makes a reply bit-identical whatever runs beside it.
 
 ## Speed
 
-Release 0.4.0 on a DGX Spark, measured with `torclm bench` on 17 December 2026 on `main` at `b4f4414` (the code of 0.4.0), CI idle and nothing else on the GPU, A-B-B-A against the 0.3.0 binary, two runs each.
+Release 0.5.0 on a DGX Spark, measured with `torclm bench` on 20 December 2026 on `fa95cd9` (the code of 0.5.0), CI idle and nothing else on the GPU, A-B-B-A against the 0.4.0 binary, two runs each.
 
-| Workload | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` | 0.3.0, FP8 | `Qwen/Qwen3-8B`, BF16 |
+| Workload | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` | 0.4.0, FP8 | `Qwen/Qwen3-8B`, BF16 |
 | --- | --- | --- | --- | --- |
-| First token of a 4,000-token prompt | 0.707 s | 0.740 s | 1.00 s | 0.988 s |
-| First token of a 32,000-token prompt, cold | 11.5 s | 11.7 s | 13.6 s | 13.50 s |
-| Decode, one request, short prompt | 25.8 tokens/s | 25.8 tokens/s | 26.0 tokens/s | 14.55 tokens/s |
-| Decode, one request, at 32K context | 18.6 tokens/s | 18.6 tokens/s | 16.0 tokens/s ¹ | 10.69 tokens/s |
-| Decode, 8 requests at 4K context, in total | 136.9 tokens/s | 137.0 tokens/s | 118-119 tokens/s | 85.6 tokens/s |
-| KV cache tokens in the default 18 GiB pool | 254,192 | 254,192 | 131,072 | 131,072 |
+| First token of a 4,000-token prompt | 0.707 s | 0.743 s | 0.71-0.74 s | 0.967 s |
+| First token of a 32,000-token prompt, cold | 11.5 s | 11.7 s | 11.6-11.7 s | 13.36 s |
+| Decode, one request, short prompt | 26.8 tokens/s | 26.8 tokens/s | 26.0-26.1 tokens/s | 14.65 tokens/s |
+| Decode, one request, at 32K context | 19.2 tokens/s | 19.2 tokens/s | 18.8 tokens/s | 10.88 tokens/s |
+| Decode, 8 requests at 4K context, in total | 140.3 tokens/s | 140.3 tokens/s | 137.8-138.0 tokens/s | 86.2 tokens/s |
+| KV cache tokens in the default 18 GiB pool | 254,192 | 254,192 | 254,192 | 131,072 |
 | Weights in memory | 9.44 GB | 9.44 GB | 9.44 GB | 16.38 GB |
 
-The FP8 columns run at their defaults (FP8 KV cache and FP8 activations; on NVIDIA's checkpoint the `qkv` projection keeps BF16 activations). Nothing changed by default for the BF16 checkpoint in 0.4.0: its figures are 0.3.0's receipts (11 December 2026, `main` at `32444e2`), which 0.4.0 matches within 0.3 %, but for its 32K decode line, a workload new in 0.4.0. ¹ 0.3.0 has no 32K workload: this is 0.4.0 with nothing turned on, which matches 0.3.0 on every other line. On the release's own code (`eb4233d`), one more A-B-B-A round put every workload within 1.3 % of these figures.
+The FP8 columns run at their defaults (FP8 KV cache and FP8 activations; on NVIDIA's checkpoint the `qkv` projection keeps BF16 activations), and every column with CUDA graphs and programmatic dependent launch on, the default. The answers are 0.4.0's, bit for bit: every line of the full GPU checks at the checkpoints' defaults comes out the same with both mechanisms on and with both off.
 
-Missed, and stated with their figures: NVIDIA's 32K first token is 13.8 % sooner than in 0.3.0 against a 15 % target, the FP8 prompt-attention kernel takes 1.03 of the BF16 kernel's time at 32K against a 3 % target, and the W8A8 GEMM is 1.35 to 1.48 times faster than the FP8-weights GEMM on three of four shapes against 1.5 ([kernels](docs/kernels.md#040-what-fell-short)). Qwen's checkpoint keeps one diagnosed exception on one prompt of its references ([checks](docs/checks.md)).
+Slower than 0.4.0, and stated: four requests at a 1K context decode 1.1 to 1.2 % slower on both FP8 checkpoints (PDL's cost on that shape). Missed targets: four requests at 1K and 4K and eight requests at every context gained less than the targets set before the work, which counted a parallel sampler that was left out ([measuring speed](docs/bench.md#graphs-and-pdl-receipts-of-050s-code)). Qwen's checkpoint keeps one diagnosed exception on one prompt of its references ([checks](docs/checks.md)).
 
 Every workload, each option alone, the method and vLLM on the same machine for information: [measuring speed](docs/bench.md). Each release's receipts: [measuring speed](docs/bench.md#receipts-by-release), the [changelog](CHANGELOG.md) and the [roadmap](docs/roadmap.md).
 
@@ -64,17 +64,17 @@ TorcLM needs a DGX Spark or another GB10 machine (compute capability 12.1, aarch
 **1. Pull the image.**
 
 ```sh
-docker pull ghcr.io/torclm/torclm:0.4.0
+docker pull ghcr.io/torclm/torclm:0.5.0
 ```
 
 The image holds the release's binary and nothing else. There are two flavours of it, with the same binary:
 
 | Tag | What it is |
 | --- | --- |
-| `0.4.0`, `0.4`, `latest` | on a distroless base, no shell |
-| `0.4.0-ubuntu24.04`, `0.4-ubuntu24.04`, `latest-ubuntu24.04` | on Ubuntu 24.04, with a shell |
+| `0.5.0`, `0.5`, `latest` | on a distroless base, no shell |
+| `0.5.0-ubuntu24.04`, `0.5-ubuntu24.04`, `latest-ubuntu24.04` | on Ubuntu 24.04, with a shell |
 
-An exact tag such as `0.4.0` is never overwritten. To pin one build, use its digest: `ghcr.io/torclm/torclm@sha256:…`. The tags, the digests and how to check an image's provenance are in [serving](docs/serving.md#the-container-image).
+An exact tag such as `0.5.0` is never overwritten. To pin one build, use its digest: `ghcr.io/torclm/torclm@sha256:…`. The tags, the digests and how to check an image's provenance are in [serving](docs/serving.md#the-container-image).
 
 **2. Serve Qwen3-8B.** The model comes from the Hugging Face cache (`~/.cache/huggingface/hub`): download it first with `hf download Qwen/Qwen3-8B`. The whole hub folder is mounted, read-only, because a snapshot's files are links into the cache's `blobs/`. A read-only cache cannot take a download, so the model must be there already, and `--offline` keeps the server from trying.
 
@@ -84,7 +84,7 @@ docker run --rm --gpus all \
   -e TORCLM_API_KEY -e HF_HUB_CACHE=/hf/hub \
   -v "$HOME/.cache/huggingface/hub:/hf/hub:ro" \
   -p 127.0.0.1:8000:8000 \
-  ghcr.io/torclm/torclm:0.4.0 \
+  ghcr.io/torclm/torclm:0.5.0 \
   serve --model Qwen/Qwen3-8B --offline --host 0.0.0.0
 ```
 
@@ -103,12 +103,12 @@ curl -sN http://127.0.0.1:8000/v1/chat/completions \
 
 ### Other ways to install
 
-**Release archive.** Download `torclm-0.4.0-aarch64-linux-sm_121a.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/torclm/torclm/releases/tag/v0.4.0), then:
+**Release archive.** Download `torclm-0.5.0-aarch64-linux-sm_121a.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/torclm/torclm/releases/tag/v0.5.0), then:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar xzf torclm-0.4.0-aarch64-linux-sm_121a.tar.gz
-./torclm-0.4.0-aarch64-linux-sm_121a/torclm check
+tar xzf torclm-0.5.0-aarch64-linux-sm_121a.tar.gz
+./torclm-0.5.0-aarch64-linux-sm_121a/torclm check
 ```
 
 The archive holds the `torclm` binary (its kernels compiled in for `sm_121a`), `LICENSE`, `NOTICE`, the changelog and the third-party licences. The binary links only the system C libraries (glibc 2.39 or newer, as on DGX OS) and loads the NVIDIA driver at run time; `torclm check` says whether a machine qualifies. It serves with `./torclm serve --model Qwen/Qwen3-8B --port 8000`, `TORCLM_API_KEY` set, and listens on `127.0.0.1` only unless `--host` says otherwise. A model that is not in the cache is downloaded into it once; `--offline` uses the cache only.
@@ -117,7 +117,7 @@ The archive holds the `torclm` binary (its kernels compiled in for `sm_121a`), `
 
 ### Commands and options
 
-`torclm` also checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`) and measures speed (`torclm bench`). With Docker, `torclm check` runs as `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.4.0 check`.
+`torclm` also checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`) and measures speed (`torclm bench`). With Docker, `torclm check` runs as `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.5.0 check`.
 
 `--model` takes a folder or a hub id ([serving](docs/serving.md#the-model-a-folder-or-a-hub-id)); `--override-generation-config '{"max_new_tokens": N}'` caps every reply ([the output cap](docs/serving.md#the-output-cap)); `--exact` turns the lossy modes off, and `--kv-cache-dtype` and `--gemm-a` choose them one by one ([precision](docs/serving.md#precision)). The server has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy ([exposure and the key](docs/serving.md#exposure-and-the-key)). [Serving](docs/serving.md) has every option, [long contexts with YaRN](docs/serving.md#long-contexts-yarn) and [the prefix cache](docs/serving.md#the-prefix-cache).
 
@@ -127,8 +127,8 @@ Only the Qwen3 family, at two levels. **Checked against `transformers`** means t
 
 | Checkpoint | Level of checking | Decode, one request |
 | --- | --- | --- |
-| `Qwen/Qwen3-8B` | checked against `transformers`; the model the engine is tuned on | 14.55 tokens/s (receipts of 0.3.0, unchanged in 0.4.0) |
-| `Qwen/Qwen3-8B-FP8`, `nvidia/Qwen3-8B-FP8` | checked against `transformers`: by default against references made with their FP8 KV cache and FP8 activations, and under `--exact` bit for bit their dequantized BF16 copy; a diagnosed exception on each, stated in [checks](docs/checks.md) | 25.8 tokens/s (receipts of 0.4.0) |
+| `Qwen/Qwen3-8B` | checked against `transformers`; the model the engine is tuned on | 14.65 tokens/s (receipts of 0.5.0) |
+| `Qwen/Qwen3-8B-FP8`, `nvidia/Qwen3-8B-FP8` | checked against `transformers`: by default against references made with their FP8 KV cache and FP8 activations, and under `--exact` bit for bit their dequantized BF16 copy; a diagnosed exception on each, stated in [checks](docs/checks.md) | 26.8 tokens/s (receipts of 0.5.0) |
 | `Qwen/Qwen3-4B` | checked against `transformers` under `--exact`, with its own, looser tolerances | 25 tokens/s ² |
 | `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B` | runs | 119, 54 tokens/s ² |
 | `Qwen/Qwen3-4B-Instruct-2507` | runs (40,960 of its 262,144 positions) | 25 tokens/s ² |
@@ -142,7 +142,7 @@ Only the Qwen3 family, at two levels. **Checked against `transformers`** means t
 - Reasoning (`reasoning_content`) and tool calls (`tool_calls`) are parsed from the model's text, but nothing constrains what the model writes, so a malformed call stays text; `tool_choice: "required"` or a named function (calls valid by construction, through grammars) comes in M6.
 - The prefix cache (on by default) assumes one tenant, and recomputes the latest reply with the next turn ([the prefix cache](docs/serving.md#the-prefix-cache)).
 - Sampling runs on the CPU, with temperature, top-k, top-p, presence and frequency penalties and a seed; no logprobs.
-- No CUDA graphs yet: the GPU idles between kernel launches (planned for 0.5.0).
+- Steps with prompt rows are never graphed, and there is no overlapped scheduling: the host plans each step after the previous one ends.
 
 ## Documentation
 
@@ -169,10 +169,10 @@ Released:
 - **0.2.0** (M4a): Qwen3-8B in BF16, faster: tensor-core attention for prompts, fused kernels, and `torclm bench`.
 - **0.3.0** (M4b): FP8 weights, `Qwen/Qwen3-8B-FP8` and `nvidia/Qwen3-8B-FP8` served as published.
 - **0.4.0**: an FP8 KV cache and FP8 activations for prompts, by default on the FP8 checkpoints.
+- **0.5.0**: CUDA graphs and programmatic dependent launch for decode steps.
 
 Next:
 
-- **0.5.0**: CUDA graphs and programmatic dependent launch for decode steps, and overlapped scheduling.
 - **0.6.0**: NVFP4 (`nvidia/Qwen3-8B-NVFP4`).
 - **0.7.0**: speculative decoding with Qwen3 drafters.
 

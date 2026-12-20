@@ -170,6 +170,71 @@ NVIDIA's combined 32K figure misses because FP8 KV makes prompt attention slower
 
 On the release's own code (commit `eb4233d` of the release pull request), on 18 December 2026, one more A-B-B-A round against the 0.3.0 binary put every workload at the defaults within 1.3 % of these figures (0.9954 to 1.0125), and the GPU checks gave the same verdict lines, figure for figure.
 
+### Graphs and PDL: receipts of 0.5.0's code
+
+`torclm bench` on `fa95cd9` (`main` at `18ee3d3`, the code of 0.5.0, with the two accepted vLLM options), on a DGX Spark on 20 December 2026, CI idle, no other process on the GPU and no request to any other server in every run, the fourteen workloads in one fresh process a run, median of 5 runs (32K: 3). A is the 0.4.0 binary, rebuilt from `v0.4.0`. On each checkpoint the order was A, the default (graphs and PDL), graphs alone (`--no-pdl`), PDL alone (`--enforce-eager`), the plain loop (`--enforce-eager --no-pdl`), then the same five in reverse; a figure is the mean of a configuration's two runs, in seconds for a first token and tokens/s for decode, the default's change against A in brackets (+ is faster).
+
+| Workload | `Qwen/Qwen3-8B-FP8`: 0.4.0 | default | graphs alone | PDL alone | plain loop | `nvidia/Qwen3-8B-FP8`: 0.4.0 | default | graphs alone | PDL alone | plain loop |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| First token, 4K prompt, cold | 0.724 | 0.708 (+2.34 %) | 0.708 | 0.707 | 0.707 | 0.742 | 0.743 (−0.13 %) | 0.744 | 0.741 | 0.742 |
+| First token, 4K prompt, warm | 0.065 | 0.065 (+0.77 %) | 0.065 | 0.065 | 0.064 | 0.066 | 0.065 (+0.69 %) | 0.065 | 0.065 | 0.065 |
+| First token, 32K prompt, cold | 11.55 | 11.46 (+0.81 %) | 11.48 | 11.46 | 11.48 | 11.72 | 11.73 (−0.07 %) | 11.74 | 11.73 | 11.73 |
+| First token, 32K prompt, warm | 0.139 | 0.137 (+1.24 %) | 0.138 | 0.137 | 0.139 | 0.138 | 0.138 (+0.15 %) | 0.138 | 0.138 | 0.138 |
+| Decode, one request, short | 26.08 | 26.79 (+2.71 %) | 26.78 | 26.70 | 26.11 | 26.01 | 26.81 (+3.08 %) | 26.73 | 26.69 | 26.08 |
+| Decode, one request, 1K | 25.40 | 26.08 (+2.67 %) | 25.95 | 25.98 | 25.33 | 25.37 | 26.05 (+2.70 %) | 25.92 | 25.93 | 25.29 |
+| Decode, one request, 4K | 24.75 | 25.34 (+2.42 %) | 25.31 | 25.31 | 24.71 | 24.72 | 25.35 (+2.56 %) | 25.28 | 25.26 | 24.69 |
+| Decode, one request, 32K | 18.75 | 19.20 (+2.39 %) | 19.20 | 19.18 | 18.80 | 18.76 | 19.20 (+2.32 %) | 19.12 | 19.21 | 18.61 |
+| Decode, 4 requests, short | 98.5 | 101.9 (+3.54 %) | 101.8 | 100.9 | 98.1 | 98.6 | 102.0 (+3.46 %) | 101.6 | 100.8 | 97.6 |
+| Decode, 4 requests, 1K | 96.1 | 94.9 (−1.23 %) | 96.4 | 93.9 | 95.0 | 96.1 | 95.0 (−1.11 %) | 96.4 | 93.9 | 94.9 |
+| Decode, 4 requests, 4K | 84.4 | 86.0 (+1.87 %) | 86.2 | 85.4 | 84.0 | 84.2 | 86.1 (+2.24 %) | 85.9 | 85.2 | 83.9 |
+| Decode, 8 requests, short | 178.8 | 182.8 (+2.22 %) | 183.6 | 181.7 | 179.4 | 177.3 | 183.4 (+3.45 %) | 183.5 | 181.6 | 179.2 |
+| Decode, 8 requests, 1K | 167.2 | 169.0 (+1.08 %) | 169.4 | 168.0 | 165.9 | 166.7 | 169.3 (+1.54 %) | 169.3 | 167.8 | 165.8 |
+| Decode, 8 requests, 4K | 138.0 | 140.3 (+1.68 %) | 140.6 | 137.7 | 138.1 | 137.8 | 140.3 (+1.83 %) | 140.5 | 139.7 | 137.9 |
+
+`Qwen/Qwen3-8B` (BF16), the same order and method:
+
+| Workload | 0.4.0 | default | graphs alone | PDL alone | plain loop |
+| --- | --- | --- | --- | --- | --- |
+| First token, 4K prompt, cold | 0.966 | 0.967 (−0.14 %) | 0.966 | 0.968 | 0.965 |
+| First token, 4K prompt, warm | 0.082 | 0.081 (+1.48 %) | 0.081 | 0.081 | 0.082 |
+| First token, 32K prompt, cold | 13.33 | 13.36 (−0.26 %) | 13.36 | 13.34 | 13.28 |
+| First token, 32K prompt, warm | 0.151 | 0.149 (+0.94 %) | 0.150 | 0.149 | 0.150 |
+| Decode, one request, short | 14.43 | 14.65 (+1.53 %) | 14.62 | 14.61 | 14.43 |
+| Decode, one request, 1K | 14.23 | 14.44 (+1.48 %) | 14.38 | 14.39 | 14.20 |
+| Decode, one request, 4K | 13.93 | 14.13 (+1.42 %) | 14.11 | 14.09 | 13.80 |
+| Decode, one request, 32K | 10.76 | 10.88 (+1.13 %) | 10.87 | 10.85 | 10.75 |
+| Decode, 4 requests, short | 57.1 | 58.1 (+1.74 %) | 58.0 | 57.3 | 57.2 |
+| Decode, 4 requests, 1K | 55.2 | 55.5 (+0.65 %) | 55.9 | 55.0 | 55.2 |
+| Decode, 4 requests, 4K | 48.84 | 49.56 (+1.48 %) | 49.44 | 49.45 | 48.87 |
+| Decode, 8 requests, short | 110.8 | 112.8 (+1.77 %) | 112.6 | 112.5 | 111.2 |
+| Decode, 8 requests, 1K | 103.8 | 105.4 (+1.57 %) | 105.3 | 105.2 | 104.1 |
+| Decode, 8 requests, 4K | 85.0 | 86.2 (+1.37 %) | 86.0 | 86.0 | 85.3 |
+
+On BF16 no line is slower than 0.4.0 beyond its spread with the defaults; the plain loop is slower on one (one request at 1K, −0.22 % against 0.15 %).
+
+**The gate** (no line slower than 0.4.0 beyond the run-to-run spread, the larger of the two configurations' spreads): with the defaults, one line fails it on both FP8 checkpoints, four requests at 1K (−1.2 % and −1.1 %, spreads under 0.1 %). Graphs alone are faster than 0.4.0 there (+0.4 % and +0.3 %), PDL alone slower (−2.2 % and −2.3 %): on that shape PDL costs more than it gives. With `--no-pdl` the kernels run their PDL entries' code, whose wait and trigger do nothing in a plain launch, and the plain loop is slower than 0.4.0 beyond its spread on nine of the 28 lines, by 0.1 to 1.2 % (the most: four requests at 1K, −1.1 and −1.2 %; NVIDIA's four requests after a short prompt, −1.0 %); its results are 0.4.0's, line for line. One more line reads slower than its spread with graphs alone only, NVIDIA's 32K cold prompt (−0.13 % against 0.10 %). On Qwen's 4K cold prompt one of the two 0.4.0 runs came out slow (0.742 s against 0.706), so that line reads 2.3 % faster; every 0.5.0 run there was 0.707 to 0.708 s. These are stated, not tuned; the batched PDL cost is to be looked into after the release.
+
+**Every decode step replayed a graph** with graphs on (`replays_per_step` 1.000), none with `--enforce-eager`. The graphs took 2.5 s to capture on the FP8 checkpoints and 4.3 s on BF16 (32 graphs) and were measured at 21.5 to 114.5 MiB in these runs (a difference of the machine's available memory, which moves by tens of MiB on its own).
+
+**Each mechanism's share.** On one request, graphs alone give nearly all of it (+1.9 to +2.8 %), and PDL alone about as much (+2.2 to +2.7 %): the two remove mostly the same gaps between kernels, and a graph already launches its kernels back to back, so PDL adds 0 to 0.5 % on top. On four and eight requests, graphs alone are within 0.3 % of the default or faster (+0.3 to +3.5 % against 0.4.0), and PDL alone gains less (−2.3 to +2.5 %).
+
+**Against the targets** (frozen from the idle measured before the work, `torclm bench` against 0.4.0 with the defaults):
+
+| Target | Qwen FP8 | NVIDIA FP8 | |
+| --- | --- | --- | --- |
+| One request, short, at least +2.5 % | +2.71 % | +3.08 % | met |
+| One request, 1K and 4K, at least +2.4 % | +2.67 %, +2.42 % | +2.70 %, +2.56 % | met |
+| One request, 32K, at least +1.8 % | +2.39 % | +2.32 % | met |
+| 4 requests, short, 1K, 4K: at least +3.4, +3.3, +3.0 % | +3.54, −1.23, +1.87 % | +3.46, −1.11, +2.24 % | short met; 1K and 4K missed |
+| 8 requests, short, 1K, 4K: at least +4.2, +4.0, +3.3 % | +2.22, +1.08, +1.68 % | +3.45, +1.54, +1.83 % | missed |
+| BF16: one request, short, 1K, 4K, at least +1.3 % | +1.53, +1.48, +1.42 % (BF16) | | met |
+| BF16: 4 and 8 requests, short, at least +1.9 and +2.6 % | +1.74, +1.77 % (BF16) | | missed |
+| First tokens unchanged within ±1 % | no line slower | no line slower | met |
+
+The batched targets counted parallel row sampling (0.25 to 0.95 ms a step at eight rows), which was left out of 0.5.0 because it made batched decode slower on Qwen's FP8 checkpoint; without it they were out of reach.
+
+**Where the idle went** (`nsys --trace cuda-sw --cuda-graph-trace node`, `Qwen/Qwen3-8B-FP8` at its defaults, steady decode steps, the same split as before the work). One request after a short prompt: 37.37 ms a step against 38.58 before (`main` at `42fadb3`, 18 December); the 362 queued gaps between kernels (0.82 ms a step) are down to about 2 a step, the 15 stream synchronizes to 1, and the kernels now overlap (their sum, 38.67 ms, exceeds the step, since a PDL kernel starts before the one ahead ends and counts its wait). The step boundary is 0.43 ms against 0.37: the uploads now run before the graph launch and are waited on by the stream. At 32K: 51.83 ms against 52.86, the same pattern. The profiler adds its own cost to graph nodes, so these steps are not the bench's; the bench's figures above are the receipts.
+
 ## vLLM on the same machine, for information
 
 vLLM is measured once a milestone on the same DGX Spark (GB10), on the day of the milestone's receipts, with the same checkpoints and the workloads above. These figures are information, not a target.

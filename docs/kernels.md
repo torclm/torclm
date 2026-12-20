@@ -766,6 +766,14 @@ Both quantize by `gemm_w8a8::quantize_four`, the rule of `gemm_w8a8_quantize` (`
 
 "Fused" is the producer that quantizes, then `gemm_w8a8`; "unfused" the plain producer, `gemm_w8a8_quantize`, then `gemm_w8a8`; W8A16 the plain producer then `gemm_mma_fp8` (0.3.0). The fusion pays most on `down`, whose input (12,288 values a row) the standalone quantizer read from memory, and whose fused producer writes half the bytes the plain one did; on the norm's output (4,096 values a row, still in the L2) the standalone pass cost little.
 
+### 0.5.0: what fell short
+
+Measured in 0.5.0's receipts (20 December 2026, `fa95cd9`, `torclm bench` A-B-B-A against the 0.4.0 binary, nothing else on the GPU; [measuring speed](bench.md#graphs-and-pdl-receipts-of-050s-code)), and left as they are in 0.5.0:
+
+- **PDL on four requests at a 1K context**: with PDL alone (`--enforce-eager`) that line decodes 2.2 to 2.3 % slower than 0.4.0 on both FP8 checkpoints, while graphs alone are 0.3 to 0.4 % faster, so the default (both) is 1.1 to 1.2 % slower. Every other line gains from PDL or is level. Which kernel loses on that shape (four GEMV rows, the decode attention at 1K with four sequences) is not yet known.
+- **The PDL entries' code without PDL**: with `--no-pdl` the kernels run the same code as their PDL twins, the wait and the trigger doing nothing in a plain launch, and seven register counts differ from 0.4.0's (above). The plain loop (`--enforce-eager --no-pdl`) gives 0.4.0's bits but is slower than 0.4.0 beyond the run-to-run spread on nine of the 28 FP8 lines, by 0.1 to 1.2 %.
+- **No PDL kernel prefetches weights.** A GEMV prefetching its own weights into L2 before its wait (a bulk tensor prefetch, the only prefetch the pinned toolchain offers before the wait) measured 0 % on FP8 and −0.6 to −0.7 % on BF16, under the 1 % it had to show; why it gains nothing was not looked into. Prefetching the next kernel's weights while a kernel runs, a different design, is a candidate for a later release ([roadmap](roadmap.md)).
+
 ### 0.4.0: what fell short
 
 Measured again in 0.4.0's receipts (17 December 2026, `main` at `b4f4414`, the GPU checks' `INFO bench` lines in both passes, nothing else on the GPU), and left as they are in 0.4.0:
