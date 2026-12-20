@@ -51,7 +51,7 @@ Release 0.5.0 on a DGX Spark, measured with `torclm bench` on 20 December 2026 o
 | KV cache tokens in the default 18 GiB pool | 254,192 | 254,192 | 254,192 | 131,072 |
 | Weights in memory | 9.44 GB | 9.44 GB | 9.44 GB | 16.38 GB |
 
-The FP8 columns run at their defaults (FP8 KV cache and FP8 activations; on NVIDIA's checkpoint the `qkv` projection keeps BF16 activations), and every column with CUDA graphs and programmatic dependent launch on, the default. The answers are 0.4.0's, bit for bit: every check line comes out the same with both mechanisms on and with both off.
+The FP8 columns run at their defaults (FP8 KV cache and FP8 activations; on NVIDIA's checkpoint the `qkv` projection keeps BF16 activations), and every column with CUDA graphs and programmatic dependent launch on, the default. The answers are 0.4.0's, bit for bit: every line of the full GPU checks at the checkpoints' defaults comes out the same with both mechanisms on and with both off.
 
 Slower than 0.4.0, and stated: four requests at a 1K context decode 1.1 to 1.2 % slower on both FP8 checkpoints (PDL's cost on that shape). Missed targets: four requests at 1K and 4K and eight requests at every context gained less than the targets set before the work, which counted a parallel sampler that was left out ([measuring speed](docs/bench.md#graphs-and-pdl-receipts-of-050s-code)). Qwen's checkpoint keeps one diagnosed exception on one prompt of its references ([checks](docs/checks.md)).
 
