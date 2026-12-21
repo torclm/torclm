@@ -177,17 +177,17 @@ local_bytes = 0
 shared_bytes = 0
 
 [fp4mma_probe_tile]
-registers = 0
+registers = 24
 local_bytes = 0
 shared_bytes = 0
 
 [fp4mma_probe_cvt]
-registers = 0
+registers = 10
 local_bytes = 0
 shared_bytes = 0
 
 [fp4mma_probe_peak]
-registers = 0
+registers = 44
 local_bytes = 0
 shared_bytes = 0
 
