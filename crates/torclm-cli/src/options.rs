@@ -257,10 +257,11 @@ pub struct PrecisionArgs {
     /// opt-in on BF16 weights; refused with `--exact`).
     #[arg(long, value_name = "TYPE", default_value = "auto")]
     kv_cache_dtype: KvCacheChoice,
-    /// The GEMM's activations for FP8 weights: `auto` (follows the weight format: FP8 for every
-    /// projection on block-scaled checkpoints, every projection but `qkv` on per-tensor ones, BF16
-    /// for BF16 weights), `bf16`, `fp8` (FP8 weights only; refused with `--exact`), or
-    /// `fp8:keep=<qkv|o|gate_up|down>` (FP8 except that projection, which keeps BF16).
+    /// The GEMM's activations for quantized weights: `auto` (follows the weight format: FP8 for
+    /// every projection on block-scaled checkpoints, every projection but `qkv` on per-tensor
+    /// ones, BF16 for BF16 and NVFP4 weights), `bf16`, `fp8` (FP8 weights only; refused with
+    /// `--exact`), `fp8:keep=<qkv|o|gate_up|down>` (FP8 except that projection, which keeps
+    /// BF16), or `fp4` (FP4 activations, NVFP4 weights only; not built yet, refused).
     #[arg(long, value_name = "TYPE", default_value = "auto")]
     gemm_a: GemmInputChoice,
 }

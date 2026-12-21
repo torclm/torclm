@@ -62,8 +62,8 @@ pub enum KvCacheChoice {
     Fp8,
 }
 
-/// `--gemm-a`: `auto` (the default, follows the weights), `bf16`, `fp8` or
-/// `fp8:keep=<projection>` (`qkv`, `o`, `gate_up`, `down`).
+/// `--gemm-a`: `auto` (the default, follows the weights), `bf16`, `fp8`,
+/// `fp8:keep=<projection>` (`qkv`, `o`, `gate_up`, `down`) or `fp4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GemmInputChoice {
     /// FP8 for FP8 checkpoints once its references and speed bar pass, BF16 otherwise.
@@ -77,12 +77,20 @@ pub enum GemmInputChoice {
         /// The one projection kept on BF16 activations, if any.
         keep_bf16: Option<Projection>,
     },
+    /// FP4 activations on the prompt rows (W4A4, NVFP4 weights only; decode rows stay W4A16).
+    /// Refused until its kernels exist.
+    Fp4,
 }
 
 impl GemmInputChoice {
     /// True for `fp8` and `fp8:keep=<projection>`.
     pub fn is_fp8(self) -> bool {
         matches!(self, GemmInputChoice::Fp8 { .. })
+    }
+
+    /// True for a lossy choice `--exact` refuses: `fp8`, `fp8:keep=<projection>`, `fp4`.
+    pub fn is_lossy(self) -> bool {
+        self.is_fp8() || self == GemmInputChoice::Fp4
     }
 }
 
@@ -120,6 +128,9 @@ impl FromStr for GemmInputChoice {
 
     fn from_str(text: &str) -> Result<Self, String> {
         use GemmInputChoice::{Auto, Bf16, Fp8};
+        if text == "fp4" {
+            return Ok(GemmInputChoice::Fp4);
+        }
         if let Some(name) = text.strip_prefix("fp8:keep=") {
             return KEEP_PROJECTIONS
                 .into_iter()
@@ -134,8 +145,8 @@ impl FromStr for GemmInputChoice {
         }
         choice("--gemm-a", text, Auto, Bf16, Fp8 { keep_bf16: None }).map_err(|_| {
             format!(
-                "--gemm-a `{text}` is not supported; give `auto`, `bf16`, `fp8` or \
-                 `fp8:keep=<qkv|o|gate_up|down>`"
+                "--gemm-a `{text}` is not supported; give `auto`, `bf16`, `fp8`, \
+                 `fp8:keep=<qkv|o|gate_up|down>` or `fp4`"
             )
         })
     }
@@ -153,19 +164,20 @@ pub struct PrecisionRequest {
 }
 
 impl PrecisionRequest {
-    /// Refuses what no weight format can serve: `--exact` with an FP8 choice.
+    /// Refuses what no weight format can serve: `--exact` with an FP8 or FP4 choice.
     pub fn check(&self) -> Result<(), ModelError> {
-        let refused = |flag: &str| {
+        let refused = |flag: &str, value: &str| {
             Err(ModelError::Precision(format!(
-                "`--exact` keeps the KV cache and the activations BF16; drop `{flag} fp8` or \
+                "`--exact` keeps the KV cache and the activations BF16; drop `{flag} {value}` or \
                  `--exact`"
             )))
         };
         if self.exact && self.kv == KvCacheChoice::Fp8 {
-            return refused("--kv-cache-dtype");
+            return refused("--kv-cache-dtype", "fp8");
         }
-        if self.exact && self.gemm_a.is_fp8() {
-            return refused("--gemm-a");
+        if self.exact && self.gemm_a.is_lossy() {
+            let value = if self.gemm_a.is_fp8() { "fp8" } else { "fp4" };
+            return refused("--gemm-a", value);
         }
         Ok(())
     }
@@ -181,18 +193,37 @@ impl PrecisionConfig {
 
     /// The configuration `req` asks for, for a checkpoint whose weights are `weights`: `--exact`
     /// gives [`PrecisionConfig::EXACT`]; `auto` gives [`PrecisionConfig::auto_for`] the weight
-    /// format; `bf16` and `fp8` force either way. Refused:
-    /// `--exact` with an FP8 choice, and FP8 activations on BF16 weights.
+    /// format; `bf16` and `fp8` force either way. Refused: `--exact` with an FP8 or FP4 choice,
+    /// FP8 activations on weights that are not FP8 (W8A8 needs FP8 weights), and FP4 activations
+    /// (W4A4) on weights that are not NVFP4, and on NVFP4 until the W4A4 kernels are built.
     pub fn resolve(
         req: PrecisionRequest,
         weights: WeightFormat,
     ) -> Result<PrecisionConfig, ModelError> {
         req.check()?;
+        let theirs = || match weights {
+            WeightFormat::Bf16 => "BF16",
+            WeightFormat::Fp8Block128 | WeightFormat::Fp8PerTensor => "FP8",
+            WeightFormat::Nvfp4 => "NVFP4",
+        };
         if req.gemm_a.is_fp8() && !weights.is_fp8() {
-            return Err(ModelError::Precision(
-                "`--gemm-a fp8`: FP8 activations need FP8 weights; this checkpoint's are BF16"
-                    .to_string(),
-            ));
+            return Err(ModelError::Precision(format!(
+                "`--gemm-a fp8`: FP8 activations need FP8 weights (W8A8); this checkpoint's are {}",
+                theirs()
+            )));
+        }
+        if req.gemm_a == GemmInputChoice::Fp4 {
+            return Err(ModelError::Precision(if weights.is_nvfp4() {
+                "`--gemm-a fp4`: FP4 activations (W4A4) are not built yet in this version; \
+                 `--gemm-a bf16` (W4A16) serves this checkpoint"
+                    .to_string()
+            } else {
+                format!(
+                    "`--gemm-a fp4`: FP4 activations (W4A4) need NVFP4 weights; this \
+                     checkpoint's are {}",
+                    theirs()
+                )
+            }));
         }
         if req.exact {
             return Ok(PrecisionConfig::EXACT);
@@ -209,6 +240,8 @@ impl PrecisionConfig {
                 GemmInputChoice::Auto => auto.gemm_a,
                 GemmInputChoice::Bf16 => GemmInput::Bf16,
                 GemmInputChoice::Fp8 { keep_bf16 } => GemmInput::Fp8 { keep_bf16 },
+                // Refused above.
+                GemmInputChoice::Fp4 => GemmInput::Bf16,
             },
         })
     }
@@ -226,9 +259,11 @@ impl PrecisionConfig {
     /// - FP8 with per-tensor scales (ModelOpt's): FP8 activations except
     ///   `qkv`, the projection the W8A8 ablation named, which passed its own references when
     ///   all-FP8 did not (K6b's receipts).
+    /// - NVFP4 weights: an FP8 KV cache, as for FP8 weights (0.6.0 design, answer 4), and BF16
+    ///   activations (W4A16, the exact path) until the controller rules on FP4 activations.
     pub const fn auto_for(weights: WeightFormat) -> AutoDefaults {
         let gemm_a = match weights {
-            WeightFormat::Bf16 => GemmInput::Bf16,
+            WeightFormat::Bf16 | WeightFormat::Nvfp4 => GemmInput::Bf16,
             WeightFormat::Fp8Block128 => GemmInput::Fp8 { keep_bf16: None },
             WeightFormat::Fp8PerTensor => GemmInput::Fp8 {
                 keep_bf16: Some(Projection::Qkv),
@@ -236,7 +271,9 @@ impl PrecisionConfig {
         };
         let kv = match weights {
             WeightFormat::Bf16 => KvDtype::Bf16,
-            WeightFormat::Fp8Block128 | WeightFormat::Fp8PerTensor => KvDtype::Fp8E4m3,
+            WeightFormat::Fp8Block128 | WeightFormat::Fp8PerTensor | WeightFormat::Nvfp4 => {
+                KvDtype::Fp8E4m3
+            }
         };
         AutoDefaults { kv, gemm_a }
     }
@@ -258,7 +295,10 @@ impl PrecisionConfig {
         if chose.is_empty() {
             return None;
         }
-        let why = if !weights.is_fp8() {
+        let why = if weights.is_nvfp4() {
+            "NVFP4 weights: an FP8 KV cache as for FP8 weights, BF16 activations (W4A16)"
+                .to_string()
+        } else if !weights.is_fp8() {
             "BF16 weights: an FP8 KV cache is an opt-in, --kv-cache-dtype fp8".to_string()
         } else {
             // What `auto` chose is credited, never what was forced; the one diagnosed exception

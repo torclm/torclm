@@ -67,6 +67,7 @@ pub fn scale_grid(
     let cells = grid_cells(n, k);
     let (dtype, shape) = match format {
         WeightFormat::Bf16 => return Err(refuse(name, "a BF16 checkpoint has no scales")),
+        WeightFormat::Nvfp4 => return Err(refuse(name, "NVFP4 scales are not FP8 grids")),
         WeightFormat::Fp8Block128 => (
             Dtype::BF16,
             vec![(n / FP8_BLOCK) as u64, (k / FP8_BLOCK) as u64],

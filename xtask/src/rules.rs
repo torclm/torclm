@@ -29,6 +29,9 @@ pub enum Rule {
     /// `torclm-engine` or a model family, where every allocation goes through
     /// `torclm_gpu::alloc` (which counts them: a step must make none).
     DeviceAlloc,
+    /// Inline assembly (`ptx_asm!`, `asm!`, `global_asm!`) outside `INLINE_ASM_FILE`, the one
+    /// module the design allows it (`fp4mma`).
+    InlineAsm,
 }
 
 impl fmt::Display for Rule {
@@ -43,6 +46,7 @@ impl fmt::Display for Rule {
             Rule::Bytecode => "Bytecode",
             Rule::HomePath => "HomePath",
             Rule::DeviceAlloc => "DeviceAlloc",
+            Rule::InlineAsm => "InlineAsm",
         })
     }
 }
@@ -74,6 +78,9 @@ const ENV_FILE: &str = "crates/torclm-cli/src/config.rs";
 /// This file spells the patterns it searches for, so its own literals are exempt from the
 /// ModelName, Unsafe and EnvRead rules (the one exception; everything else in `xtask/` is checked).
 const RULES_FILE: &str = "xtask/src/rules.rs";
+
+/// The one file allowed inline assembly: the NVFP4 tensor-core wrappers.
+const INLINE_ASM_FILE: &str = "crates/torclm-kernels/src/fp4mma.rs";
 
 const MAX_LINES: usize = 600;
 
@@ -338,6 +345,21 @@ fn check_file(rel: &Path, text: &str, out: &mut Vec<Violation>) {
                         "`DeviceBuffer::{call}` outside torclm-gpu: allocate through \
                          `torclm_gpu::alloc` (device-alloc-through-torclm-gpu)"
                     ),
+                );
+            }
+        }
+    }
+
+    if !is_self && unix != INLINE_ASM_FILE {
+        for (i, line) in code_lines(text) {
+            if ["ptx_asm", "asm", "global_asm"].iter().any(|m| {
+                line.match_indices(&format!("{m}!"))
+                    .any(|(j, _)| !line[..j].chars().next_back().is_some_and(is_ident))
+            }) {
+                push(
+                    i,
+                    Rule::InlineAsm,
+                    format!("inline assembly outside {INLINE_ASM_FILE}"),
                 );
             }
         }

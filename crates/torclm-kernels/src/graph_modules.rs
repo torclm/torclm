@@ -25,6 +25,7 @@ kernel_modules!(
     crate::attention_prefill::AttentionPrefillKernels,
     crate::attention_prefill_mma::AttentionPrefillMmaKernels,
     crate::embed::EmbedKernels,
+    crate::fp4mma_probe::Fp4mmaProbeKernels,
     crate::fp8::Fp8Kernels,
     crate::gemm::GemmKernels,
     crate::gemm_mma::GemmMmaKernels,

@@ -17,6 +17,7 @@ use crate::attention_decode::{self, AttentionDecodeKernels};
 use crate::attention_prefill::{self, AttentionPrefillKernels};
 use crate::attention_prefill_mma::{self, AttentionPrefillMmaKernels};
 use crate::embed::{self, EmbedKernels};
+use crate::fp4mma_probe::{self, Fp4mmaProbeKernels};
 use crate::fp8::{self, Fp8Kernels};
 use crate::gemm::{self, GemmKernels};
 use crate::gemm_mma::{self, GemmMmaKernels};
@@ -68,6 +69,7 @@ pub const MODULES: &[ModuleInfo] = &[
     gemm_w8a8::INFO,
     kv_fp8::INFO,
     pdl_probe::INFO,
+    fp4mma_probe::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -126,6 +128,8 @@ pub struct Kernels {
     /// The programmatic-dependent-launch probe: a slow writer, the contract-form reader and
     /// planted breaches (the first proofs of 0.5.0 and the order checks; never on a serving path).
     pub pdl_probe: PdlProbeKernels,
+    /// The NVFP4 tensor-core probe (`fp4mma`'s instructions alone; never on a serving path).
+    pub fp4mma_probe: Fp4mmaProbeKernels,
     /// Which kernel a projection of up to 16 rows runs on (`blocks::linear`).
     pub linear_route: LinearRoute,
     /// The precision of prompt attention's weights, which picks its kernel
@@ -281,6 +285,7 @@ impl Kernels {
             gemm_w8a8: GemmW8a8Kernels::load(ctx)?,
             kv_fp8: KvFp8Kernels::load(ctx)?,
             pdl_probe: PdlProbeKernels::load(ctx)?,
+            fp4mma_probe: Fp4mmaProbeKernels::load(ctx)?,
             linear_route: LinearRoute::GemvForSmallBatches,
             attention_p: AttentionP::Bf16,
             gemm_a: GemmInput::Bf16,
@@ -335,6 +340,7 @@ impl Kernels {
         all.extend(self.gemm_w8a8.resources()?);
         all.extend(self.kv_fp8.resources()?);
         all.extend(self.pdl_probe.resources()?);
+        all.extend(self.fp4mma_probe.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }

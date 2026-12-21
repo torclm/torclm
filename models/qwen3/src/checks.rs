@@ -307,6 +307,7 @@ pub(crate) fn tiny_forward_with(
     const CONTEXT: usize = 16;
     let fp8 = format.is_fp8();
     let label = match (tied, format) {
+        (_, WeightFormat::Nvfp4) => return Err("no tiny NVFP4 model yet".to_string()),
         (false, WeightFormat::Bf16) => "tiny model",
         (true, WeightFormat::Bf16) => "tiny model (tied)",
         (false, WeightFormat::Fp8Block128) => "tiny FP8 model",

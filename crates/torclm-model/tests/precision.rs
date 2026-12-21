@@ -296,3 +296,59 @@ fn fp8_keep_names_one_projection() {
         };
     assert!(text.contains("FP8 activations need FP8 weights"), "{text}");
 }
+
+#[test]
+fn gemm_a_resolution_table() {
+    // Review focus 5 (0.6.0), the W4A16 rows: what each `--gemm-a` gives on each weight format,
+    // and what is refused, with the reason.
+    let nvfp4 = WeightFormat::Nvfp4;
+    let refusal = |req: PrecisionRequest, weights| match PrecisionConfig::resolve(req, weights) {
+        Err(ModelError::Precision(text)) => text,
+        other => panic!("{req:?} on {weights:?}: {other:?}"),
+    };
+    assert_eq!("fp4".parse::<GemmInputChoice>(), Ok(GemmInputChoice::Fp4));
+    // `auto` on NVFP4: BF16 activations (W4A16) and an FP8 KV cache, until the W4A4 ruling.
+    let auto = PrecisionConfig::resolve(PrecisionRequest::default(), nvfp4).unwrap();
+    assert_eq!(auto.gemm_a, GemmInput::Bf16);
+    assert_eq!(auto.kv, KvDtype::Fp8E4m3);
+    assert_eq!(auto.to_string(), "attention_p=bf16 kv=fp8 gemm_a=bf16");
+    let line = PrecisionConfig::auto_line(PrecisionRequest::default(), nvfp4).unwrap();
+    assert!(
+        line.starts_with("auto chose kv=fp8 gemm_a=bf16 (NVFP4 weights"),
+        "{line}"
+    );
+    assert_eq!(
+        PrecisionConfig::resolve(request(false, "auto", "bf16"), nvfp4)
+            .unwrap()
+            .gemm_a,
+        GemmInput::Bf16
+    );
+    assert_eq!(
+        PrecisionConfig::resolve(request(true, "auto", "auto"), nvfp4).unwrap(),
+        PrecisionConfig::EXACT
+    );
+    // `fp8` on NVFP4: W8A8 needs FP8 weights.
+    let text = refusal(request(false, "auto", "fp8"), nvfp4);
+    assert!(
+        text.contains("need FP8 weights") && text.contains("NVFP4"),
+        "{text}"
+    );
+    // `fp4` on NVFP4: not built yet; on any other format: it needs NVFP4 weights.
+    let text = refusal(request(false, "auto", "fp4"), nvfp4);
+    assert!(
+        text.contains("not built yet") && text.contains("--gemm-a bf16"),
+        "{text}"
+    );
+    for weights in FORMATS {
+        let text = refusal(request(false, "auto", "fp4"), weights);
+        assert!(text.contains("need NVFP4 weights"), "{weights:?}: {text}");
+    }
+    // `--exact --gemm-a fp4`: refused before the weights are known, naming both.
+    let text = refusal(request(true, "auto", "fp4"), nvfp4);
+    assert!(
+        text.contains("`--exact` keeps") && text.contains("--gemm-a fp4"),
+        "{text}"
+    );
+    assert!(request(true, "auto", "fp4").check().is_err());
+    assert!(request(false, "auto", "fp4").check().is_ok());
+}

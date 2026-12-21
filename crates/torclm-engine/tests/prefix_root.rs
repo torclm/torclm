@@ -123,6 +123,28 @@ fn fp8_and_bf16_configs_have_different_roots() {
 }
 
 #[test]
+fn prefix_root_differs_for_nvfp4() {
+    // The `config.json` of nvidia/Qwen3-8B-NVFP4 and of nvidia/Qwen3-8B-FP8 (the same model,
+    // another `quantization_config`) and of Qwen/Qwen3-8B: in the same folder, mode and precision,
+    // the NVFP4 checkpoint's blocks mix with neither.
+    let configs = [
+        include_str!("../../../models/qwen3/tests/fixtures/config.json"),
+        include_str!("../../../models/qwen3/tests/fixtures/config-fp8-nvidia.json"),
+        include_str!("../../../models/qwen3/tests/fixtures/config-nvfp4-nvidia.json"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let root = |config: &str| {
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+        let name = checkpoint_name(dir.path()).unwrap();
+        prefix_root(&name, ROPE_AS_CONFIGURED, D, false)
+    };
+    let [bf16, fp8, nvfp4] = configs.map(root);
+    assert_ne!(nvfp4, bf16);
+    assert_ne!(nvfp4, fp8);
+    assert_eq!(nvfp4, root(configs[2]));
+}
+
+#[test]
 fn kv_and_gemm_a_change_the_root() {
     // Review focus 4 of the 0.4.0 plan: blocks computed under one KV cache type or one GEMM
     // activation type are never served under another, in either mode.

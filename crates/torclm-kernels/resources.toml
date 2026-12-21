@@ -176,6 +176,21 @@ registers = 44
 local_bytes = 0
 shared_bytes = 0
 
+[fp4mma_probe_tile]
+registers = 0
+local_bytes = 0
+shared_bytes = 0
+
+[fp4mma_probe_cvt]
+registers = 0
+local_bytes = 0
+shared_bytes = 0
+
+[fp4mma_probe_peak]
+registers = 0
+local_bytes = 0
+shared_bytes = 0
+
 [gemm_mma_small]
 registers = 54
 local_bytes = 0
