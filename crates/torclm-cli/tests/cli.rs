@@ -371,7 +371,8 @@ fn precision_refusals_exit_64_before_anything_runs() {
         assert_eq!(output.status.code(), Some(64), "{command}");
         assert!(stderr(&output).contains("gate_up"), "{}", stderr(&output));
         // `--gemm-a fp4` on weights that are not NVFP4 is refused once the checkpoint is open
-        // (`gemm_a_resolution_table`); this build stops at the missing kernels first.
+        // (`gemm_a_resolution_table`, `check_gemm_a`); this test binary is built without the
+        // kernels feature, so it stops at loading them before that point.
         for (flag, value) in [
             ("--gemm-a", "fp8"),
             ("--gemm-a", "fp8:keep=qkv"),
