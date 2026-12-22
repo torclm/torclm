@@ -129,12 +129,16 @@ Only the Qwen3 family, at two levels. **Checked against `transformers`** means t
 | --- | --- | --- |
 | `Qwen/Qwen3-8B` | checked against `transformers`; the model the engine is tuned on | 14.65 tokens/s (receipts of 0.5.0) |
 | `Qwen/Qwen3-8B-FP8`, `nvidia/Qwen3-8B-FP8` | checked against `transformers`: by default against references made with their FP8 KV cache and FP8 activations, and under `--exact` bit for bit their dequantized BF16 copy; a diagnosed exception on each, stated in [checks](docs/checks.md) | 26.8 tokens/s (receipts of 0.5.0) |
+| `nvidia/Qwen3-8B-NVFP4` (unreleased 0.6.0) | checked against `transformers`: W4A16 (the default) bit for bit its dequantized BF16 copy, W4A4 (`--gemm-a fp4`) against its own references | 39.0 tokens/s |
 | `Qwen/Qwen3-4B` | checked against `transformers` under `--exact`, with its own, looser tolerances | 25 tokens/s ² |
 | `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B` | runs | 119, 54 tokens/s ² |
 | `Qwen/Qwen3-4B-Instruct-2507` | runs (40,960 of its 262,144 positions) | 25 tokens/s ² |
 | `Qwen/Qwen3-14B`, `Qwen/Qwen3-32B` | runs | 7.8, 3.4 tokens/s ² |
+| `nvidia/Qwen3-14B-NVFP4`, `nvidia/Qwen3-32B-NVFP4` (unreleased 0.6.0) | runs | 22, 10.5 tokens/s ³ |
 
 ² Information, not a receipt: measured once on 0.1.0's code (commit `b240176`), one request through `torclm serve`, a 200-token reply. Only Qwen3-8B is tuned and has speed targets.
+
+³ Information, not a receipt: measured once on the code of 22 December 2026 (commit `44741de`), one request through `torclm serve`, a 200-token reply.
 
 ## Limits
 
@@ -173,7 +177,7 @@ Released:
 
 Next:
 
-- **0.6.0**: NVFP4 (`nvidia/Qwen3-8B-NVFP4`).
+- **0.6.0** (in preparation): NVFP4 weights, `nvidia/Qwen3-8B-NVFP4` checked, the 14B and 32B ones running; W4A16 by default and W4A4 behind `--gemm-a fp4`.
 - **0.7.0**: speculative decoding with Qwen3 drafters.
 
 Then Qwen3.8-27B (M5), drafters and the agent APIs (M6) and Inkling 2 Mini (M7) on the way to 1.0. The [roadmap](docs/roadmap.md) says when each step counts as done.
