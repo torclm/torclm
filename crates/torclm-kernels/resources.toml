@@ -273,22 +273,22 @@ local_bytes = 0
 shared_bytes = 16384
 
 [gemv_nvfp4_reference]
-registers = 0
+registers = 38
 local_bytes = 0
 shared_bytes = 0
 
 [gemv_nvfp4_reference_pdl]
-registers = 0
+registers = 38
 local_bytes = 0
 shared_bytes = 0
 
 [gemv_nvfp4_rows]
-registers = 0
+registers = 72
 local_bytes = 0
 shared_bytes = 16384
 
 [gemv_nvfp4_rows_pdl]
-registers = 0
+registers = 72
 local_bytes = 0
 shared_bytes = 16384
 
