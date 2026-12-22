@@ -6,7 +6,7 @@
 //! and the decode attention's grid, the split bucket of its longest context
 //! ([`split_bucket`]). Everything else a launch takes is fixed for the session's life: the step
 //! inputs' addresses and table stride, the pool's bound, the weights. A [`GraphKey`] names one
-//! (rows, splits) pair; [`DecodeGraphs::keys`] lists them all (32 at the default `max_running`
+//! (rows, splits) pair and the weights' format (a graph of BF16 GEMVs is not one of NVFP4 GEMVs); [`DecodeGraphs::keys`] lists them all (32 at the default `max_running`
 //! of 8 and 40,960 positions, 36 with YaRN at 131,072).
 //!
 //! **The kernel choice.** The kernels a step launches also follow the linear route (the
@@ -34,19 +34,22 @@ use torclm_kernels::registry::{Kernels, LinearRoute};
 
 use crate::{
     Forward, KvDtype, ModelError, PADDING_REQUEST, PaddingBlocks, PrecisionConfig, Row, RowKind,
-    Run, SeqBlocks, StepBatch, launch, row_bucket, row_buckets, stage,
+    Run, SeqBlocks, StepBatch, WeightFormat, launch, row_bucket, row_buckets, stage,
 };
 
 pub use replay_checks::{ReplayLimits, check_replay};
 
 /// The shape of a captured decode step: its rows (a row bucket) and its decode attention's grid
-/// (a split bucket).
+/// (a split bucket), and the format of the weights its projections read (which GEMV kernels it
+/// launches).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct GraphKey {
     /// Rows, padding rows included.
     pub rows: usize,
     /// Splits of the decode attention's grid.
     pub splits: usize,
+    /// How the checkpoint stores its projections.
+    pub weights: WeightFormat,
 }
 
 /// What decides which kernels a step launches besides its shape: the linear route, the
@@ -108,19 +111,31 @@ impl DecodeGraphs {
     }
 
     /// Every key a session of `max_running` requests and a decode scratch of `max_splits` splits
-    /// a row can need: each row bucket ([`row_buckets`]) with each split bucket
-    /// ([`split_buckets`](Self::split_buckets)).
-    pub fn keys(max_running: usize, max_splits: usize) -> Vec<GraphKey> {
+    /// a row can need over weights stored as `weights`: each row bucket ([`row_buckets`]) with
+    /// each split bucket ([`split_buckets`](Self::split_buckets)).
+    pub fn keys(max_running: usize, max_splits: usize, weights: WeightFormat) -> Vec<GraphKey> {
         let splits = Self::split_buckets(max_splits);
         row_buckets(max_running)
             .into_iter()
-            .flat_map(|rows| splits.iter().map(move |&splits| GraphKey { rows, splits }))
+            .flat_map(|rows| {
+                splits.iter().map(move |&splits| GraphKey {
+                    rows,
+                    splits,
+                    weights,
+                })
+            })
             .collect()
     }
 
-    /// The key `batch` replays under, or `None` when it runs eager: a row that is not a decode
-    /// row, more rows than the top row bucket, or a context longer than the scratch holds.
-    pub fn key_of(batch: &StepBatch, max_running: usize, max_splits: usize) -> Option<GraphKey> {
+    /// The key `batch` replays under over weights stored as `weights`, or `None` when it runs
+    /// eager: a row that is not a decode row, more rows than the top row bucket, or a context
+    /// longer than the scratch holds.
+    pub fn key_of(
+        batch: &StepBatch,
+        max_running: usize,
+        max_splits: usize,
+        weights: WeightFormat,
+    ) -> Option<GraphKey> {
         if batch.rows().iter().any(|r| r.kind != RowKind::Decode) {
             return None;
         }
@@ -130,6 +145,7 @@ impl DecodeGraphs {
         (needed <= max_splits).then(|| GraphKey {
             rows,
             splits: split_bucket(needed, max_splits),
+            weights,
         })
     }
 
@@ -155,7 +171,12 @@ impl DecodeGraphs {
             let graph = capture_baked(gpu.stream(), baked, |_| launch(model, run, &batch, layers))?;
             graphs.insert(
                 key,
-                graph.named(format!("decode rows {} splits {}", key.rows, key.splits)),
+                graph.named(format!(
+                    "decode rows {} splits {} weights {}",
+                    key.rows,
+                    key.splits,
+                    key.weights.name()
+                )),
             );
         }
         Ok(DecodeGraphs { choice, graphs })

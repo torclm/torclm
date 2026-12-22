@@ -5,6 +5,8 @@ use torclm_kernels::attention_decode::{max_splits, scratch_len};
 use super::*;
 use crate::{AttentionP, BatchLayout, GemmInput, PADDING_BLOCKS, RequestId};
 
+const BF16: WeightFormat = WeightFormat::Bf16;
+
 /// The served 8B shape's decode scratch at `positions`: its splits a row.
 fn splits_8b(positions: usize) -> usize {
     max_splits(32, scratch_len(32, 128, positions).unwrap())
@@ -20,34 +22,67 @@ fn keys_cover_every_bucket() {
     );
     assert_eq!(DecodeGraphs::split_buckets(256).len(), 9);
     assert_eq!(DecodeGraphs::split_buckets(1), [1]);
-    let keys = DecodeGraphs::keys(8, 80);
+    let keys = DecodeGraphs::keys(8, 80, BF16);
     assert_eq!(keys.len(), 32);
-    assert_eq!(DecodeGraphs::keys(8, 256).len(), 36);
-    assert_eq!(DecodeGraphs::keys(32, 80).len(), 48);
+    assert_eq!(DecodeGraphs::keys(8, 256, BF16).len(), 36);
+    assert_eq!(DecodeGraphs::keys(32, 80, BF16).len(), 48);
     // Every decode step of up to 8 rows at any context up to 40,960 has its key in the set.
     for rows in 1..=8 {
         for end in [1, 511, 512, 513, 1024, 1025, 32_768, 32_769, 40_960] {
             let batch = decode_batch(rows, end - 1);
-            let key = DecodeGraphs::key_of(&batch, 8, 80).unwrap();
+            let key = DecodeGraphs::key_of(&batch, 8, 80, BF16).unwrap();
             assert!(keys.contains(&key), "{rows} rows to {end}: {key:?}");
             assert_eq!(key.rows, rows.next_power_of_two());
         }
     }
     // Past the top bucket, a prompt row, or a context the scratch cannot hold: eager.
-    assert_eq!(DecodeGraphs::key_of(&decode_batch(9, 10), 8, 80), None);
-    assert_eq!(DecodeGraphs::key_of(&decode_batch(2, 40_960), 8, 80), None);
+    assert_eq!(
+        DecodeGraphs::key_of(&decode_batch(9, 10), 8, 80, BF16),
+        None
+    );
+    assert_eq!(
+        DecodeGraphs::key_of(&decode_batch(2, 40_960), 8, 80, BF16),
+        None
+    );
     let mut prompt = decode_batch(2, 10).rows().to_vec();
     prompt[0].kind = RowKind::Prompt;
     let tables = tables_of(&prompt);
     let prompt = StepBatch::with_tables(prompt, vec![1], tables).unwrap();
-    assert_eq!(DecodeGraphs::key_of(&prompt, 8, 80), None);
+    assert_eq!(DecodeGraphs::key_of(&prompt, 8, 80, BF16), None);
     // The grid at the edges of a split: 512 positions take 1 split, 513 take 2.
-    let key = |end: usize| DecodeGraphs::key_of(&decode_batch(1, end - 1), 8, 80).unwrap();
+    let key = |end: usize| DecodeGraphs::key_of(&decode_batch(1, end - 1), 8, 80, BF16).unwrap();
     assert_eq!(
         (key(511).splits, key(512).splits, key(513).splits),
         (1, 1, 2)
     );
     assert_eq!((key(32_768).splits, key(32_769).splits), (64, 80));
+}
+
+/// A graph captured over one weight format is never replayed over another: the key names it, the
+/// same step under another format has another key, and a set's keys all carry its format.
+#[test]
+fn graph_key_names_weight_format() {
+    let formats = [
+        WeightFormat::Bf16,
+        WeightFormat::Fp8Block128,
+        WeightFormat::Fp8PerTensor,
+        WeightFormat::Nvfp4,
+    ];
+    let batch = decode_batch(3, 700);
+    let keys: Vec<GraphKey> = formats
+        .iter()
+        .map(|&f| DecodeGraphs::key_of(&batch, 8, 80, f).unwrap())
+        .collect();
+    for (i, (key, &format)) in keys.iter().zip(&formats).enumerate() {
+        assert_eq!(key.weights, format);
+        assert_eq!((key.rows, key.splits), (4, 2));
+        for other in &keys[i + 1..] {
+            assert_ne!(key, other);
+        }
+        let set = DecodeGraphs::keys(8, 80, format);
+        assert!(set.contains(key) && set.iter().all(|k| k.weights == format));
+    }
+    assert!(!DecodeGraphs::keys(8, 80, WeightFormat::Nvfp4).contains(&keys[0]));
 }
 
 #[test]
@@ -100,7 +135,11 @@ fn replay_refuses_a_contract_breaking_batch() {
         vocab: 1000,
         step_rows: 64,
     };
-    let key = GraphKey { rows: 4, splits: 2 };
+    let key = GraphKey {
+        rows: 4,
+        splits: 2,
+        weights: BF16,
+    };
     let batch = decode_batch(4, 600);
     let good = BatchLayout::of(&batch, 160 * 16, 256).unwrap();
     let logits = [0, 1, 2, 3];
@@ -123,9 +162,31 @@ fn replay_refuses_a_contract_breaking_batch() {
     outside.slots[3] = limits.kernel_capacity as u32;
     assert!(refusal(&outside, &logits, key).contains("slot capacity"));
     // A context the key's grid does not cover: 601 positions need 2 splits, not 1.
-    assert!(refusal(&good, &logits, GraphKey { rows: 4, splits: 1 }).contains("a grid of 1"));
+    assert!(
+        refusal(
+            &good,
+            &logits,
+            GraphKey {
+                rows: 4,
+                splits: 1,
+                weights: BF16
+            }
+        )
+        .contains("a grid of 1")
+    );
     // Not the key's rows; a logit row outside the batch; a table entry outside the pool.
-    assert!(refusal(&good, &logits, GraphKey { rows: 8, splits: 2 }).contains("4 rows"));
+    assert!(
+        refusal(
+            &good,
+            &logits,
+            GraphKey {
+                rows: 8,
+                splits: 2,
+                weights: BF16
+            }
+        )
+        .contains("4 rows")
+    );
     assert!(refusal(&good, &[0, 4], key).contains("logit row 4"));
     let mut table = good.clone();
     table.tables[0] = (limits.kernel_capacity / 16) as u32;

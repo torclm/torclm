@@ -25,6 +25,7 @@ use crate::gemm_mma_fp8::{self, GemmMmaFp8Kernels};
 use crate::gemm_w8a8::{self, GemmW8a8Kernels};
 use crate::gemv::{self, GemvKernels};
 use crate::gemv_fp8::{self, GemvFp8Kernels};
+use crate::gemv_nvfp4::{self, GemvNvfp4Kernels};
 use crate::kv_fp8::{self, KvFp8Kernels};
 use crate::mma_probe::{self, MmaProbeKernels};
 use crate::pdl_probe::{self, PdlProbeKernels};
@@ -65,6 +66,7 @@ pub const MODULES: &[ModuleInfo] = &[
     gemm_mma::INFO,
     fp8::INFO,
     gemv_fp8::INFO,
+    gemv_nvfp4::INFO,
     gemm_mma_fp8::INFO,
     gemm_w8a8::INFO,
     kv_fp8::INFO,
@@ -116,6 +118,8 @@ pub struct Kernels {
     pub fp8: Fp8Kernels,
     /// The decode GEMV on FP8 weights: one row, and decode batches of up to 16 rows.
     pub gemv_fp8: GemvFp8Kernels,
+    /// The decode GEMV on NVFP4 weights: one row, and decode batches of up to 16 rows.
+    pub gemv_nvfp4: GemvNvfp4Kernels,
     /// The tensor-core GEMM on FP8 weights: `gemm_mma`'s configurations, the same bits as
     /// `gemm_mma` on the dequantized weights.
     pub gemm_mma_fp8: GemmMmaFp8Kernels,
@@ -281,6 +285,7 @@ impl Kernels {
             gemm_mma: GemmMmaKernels::load(ctx)?,
             fp8: Fp8Kernels::load(ctx)?,
             gemv_fp8: GemvFp8Kernels::load(ctx)?,
+            gemv_nvfp4: GemvNvfp4Kernels::load(ctx)?,
             gemm_mma_fp8: GemmMmaFp8Kernels::load(ctx)?,
             gemm_w8a8: GemmW8a8Kernels::load(ctx)?,
             kv_fp8: KvFp8Kernels::load(ctx)?,
@@ -304,6 +309,7 @@ impl Kernels {
         self.add_rmsnorm.set_pdl(on);
         self.gemv.set_pdl(on);
         self.gemv_fp8.set_pdl(on);
+        self.gemv_nvfp4.set_pdl(on);
         self.qk_norm_rope.set_pdl(on);
         self.attention_decode.set_pdl(on);
         self.swiglu.set_pdl(on);
@@ -336,6 +342,7 @@ impl Kernels {
         all.extend(self.gemm_mma.resources()?);
         all.extend(self.fp8.resources()?);
         all.extend(self.gemv_fp8.resources()?);
+        all.extend(self.gemv_nvfp4.resources()?);
         all.extend(self.gemm_mma_fp8.resources()?);
         all.extend(self.gemm_w8a8.resources()?);
         all.extend(self.kv_fp8.resources()?);

@@ -206,7 +206,11 @@ pub(super) fn pdl_edges(session: &mut Session<'_>, blocks: &mut Blocks) -> Resul
     // The eager step of 4 rows (its key's shape, no padding): its launches and PDL launches.
     let case = one_step(blocks, 4, 1900, "4 rows")?;
     let batch = &case.steps[0];
-    let key = GraphKey { rows: 4, splits: 4 };
+    let key = GraphKey {
+        rows: 4,
+        splits: 4,
+        weights: session.weight_format(),
+    };
     session.set_graphs(false);
     let (all, pdl) = (launches::count(), launches::pdl_count());
     let stepped = session.step(batch).map_err(text);
