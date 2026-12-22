@@ -237,18 +237,18 @@ The batched targets counted parallel row sampling (0.25 to 0.95 ms a step at eig
 
 ### NVFP4 weights: receipts of 0.6.0's code
 
-`torclm bench` on `nvidia/Qwen3-8B-NVFP4` (revision `ccd10a89`), on a DGX Spark on 22 December 2026, CI idle and nothing else on the GPU, the engine's defaults (W4A16, FP8 KV cache, graphs and PDL), three runs of each line (32K: median of 3). The code is `main` at `6a0796c` for the W4A16 lines and its successor with `--gemm-a fp4` for the W4A4 ones; the A-B-B-A of the two modes ran in fresh processes in the order W4A16, W4A4, W4A4, W4A16.
+`torclm bench` on `nvidia/Qwen3-8B-NVFP4` (revision `ccd10a89`), on a DGX Spark on 22 December 2026, CI idle and nothing else on the GPU, the engine's defaults (W4A16, FP8 KV cache, graphs and PDL), three runs of each line (32K: median of 3). The W4A16 lines are `main` at `6a0796c` (the merge of the NVFP4 end-to-end task), the W4A4 ones the code of `44741de` (W4A4 merged) with `--gemm-a fp4`, measured on the branch head before its merge; the A-B-B-A of the two modes ran in fresh processes in the order W4A16, W4A4, W4A4, W4A16.
 
 | Workload | W4A16 (`--gemm-a bf16`, the default) | W4A4 (`--gemm-a fp4`) | Target |
 | --- | --- | --- | --- |
-| First token, 4K prompt, cold | 1.113, 1.118, 1.117 s (A-B-B-A: 1.111, 1.113) | 0.852, 0.857 s (−23 %) | at most 1.1 s in W4A16: missed by 1.5 % |
+| First token, 4K prompt, cold | 1.113, 1.118, 1.117 s (A-B-B-A: 1.111, 1.113) | 0.852, 0.857 s (−23 %) | at most 1.1 s in W4A16: missed by 1.4 % |
 | First token, 32K prompt, cold | 14.600, 14.623 s | 12.618, 12.638 s (−14 %) | not set |
 | One request, short prompt | 38.99, 38.96, 38.96 tokens/s | 38.95, 39.02 tokens/s (decode rows stay W4A16) | at least 36: met |
-| One request, 32K context | 24.59, 24.60, 24.63 tokens/s | not measured | at least 25: missed by 1.5 % |
+| One request, 32K context | 24.59, 24.60, 24.63 tokens/s | not measured | at least 25: missed by 1.6 % |
 | Four requests, short prompts | 119.6 tokens/s | not measured | not compared with FP8 yet |
 | Eight requests, short prompts | 191.4 tokens/s | not measured | not compared with FP8 yet |
 
-A batch-1 decode step reads 5.15 GB, which at the 39.0 tokens/s above is about 200 GB/s. W4A4's target for a 4K prompt was 0.6 s and it is missed (0.85 s): the FP4 product runs at 19 to 35 % of the tensor cores' FP4 peak (89 to 165 TFLOP/s against 465.5), weakest on the gate and up projections, and the activations are quantized by a separate kernel, about 42 ms of the 0.85 s. The two missed W4A16 targets and the W4A4 one are stated, not hidden: the prompt kernel `gemm_mma_nvfp4` runs 1.06 to 1.26 times the time of the BF16 one on the same shape, which bounds the first token. On Qwen's FP8 checkpoint, one request decodes at 26.9 tokens/s before and after the NVFP4 work (the shared dispatch changed nothing).
+A batch-1 decode step reads 5.15 GB, which at the 39.0 tokens/s above is about 200 GB/s. W4A4's target for a 4K prompt was 0.6 s and it is missed (0.85 s): the FP4 product runs at 19 to 35 % of the tensor cores' FP4 peak (89 to 165 TFLOP/s against 465.5), weakest on the gate and up projections, and the activations are quantized by a separate kernel, about 42 ms of the 0.85 s. The two missed W4A16 targets and the W4A4 one are stated, not hidden: the prompt kernel `gemm_mma_nvfp4` runs 1.06 to 1.26 times the time of the BF16 one on the same shape, which bounds the first token. On Qwen's FP8 checkpoint, one request decodes at 26.9 tokens/s (measured on 22 December) before and after the NVFP4 work (the shared dispatch changed nothing).
 
 ## vLLM on the same machine, for information
 

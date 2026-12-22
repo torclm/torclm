@@ -156,10 +156,10 @@ Only the Qwen3 family, at two levels. **Checked against `transformers`** means t
 | [Roadmap](docs/roadmap.md) | The milestones, what makes each one done, and each release's receipts |
 | [Serving](docs/serving.md) | How `torclm serve` turns a request into tokens: scheduler, paged KV, prefix cache, YaRN, every option, precision, the container image |
 | [Measuring speed](docs/bench.md) | `torclm bench`, its workloads and yardsticks, receipts by release, vLLM for information |
-| [Qwen3](docs/qwen3.md) | The model family: the checkpoints it runs, FP8 weights, the forward pass and its checks |
+| [Qwen3](docs/qwen3.md) | The model family: the checkpoints it runs, FP8 and NVFP4 weights, the forward pass and its checks |
 | [Kernels](docs/kernels.md) | Every GPU kernel, how each is checked, and what fell short |
 | [Checks](docs/checks.md) | The repository's rules, the GPU checks, the oracle comparison rule, compute-sanitizer |
-| [Checkpoints](docs/checkpoints.md) | Reading and checking safetensors checkpoints, and the FP8 checkpoints' quality against BF16 |
+| [Checkpoints](docs/checkpoints.md) | Reading and checking safetensors checkpoints, the FP8 checkpoints' quality against BF16, and the NVFP4 checkpoints |
 | [GPU runtime](docs/gpu-runtime.md) | Opening the GPU, planning memory before anything is allocated, loading files into device memory |
 | [Tokenizer and template](docs/tokenizer-and-template.md) | From a conversation to token ids, and back |
 | [Changelog](CHANGELOG.md) | Every release, with what was checked and its limits |

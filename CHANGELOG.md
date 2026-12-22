@@ -17,7 +17,7 @@ Qwen3 with NVFP4 weights (0.6.0, in preparation). The 8B checkpoint is served an
 
 ### Speed (`nvidia/Qwen3-8B-NVFP4`, receipts in [measuring speed](docs/bench.md#nvfp4-weights-receipts-of-060s-code))
 
-One request decodes at 39.0 tokens/s after a short prompt (36 was the target) and 24.6 at a 32K context (target 25, missed by 1.5 %); four requests at 119.6 and eight at 191.4 tokens/s on short prompts; a 4K prompt's first token takes 1.115 s in W4A16 (target 1.1 s, missed by 1.5 %) and 0.85 s in W4A4 (target 0.6 s, missed). Qwen's FP8 checkpoint decodes at the same 26.9 tokens/s as in 0.5.0. The comparison with FP8 at four and eight requests is not made in this entry.
+One request decodes at 39.0 tokens/s after a short prompt (36 was the target) and 24.6 at a 32K context (target 25, missed by 1.6 %); four requests at 119.6 and eight at 191.4 tokens/s on short prompts; a 4K prompt's first token takes 1.115 s in W4A16 (target 1.1 s, missed by 1.4 %) and 0.85 s in W4A4 (target 0.6 s, missed). Qwen's FP8 checkpoint decodes at 26.9 tokens/s on the same day (measured on 22 December), as in 0.5.0 within noise (26.8). The comparison with FP8 at four and eight requests is not made in this entry.
 
 ### Not in this release
 
