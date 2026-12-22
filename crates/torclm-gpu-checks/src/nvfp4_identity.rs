@@ -18,7 +18,9 @@
 //! dequantize in registers. The copy is made by `gemm_mma_nvfp4` itself, on rows of the identity:
 //! `I · wᵀ` is `wᵀ`, since each output sums one product `1 · w` (exact) and zeros, from an
 //! accumulator that starts at `+0`, and rounds a BF16 value to BF16 (exact). So each value of the
-//! copy is the BF16 value the prompt kernel feeds its tensor cores, the rule both NVFP4 kernels
+//! copy is the BF16 value the prompt kernel feeds its tensor cores (but the sign of zero: a `-0`
+//! weight comes out `+0`, which is what ModelOpt's table writes for code 8 and cannot change a
+//! product's output, `gemv_nvfp4`'s module documentation), the rule both NVFP4 kernels
 //! follow (their kits hold the GEMV to the same values). The transpose is put back on the host.
 //! The copy is built from each projection's own block scales and global scale (`weight_scale_2`,
 //! read from the file), one projection at a time, not from the fused regions the forward pass
