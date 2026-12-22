@@ -38,10 +38,12 @@
 //! The route is [`KERNEL_ROUTE`], picked by the micro-bench (`gemv_nvfp4_bench`, `docs/kernels.md`).
 //!
 //! **The sign of zero.** E2M1 code 8 is `-0`; ModelOpt's table maps it to `+0`, so the dequantized
-//! copy holds `+0` where the kernels' product is `-0 · scale = -0`. It cannot change an output: an
-//! accumulator starts at `+0`, a product with a zero weight is `±0`, and in round-to-nearest
-//! `a + (±0) = a` for any `a ≠ 0` and `+0 + (±0) = +0`, so no partial sum and no output differs
-//! (the checks plant code 8 in every shape they compare bit for bit).
+//! copy holds `+0` where the kernels' product is `-0 · scale = -0`. It cannot change an output:
+//! an accumulator starts at `+0` and never becomes `-0` (in round-to-nearest a sum is `-0` only
+//! when both terms are `-0`; an exact cancellation gives `+0`), and adding a product of either
+//! sign of zero to a partial sum that is not `-0` leaves it unchanged; the butterfly then adds
+//! lanes that are none of them `-0`. So no partial sum and no output differs (the checks plant
+//! code 8 in every shape they compare bit for bit, and a row of nothing but code 8).
 //!
 //! The bound of an output is the BF16 GEMV's, on the dequantized weights:
 //! `bounds::dot_output(want, gemv::accumulation_depth(k), sum_abs)`.

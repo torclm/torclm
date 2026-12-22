@@ -325,8 +325,50 @@ fn gemv_nvfp4_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result<(
     let kernels = load(gpu)?;
     for (case, (n, k)) in EQUAL_SHAPES.into_iter().enumerate() {
         let w = Nvfp4Matrix::random(gpu, 3500 + case as u64, (n, k), GLOBALS[case % 3])?;
+        let x = scattered_bf16(3600 + case as u64, MAX_ROWS * k);
+        equal_case(gpu, &kernels, &w, &x)?;
+    }
+    let (packed, scales, x) = zero_sign_case();
+    let (n, k) = ZERO_SIGN_SHAPE;
+    let w = Nvfp4Matrix::new(gpu, (n, k), packed, scales, GLOBALS[0])?;
+    equal_case(gpu, &kernels, &w, &x)
+}
+
+/// The shape of [`zero_sign_case`].
+const ZERO_SIGN_SHAPE: (usize, usize) = (16, 4096);
+
+/// A fixed case for the sign of zero and subnormal block scales (`[16][4096]`): row 0 holds
+/// nothing but code 8 (`-0`), row 1 alternates codes 8 and 9 (`-0`, `-0.5`); every other row
+/// is random. Block scales are random but for the first four blocks of every row, which are
+/// the E4M3 subnormals `0x01`, `0x03`, `0x05` and `0x07`. `x` is negative everywhere in its
+/// first row and `-0` at every eighth value of every row.
+fn zero_sign_case() -> (Vec<u8>, Vec<u8>, Vec<Bf16>) {
+    let (n, k) = ZERO_SIGN_SHAPE;
+    let mut packed = random_packed(3900, n * k / 2);
+    packed[..k / 2].fill(0x88);
+    packed[k / 2..k].fill(0x98);
+    let mut scales = random_scales(3901, n * k / 16);
+    for row in scales.chunks_mut(k / 16) {
+        row[..4].copy_from_slice(&[0x01, 0x03, 0x05, 0x07]);
+    }
+    let mut x = scattered_bf16(3902, MAX_ROWS * k);
+    for (i, v) in x.iter_mut().enumerate() {
+        if i < k {
+            *v = Bf16::from_bits(v.to_bits() | 0x8000);
+        }
+        if i % 8 == 0 {
+            *v = Bf16::from_bits(0x8000);
+        }
+    }
+    (packed, scales, x)
+}
+
+/// One case of `gemv_nvfp4_equals_bf16_on_dequantized`.
+fn equal_case(gpu: &Gpu, kernels: &Loaded, w: &Nvfp4Matrix, x: &[Bf16]) -> Result<(), String> {
+    let (n, k) = (w.n, w.k);
+    {
         let dequantized = upload_bf16(gpu, &w.dequantized()?)?;
-        let x = upload_bf16(gpu, &scattered_bf16(3600 + case as u64, MAX_ROWS * k))?;
+        let x = upload_bf16(gpu, x)?;
         let mut y = zeroed(gpu, n)?;
         kernels
             .gemv
@@ -334,7 +376,7 @@ fn gemv_nvfp4_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result<(
             .map_err(text)?;
         same_bits(
             &format!("gemv_nvfp4_reference against gemv_reference n {n} k {k}"),
-            &bits(gpu, &kernels.reference(gpu, &x, &w)?)?,
+            &bits(gpu, &kernels.reference(gpu, &x, w)?)?,
             &bits(gpu, &y)?,
         )?;
         for m in 1..=MAX_ROWS {
@@ -345,7 +387,7 @@ fn gemv_nvfp4_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result<(
                 .map_err(text)?;
             same_bits(
                 &format!("gemv_nvfp4_rows against gemv_rows m {m} n {n} k {k}"),
-                &bits(gpu, &kernels.rows(gpu, &x, &w, m)?)?,
+                &bits(gpu, &kernels.rows(gpu, &x, w, m)?)?,
                 &bits(gpu, &y)?,
             )?;
         }
@@ -412,6 +454,24 @@ mod tests {
         }
         assert!(EDGES.iter().any(|&(n, _)| n % 8 != 0 && n > 8));
         assert!(GLOBALS.iter().all(|g| g.to_bits() & 0xffff != 0));
+    }
+
+    #[test]
+    fn the_zero_sign_case_holds_what_it_says() {
+        let (packed, scales, x) = zero_sign_case();
+        let (n, k) = ZERO_SIGN_SHAPE;
+        check_block_scales("s", &scales).unwrap();
+        assert!(packed[..k / 2].iter().all(|&b| b == 0x88));
+        assert!(
+            scales
+                .chunks(k / 16)
+                .all(|r| r[..4].iter().all(|&b| b < 0x08))
+        );
+        assert!(x[..k].iter().all(|v| v.to_bits() & 0x8000 != 0));
+        assert_eq!(x[8].to_bits(), 0x8000);
+        // Row 0 dequantizes to +0 everywhere (ModelOpt's table).
+        let w = dequantize_reference(&packed, &scales, GLOBALS[0], n, k).unwrap();
+        assert!(w[..k].iter().all(|v| v.to_bits() == 0));
     }
 
     #[test]
