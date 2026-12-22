@@ -16,6 +16,10 @@ const N: usize = 1024;
 const K: usize = 4096;
 /// The weight row the row faults are planted in.
 const ROW: usize = 777;
+/// The planted bytes of row [`ROW`] (byte `b` holds values `2 b` and `2 b + 1`), in different
+/// blocks.
+const SWAP_AT: usize = 1500;
+const FLIP_AT: usize = 1600;
 /// The fused region's global scale, and the other region's.
 const GLOBAL: f32 = GLOBALS[0];
 const OTHER_REGION: f32 = GLOBALS[1];
@@ -51,9 +55,8 @@ type Fault<'a> = (&'a str, &'a [u8], &'a [u8], f32, bool);
 
 /// Each fault is planted after the float64 reference was made, alone (the previous repaired),
 /// for every launch of [`RUNS`] at the rows [`checked_rows`] gives:
-/// - `nvfp4_planted_nibble_swap`: one byte of row 777 holding codes 7 (6) and 1 (0.5), at a
-///   position where every checked row of `x` differs by more than 1/2 between the two values, has
-///   its nibbles swapped: column 777 only;
+/// - `nvfp4_planted_nibble_swap`: one byte of row 777 holding codes 7 (6) and 1 (0.5), beside
+///   values 1 and -1 of every row of `x`, has its nibbles swapped: column 777 only;
 /// - `nvfp4_planted_next_block_scale`: row 777 reads each block's scale from the next block (the
 ///   last from the first): column 777;
 /// - `nvfp4_planted_wrong_region_global`: the other fused region's global scale: every output;
@@ -65,18 +68,15 @@ type Fault<'a> = (&'a str, &'a [u8], &'a [u8], f32, bool);
 pub(super) fn gemm_mma_nvfp4_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = load(gpu)?;
     let most = RUNS.iter().map(|&(_, m)| m).max().unwrap_or(1);
-    let x = random_bf16(6100, most * K, 1.0);
-    let all_rows = checked_rows(most);
-    let swap_at = (1000..K / 2)
-        .find(|&b| {
-            all_rows
-                .iter()
-                .all(|&r| (x[r * K + 2 * b] - x[r * K + 2 * b + 1]).abs() > 0.5)
-        })
-        .ok_or("no byte where every checked row of x differs")?;
-    let flip_at = (swap_at + 8..K / 2)
-        .find(|&b| all_rows.iter().all(|&r| x[r * K + 2 * b].abs() > 0.5))
-        .ok_or("no byte where every checked row of x is large")?;
+    // Random `x`, then at the two planted bytes' positions values set in every row, so each fault
+    // must change every row's output: 1 and -1 beside the swapped byte, 1 at the flipped one.
+    let mut x = random_bf16(6100, most * K, 1.0);
+    let (swap_at, flip_at) = (SWAP_AT, FLIP_AT);
+    for r in 0..most {
+        x[r * K + 2 * swap_at] = 1.0;
+        x[r * K + 2 * swap_at + 1] = -1.0;
+        x[r * K + 2 * flip_at] = 1.0;
+    }
     let mut packed = random_packed(6101, N * K / 2);
     packed[ROW * K / 2 + swap_at] = 0x17;
     packed[ROW * K / 2 + flip_at] = 0x07;

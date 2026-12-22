@@ -117,7 +117,7 @@ local_bytes = 0
 shared_bytes = 2176
 
 [gemm_nvfp4_reference]
-registers = 0
+registers = 34
 local_bytes = 0
 shared_bytes = 2176
 
@@ -298,17 +298,17 @@ local_bytes = 0
 shared_bytes = 16384
 
 [gemm_mma_nvfp4_small]
-registers = 0
+registers = 44
 local_bytes = 0
 shared_bytes = 8192
 
 [gemm_mma_nvfp4_large]
-registers = 0
+registers = 128
 local_bytes = 0
 shared_bytes = 0
 
 [gemm_mma_nvfp4_deep]
-registers = 0
+registers = 182
 local_bytes = 0
 shared_bytes = 0
 
