@@ -464,7 +464,11 @@ be told apart from `truncated:<b>` for every `b` ≥ 29 or from `truncated-op:<b
 simplest model they all agree with, and the one the reference uses. Calls of 16 rows or fewer
 keep the BF16 dequantized weight (decode rows stay W4A16 in both modes). `test_w4a4.py` checks the
 rounding against ModelOpt's `quantize` (with `TORCLM_MODELOPT_NVFP4` naming the pinned file), the
-hand-written rule, both orders against exact arithmetic, and the 16-row rule.
+hand-written rule, both orders against exact arithmetic, and the 16-row rule. `w4a4_vectors.py`
+(0.6.0 N6) writes `crates/torclm-reference/tests/data/w4a4_vectors.json` from this file
+(`quantize_rows`, then `mma64` with `rz`): the engine's CPU model `torclm_reference::w4a4`, which
+the W4A4 kernels' kit compares every output with, must give the same codes, scales and outputs,
+and `test_w4a4_vectors.py` checks the file is still this script's.
 
 **Sensitivity** of the default and W4A4 sets: both nudges, and the references' own criterion
 (`docs/checks.md`): `cargo xtask oracle-sensitivity --reference <first> --nudged <nudge> --nudged
