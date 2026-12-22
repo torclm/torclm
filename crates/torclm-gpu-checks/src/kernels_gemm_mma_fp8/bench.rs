@@ -33,7 +33,7 @@ const MAX_COPIES: usize = 32;
 
 /// `values` copies of one block of random values, on the device (content does not change the
 /// speed of a dense kernel).
-fn repeated<T: Copy + cuda_core::DeviceCopy>(
+pub(crate) fn repeated<T: Copy + cuda_core::DeviceCopy>(
     gpu: &Gpu,
     block: &[T],
     values: usize,
@@ -49,7 +49,10 @@ fn repeated<T: Copy + cuda_core::DeviceCopy>(
 
 /// The median time of one launch in microseconds, over timed batches of [`BATCH`] launches;
 /// `launch(i)` queues launch `i`.
-fn time(gpu: &Gpu, launch: &mut dyn FnMut(usize) -> Result<(), GpuError>) -> Result<f64, String> {
+pub(crate) fn time(
+    gpu: &Gpu,
+    launch: &mut dyn FnMut(usize) -> Result<(), GpuError>,
+) -> Result<f64, String> {
     let s = gpu.stream();
     let start = gpu.context().new_event().map_err(text)?;
     let stop = gpu.context().new_event().map_err(text)?;

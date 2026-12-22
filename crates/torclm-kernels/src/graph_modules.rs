@@ -30,6 +30,7 @@ kernel_modules!(
     crate::gemm::GemmKernels,
     crate::gemm_mma::GemmMmaKernels,
     crate::gemm_mma_fp8::GemmMmaFp8Kernels,
+    crate::gemm_mma_nvfp4::GemmMmaNvfp4Kernels,
     crate::gemm_w8a8::GemmW8a8Kernels,
     crate::gemv::GemvKernels,
     crate::gemv_fp8::GemvFp8Kernels,

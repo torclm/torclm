@@ -22,6 +22,7 @@
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig2D};
+use cuda_device::convert::{cvt_f32_f16x2_lo, cvt_rn_f16x2_e4m3x2};
 use cuda_device::thread::Runtime2DIndex;
 use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread};
 use cuda_host::RowWidth;
@@ -29,6 +30,7 @@ use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
 use crate::fp8;
+use crate::gemv_nvfp4::{self, Nvfp4Weight};
 use crate::registry::ModuleInfo;
 
 /// Side of the output tile, of the `k` step, and of the thread block (16 x 16 = 256 threads): the
@@ -49,7 +51,11 @@ pub const MAX_ROWS: usize = 65_535 * TILE as usize;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "gemm",
-    kernels: &["gemm_reference", "gemm_fp8_reference"],
+    kernels: &[
+        "gemm_reference",
+        "gemm_fp8_reference",
+        "gemm_nvfp4_reference",
+    ],
 };
 
 /// The longest chain of rounded FP32 operations from a product to an output, for the bound
@@ -205,6 +211,101 @@ mod kernels {
                         )
                     };
                     wv = fp8::dequant(u16::from(byte), scale).0;
+                }
+            }
+            // SAFETY: ty, tx < 16, so ty * 17 + tx < TILE_VALUES; each thread writes its own
+            // slot, and the barrier below orders the writes before any read.
+            unsafe {
+                X_TILE[ty * TILE_STRIDE + tx] = xv;
+                W_TILE[ty * TILE_STRIDE + tx] = wv;
+            }
+            thread::sync_threads();
+
+            let mut i = 0usize;
+            while i < tile {
+                // SAFETY: ty, tx, i < 16, so both indices are below TILE_VALUES; every slot was
+                // written before the barrier above, and none is written before the next one.
+                acc += unsafe { X_TILE[ty * TILE_STRIDE + i] * W_TILE[tx * TILE_STRIDE + i] };
+                i += 1;
+            }
+            thread::sync_threads();
+            k0 += tile;
+        }
+
+        if let Some(idx) = thread::index_2d_runtime(&y)
+            && idx.row() < m
+            && let Some(cell) = y.get_mut(idx)
+        {
+            *cell = Bf16::from_f32(acc);
+        }
+    }
+
+    /// `gemm_reference` on NVFP4 weights: `packed` is `[n][k / 2]` (two E2M1 codes a byte, the
+    /// first in the low nibble), `scales` `[n][k / 16]` E4M3 block scales, `global` the FP32
+    /// global scale. Each thread loads its value of `w`'s tile and dequantizes it by ModelOpt's
+    /// rule, `bf16(e2m1 × fp32(fp32(scale) × global))`, written out plainly (the code's value
+    /// from the format's definition, the scale widened exactly through FP16), so the tile holds
+    /// what `gemm_reference` loads from the dequantized matrix; the rest is `gemm_reference`.
+    /// The host checks that `k` is a multiple of 16 and the scales' count.
+    #[kernel]
+    #[launch_contract(
+        domain = 2,
+        block = (16, 16, 1),
+        requires = (
+            x.len() >= m * k,
+            packed.len() * 2 >= n * k,
+            scales.len() * 16 >= n * k,
+            y.len() >= m * n
+        )
+    )]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_nvfp4_reference(
+        x: &[Bf16],
+        packed: &[u8],
+        scales: &[u8],
+        global: f32,
+        m: u64,
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16, Runtime2DIndex>,
+    ) {
+        static mut X_TILE: SharedArray<f32, TILE_VALUES> = SharedArray::UNINIT;
+        static mut W_TILE: SharedArray<f32, TILE_VALUES> = SharedArray::UNINIT;
+
+        let (tx, ty) = (
+            thread::threadIdx_x() as usize,
+            thread::threadIdx_y() as usize,
+        );
+        let tile = TILE as usize;
+        let (m, n, k) = (m as usize, n as usize, k as usize);
+        let x_row = thread::blockIdx_y() as usize * tile + ty;
+        let w_row = thread::blockIdx_x() as usize * tile + ty;
+
+        let mut acc = 0.0f32;
+        let mut k0 = 0usize;
+        while k0 < k {
+            let (mut xv, mut wv) = (0.0f32, 0.0f32);
+            let j = k0 + tx;
+            if j < k {
+                if x_row < m {
+                    // SAFETY: x_row < m and j < k, so the index is below m * k <= x.len()
+                    // (launch contract).
+                    xv = unsafe { x.get_unchecked(x_row * k + j) }.to_f32();
+                }
+                if w_row < n {
+                    // SAFETY: w_row < n and j < k: value w_row * k + j < n * k, so its byte
+                    // (half the index) is below n * k / 2 <= packed.len() and its block (a
+                    // sixteenth, k a multiple of 16) below n * k / 16 <= scales.len() (launch
+                    // contract).
+                    let (byte, scale) = unsafe {
+                        (
+                            *packed.get_unchecked((w_row * k + j) / 2),
+                            *scales.get_unchecked((w_row * k + j) / 16),
+                        )
+                    };
+                    let code = (u32::from(byte) >> (4 * (j % 2))) & 0xf;
+                    let widened = cvt_f32_f16x2_lo(cvt_rn_f16x2_e4m3x2(u16::from(scale)));
+                    wv = Bf16::from_f32(gemv_nvfp4::e2m1_value(code) * (widened * global)).to_f32();
                 }
             }
             // SAFETY: ty, tx < 16, so ty * 17 + tx < TILE_VALUES; each thread writes its own
@@ -390,6 +491,79 @@ impl GemmKernels {
                 x,
                 w,
                 scales,
+                m as u64,
+                n as u64,
+                k as u64,
+                RowWidth::new(y, columns),
+            )
+            .map_err(|e| launch_error(e.to_string()))
+    }
+
+    /// `y = x . w^T` on NVFP4 weights, the readable reference of `gemm_mma_nvfp4`: `x` is `m x k`
+    /// BF16, `w` the `[n][k]` NVFP4 matrix, `y` is `m x n` BF16. Each weight is dequantized by
+    /// ModelOpt's rule as the tile is loaded, then the arithmetic of [`matmul_t`](Self::matmul_t),
+    /// so an output has the bits `gemm_reference` gives on the dequantized matrix. Asynchronous:
+    /// ordered on `stream`.
+    ///
+    /// Refused ([`GpuError::KernelLaunch`]), with nothing launched, as
+    /// `gemv_nvfp4::check_matrix` refuses the matrix (`n` zero, `k` zero or not a multiple of 16,
+    /// `n · k` overflowing, a short `packed`, block scales of another count, a global scale that
+    /// is not positive, finite and below `2^100`), when `m` is above [`MAX_ROWS`], `n` does not
+    /// fit 32 bits, or `x` holds fewer than `m * k` values or `y` fewer than `m * n`. With `m`
+    /// zero there is nothing to compute and nothing is launched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_t_nvfp4(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        w: Nvfp4Weight<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+        y: &mut DeviceBuffer<Bf16>,
+    ) -> Result<(), GpuError> {
+        const KERNEL: &str = "gemm_nvfp4_reference";
+        let launch_error = |detail: String| GpuError::KernelLaunch {
+            kernel: KERNEL,
+            detail,
+        };
+        gemv_nvfp4::check_matrix(KERNEL, w, n, k)?;
+        if m > MAX_ROWS {
+            return Err(launch_error(format!(
+                "{m} rows; a launch computes at most {MAX_ROWS}"
+            )));
+        }
+        let columns = u32::try_from(n)
+            .map_err(|_| launch_error(format!("{n} columns do not fit 32 bits")))?;
+        let size = |a: usize, b: usize| {
+            a.checked_mul(b)
+                .ok_or_else(|| launch_error(format!("{a} x {b} values overflow")))
+        };
+        for (name, have, need) in [("x", x.len(), size(m, k)?), ("y", y.len(), size(m, n)?)] {
+            if have < need {
+                return Err(launch_error(format!(
+                    "{name} holds {have} values; it needs {need}"
+                )));
+            }
+        }
+        if m == 0 {
+            return Ok(());
+        }
+        let grid = (columns.div_ceil(TILE), (m as u32).div_ceil(TILE));
+        let config = LaunchConfig2D::new(grid, (TILE, TILE), 0);
+        let prepared = self
+            .module
+            .prepare_gemm_nvfp4_reference(config)
+            .map_err(|e| launch_error(e.to_string()))?;
+        crate::launches::record();
+        self.module
+            .gemm_nvfp4_reference(
+                stream,
+                &prepared,
+                x,
+                w.packed,
+                w.scales,
+                w.global,
                 m as u64,
                 n as u64,
                 k as u64,

@@ -37,7 +37,7 @@
 //!   configuration.
 //! - `gemm_mma_fp8_refuses_bad_shapes` (in `refusals`), `gemm_mma_fp8_bench` (in `bench`).
 
-mod bench;
+pub(crate) mod bench;
 mod faults;
 mod invariant;
 mod refusals;

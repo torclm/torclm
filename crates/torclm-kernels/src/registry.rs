@@ -22,6 +22,7 @@ use crate::fp8::{self, Fp8Kernels};
 use crate::gemm::{self, GemmKernels};
 use crate::gemm_mma::{self, GemmMmaKernels};
 use crate::gemm_mma_fp8::{self, GemmMmaFp8Kernels};
+use crate::gemm_mma_nvfp4::{self, GemmMmaNvfp4Kernels};
 use crate::gemm_w8a8::{self, GemmW8a8Kernels};
 use crate::gemv::{self, GemvKernels};
 use crate::gemv_fp8::{self, GemvFp8Kernels};
@@ -68,6 +69,7 @@ pub const MODULES: &[ModuleInfo] = &[
     gemv_fp8::INFO,
     gemv_nvfp4::INFO,
     gemm_mma_fp8::INFO,
+    gemm_mma_nvfp4::INFO,
     gemm_w8a8::INFO,
     kv_fp8::INFO,
     pdl_probe::INFO,
@@ -106,7 +108,7 @@ pub struct Kernels {
     pub attention_prefill_mma: AttentionPrefillMmaKernels,
     /// The split-K decode attention: every decode row.
     pub attention_decode: AttentionDecodeKernels,
-    /// The reference GEMM, BF16 and FP8 weights (readable, checked; not on the serving path).
+    /// The reference GEMM, BF16, FP8 and NVFP4 weights (readable, checked; not on the serving path).
     pub gemm: GemmKernels,
     /// The decode GEMV: one row, and decode batches of up to 16 rows.
     pub gemv: GemvKernels,
@@ -123,6 +125,9 @@ pub struct Kernels {
     /// The tensor-core GEMM on FP8 weights: `gemm_mma`'s configurations, the same bits as
     /// `gemm_mma` on the dequantized weights.
     pub gemm_mma_fp8: GemmMmaFp8Kernels,
+    /// The tensor-core GEMM on NVFP4 weights (W4A16): `gemm_mma`'s configurations, the same bits
+    /// as `gemm_mma` on the dequantized weights.
+    pub gemm_mma_nvfp4: GemmMmaNvfp4Kernels,
     /// The W8A8 GEMM: FP8 activations (quantized per row and 128 values) times FP8 weights on
     /// the FP8 tensor cores, the checkpoint's scales as shipped (0.4.0): the GEMM route of FP8
     /// weights under [`GemmInput::Fp8`].
@@ -287,6 +292,7 @@ impl Kernels {
             gemv_fp8: GemvFp8Kernels::load(ctx)?,
             gemv_nvfp4: GemvNvfp4Kernels::load(ctx)?,
             gemm_mma_fp8: GemmMmaFp8Kernels::load(ctx)?,
+            gemm_mma_nvfp4: GemmMmaNvfp4Kernels::load(ctx)?,
             gemm_w8a8: GemmW8a8Kernels::load(ctx)?,
             kv_fp8: KvFp8Kernels::load(ctx)?,
             pdl_probe: PdlProbeKernels::load(ctx)?,
@@ -344,6 +350,7 @@ impl Kernels {
         all.extend(self.gemv_fp8.resources()?);
         all.extend(self.gemv_nvfp4.resources()?);
         all.extend(self.gemm_mma_fp8.resources()?);
+        all.extend(self.gemm_mma_nvfp4.resources()?);
         all.extend(self.gemm_w8a8.resources()?);
         all.extend(self.kv_fp8.resources()?);
         all.extend(self.pdl_probe.resources()?);
