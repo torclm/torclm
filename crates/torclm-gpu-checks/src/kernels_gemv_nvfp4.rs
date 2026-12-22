@@ -152,7 +152,7 @@ impl Nvfp4Matrix {
     }
 
     /// Rows `first..first + count` dequantized by the CPU rule.
-    fn dequantized_rows(&self, first: usize, count: usize) -> Result<Vec<Bf16>, String> {
+    pub(crate) fn dequantized_rows(&self, first: usize, count: usize) -> Result<Vec<Bf16>, String> {
         let (k, h, b) = (self.k, self.k / 2, self.k / 16);
         dequantize_reference(
             &self.packed[first * h..(first + count) * h],
@@ -335,14 +335,14 @@ fn gemv_nvfp4_equals_bf16_on_dequantized(gpu: &Gpu, _scratch: &Path) -> Result<(
 }
 
 /// The shape of [`zero_sign_case`].
-const ZERO_SIGN_SHAPE: (usize, usize) = (16, 4096);
+pub(crate) const ZERO_SIGN_SHAPE: (usize, usize) = (16, 4096);
 
 /// A fixed case for the sign of zero and subnormal block scales (`[16][4096]`): row 0 holds
 /// nothing but code 8 (`-0`), row 1 alternates codes 8 and 9 (`-0`, `-0.5`); every other row
 /// is random. Block scales are random but for the first four blocks of every row, which are
 /// the E4M3 subnormals `0x01`, `0x03`, `0x05` and `0x07`. `x` is negative everywhere in its
 /// first row and `-0` at every eighth value of every row.
-fn zero_sign_case() -> (Vec<u8>, Vec<u8>, Vec<Bf16>) {
+pub(crate) fn zero_sign_case() -> (Vec<u8>, Vec<u8>, Vec<Bf16>) {
     let (n, k) = ZERO_SIGN_SHAPE;
     let mut packed = random_packed(3900, n * k / 2);
     packed[..k / 2].fill(0x88);

@@ -94,11 +94,12 @@ pub const INFO: ModuleInfo = ModuleInfo {
 
 mod decode;
 
+use decode::dequant_group;
 pub use decode::{
-    DecodeRoute, F16_HIGH_HIGH, F16_HIGH_LOW, KERNEL_ROUTE, integer_pair, lookup_selector,
-    sign_bits,
+    DecodeRoute, F16_HIGH_HIGH, F16_HIGH_LOW, KERNEL_ROUTE, e2m1_value, integer_pair,
+    lookup_selector, nonzero_sign_bits, sign_bits,
 };
-use decode::{block_scale, dequant_group};
+pub(crate) use decode::{block_scale, dequant_byte_bf16x2};
 mod launch;
 
 pub use launch::check_matrix;

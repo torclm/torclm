@@ -1,7 +1,9 @@
 //! E2M1 decoding for the NVFP4 GEMV: the two routes from a packed byte to an FP16 pair, the block
 //! scale, and a group's eight dequantized values (see the parent module's documentation).
 
-use cuda_device::convert::{cvt_f32_f16x2_lo, cvt_f32x2_f16x2, cvt_rn_f16x2_e4m3x2};
+use cuda_device::convert::{
+    cvt_bf16x2_f32, cvt_f32_f16x2_lo, cvt_f32x2_f16x2, cvt_rn_f16x2_e4m3x2,
+};
 use cuda_device::prmt::prmt;
 
 use super::GROUP_VALUES;
@@ -55,6 +57,15 @@ pub const fn sign_bits(byte: u32) -> u32 {
     ((byte & 0x8) << 12) | ((byte & 0x80) << 24)
 }
 
+/// The sign bits of the two codes of `byte` where the code's magnitude is not zero, at bits 15 and
+/// 31 of an FP16 pair: [`sign_bits`] with code 8 (`-0`) read as `+0`, as ModelOpt's table reads
+/// it. `(byte & 0x77) + 0x77` sets bit 3 (bit 7) exactly when the low (high) magnitude is not zero
+/// (the low sum is at most 14, so it never carries into the high nibble).
+#[inline(always)]
+pub const fn nonzero_sign_bits(byte: u32) -> u32 {
+    sign_bits(byte & ((byte & 0x77) + 0x77))
+}
+
 /// The integer route's FP16 pair for the two codes of `byte`: each code's exponent and mantissa
 /// bits at bits 11-9 of its half (the value times `2^-14`), its sign at bit 15.
 #[inline(always)]
@@ -78,9 +89,39 @@ fn f16_pair(byte: u32) -> u32 {
 /// FP32 (exact, through FP16), times `global` rounded once in FP32 (the rule's
 /// `fp32(scale × global)`), times the route's factor (a power of two: exact).
 #[inline(always)]
-pub(super) fn block_scale(scale: u8, global: f32) -> f32 {
+pub(crate) fn block_scale(scale: u8, global: f32) -> f32 {
     let widened = cvt_f32_f16x2_lo(cvt_rn_f16x2_e4m3x2(u16::from(scale)));
     (widened * global) * ROUTE_FACTOR
+}
+
+/// The two values of `byte` (the low nibble first) dequantized with the block scale `scaled`
+/// ([`block_scale`]) and packed as one word of two BF16 values, the first in the low half: each
+/// product rounded once in FP32, then to BF16 (to nearest even). Code 8 gives `+0`, ModelOpt's
+/// value, so the word holds exactly the dequantized copy's bits (the prompt GEMM's tiles, whose
+/// tensor-core sums are not argued about signed zeros).
+#[inline(always)]
+pub(crate) fn dequant_byte_bf16x2(byte: u32, scaled: f32) -> u32 {
+    let pair = (f16_pair(byte) & !sign_bits(byte)) | nonzero_sign_bits(byte);
+    let (lo, hi) = cvt_f32x2_f16x2(pair);
+    cvt_bf16x2_f32(lo * scaled, hi * scaled)
+}
+
+/// The value of E2M1 code `code` (4 bits: sign, two exponent bits, one mantissa bit), from
+/// the format's definition: `0.5 · m` when the exponent is 0, else `2^(e - 1) · (1 + m / 2)`.
+/// Code 8 (`-0`) gives `+0`, as ModelOpt's table does. The readable route, `gemm_nvfp4_reference`'s.
+#[inline(always)]
+pub fn e2m1_value(code: u32) -> f32 {
+    let (e, m) = ((code >> 1) & 3, (code & 1) as f32);
+    let magnitude = if e == 0 {
+        0.5 * m
+    } else {
+        ((1u32 << (e - 1)) as f32) * (1.0 + 0.5 * m)
+    };
+    if code & 8 != 0 && magnitude != 0.0 {
+        -magnitude
+    } else {
+        magnitude
+    }
 }
 
 /// The eight values of a group (4 bytes, value `j` in nibble `j % 2` of byte `j / 2`, little
@@ -164,6 +205,30 @@ mod tests {
                     "byte {byte:#04x}"
                 );
             }
+        }
+    }
+
+    /// The sign bits the prompt GEMM keeps: every code's sign but code 8's (`-0` read as `+0`).
+    #[test]
+    fn nonzero_sign_bits_drop_only_the_sign_of_zero() {
+        for byte in 0..=255u32 {
+            let keep = |nibble: u32| nibble & 0x8 != 0 && nibble & 0x7 != 0;
+            let want = (if keep(byte & 0xf) { 0x8000 } else { 0 })
+                | (if keep(byte >> 4) { 0x8000_0000 } else { 0 });
+            assert_eq!(nonzero_sign_bits(byte), want, "byte {byte:#04x}");
+        }
+    }
+
+    #[test]
+    fn e2m1_value_is_the_format() {
+        for code in 0..16u32 {
+            let want = if code & 8 != 0 && code != 8 {
+                -e2m1(code & 7)
+            } else {
+                e2m1(code & 7)
+            };
+            let got = e2m1_value(code);
+            assert_eq!(got.to_bits(), want.to_bits(), "code {code}");
         }
     }
 
