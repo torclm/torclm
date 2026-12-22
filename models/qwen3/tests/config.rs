@@ -451,9 +451,10 @@ fn bf16_config_has_no_quantization() {
 fn unsupported_quantization_is_refused_by_field() {
     let cases = [
         (
+            // compressed-tensors is read for its NVFP4 format only: another (here none) is named.
             quant_with(FP8_QWEN, "/quant_method", json!("compressed-tensors")),
-            "quantization_config.quant_method",
-            "compressed-tensors",
+            "quantization_config.format",
+            "compressed-tensors scheme missing",
         ),
         (
             quant_with(FP8_QWEN, "/fmt", json!("e5m2")),

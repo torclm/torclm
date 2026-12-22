@@ -224,6 +224,13 @@ pub trait Family {
         WeightFormat::Bf16
     }
 
+    /// True when the checkpoint's weights are NVFP4 with a static input scale per projection,
+    /// which FP4 activations (`--gemm-a fp4`, W4A4) need; false otherwise (by default, and for a
+    /// weight-only NVFP4 file, `-NVFP4A16`, which serves W4A16 only).
+    fn fp4_input_scales(&self) -> bool {
+        false
+    }
+
     /// Lines for `serve`, `chat` and `inspect` about what the checkpoint `ckpt` ships and this
     /// engine does not use (KV cache scales with a BF16 KV cache); none by default.
     fn weight_notes(&self, _ckpt: &Checkpoint) -> Vec<String> {

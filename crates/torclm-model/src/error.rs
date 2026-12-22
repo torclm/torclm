@@ -24,6 +24,17 @@ pub enum LoadError {
         path: PathBuf,
     },
 
+    /// A compressed-tensors NVFP4 tensor that cannot be read under ModelOpt's names (a name
+    /// clash, a global scale that is not one FP32 value), or an inverted scale the loader was
+    /// asked to place in the arena.
+    #[error("compressed-tensors tensor `{tensor}`: {detail}")]
+    CompressedTensors {
+        /// The tensor, by its checkpoint name.
+        tensor: String,
+        /// What is wrong.
+        detail: String,
+    },
+
     /// A safetensors header cannot be trusted: too short, too large, not JSON, offsets that do
     /// not add up.
     #[error("{path}: bad safetensors header: {detail}")]

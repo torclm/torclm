@@ -110,6 +110,8 @@ pub struct Qwen3Forward {
 struct Nvfp4Scales {
     blocks: [Region; 4],
     globals: [f32; 4],
+    /// `NaN` for a weight-only checkpoint (`-NVFP4A16`), which `--gemm-a fp4` refuses before
+    /// any of this is bound, and W4A4's launch refuses again.
     inputs: [f32; 4],
 }
 
@@ -403,12 +405,16 @@ fn nvfp4_scales(c: &Qwen3Config, weights: &WeightMap) -> Result<Vec<Nvfp4Scales>
                 global(&gate_up, &[&n.gate_proj, &n.up_proj])?,
                 global(&n.down_proj, &[&n.down_proj])?,
             ];
-            let inputs = [
-                input(&qkv, &[&n.q_proj, &n.k_proj, &n.v_proj])?,
-                input(&n.o_proj, &[&n.o_proj])?,
-                input(&gate_up, &[&n.gate_proj, &n.up_proj])?,
-                input(&n.down_proj, &[&n.down_proj])?,
-            ];
+            let inputs = if c.input_scales {
+                [
+                    input(&qkv, &[&n.q_proj, &n.k_proj, &n.v_proj])?,
+                    input(&n.o_proj, &[&n.o_proj])?,
+                    input(&gate_up, &[&n.gate_proj, &n.up_proj])?,
+                    input(&n.down_proj, &[&n.down_proj])?,
+                ]
+            } else {
+                [f32::NAN; 4]
+            };
             Ok(Nvfp4Scales {
                 blocks,
                 globals,

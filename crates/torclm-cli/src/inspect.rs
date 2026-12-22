@@ -201,8 +201,18 @@ pub fn run(
             println!("{}", family.weight_format().line());
             if family.weight_format().is_nvfp4() {
                 println!(
-                    "nvfp4: packed values and block scales loaded as stored; one weight_scale_2 \
-                     and one input_scale per fused region (q/k/v, gate/up), checked equal"
+                    "nvfp4: packed values and block scales loaded as stored; one weight_scale_2{} \
+                     per fused region (q/k/v, gate/up), checked equal{}",
+                    if family.fp4_input_scales() {
+                        " and one input_scale"
+                    } else {
+                        ""
+                    },
+                    if family.fp4_input_scales() {
+                        ""
+                    } else {
+                        "; weight-only (no input_scale): W4A16 only"
+                    }
                 );
             }
             for note in family.weight_notes(&ckpt) {
@@ -258,6 +268,7 @@ mod tests {
             file: PathBuf::from("model.safetensors"),
             offset: 0,
             bytes: MIB,
+            inverted: false,
         };
         Checkpoint {
             dir: PathBuf::from("."),

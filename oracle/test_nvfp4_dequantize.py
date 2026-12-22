@@ -1,7 +1,9 @@
 """nvfp4_dequantize.py on the CPU (needs torch and safetensors; skipped without them): the rule on
 every code, the engine's fixture bit for bit, the refusals, a tiny synthetic checkpoint end to
 end, and, when `TORCLM_MODELOPT_NVFP4` names ModelOpt's `nvfp4_tensor.py` at the pin, ModelOpt's
-own `dequantize` on it. `python3 -m unittest discover -s oracle`.
+own `dequantize` on it; the compressed-tensors path (Red Hat's files: names, inverted global
+scales, weight-only files) and, when `TORCLM_VLLM_NVFP4` names vLLM's `nvfp4_emulation_utils.py`
+at the pin, vLLM's `dequantize_nvfp4_linear_weight` on it. `python3 -m unittest discover -s oracle`.
 """
 import json, os, struct, tempfile, unittest
 from pathlib import Path
@@ -18,6 +20,7 @@ if torch is not None:
 HERE = Path(__file__).resolve().parent
 FIXTURE = HERE.parent / "crates/torclm-model/tests/fixtures/nvfp4/q-proj-slice.json"
 MODELOPT = os.environ.get("TORCLM_MODELOPT_NVFP4")
+VLLM = os.environ.get("TORCLM_VLLM_NVFP4")
 CONFIG = {
     "quant_method": "modelopt", "quant_algo": "NVFP4",
     "config_groups": {"group_0": {
@@ -110,8 +113,85 @@ class Rule(unittest.TestCase):
             d[path[-1]] = value
             with self.assertRaises(nd.Nvfp4Error, msg=str(path)):
                 nd.check_config(bad)
-        with self.assertRaisesRegex(nd.Nvfp4Error, "nvfp4-pack-quantized"):
-            nd.check_config({"quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized"})
+        with self.assertRaisesRegex(nd.Nvfp4Error, "float-quantized"):
+            nd.check_config({"quant_method": "compressed-tensors", "format": "float-quantized"})
+
+    def test_ct_config(self):
+        self.assertTrue(nd.check_config(CT_CONFIG))
+        a16 = json.loads(json.dumps(CT_CONFIG))
+        a16["config_groups"]["group_0"]["input_activations"] = None
+        self.assertFalse(nd.check_config(a16))
+        for path, value in ((("format",), "float-quantized"),
+                            (("config_groups", "group_0", "weights", "strategy"), "group"),
+                            (("config_groups", "group_0", "weights", "group_size"), 32),
+                            (("config_groups", "group_0", "weights", "dynamic"), True),
+                            (("config_groups", "group_0", "input_activations", "dynamic"), False),
+                            (("config_groups", "group_0", "output_activations"), {"num_bits": 4}),
+                            (("kv_cache_scheme",), {"num_bits": 8}),
+                            (("sparsity_config",), {"format": "dense"}),
+                            (("ignore",), [])):
+            bad = json.loads(json.dumps(CT_CONFIG))
+            d = bad
+            for key in path[:-1]:
+                d = d[key]
+            d[path[-1]] = value
+            with self.assertRaises(nd.Nvfp4Error, msg=str(path)):
+                nd.check_config(bad)
+
+
+SCHEME = {"actorder": None, "block_structure": None, "group_size": 16, "num_bits": 4,
+          "observer": "mse", "observer_kwargs": {}, "strategy": "tensor_group",
+          "symmetric": True, "type": "float"}
+CT_CONFIG = {
+    "quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized",
+    "config_groups": {"group_0": {
+        "format": "nvfp4-pack-quantized",
+        "input_activations": dict(SCHEME, dynamic="local"),
+        "output_activations": None, "targets": ["Linear"],
+        "weights": dict(SCHEME, dynamic=False)}},
+    "global_compression_ratio": None, "ignore": ["lm_head"], "kv_cache_scheme": None,
+    "quantization_status": "compressed", "sparsity_config": {}, "transform_config": {},
+    "version": "0.11.1",
+}
+
+
+def write_ct_checkpoint(modelopt, folder, *, inputs=True):
+    """The checkpoint `write_checkpoint` wrote in `modelopt`, as compressed-tensors writes it in
+    `folder`: renamed, each global scale stored as Red Hat's layer-0 values (1.056e4, 3.872e3,
+    ...) and the ModelOpt copy rewritten with `fp32(1 / x)`, so the two must dequantize alike."""
+    from safetensors.torch import load_file, save_file
+    stored = {"q": 10560.0, "k": 10560.0, "v": 10560.0, "o": 4544.0, "gate": 4608.0,
+              "up": 4608.0, "down": 3872.0}
+    src = load_file(str(Path(modelopt) / "model.safetensors"))
+    ct, mo = {}, {}
+    for name, t in src.items():
+        if name.endswith((".k_scale", ".v_scale")):
+            continue
+        if name.endswith(".weight_scale_2"):
+            p = name.split(".")[-2][: -len("_proj")]
+            x = torch.tensor([stored[p]], dtype=torch.float32)
+            ct[name[: -len(".weight_scale_2")] + ".weight_global_scale"] = x
+            mo[name] = (torch.tensor(1.0) / x).reshape(())
+        elif name.endswith(".input_scale"):
+            if inputs:
+                x = torch.tensor([4480.0], dtype=torch.float32)
+                ct[name[: -len(".input_scale")] + ".input_global_scale"] = x
+                mo[name] = (torch.tensor(1.0) / x).reshape(())
+        elif t.dtype == torch.uint8:
+            ct[name[: -len(".weight")] + ".weight_packed"] = t
+            mo[name] = t
+        else:
+            ct[name], mo[name] = t, t
+    save_file(ct, str(Path(folder) / "model.safetensors"))
+    config = json.loads((Path(modelopt) / "config.json").read_text(encoding="utf-8"))
+    q = json.loads(json.dumps(CT_CONFIG))
+    if not inputs:
+        q["config_groups"]["group_0"]["input_activations"] = None
+    config["quantization_config"] = q
+    (Path(folder) / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    if not inputs:
+        mo = {k: v for k, v in mo.items() if not k.endswith(".input_scale")}
+    save_file(mo, str(Path(modelopt) / "model.safetensors"))
 
 
 def write_checkpoint(folder, *, k_global=None, up_input=None, drop=None):
@@ -214,6 +294,72 @@ class Checkpoint(unittest.TestCase):
             f.flush()
             with self.assertRaisesRegex(nd.Nvfp4Error, "sha256"):
                 nd.modelopt_module(f.name)
+
+
+@unittest.skipIf(torch is None, "needs torch and safetensors")
+class CompressedTensors(unittest.TestCase):
+    def test_equals_modelopt_on_the_inverted_scale(self):
+        with tempfile.TemporaryDirectory() as mo, tempfile.TemporaryDirectory() as ct:
+            write_checkpoint(mo)
+            write_ct_checkpoint(mo, ct)
+            _, ours, names = nd.dequantize_with_names(ct)
+            _, theirs, mo_names = nd.dequantize_with_names(mo)
+            self.assertEqual(names, mo_names)
+            for n in names:
+                self.assertTrue(torch.equal(ours[n].view(torch.int16),
+                                            theirs[n].view(torch.int16)), n)
+            stored = nd.load_nvfp4(ct)
+            g = stored["model.layers.0.mlp.down_proj.weight"][2]
+            self.assertEqual(g.item(), (torch.tensor(1.0) / torch.tensor(3872.0)).item())
+            # The planted fault: the stored value read as ModelOpt's global scale (no inversion)
+            # gives other weights.
+            r = nd._Reader(ct, ct=True)
+            raw = r.stored("model.layers.0.mlp.down_proj.weight_scale_2").reshape(())
+            name = "model.layers.0.mlp.down_proj.weight"
+            wrong = nd.dequantize_weight(name, r.get(name),
+                                         r.get("model.layers.0.mlp.down_proj.weight_scale"), raw)
+            self.assertFalse(torch.equal(wrong, ours[name]))
+
+    def test_weight_only(self):
+        with tempfile.TemporaryDirectory() as mo, tempfile.TemporaryDirectory() as ct:
+            write_checkpoint(mo)
+            write_ct_checkpoint(mo, ct, inputs=False)
+            _, state, names = nd.dequantize_with_names(ct)
+            self.assertEqual(len(names), 7)
+            self.assertTrue(all(v[3] is None for v in nd.load_nvfp4(ct).values()))
+
+    def test_flag_must_match_the_file(self):
+        with tempfile.TemporaryDirectory() as mo, tempfile.TemporaryDirectory() as ct:
+            write_checkpoint(mo)
+            write_ct_checkpoint(mo, ct)
+            for folder, extra in ((ct, []), (mo, ["--compressed-tensors"]),
+                                  (mo, ["--cross-check-vllm", "x"])):
+                with self.assertRaises(SystemExit, msg=f"{folder} {extra}") as e:
+                    nd.main(["--model", folder, *extra])
+                self.assertIn("refused", str(e.exception.code))
+
+    @unittest.skipUnless(VLLM, "TORCLM_VLLM_NVFP4 names vLLM's nvfp4_emulation_utils.py")
+    def test_vllm_dequantize_agrees(self):
+        with tempfile.TemporaryDirectory() as mo, tempfile.TemporaryDirectory() as ct:
+            write_checkpoint(mo)
+            write_ct_checkpoint(mo, ct)
+            _, state, names = nd.dequantize_with_names(ct)
+            differ, count, _ = nd.cross_check_vllm(ct, state, names, VLLM)
+            self.assertEqual(differ, [])
+            self.assertEqual(count, sum(state[n].numel() for n in names))
+            # A planted fault (nibbles swapped in one projection) is caught.
+            name = names[0]
+            w = state[name]
+            state[name] = w.view(w.shape[0], -1, 2).flip(-1).reshape(w.shape).contiguous()
+            differ, _, _ = nd.cross_check_vllm(ct, state, names, VLLM)
+            self.assertEqual(differ, [name])
+
+    def test_wrong_vllm_file_refused(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".py") as f:
+            f.write("x = 1\n")
+            f.flush()
+            with self.assertRaisesRegex(nd.Nvfp4Error, "sha256"):
+                nd.vllm_functions(f.name)
 
 
 @unittest.skipIf(torch is None, "needs torch and safetensors")

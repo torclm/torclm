@@ -522,13 +522,16 @@ fn resolved_precision() -> Result<&'static (PrecisionConfig, Option<String>), &'
                 kv: arg_value("--kv-cache-dtype").map_or(Ok(KvCacheChoice::Auto), |v| v.parse())?,
                 gemm_a: arg_value("--gemm-a").map_or(Ok(GemmInputChoice::Auto), |v| v.parse())?,
             };
-            let weights = match arg_value("--model-dir") {
-                Some(dir) => torclm_families::open(Path::new(&dir))
-                    .map_err(|e| format!("--model-dir: {e}"))?
-                    .weight_format(),
-                None => WeightFormat::Bf16,
+            let (weights, fp4_input_scales) = match arg_value("--model-dir") {
+                Some(dir) => {
+                    let family = torclm_families::open(Path::new(&dir))
+                        .map_err(|e| format!("--model-dir: {e}"))?;
+                    (family.weight_format(), family.fp4_input_scales())
+                }
+                None => (WeightFormat::Bf16, false),
             };
-            let config = PrecisionConfig::resolve(request, weights).map_err(|e| e.to_string())?;
+            let config = PrecisionConfig::resolve_for(request, weights, fp4_input_scales)
+                .map_err(|e| e.to_string())?;
             Ok((config, PrecisionConfig::auto_line(request, weights)))
         })
         .as_ref()

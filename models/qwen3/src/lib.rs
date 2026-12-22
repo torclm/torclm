@@ -137,6 +137,7 @@ impl Family for Qwen3 {
         let mut config = self.config.clone();
         config.weight_format = WeightFormat::Bf16;
         config.kv_cache_scales = false;
+        config.input_scales = false;
         Ok(Box::new(Qwen3::new(config)))
     }
 
@@ -159,6 +160,11 @@ impl Family for Qwen3 {
 
     fn weight_format(&self) -> WeightFormat {
         self.config.weight_format
+    }
+
+    /// NVFP4 with input scales: ModelOpt's files and Red Hat's W4A4 ones, not `-NVFP4A16`.
+    fn fp4_input_scales(&self) -> bool {
+        self.config.weight_format.is_nvfp4() && self.config.input_scales
     }
 
     fn weight_notes(&self, ckpt: &Checkpoint) -> Vec<String> {

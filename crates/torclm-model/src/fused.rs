@@ -95,6 +95,7 @@ mod tests {
                         file: PathBuf::from("a.st"),
                         offset: 0,
                         bytes: 4,
+                        inverted: false,
                     };
                     (n.to_string(), info)
                 })

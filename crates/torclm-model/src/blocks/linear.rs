@@ -326,6 +326,15 @@ pub(super) fn linear_with(
             let Some((_, a4)) = a8 else {
                 return Err(shape_error("linear", "W4A4 without a scratch".to_string()));
             };
+            if !(input_scale.is_finite() && input_scale > 0.0) {
+                return Err(shape_error(
+                    "linear",
+                    format!(
+                        "W4A4 needs a positive input scale, not {input_scale} (a weight-only \
+                         NVFP4 checkpoint has none)"
+                    ),
+                ));
+            }
             if rows == 0 {
                 return Ok(());
             }

@@ -100,6 +100,12 @@ fn place(
     let mut entries = BTreeMap::new();
     let mut jobs: Vec<FileJob> = Vec::new();
     for tensor in all {
+        if tensor.inverted {
+            return Err(LoadError::CompressedTensors {
+                tensor: tensor.name.clone(),
+                detail: "an inverted global scale is read on the host, never loaded".to_string(),
+            });
+        }
         let region = match member_of.get(tensor.name.as_str()) {
             None => alloc(&tensor.name, tensor.bytes)?,
             Some(&(index, at)) => {
@@ -226,6 +232,7 @@ mod tests {
             file: PathBuf::from(file),
             offset,
             bytes,
+            inverted: false,
         }
     }
 
@@ -262,6 +269,27 @@ mod tests {
         let mut spans: Vec<_> = entries.values().map(|(r, _)| (r.offset, r.bytes)).collect();
         spans.sort();
         assert!(spans.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0));
+    }
+
+    #[test]
+    fn an_inverted_scalar_is_never_placed() {
+        // compressed-tensors' global scales are read inverted on the host: placed as stored, the
+        // kernels would read the reciprocal of the value. Refused unless it is a host tensor.
+        let mut scalar = tensor("s.weight_scale_2", "a.st", 0, 4);
+        scalar.inverted = true;
+        let ckpt = checkpoint(vec![scalar, tensor("w", "a.st", 4, 8)]);
+        let mut layout = ArenaLayout::new(ckpt.device_bytes());
+        let refused = place(&ckpt, |n, b| layout.alloc(n, b)).err().unwrap();
+        assert!(
+            refused.to_string().contains("s.weight_scale_2"),
+            "{refused}"
+        );
+        let ckpt = ckpt
+            .with_host(vec!["s.weight_scale_2".to_string()])
+            .unwrap();
+        let mut layout = ArenaLayout::new(ckpt.device_bytes());
+        let placed = place(&ckpt, |n, b| layout.alloc(n, b)).unwrap();
+        assert!(placed.host["s.weight_scale_2"].inverted && placed.entries.len() == 1);
     }
 
     #[test]
