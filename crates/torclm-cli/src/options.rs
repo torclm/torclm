@@ -298,7 +298,7 @@ pub fn resolve_precision(
     family: &dyn Family,
 ) -> Result<Precision, CliError> {
     let weights = family.weight_format();
-    let config = PrecisionConfig::resolve_for(request, weights, family.fp4_input_scales())?;
+    let config = PrecisionConfig::resolve_for(request, weights, family.fp4_refusal().as_deref())?;
     let mut lines = vec![config.line()];
     lines.extend(PrecisionConfig::auto_line(request, weights));
     let bytes = family.state_spec().with_kv(config.kv).bytes_per_token();

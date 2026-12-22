@@ -215,6 +215,33 @@ fn ct_other_schemes_refused_with_the_scheme_named() {
     }
 }
 
+fn req(gemm_a: GemmInputChoice) -> PrecisionRequest {
+    PrecisionRequest {
+        exact: false,
+        kv: KvCacheChoice::Auto,
+        gemm_a,
+    }
+}
+
+/// `--gemm-a fp4` refused on `family` with `reason` in the message; `auto` and `bf16` W4A16.
+fn fp4_refused(family: &Qwen3, reason: &str) {
+    let resolve = |gemm_a| {
+        PrecisionConfig::resolve_for(
+            req(gemm_a),
+            WeightFormat::Nvfp4,
+            family.fp4_refusal().as_deref(),
+        )
+    };
+    let text = resolve(GemmInputChoice::Fp4).unwrap_err().to_string();
+    assert!(
+        text.contains("--gemm-a fp4") && text.contains(reason),
+        "{text}"
+    );
+    for choice in [GemmInputChoice::Auto, GemmInputChoice::Bf16] {
+        assert_eq!(resolve(choice).unwrap().gemm_a, GemmInput::Bf16);
+    }
+}
+
 #[test]
 fn ct_a16_refuses_gemm_a_fp4() {
     let config = Qwen3Config::parse(REDHAT_A16).unwrap();
@@ -222,29 +249,37 @@ fn ct_a16_refuses_gemm_a_fp4() {
     assert!(!config.input_scales);
     let family = Qwen3::new(config);
     assert!(!family.fp4_input_scales());
-    let req = |gemm_a| PrecisionRequest {
-        exact: false,
-        kv: KvCacheChoice::Auto,
-        gemm_a,
-    };
-    let resolve = |gemm_a| {
-        PrecisionConfig::resolve_for(req(gemm_a), WeightFormat::Nvfp4, family.fp4_input_scales())
-    };
-    let text = resolve(GemmInputChoice::Fp4).unwrap_err().to_string();
-    assert!(
-        text.contains("--gemm-a fp4") && text.contains("weight-only") && text.contains("W4A16"),
-        "{text}"
+    fp4_refused(&family, "not checked yet; use --gemm-a bf16");
+}
+
+#[test]
+fn ct_with_input_scales_refuses_gemm_a_fp4_too() {
+    // 0.6.0: W4A4 on compressed-tensors files is not checked, so refused even when the file
+    // ships input scales (Red Hat's 8B and 14B); W4A16 stays served.
+    let family = family(REDHAT);
+    assert!(family.fp4_input_scales());
+    fp4_refused(
+        &family,
+        "W4A4 on compressed-tensors checkpoints is not checked yet; use --gemm-a bf16",
     );
-    for choice in [GemmInputChoice::Auto, GemmInputChoice::Bf16] {
-        assert_eq!(resolve(choice).unwrap().gemm_a, GemmInput::Bf16);
-    }
-    // Red Hat's W4A4 files and NVIDIA's keep `--gemm-a fp4`.
+    // NVIDIA's ModelOpt files keep `--gemm-a fp4`.
+    let nvidia =
+        Qwen3::new(Qwen3Config::parse(include_str!("fixtures/config-nvfp4-nvidia.json")).unwrap());
+    assert_eq!(nvidia.fp4_refusal(), None);
     assert_eq!(
-        PrecisionConfig::resolve_for(req(GemmInputChoice::Fp4), WeightFormat::Nvfp4, true)
+        PrecisionConfig::resolve_for(req(GemmInputChoice::Fp4), WeightFormat::Nvfp4, None)
             .unwrap()
             .gemm_a,
         GemmInput::Fp4
     );
+}
+
+#[test]
+fn a_weight_only_modelopt_style_family_names_the_missing_scales() {
+    let mut config = Qwen3Config::parse(REDHAT_A16).unwrap();
+    config.compressed_tensors = false;
+    let text = Qwen3::new(config).fp4_refusal().unwrap();
+    assert!(text.contains("weight-only"), "{text}");
 }
 
 /// A tiny compressed-tensors NVFP4 checkpoint on disk (its `config.json` and one

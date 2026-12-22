@@ -138,6 +138,7 @@ impl Family for Qwen3 {
         config.weight_format = WeightFormat::Bf16;
         config.kv_cache_scales = false;
         config.input_scales = false;
+        config.compressed_tensors = false;
         Ok(Box::new(Qwen3::new(config)))
     }
 
@@ -165,6 +166,21 @@ impl Family for Qwen3 {
     /// NVFP4 with input scales: ModelOpt's files and Red Hat's W4A4 ones, not `-NVFP4A16`.
     fn fp4_input_scales(&self) -> bool {
         self.config.weight_format.is_nvfp4() && self.config.input_scales
+    }
+
+    /// Compressed-tensors files serve W4A16 only in 0.6.0; otherwise the default (input scales).
+    fn fp4_refusal(&self) -> Option<String> {
+        if self.config.compressed_tensors {
+            return Some(
+                "W4A4 on compressed-tensors checkpoints is not checked yet; use --gemm-a bf16"
+                    .to_string(),
+            );
+        }
+        (!self.fp4_input_scales()).then(|| {
+            "FP4 activations (W4A4) need the checkpoint's input scales; this NVFP4 checkpoint is \
+             weight-only (no input_scale): serve it with BF16 activations (W4A16, the default)"
+                .to_string()
+        })
     }
 
     fn weight_notes(&self, ckpt: &Checkpoint) -> Vec<String> {

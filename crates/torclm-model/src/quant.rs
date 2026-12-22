@@ -314,6 +314,15 @@ pub fn declares_input_scales(config: &Map<String, Value>) -> bool {
     }
 }
 
+/// True when `config.json`'s `quantization_config` is compressed-tensors' (Red Hat's NVFP4
+/// files).
+pub fn is_compressed_tensors(config: &Map<String, Value>) -> bool {
+    config
+        .get(FIELD)
+        .and_then(|q| q.get("quant_method"))
+        .is_some_and(|m| m == "compressed-tensors")
+}
+
 /// True when `config.json` declares KV cache scales (a ModelOpt `kv_cache_scheme`): the
 /// checkpoint then ships a `k_scale` and a `v_scale` per layer. Read after
 /// [`parse_quantization_config`] accepted the configuration.

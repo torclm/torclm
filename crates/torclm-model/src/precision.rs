@@ -246,24 +246,22 @@ impl PrecisionConfig {
         })
     }
 
-    /// [`PrecisionConfig::resolve`] for a checkpoint that does or does not ship the input scales
-    /// FP4 activations need (`fp4_input_scales`, `Family::fp4_input_scales`): `--gemm-a fp4` on
-    /// NVFP4 weights without them (a weight-only file, `-NVFP4A16`) is refused with the reason,
-    /// and `auto` never chooses FP4 activations there (it falls back to W4A16).
+    /// [`PrecisionConfig::resolve`] for a checkpoint that may not serve FP4 activations:
+    /// `fp4_refusal` is why (`Family::fp4_refusal`: a weight-only NVFP4 file has no input scales;
+    /// W4A4 on compressed-tensors files is not checked yet), or `None`. Then `--gemm-a fp4` is
+    /// refused with that reason, and `auto` never chooses FP4 activations (it falls back to
+    /// W4A16).
     pub fn resolve_for(
         req: PrecisionRequest,
         weights: WeightFormat,
-        fp4_input_scales: bool,
+        fp4_refusal: Option<&str>,
     ) -> Result<PrecisionConfig, ModelError> {
         let mut config = PrecisionConfig::resolve(req, weights)?;
-        if config.gemm_a == GemmInput::Fp4 && !fp4_input_scales {
+        if config.gemm_a == GemmInput::Fp4
+            && let Some(why) = fp4_refusal
+        {
             if req.gemm_a == GemmInputChoice::Fp4 {
-                return Err(ModelError::Precision(
-                    "`--gemm-a fp4`: FP4 activations (W4A4) need the checkpoint's input scales; \
-                     this NVFP4 checkpoint is weight-only (no input_scale, e.g. -NVFP4A16): \
-                     serve it with BF16 activations (W4A16, the default)"
-                        .to_string(),
-                ));
+                return Err(ModelError::Precision(format!("`--gemm-a fp4`: {why}")));
             }
             config.gemm_a = GemmInput::Bf16;
         }
