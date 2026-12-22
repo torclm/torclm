@@ -13,6 +13,7 @@ Qwen3 with NVFP4 weights (0.6.0, in preparation). The 8B checkpoint is served an
 - **W4A4, opt-in** (`--gemm-a fp4`): on the tensor-core GEMM route the activations are quantized to NVFP4 with the projection's static `input_scale` and multiplied on the FP4 tensor cores (`mxf4nvf4`, reached through the one inline-PTX module, `fp4mma`; a new `xtask rules` rule refuses inline PTX anywhere else), the output scaled by `input_scale × weight_scale_2`. A lossy mode with its own references and tolerances, fixed before its first forward pass. The route decides, not the kind of row: a decode row in a step of more than 16 rows also gets FP4 activations. Refused on any weights but NVFP4 and under `--exact`; `--gemm-a fp8` is refused on NVFP4 weights ([serving](docs/serving.md#precision)). The prefix cache does not share blocks between the two modes.
 - `auto` on NVFP4 weights chooses W4A16 and an FP8 KV cache, and the start-up line says so. W4A4 is not the default because its first token is 14 to 23 % sooner (8B: 4K prompt 1.11 to 0.85 s, 32K 14.6 to 12.6 s, decode unchanged) but its end-to-end check is weaker, its quality against BF16 on the references' side is a little lower, and its bits depend on the batch.
 - `torclm bench` counts NVFP4 weights at 0.5625 bytes a weight (the packed value and its block scale), so the decode lines' share of the memory ceiling is comparable across weight formats ([measuring speed](docs/bench.md)).
+- **Red Hat's compressed-tensors NVFP4 checkpoints**, W4A16 only (`RedHatAI/Qwen3-8B-NVFP4` at `312e3de7`, `-14B-NVFP4` at `fa493584`, `-32B-NVFP4A16` at `024ca492`): read under ModelOpt's names, the global scales (stored inverted) inverted once in FP32 at load, then the same checks and kernels. The 8B has no reference set of its own: a run is bit for bit its dequantized copy (`dequant_equals_script`, `nvfp4_model_equals_dequantized_copy`), and the dequantization script agrees with vLLM's on every projection. The 8B and 14B load, answer and call tools; the 32B weight-only file is read by the same code and was not run. `--gemm-a fp4` is refused on them: W4A4 on these files is not checked yet. Any other compressed-tensors scheme is refused with its format named ([checkpoints](docs/checkpoints.md#nvfp4-checkpoints)).
 - The 14B and 32B NVIDIA checkpoints (`nvidia/Qwen3-14B-NVFP4` at `bc39319a`, `nvidia/Qwen3-32B-NVFP4` at `16426c6e`) run: loaded, answered a chat, a streamed chat and a tool call (parsed `tool_calls`) in both modes, a 2,303-token prompt summarised, 22 and 10.5 tokens/s for one request. They are not checked against references ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs)).
 
 ### Speed (`nvidia/Qwen3-8B-NVFP4`, receipts in [measuring speed](docs/bench.md#nvfp4-weights-receipts-of-060s-code))
@@ -21,7 +22,7 @@ One request decodes at 39.0 tokens/s after a short prompt (36 was the target) an
 
 ### Not in this release
 
-- Red Hat's `compressed-tensors` NVFP4 checkpoints are not served: a different layout and an inverted global scale.
+- W4A4 (`--gemm-a fp4`) on Red Hat's compressed-tensors checkpoints: refused until it has its own check.
 - Fused activation quantizers for W4A4 (the quantization is a separate kernel, about 42 ms of the 0.85 s above).
 
 ## [0.5.0] - 2026-12-20

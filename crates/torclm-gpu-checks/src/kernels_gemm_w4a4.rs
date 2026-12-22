@@ -296,6 +296,16 @@ fn gemm_w4a4_on_checkpoint_tiles(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
         );
         return Ok(());
     }
+    if !ckpt
+        .tensors
+        .contains_key(&format!("{layer}{}input_scale", names[0]))
+    {
+        println!(
+            "INFO gemm_w4a4_on_checkpoint_tiles: nothing to check, the checkpoint is weight-only \
+             NVFP4 (no input_scale)"
+        );
+        return Ok(());
+    }
     let w4a4 = GemmW4a4Kernels::load(gpu.context()).map_err(text)?;
     let read = |name: String| ckpt.read_tensor_bytes(&name).map_err(text);
     let scalar = |name: String| -> Result<f32, String> {

@@ -31,6 +31,7 @@ fn checkpoint(tensors: Vec<(String, Vec<u64>)>) -> Checkpoint {
                 file: PathBuf::from("model.safetensors"),
                 offset,
                 bytes,
+                inverted: false,
             };
             offset += bytes;
             (name, info)
@@ -371,6 +372,7 @@ fn listed(listing: &str) -> Checkpoint {
             file: PathBuf::from("model.safetensors"),
             offset,
             bytes,
+            inverted: false,
         };
         offset += bytes;
         ckpt.tensors.insert(name, info);

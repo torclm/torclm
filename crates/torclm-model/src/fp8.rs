@@ -166,6 +166,7 @@ mod tests {
             file: PathBuf::from("model.safetensors"),
             offset: 0,
             bytes,
+            inverted: false,
         }
     }
 

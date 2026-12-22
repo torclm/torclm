@@ -59,6 +59,7 @@ fn listed() -> Checkpoint {
             file: PathBuf::from("model.safetensors"),
             offset,
             bytes,
+            inverted: false,
         };
         offset += bytes;
         tensors.insert(name, info);
@@ -139,24 +140,6 @@ fn ignore_must_be_lm_head_only() {
         let (field, _) = refused(&quant_with("/ignore", ignore));
         assert_eq!(field, "quantization_config.ignore");
     }
-}
-
-#[test]
-fn compressed_tensors_nvfp4_refused_with_format_named() {
-    // The shape of Red Hat's configuration (compressed-tensors' NVFP4), refused until it is read.
-    let mut config: Value = serde_json::from_str(NVFP4).unwrap();
-    config["quantization_config"] = json!({
-        "quant_method": "compressed-tensors",
-        "format": "nvfp4-pack-quantized",
-        "config_groups": {},
-        "ignore": ["lm_head"]
-    });
-    let (field, detail) = refused(&config.to_string());
-    assert_eq!(field, "quantization_config.format");
-    assert!(detail.contains("nvfp4-pack-quantized"), "{detail}");
-    config["quantization_config"]["format"] = json!("float-quantized");
-    let (field, _) = refused(&config.to_string());
-    assert_eq!(field, "quantization_config.quant_method");
 }
 
 #[test]

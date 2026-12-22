@@ -96,6 +96,11 @@ pub struct TensorInfo {
     pub offset: u64,
     /// Length of the data in bytes.
     pub bytes: u64,
+    /// The file stores the reciprocal of this FP32 scalar (compressed-tensors' NVFP4 global
+    /// scales, opened under ModelOpt's names: [`crate::quant::compressed_tensors`]):
+    /// [`TensorInfo::read_bytes`] gives `1 / x`, rounded once in FP32. Such a tensor is read on
+    /// the host only; the loader refuses to place it in the arena.
+    pub inverted: bool,
 }
 
 /// A checkpoint's tensors, validated against their files, ready to load.
@@ -117,18 +122,24 @@ pub struct Checkpoint {
 impl TensorInfo {
     /// The tensor's bytes, read from its file on the CPU (scales at bind time, references and
     /// checks; the engine loads weights with [`load`](crate::load)).
+    /// An [`TensorInfo::inverted`] scalar's bytes are those of `1 / x`, `x` the stored value.
     pub fn read_bytes(&self) -> Result<Vec<u8>, LoadError> {
         let file = open_regular(&self.file)?;
         let mut bytes = vec![0u8; usize_of(self.bytes, &self.file)?];
         file.read_exact_at(&mut bytes, self.offset)
             .map_err(|e| io(&self.file, e))?;
+        if self.inverted {
+            return crate::quant::compressed_tensors::invert_scalar(&self.name, &bytes);
+        }
         Ok(bytes)
     }
 }
 
 impl Checkpoint {
     /// Reads and validates the checkpoint in `dir`: `model.safetensors.index.json` and its shards
-    /// if the index exists, otherwise `model.safetensors`. Reads headers only.
+    /// if the index exists, otherwise `model.safetensors`. Reads headers only (and `config.json`,
+    /// when present, for its `quantization_config`: a compressed-tensors NVFP4 checkpoint is
+    /// opened under ModelOpt's tensor names, [`crate::quant::compressed_tensors`]).
     pub fn open(dir: &Path) -> Result<Checkpoint, LoadError> {
         let index = dir.join(INDEX_FILE);
         let single = dir.join(SINGLE_FILE);
@@ -143,6 +154,13 @@ impl Checkpoint {
             return Err(LoadError::NoCheckpoint {
                 dir: dir.to_path_buf(),
             });
+        };
+        // compressed-tensors' NVFP4 files are opened under ModelOpt's names, their global scales
+        // inverted on read: everything past this point sees one NVFP4 layout.
+        let tensors = if crate::quant::compressed_tensors::declared_in(dir) {
+            crate::quant::compressed_tensors::modelopt_view(tensors)?
+        } else {
+            tensors
         };
         Ok(Checkpoint {
             dir: dir.to_path_buf(),
@@ -423,6 +441,7 @@ fn read_header(path: &Path) -> Result<Vec<TensorInfo>, LoadError> {
             file: path.to_path_buf(),
             offset,
             bytes,
+            inverted: false,
         });
     }
     // The data section must end where the file does: trailing bytes mean a wrong or damaged file.

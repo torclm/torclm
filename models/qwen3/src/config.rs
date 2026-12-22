@@ -6,7 +6,10 @@
 //! biases) gives plausible but wrong text, the worst kind of failure.
 
 use serde_json::{Map, Value};
-use torclm_model::quant::{declares_kv_cache_scales, parse_quantization_config};
+use torclm_model::quant::{
+    declares_input_scales, declares_kv_cache_scales, is_compressed_tensors,
+    parse_quantization_config,
+};
 use torclm_model::{HfOverrides, ModelError, ModelShape, WeightFormat, Yarn};
 
 /// The values of `config.json` the forward pass uses.
@@ -41,6 +44,13 @@ pub struct Qwen3Config {
     /// The checkpoint ships a `k_scale` and a `v_scale` per layer (a ModelOpt
     /// `kv_cache_scheme`): checked and not used (an FP8 KV cache computes its own scales).
     pub kv_cache_scales: bool,
+    /// The checkpoint ships a static input scale per projection (ModelOpt's `input_scale`,
+    /// compressed-tensors' `input_global_scale`), which FP4 activations (W4A4) need: false for a
+    /// weight-only NVFP4 file (`-NVFP4A16`), which serves W4A16 only.
+    pub input_scales: bool,
+    /// The checkpoint is compressed-tensors' (Red Hat's NVFP4 files): served in W4A16 only in
+    /// 0.6.0, W4A4 on it not being checked yet.
+    pub compressed_tensors: bool,
     /// `--hf-overrides` (YaRN), checked against this configuration; empty unless given.
     pub hf_overrides: HfOverrides,
     /// For checks only, never from the command line: the RoPE `pos_freq` of each pair
@@ -172,6 +182,8 @@ impl Qwen3Config {
             // quantized), so the check below holds for both.
             weight_format: parse_quantization_config(fields)?,
             kv_cache_scales: declares_kv_cache_scales(fields),
+            input_scales: declares_input_scales(fields),
+            compressed_tensors: is_compressed_tensors(fields),
             hf_overrides: HfOverrides::default(),
             rope_pos_freqs: None,
         };

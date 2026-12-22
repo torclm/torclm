@@ -17,8 +17,10 @@
 //! weights and input activations are 4-bit floats (E2M1) in groups of 16 values with static
 //! scales, `ignore` exactly `["lm_head"]`, and a `kv_cache_scheme`, if any, of 8-bit floats with
 //! static scales. Each projection ships its packed values (two a byte), one E4M3 block scale per
-//! 16 values and one FP32 global scale ([`crate::nvfp4`]). compressed-tensors' NVFP4 files are
-//! refused with their format named.
+//! 16 values and one FP32 global scale ([`crate::nvfp4`]). compressed-tensors' NVFP4 files
+//! (Red Hat's, `format: nvfp4-pack-quantized`) are the same format under other names, their
+//! global scales stored inverted ([`compressed_tensors`]); any other compressed-tensors scheme is
+//! refused with its format named.
 //!
 //! The weight format belongs to the checkpoint, not to the precision configuration: the engine
 //! computes with BF16 activations by default (W8A16, W4A16), so `--exact` changes nothing here.
@@ -26,6 +28,8 @@
 use serde_json::{Map, Value};
 
 use crate::ModelError;
+
+pub mod compressed_tensors;
 
 /// How a checkpoint stores the projections of its layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -163,12 +167,12 @@ pub fn parse_quantization_config(config: &Map<String, Value>) -> Result<WeightFo
         Some("fp8") => fine_grained_fp8(q),
         Some("modelopt") if q.get("quant_algo") == Some(&Value::from("NVFP4")) => modelopt_nvfp4(q),
         Some("modelopt") => modelopt_fp8(q),
-        Some("compressed-tensors") => Err(compressed_tensors(q)),
+        Some("compressed-tensors") => compressed_tensors::parse(q),
         _ => Err(refuse(
             &format!("{FIELD}.quant_method"),
             format!(
-                "{}; this engine reads \"fp8\" (128 x 128 block scales) and \"modelopt\" \
-                 (FP8, per-tensor scales; NVFP4)",
+                "{}; this engine reads \"fp8\" (128 x 128 block scales), \"modelopt\" \
+                 (FP8, per-tensor scales; NVFP4) and \"compressed-tensors\" (NVFP4)",
                 q.get("quant_method")
                     .map_or_else(|| "missing".to_string(), Value::to_string)
             ),
@@ -285,27 +289,6 @@ fn static_nvfp4(scheme: &Map<String, Value>, path: &str) -> Result<(), ModelErro
     equals(scheme, path, "dynamic", &Value::from(false))
 }
 
-/// The refusal of a compressed-tensors configuration: its NVFP4 files (`format`
-/// `nvfp4-pack-quantized`, Red Hat's) named as not read yet, anything else as not read.
-fn compressed_tensors(q: &Map<String, Value>) -> ModelError {
-    let format = q.get("format").and_then(Value::as_str);
-    if format == Some("nvfp4-pack-quantized") {
-        return refuse(
-            &format!("{FIELD}.format"),
-            "\"nvfp4-pack-quantized\" (compressed-tensors NVFP4) is not read yet; this engine \
-             reads ModelOpt's NVFP4 (quant_method \"modelopt\", quant_algo \"NVFP4\")",
-        );
-    }
-    refuse(
-        &format!("{FIELD}.quant_method"),
-        format!(
-            "\"compressed-tensors\" (format {}); this engine reads \"fp8\" and \"modelopt\"",
-            q.get("format")
-                .map_or_else(|| "missing".to_string(), Value::to_string)
-        ),
-    )
-}
-
 /// A ModelOpt scheme of 8-bit floats with static scales: `num_bits` 8, `type` `float`,
 /// `dynamic` false.
 fn static_fp8(scheme: &Map<String, Value>, path: &str) -> Result<(), ModelError> {
@@ -313,6 +296,31 @@ fn static_fp8(scheme: &Map<String, Value>, path: &str) -> Result<(), ModelError>
     equals(scheme, path, "num_bits", &Value::from(8))?;
     equals(scheme, path, "type", &Value::from("float"))?;
     equals(scheme, path, "dynamic", &Value::from(false))
+}
+
+/// True when `config.json` declares a static input (activation) scale per projection, which FP4
+/// activations (W4A4) multiply by: every ModelOpt configuration (`input_scale`), and a
+/// compressed-tensors NVFP4 one with input activations (`input_global_scale`); false for BF16,
+/// `fp8` block scales and compressed-tensors' weight-only files (`-NVFP4A16`). Read after
+/// [`parse_quantization_config`] accepted the configuration.
+pub fn declares_input_scales(config: &Map<String, Value>) -> bool {
+    let Some(q) = config.get(FIELD).and_then(Value::as_object) else {
+        return false;
+    };
+    match q.get("quant_method").and_then(Value::as_str) {
+        Some("modelopt") => true,
+        Some("compressed-tensors") => compressed_tensors::declares_input_scales(q),
+        _ => false,
+    }
+}
+
+/// True when `config.json`'s `quantization_config` is compressed-tensors' (Red Hat's NVFP4
+/// files).
+pub fn is_compressed_tensors(config: &Map<String, Value>) -> bool {
+    config
+        .get(FIELD)
+        .and_then(|q| q.get("quant_method"))
+        .is_some_and(|m| m == "compressed-tensors")
 }
 
 /// True when `config.json` declares KV cache scales (a ModelOpt `kv_cache_scheme`): the

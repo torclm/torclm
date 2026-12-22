@@ -317,7 +317,9 @@ fn layout(c: &Qwen3Config) -> Vec<Expected> {
             all.push(tensor(name.clone(), vec![n, k / 2], Dtype::U8, false));
             all.push(tensor(scale, vec![n, k / group], Dtype::F8E4M3, false));
             all.push(scalar(format!("{base}weight_scale_2")));
-            all.push(scalar(format!("{base}input_scale")));
+            if c.input_scales {
+                all.push(scalar(format!("{base}input_scale")));
+            }
             kv_scales(&mut all, &base);
             continue;
         }
@@ -388,7 +390,7 @@ pub fn weight_notes(ckpt: &Checkpoint) -> Vec<String> {
 }
 
 /// Refuses an NVFP4 checkpoint whose fused partners (q, k and v; gate and up) do not share one
-/// `weight_scale_2` and one `input_scale`, or whose scalar is not a positive finite number
+/// `weight_scale_2` and one `input_scale` (when it ships input scales), or whose scalar is not a positive finite number
 /// (`o_proj` and `down_proj` included), naming the fused region: the engine keeps one global
 /// scale per fused region, so a file where they differ cannot be served right. `read(name)`
 /// gives an FP32 scalar tensor's value. Nothing to check (`Ok`) for another format. Run before
@@ -409,8 +411,13 @@ pub fn check_nvfp4_scalars(
             (gate_up, vec![n.gate_proj, n.up_proj]),
             (n.down_proj.clone(), vec![n.down_proj]),
         ];
+        let scalars: &[&str] = if c.input_scales {
+            &["weight_scale_2", "input_scale"]
+        } else {
+            &["weight_scale_2"]
+        };
         for (region, members) in regions {
-            for what in ["weight_scale_2", "input_scale"] {
+            for &what in scalars {
                 let values = members
                     .iter()
                     .map(|m| {

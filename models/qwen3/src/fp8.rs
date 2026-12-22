@@ -245,6 +245,7 @@ mod tests {
                 file: PathBuf::from("model.safetensors"),
                 offset: 0,
                 bytes: 4,
+                inverted: false,
             };
             Ok((info, value.to_le_bytes().to_vec()))
         })
@@ -272,6 +273,7 @@ mod tests {
             file: PathBuf::from("model.safetensors"),
             offset: 0,
             bytes: bytes.len() as u64,
+            inverted: false,
         };
         (info, bytes)
     }

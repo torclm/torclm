@@ -428,6 +428,8 @@ pin is fetched beside the run (never committed here: other projects' code is rea
 not copied), checked by its SHA-256, and executed as it is, its package-relative imports given by
 stand-ins that `dequantize` does not call (`modelopt_module`).
 
+**compressed-tensors (Red Hat's files).** `--compressed-tensors` reads `RedHatAI/Qwen3-*-NVFP4` under ModelOpt's names, the two global scales inverted once in FP32, as the engine does; `--cross-check-vllm <nvfp4_emulation_utils.py>` compares every projection with vLLM's `dequantize_nvfp4_linear_weight(..., invert_global_scales=True)` at `4d0793d8`, run from its file (vLLM's -0 for a zero weight is counted, not failed). `oracles/redhat-qwen3-8b-nvfp4/` holds the 8B's hashes only: that file has no reference set of its own in 0.6.0 (its check is bit identity with its dequantized copy). `test_nvfp4_dequantize.py` runs the vLLM comparison when `TORCLM_VLLM_NVFP4` names that file.
+
 **References.** `generate.py --dequantize-nvfp4` as `--dequantize-fp8` above: the state built in
 memory, `weights` "nvfp4 e2m1 dequantized to bf16", `nvfp4_dequantize_py_sha256`,
 `dequantized_sha256`. The sets, for `nvidia/Qwen3-8B-NVFP4` at `ccd10a893cbca613259517c3efe08e151ddf2b8e`
