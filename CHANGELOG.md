@@ -4,6 +4,26 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+Qwen3 with NVFP4 weights (0.6.0, in preparation). The 8B checkpoint is served and checked, in two modes; the 14B and 32B ones run.
+
+### Added
+
+- **NVFP4 weights** (`nvidia/Qwen3-8B-NVFP4` at `ccd10a89`, ModelOpt's format): the seven projections of each layer as packed E2M1 values with one E4M3 scale per 16 values and one FP32 global scale per fused region (q, k, v; gate, up), the embedding, norms and `lm_head` in BF16. The loader refuses, before anything is allocated, a file whose fused partners differ in their global scale or `input_scale`, and a NaN or negative block scale, naming the tensor ([checkpoints](docs/checkpoints.md#nvfp4-checkpoints)). The start-up line prints `weights nvfp4 e2m1, 16-value e4m3 scales, per-tensor fp32 scale`.
+- **W4A16, the default** (`--gemm-a bf16`, and what `auto` and `--exact` choose): NVFP4 variants of the decode GEMV, the 2-to-16-row GEMV and the tensor-core prompt GEMM dequantize each weight in registers by ModelOpt's rule and then compute as the BF16 kernels do, so a run is, bit for bit, a run of the checkpoint's dequantized BF16 copy: `dequant_equals_script` holds every projection to the SHA-256 recorded for ModelOpt's own dequantization, and `nvfp4_model_equals_dequantized_copy` holds the logits to the copy's on the oracle prompts, in both routes. The NVFP4 GEMVs join the PDL kernels and the decode graphs.
+- **W4A4, opt-in** (`--gemm-a fp4`): on the tensor-core GEMM route the activations are quantized to NVFP4 with the projection's static `input_scale` and multiplied on the FP4 tensor cores (`mxf4nvf4`, reached through the one inline-PTX module, `fp4mma`; a new `xtask rules` rule refuses inline PTX anywhere else), the output scaled by `input_scale × weight_scale_2`. A lossy mode with its own references and tolerances, fixed before its first forward pass. The route decides, not the kind of row: a decode row in a step of more than 16 rows also gets FP4 activations. Refused on any weights but NVFP4 and under `--exact`; `--gemm-a fp8` is refused on NVFP4 weights ([serving](docs/serving.md#precision)). The prefix cache does not share blocks between the two modes.
+- `auto` on NVFP4 weights chooses W4A16 and an FP8 KV cache, and the start-up line says so. W4A4 is not the default because its first token is 14 to 23 % sooner (8B: 4K prompt 1.11 to 0.85 s, 32K 14.6 to 12.6 s, decode unchanged) but its end-to-end check is weaker, its quality against BF16 on the references' side is a little lower, and its bits depend on the batch.
+- `torclm bench` counts NVFP4 weights at 0.5625 bytes a weight (the packed value and its block scale), so the decode lines' share of the memory ceiling is comparable across weight formats ([measuring speed](docs/bench.md)).
+- The 14B and 32B NVIDIA checkpoints (`nvidia/Qwen3-14B-NVFP4` at `bc39319a`, `nvidia/Qwen3-32B-NVFP4` at `16426c6e`) run: loaded, answered a chat, a streamed chat and a tool call (parsed `tool_calls`) in both modes, a 2,303-token prompt summarised, 22 and 10.5 tokens/s for one request. They are not checked against references ([Qwen3](docs/qwen3.md#the-checkpoints-it-runs)).
+
+### Speed (`nvidia/Qwen3-8B-NVFP4`, receipts in [measuring speed](docs/bench.md#nvfp4-weights-receipts-of-060s-code))
+
+One request decodes at 39.0 tokens/s after a short prompt (36 was the target) and 24.6 at a 32K context (target 25, missed by 1.6 %); four requests at 119.6 and eight at 191.4 tokens/s on short prompts; a 4K prompt's first token takes 1.115 s in W4A16 (target 1.1 s, missed by 1.4 %) and 0.85 s in W4A4 (target 0.6 s, missed). Qwen's FP8 checkpoint decodes at 26.9 tokens/s on the same day (measured on 22 December), as in 0.5.0 within noise (26.8). The comparison with FP8 at four and eight requests is not made in this entry.
+
+### Not in this release
+
+- Red Hat's `compressed-tensors` NVFP4 checkpoints are not served: a different layout and an inverted global scale.
+- Fused activation quantizers for W4A4 (the quantization is a separate kernel, about 42 ms of the 0.85 s above).
+
 ## [0.5.0] - 2026-12-20
 
 Decode steps reach the GPU with less waiting: CUDA graphs and programmatic dependent launch (PDL), both on by default. The answers are the same as 0.4.0's, token for token and bit for bit: every line of 0.4.0's full GPU checks at the checkpoints' defaults comes out identical with both mechanisms on, with each alone, and with both off. With either FP8 checkpoint one request decodes 2.3 to 3.1 % faster (26.8 tokens/s after a short prompt instead of 26.0-26.1, 19.2 at a 32K context instead of 18.8), four and eight requests 1 to 3.5 % faster on every other line, and BF16 one request 1.1 to 1.5 % faster. One line is slower: four requests at a 1K context, 1.1 to 1.2 % below 0.4.0 on both FP8 checkpoints. First tokens are unchanged ([launch](docs/serving.md#launch), [measuring speed](docs/bench.md#graphs-and-pdl-receipts-of-050s-code)).
