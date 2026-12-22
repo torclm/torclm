@@ -297,6 +297,16 @@ registers = 72
 local_bytes = 0
 shared_bytes = 16384
 
+[gemm_w4a4_quantize]
+registers = 34
+local_bytes = 0
+shared_bytes = 0
+
+[gemm_w4a4_mma]
+registers = 138
+local_bytes = 0
+shared_bytes = 18432
+
 [gemm_mma_nvfp4_small]
 registers = 44
 local_bytes = 0
