@@ -425,6 +425,26 @@ pub fn check_nvfp4_scalars(
     Ok(())
 }
 
+/// Refuses an NVFP4 checkpoint with a NaN or negative E4M3 block scale in any projection's
+/// `weight_scale` (`torclm_model::nvfp4::check_block_scales`), naming the tensor; `read(name)`
+/// gives a tensor's bytes. Nothing to check for another format. 434 MB on the 8B checkpoint, read
+/// once before the load.
+pub fn check_nvfp4_block_scales(
+    c: &Qwen3Config,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, ModelError>,
+) -> Result<(), ModelError> {
+    if !c.weight_format.is_nvfp4() {
+        return Ok(());
+    }
+    for layer in 0..c.num_hidden_layers {
+        for weight in projection_names(layer) {
+            let name = beside(&weight, "weight_scale");
+            torclm_model::nvfp4::check_block_scales(&name, &read(&name)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a checkpoint that is not exactly the expected tensors: the first missing one (in
 /// model order), then one of the wrong shape or dtype, then the first extra one (in name order).
 /// The dtypes are the format's: all BF16, or the projections e4m3 with their scales (module

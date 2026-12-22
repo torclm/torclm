@@ -29,8 +29,7 @@ pub enum Rule {
     /// `torclm-engine` or a model family, where every allocation goes through
     /// `torclm_gpu::alloc` (which counts them: a step must make none).
     DeviceAlloc,
-    /// Inline assembly (`ptx_asm!`, `asm!`, `global_asm!`) outside `INLINE_ASM_FILE`, the one
-    /// module the design allows it (`fp4mma`).
+    /// Inline assembly outside `INLINE_ASM_FILE`, the one module allowed it (`fp4mma`).
     InlineAsm,
 }
 
@@ -352,10 +351,7 @@ fn check_file(rel: &Path, text: &str, out: &mut Vec<Violation>) {
 
     if !is_self && unix != INLINE_ASM_FILE {
         for (i, line) in code_lines(text) {
-            if ["ptx_asm", "asm", "global_asm"].iter().any(|m| {
-                line.match_indices(&format!("{m}!"))
-                    .any(|(j, _)| !line[..j].chars().next_back().is_some_and(is_ident))
-            }) {
+            if inline_asm(line) {
                 push(
                     i,
                     Rule::InlineAsm,
@@ -368,6 +364,18 @@ fn check_file(rel: &Path, text: &str, out: &mut Vec<Violation>) {
     if let Some(module) = kernel_module(&unix) {
         check_kernel_prefix(text, module, &mut push);
     }
+}
+
+/// A line calling `ptx_asm`, `asm` or `global_asm` (spaces before `!` too) or importing one.
+fn inline_asm(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    let import = line.trim_start().starts_with("use ") || line.trim_start().starts_with("pub use ");
+    ["ptx_asm", "asm", "global_asm"].iter().any(|m| {
+        (import && contains_word(line, m))
+            || compact
+                .match_indices(&format!("{m}!"))
+                .any(|(j, _)| !compact[..j].chars().next_back().is_some_and(is_ident))
+    })
 }
 
 /// The sources whose device allocations must go through `torclm_gpu::alloc`.

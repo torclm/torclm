@@ -115,7 +115,8 @@ pub fn dequantize_reference(
     for (i, &byte) in packed.iter().enumerate() {
         // Byte i holds values 2i (low nibble) and 2i + 1 (high nibble); both are in the group of
         // value 2i, since a group is 16 values and starts at an even index.
-        let scale = e4m3_to_f32(scales[2 * i / GROUP]).unwrap_or(f32::NAN);
+        let scale = e4m3_to_f32(scales[2 * i / GROUP])
+            .expect("check_block_scales refused every NaN byte above");
         let per_block = scale * global;
         for nibble in [byte & 0x0f, byte >> 4] {
             out.push(Bf16::from_f32(e2m1_weight(nibble) * per_block));
@@ -126,7 +127,9 @@ pub fn dequantize_reference(
 
 /// Refuses (naming `name`) an E4M3 block scale that is a NaN (`0x7f`, `0xff`) or negative (the
 /// sign bit set, `-0` excepted): a block scale is positive, and either would give plausible but
-/// wrong weights. Checks every byte: a check run's scan of a checkpoint, not a load-time step.
+/// wrong weights. Zero scales (`0x00`, and `-0`, `0x80`) are accepted: an all-zero block has one,
+/// and a `-0` scale gives zero weights, as ModelOpt's dequantization does. The family scans every
+/// block scale with it before a load (`Family::check_values`).
 pub fn check_block_scales(name: &str, scales: &[u8]) -> Result<(), ModelError> {
     match scales
         .iter()

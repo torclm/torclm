@@ -25,7 +25,7 @@ impl Tree {
         // Unsafe and InlineAsm rules.
         let content = content
             .replace("UNSAFE", "uns\x61fe")
-            .replace("ASM!", "\x61sm!");
+            .replace("ASM", "\x61sm");
         fs::write(path, content).unwrap();
         self
     }
@@ -437,6 +437,10 @@ fn inline_asm_only_in_fp4mma() {
         "fn h() { ptx_ASM!(\"x\") }\n",
     );
     t.file(
+        "crates/torclm-kernels/src/c.rs",
+        "use cuda_device::{kernel, ptx_ASM as p};\nfn k() { core::arch::ASM !(\"nop\") }\n",
+    );
+    t.file(
         "crates/torclm-kernels/src/b.rs",
         "// ptx_ASM!(\"x\")\nfn my_asm() {}\n",
     );
@@ -448,6 +452,8 @@ fn inline_asm_only_in_fp4mma() {
     assert_eq!(
         found,
         [
+            "crates/torclm-kernels/src/c.rs",
+            "crates/torclm-kernels/src/c.rs",
             "crates/torclm-kernels/src/gemm.rs",
             "crates/torclm-model/tests/a.rs"
         ]

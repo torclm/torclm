@@ -180,18 +180,15 @@ impl Family for Qwen3 {
         weights::scale_grid_bytes(&self.config)
     }
 
-    /// The default checks, then, for NVFP4, the fused partners' shared scalars
-    /// ([`check_nvfp4_scalars`]), read from their files: before anything is allocated.
-    fn loadable(&self, ckpt: &Checkpoint) -> Result<Checkpoint, ModelError> {
-        self.check_weights(ckpt)?;
+    /// For NVFP4: the fused partners' shared scalars ([`check_nvfp4_scalars`]) and every block
+    /// scale scanned for NaN or negative bytes ([`weights::check_nvfp4_block_scales`]), read from
+    /// their files before anything is allocated.
+    fn check_values(&self, ckpt: &Checkpoint) -> Result<(), ModelError> {
         check_nvfp4_scalars(&self.config, |name| {
             let bytes = ckpt.read_tensor_bytes(name)?;
             torclm_model::nvfp4::f32_scalar(name, &bytes)
         })?;
-        Ok(ckpt
-            .without(&self.skipped_tensors())
-            .with_fused(self.fused_weights())?
-            .with_host(self.host_tensors())?)
+        weights::check_nvfp4_block_scales(&self.config, |name| Ok(ckpt.read_tensor_bytes(name)?))
     }
 
     /// The forward pass; refused for NVFP4 weights, whose kernels are not built yet (the

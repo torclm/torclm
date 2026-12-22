@@ -277,6 +277,17 @@ fn memory_plan_counts_packed_bytes() {
 /// heads and one key/value head of 128), intermediate 384, vocabulary 256; every global scale
 /// `global(name)` and every input scale `input(name)`.
 fn write_tiny(dir: &Path, global: &dyn Fn(&str) -> f32, input: &dyn Fn(&str) -> f32) -> Qwen3 {
+    write_tiny_with(dir, global, input, None)
+}
+
+/// [`write_tiny`], with the block scale byte `bad.1` planted at index 5 of the `weight_scale` of
+/// the projection whose name contains `bad.0`.
+fn write_tiny_with(
+    dir: &Path,
+    global: &dyn Fn(&str) -> f32,
+    input: &dyn Fn(&str) -> f32,
+    bad: Option<(&str, u8)>,
+) -> Qwen3 {
     let mut config: Value = serde_json::from_str(NVFP4).unwrap();
     for (key, value) in [
         ("hidden_size", 256),
@@ -308,7 +319,13 @@ fn write_tiny(dir: &Path, global: &dyn Fn(&str) -> f32, input: &dyn Fn(&str) -> 
                 format!("{base}weight_scale"),
                 safetensors::Dtype::F8_E4M3,
                 vec![n, k / 16],
-                vec![0x38; n * k / 16],
+                {
+                    let mut scales = vec![0x38; n * k / 16];
+                    if let Some((_, byte)) = bad.filter(|(w, _)| name.contains(w)) {
+                        scales[5] = byte;
+                    }
+                    scales
+                },
             ));
             for (scalar, value) in [
                 ("weight_scale_2", global(&name)),
@@ -423,4 +440,42 @@ impl Headers for Qwen3 {
             .with_host(self.host_tensors())
             .unwrap()
     }
+}
+
+#[test]
+fn nan_or_negative_block_scale_refused() {
+    // On the load path: `Family::loadable` scans every block scale before anything is allocated
+    // (the CPU reference's own refusal is tested in `torclm_model::nvfp4`).
+    let dir = tempfile::tempdir().unwrap();
+    for (which, byte) in [("down_proj", 0x7f), ("q_proj", 0xff), ("up_proj", 0xb8)] {
+        let family = write_tiny_with(dir.path(), &|_| 2e-4, &|_| 1e-3, Some((which, byte)));
+        let text = family
+            .loadable(&Checkpoint::open(dir.path()).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains(&format!("{which}.weight_scale"))
+                && text.contains(&format!("0x{byte:02x}")),
+            "{text}"
+        );
+    }
+    // -0 and zero scales load, as ModelOpt reads them.
+    let family = write_tiny_with(dir.path(), &|_| 2e-4, &|_| 1e-3, Some(("o_proj", 0x80)));
+    family
+        .loadable(&Checkpoint::open(dir.path()).unwrap())
+        .unwrap();
+}
+
+/// The cost of the load-time scan: 434,110,464 block-scale bytes (the 8B checkpoint's) scanned
+/// on the CPU, printed (run with `--nocapture`); the file reads come on top.
+#[test]
+#[ignore = "a measurement: run with --release --ignored --nocapture"]
+fn block_scale_scan_cost() {
+    let bytes = vec![0x38u8; 434_110_464];
+    let start = std::time::Instant::now();
+    torclm_model::nvfp4::check_block_scales("all", &bytes).unwrap();
+    println!(
+        "scan of 434 MB of block scales: {:.3} s",
+        start.elapsed().as_secs_f64()
+    );
 }
