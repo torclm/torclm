@@ -458,7 +458,10 @@ truncation toward zero, and the truncated alignments `w8a8.py` models) and print
 manifest's `fp4_mma_accumulation` says whether `wider` was measured or, the probe matching no
 model, assumed. The accumulator carried between MMAs is not probed. On the GB10 the probe
 found `rz` (2,048 outputs: the exact sum truncated toward zero to FP32; `wider` differs on 29), so
-the W4A4 third reference adds each step with `rz32(C + sum)`. Calls of 16 rows or fewer
+the W4A4 third reference adds each step with `rz32(C + sum)`. On those tiles `rz` could not
+be told apart from `truncated:<b>` for every `b` ≥ 29 or from `truncated-op:<b>` for every
+`b` ≥ 28 (truncating terms that far below the largest changed no output there); `rz` is the
+simplest model they all agree with, and the one the reference uses. Calls of 16 rows or fewer
 keep the BF16 dequantized weight (decode rows stay W4A16 in both modes). `test_w4a4.py` checks the
 rounding against ModelOpt's `quantize` (with `TORCLM_MODELOPT_NVFP4` naming the pinned file), the
 hand-written rule, both orders against exact arithmetic, and the 16-row rule.

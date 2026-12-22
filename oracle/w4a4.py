@@ -30,8 +30,10 @@ weight_scale_e4m3` (each exact in FP32: at most 6 significant bits), the output 
 - `fake` (the first and second references of a set): the sum in float64 (each product exact),
   times alpha in float64, rounded once to BF16;
 - `mma64` (the third, which computes as the GPU does): the `mxf4nvf4` MMA takes `k` in steps of
-  64; for each step in ascending order its 64 scaled products are summed (in float64: exact
-  unless the scales of one step span more than about 2^29) and added to an FP32 accumulator with
+  64; for each step in ascending order its 64 scaled products are summed in float64, which is
+  exact: every operand `e2m1 * e4m3` is a multiple of 2^-10 below 2688, so every product is a
+  multiple of 2^-20 below 2^23, and a sum of 64 of them is a whole number of 2^-20 below 2^49,
+  within float64's 53 bits (`mma64` asserts the bound), and added to an FP32 accumulator with
   one rounding: to nearest (`wider`, `rn32(C + sum)`) or toward zero (`rz`, `rz32(C + sum)`,
   what the GB10 measured), then `y = bf16(fp32(acc * alpha))`. The engine's GPU check `fp4mma_accumulation` measures which
   model the hardware's FP4 MMA follows from zero before the references are made; `generate.py
@@ -153,6 +155,7 @@ def w4a4_matmul(x2, packed, w_scale, w_global, input_scale, order, accumulation=
     acc = torch.zeros(m, n, dtype=torch.float64, device=x2.device)
     for k0 in range(0, k, MMA_K):
         part = a[:, k0:k0 + MMA_K] @ w[:, k0:k0 + MMA_K].T
+        assert float(part.abs().max()) < 2.0 ** 29, "a step's sum outside float64's exact range"
         acc = rn32_add(part, acc) if accumulation == "wider" else rz32_add(acc, part)
     return (acc.float() * alpha32).to(torch.bfloat16)
 
