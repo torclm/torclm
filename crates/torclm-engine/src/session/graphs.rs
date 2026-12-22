@@ -28,8 +28,8 @@ use torclm_kernels::attention_decode::{max_splits, scratch_len};
 use torclm_model::graphs::{DecodeGraphs, GraphKey, ReplayLimits, check_replay, padding_batch};
 use torclm_model::plan::graph_bytes;
 use torclm_model::{
-    BatchLayout, KvHost, ModelShape, Run, StepBatch, Tables, forward_marked, pad_decode_batch,
-    stage,
+    BatchLayout, KvHost, ModelShape, Run, StepBatch, Tables, WeightFormat, forward_marked,
+    pad_decode_batch, stage,
 };
 
 use super::{OpenEvent, Session, SessionOptions};
@@ -52,6 +52,8 @@ pub(super) struct Graphs {
     keys: Vec<GraphKey>,
     /// Splits the decode scratch holds a row.
     max_splits: usize,
+    /// How the checkpoint stores its projections (part of every key).
+    weights: WeightFormat,
     /// Bytes the memory plan reserved for them.
     reserved: u64,
     /// Bytes they took, measured at the last capture.
@@ -63,10 +65,14 @@ pub(super) struct Graphs {
 impl Graphs {
     /// What a session of `options` over a model of `shape` plans: the keys, and the memory to
     /// reserve for them (none when graphs are off).
-    pub(super) fn planned(options: &SessionOptions, shape: &ModelShape) -> Graphs {
+    pub(super) fn planned(
+        options: &SessionOptions,
+        shape: &ModelShape,
+        weights: WeightFormat,
+    ) -> Graphs {
         let scratch = scratch_len(shape.heads, shape.head_dim, shape.max_positions).unwrap_or(0);
         let max_splits = max_splits(shape.heads, scratch);
-        let keys = DecodeGraphs::keys(options.max_running, max_splits);
+        let keys = DecodeGraphs::keys(options.max_running, max_splits, weights);
         let wanted = options.launch.graphs;
         Graphs {
             set: None,
@@ -77,6 +83,7 @@ impl Graphs {
             reserved: if wanted { graph_bytes(keys.len()) } else { 0 },
             keys,
             max_splits,
+            weights,
             bytes: 0,
             replays: 0,
         }
@@ -226,12 +233,15 @@ impl Session<'_> {
         };
         let graphs = &mut self.graphs;
         let key = graphs.set.as_ref().and_then(|set| {
-            DecodeGraphs::key_of(batch, self.max_running, graphs.max_splits).filter(|k| {
-                // An identity table (one request over the whole pool) has no room for padding
-                // rows; a key not captured (none is missing when the capture succeeded) runs eager.
-                set.graph(*k).is_some()
-                    && (!matches!(batch.tables(), Tables::Identity) || batch.rows().len() == k.rows)
-            })
+            DecodeGraphs::key_of(batch, self.max_running, graphs.max_splits, graphs.weights).filter(
+                |k| {
+                    // An identity table (one request over the whole pool) has no room for padding
+                    // rows; a key not captured (none is missing when the capture succeeded) runs eager.
+                    set.graph(*k).is_some()
+                        && (!matches!(batch.tables(), Tables::Identity)
+                            || batch.rows().len() == k.rows)
+                },
+            )
         });
         let (Some(set), Some(key)) = (&graphs.set, key) else {
             let layers = self.family.shape().layers;
@@ -334,7 +344,7 @@ mod tests {
         };
         let mut options = SessionOptions::single_request(4096, 0);
         options.max_running = 8;
-        let planned = Graphs::planned(&options, &shape);
+        let planned = Graphs::planned(&options, &shape, WeightFormat::Bf16);
         assert_eq!(planned.keys.len(), 32);
         let reserved = planned.reserved();
         assert_eq!(reserved, 32 * GRAPH_BYTES_EACH);
@@ -342,7 +352,10 @@ mod tests {
             graphs: false,
             ..options.launch
         };
-        assert_eq!(Graphs::planned(&options, &shape).reserved(), 0);
+        assert_eq!(
+            Graphs::planned(&options, &shape, WeightFormat::Bf16).reserved(),
+            0
+        );
         assert!(check_graph_memory(reserved, reserved).is_ok());
         assert!(check_graph_memory(0, reserved).is_ok());
         // The measurement is a machine-wide difference that moves by hundreds of MiB on its own
@@ -371,7 +384,7 @@ mod tests {
         };
         let mut options = SessionOptions::single_request(4096, 0);
         options.launch.graphs = false;
-        let mut graphs = Graphs::planned(&options, &shape);
+        let mut graphs = Graphs::planned(&options, &shape, WeightFormat::Bf16);
         assert_eq!(graphs.reserved(), 0);
         graphs.want(true);
         assert_eq!(graphs.reserved(), 8 * GRAPH_BYTES_EACH);

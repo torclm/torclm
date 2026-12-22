@@ -106,7 +106,7 @@ const TWO_TO_120: f32 = f32::from_bits((127 + 120) << 23);
 
 /// Two FP32 values rounded to BF16 (to nearest even) and widened back, `cvt.rn.bf16x2.f32`.
 #[inline(always)]
-fn round_pair(lo: f32, hi: f32) -> (f32, f32) {
+pub(crate) fn round_pair(lo: f32, hi: f32) -> (f32, f32) {
     let packed = cvt_bf16x2_f32(lo, hi);
     (
         f32::from_bits(packed << 16),

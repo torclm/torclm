@@ -1,4 +1,4 @@
-//! The order checks of the GEMV kernels, BF16 and FP8 weights: one row (`*_reference`) and five
+//! The order checks of the GEMV kernels, BF16, FP8 and NVFP4 weights: one row (`*_reference`) and five
 //! (`*_rows`), the served model's hidden width, 1,024 outputs (the weights outside the carving).
 
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -22,6 +22,11 @@ pub(super) fn all() -> Vec<Check> {
         ("pdl_order_gemv_rows", check::<GemvRows>),
         ("pdl_order_gemv_fp8_reference", check::<GemvFp8Reference>),
         ("pdl_order_gemv_fp8_rows", check::<GemvFp8Rows>),
+        (
+            "pdl_order_gemv_nvfp4_reference",
+            check::<GemvNvfp4Reference>,
+        ),
+        ("pdl_order_gemv_nvfp4_rows", check::<GemvNvfp4Rows>),
     ]
 }
 
@@ -151,5 +156,79 @@ impl Order for GemvFp8Rows {
         let (x, y) = p.0.0.split_at_mut(1);
         let (codes, scales) = (&f.1.0[0], &f.1.1[0]);
         k.gemv_fp8.rows(s, &x[0], codes, scales, M, N, K, &mut y[0])
+    }
+}
+
+/// NVFP4 packed codes (every code) and positive block scales, both in the `u8` buffers.
+fn nvfp4_weights(gpu: &Gpu) -> Result<Fixed, String> {
+    let packed = crate::kernels_gemv_nvfp4::random_packed(23, N * K / 2);
+    let scales = crate::kernels_gemv_nvfp4::random_scales(24, N * K / 16);
+    let s = gpu.stream();
+    Ok((
+        Vec::new(),
+        (
+            vec![
+                DeviceBuffer::from_host(s, &packed).map_err(text)?,
+                DeviceBuffer::from_host(s, &scales).map_err(text)?,
+            ],
+            Vec::new(),
+        ),
+    ))
+}
+
+/// The global scale of the NVFP4 cases.
+const NVFP4_GLOBAL: f32 = 2.1307e-4;
+
+fn nvfp4(f: &Fixed) -> torclm_kernels::gemv_nvfp4::Nvfp4Weight<'_> {
+    torclm_kernels::gemv_nvfp4::Nvfp4Weight {
+        packed: &f.1.0[0],
+        scales: &f.1.0[1],
+        global: NVFP4_GLOBAL,
+    }
+}
+
+struct GemvNvfp4Reference;
+impl Order for GemvNvfp4Reference {
+    const KERNEL: &'static str = "gemv_nvfp4_reference";
+    const GRAPH: bool = true;
+    fn build(gpu: &Gpu) -> Result<Setup, String> {
+        Ok(Setup {
+            parts: parts(1),
+            fixed: nvfp4_weights(gpu)?,
+            extra: Extra::default(),
+        })
+    }
+    fn launch(
+        k: &Kernels,
+        s: &CudaStream,
+        p: &mut Parts,
+        f: &Fixed,
+        _: &Extra,
+    ) -> Result<(), GpuError> {
+        let (x, y) = p.0.0.split_at_mut(1);
+        k.gemv_nvfp4.reference(s, &x[0], nvfp4(f), N, K, &mut y[0])
+    }
+}
+
+struct GemvNvfp4Rows;
+impl Order for GemvNvfp4Rows {
+    const KERNEL: &'static str = "gemv_nvfp4_rows";
+    const GRAPH: bool = true;
+    fn build(gpu: &Gpu) -> Result<Setup, String> {
+        Ok(Setup {
+            parts: parts(M),
+            fixed: nvfp4_weights(gpu)?,
+            extra: Extra::default(),
+        })
+    }
+    fn launch(
+        k: &Kernels,
+        s: &CudaStream,
+        p: &mut Parts,
+        f: &Fixed,
+        _: &Extra,
+    ) -> Result<(), GpuError> {
+        let (x, y) = p.0.0.split_at_mut(1);
+        k.gemv_nvfp4.rows(s, &x[0], nvfp4(f), M, N, K, &mut y[0])
     }
 }

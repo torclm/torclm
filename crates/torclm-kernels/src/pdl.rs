@@ -40,6 +40,8 @@ pub const PDL_KERNELS: &[&str] = &[
     "gemv_rows",
     "gemv_fp8_reference",
     "gemv_fp8_rows",
+    "gemv_nvfp4_reference",
+    "gemv_nvfp4_rows",
     "qk_norm_rope_store",
     "qk_norm_rope_store_fp8",
     "attention_decode_split",
@@ -62,7 +64,7 @@ pub fn twin(kernel: &str) -> String {
 /// dependents start after their main loop, or only when they exit (T4 Step 3 measures both).
 pub(crate) const TRIGGER_ROWS: bool = true;
 
-/// As [`TRIGGER_ROWS`], for the GEMV kernels (BF16 and FP8 weights).
+/// As [`TRIGGER_ROWS`], for the GEMV kernels (BF16, FP8 and NVFP4 weights).
 pub(crate) const TRIGGER_GEMV: bool = true;
 
 /// As [`TRIGGER_ROWS`], for the decode attention (the split kernels, the merge) and the fused
@@ -159,6 +161,6 @@ mod tests {
     #[test]
     fn the_twin_is_named_after_its_kernel() {
         assert_eq!(twin("gemv_rows"), "gemv_rows_pdl");
-        assert_eq!(PDL_KERNELS.len(), 16);
+        assert_eq!(PDL_KERNELS.len(), 18);
     }
 }

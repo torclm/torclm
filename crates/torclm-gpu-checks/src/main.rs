@@ -22,6 +22,7 @@ mod kernels_gemm_mma_fp8;
 mod kernels_gemm_w8a8;
 mod kernels_gemv;
 mod kernels_gemv_fp8;
+mod kernels_gemv_nvfp4;
 mod kernels_gemv_rows;
 mod kernels_kv_fp8;
 mod kernels_mma;

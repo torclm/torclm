@@ -223,7 +223,8 @@ impl<'g> Session<'g> {
             options.step_geometry(),
             a8_bytes(family.as_ref(), options),
         );
-        request.graphs = Graphs::planned(options, family.shape()).reserved();
+        request.graphs =
+            Graphs::planned(options, family.shape(), family.weight_format()).reserved();
         let available = mem_available_bytes()?;
         // The host's figure first: a run it refuses is not worth a probe.
         plan(available, options.reserve, request)?;
@@ -273,7 +274,8 @@ impl<'g> Session<'g> {
             options.step_geometry(),
             a8_bytes(family.as_ref(), options),
         );
-        request.graphs = Graphs::planned(options, family.shape()).reserved();
+        request.graphs =
+            Graphs::planned(options, family.shape(), family.weight_format()).reserved();
         let plan = plan(mem_available_bytes()?, options.reserve, request)?;
         let load = LoadStats {
             bytes: 0,
@@ -338,7 +340,7 @@ impl<'g> Session<'g> {
             seconds: allocating.elapsed().as_secs_f64(),
         });
         let mut session = Session {
-            graphs: Graphs::planned(options, family.shape()),
+            graphs: Graphs::planned(options, family.shape(), family.weight_format()),
             gpu,
             family,
             arena,
@@ -379,6 +381,11 @@ impl<'g> Session<'g> {
             self.kernels.linear_route = route;
             self.recapture();
         }
+    }
+
+    /// How the checkpoint stores its projections (the family's `weight_format`).
+    pub fn weight_format(&self) -> torclm_model::WeightFormat {
+        self.family.weight_format()
     }
 
     /// Launches the decode path's kernels with programmatic dependent launch from now on when

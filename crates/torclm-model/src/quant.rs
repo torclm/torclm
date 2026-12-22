@@ -28,7 +28,7 @@ use serde_json::{Map, Value};
 use crate::ModelError;
 
 /// How a checkpoint stores the projections of its layers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum WeightFormat {
     /// Every weight in BF16 (no `quantization_config`).
     #[default]

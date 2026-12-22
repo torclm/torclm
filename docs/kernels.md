@@ -88,6 +88,7 @@ Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of
 | `gemv_rows` | Projections of 2 to 16 rows (a step of 2 to 16 rows; `lm_head` when 2 to 16 rows want logits) | 58 | 16 KiB | `dot_output`, the GEMV's depth; each row bit-identical to `gemv_reference` on that row alone | `m` 2 to 16: 72 to 96% of the ceiling |
 | `fp8_dequantize` | FP8 (e4m3) weights and their 128 × 128 scale grid to BF16, by either conversion route (the checks' reference for the FP8 kernels; off the serving path) | 16 | 0 | `exact()`: the CPU rule's bits | — |
 | `gemv_fp8_reference`, `gemv_fp8_rows` | The decode GEMV on FP8 weights (W8A16): `gemv_reference`'s and `gemv_rows`' walks, each weight dequantized to BF16 first | 38, 72 | 0, 16 KiB | `dot_output`, the GEMV's depth, on the dequantized weights; bit-identical to `gemv_reference` / `gemv_rows` on the dequantized matrix | one row: 92 to 96% of the ceiling (FP8 bytes and the grid counted); `m` 2 to 4: 86 to 98%; 8: 77 to 87%; 16: 57 to 63% (M4b F3) |
+| `gemv_nvfp4_reference`, `gemv_nvfp4_rows` | The decode GEMV on NVFP4 weights (W4A16, 0.6.0): `gemv_reference`'s and `gemv_rows`' walks, each weight dequantized to BF16 in registers by ModelOpt's rule | 38, 72 | 0, 16 KiB | `dot_output`, the GEMV's depth, on the dequantized weights; bit-identical to `gemv_reference` / `gemv_rows` on the dequantized matrix | one row: 84 to 91% of the ceiling (packed bytes and block scales counted); `m` 2: 65 to 75%; 4: 58 to 67%; 8: 45 to 50%; 16: 32 to 35% (0.6.0 N3) |
 | `kv_fp8_quantize`, `kv_fp8_dequantize` | FP8 KV rows: 128 BF16 values to e4m3 codes and an FP32 scale (`amax / 448`), and back (the checks' way to build and read an FP8 pool; off the serving path) | 25, 18 | 0 | `exact()`: `torclm_reference::fp8_rows`' bits | 2^20 rows: 1.75 ms (93.4%) and 1.85 ms (88.6%) (0.4.0 K3) |
 | `qk_norm_rope_store_fp8` | `qk_norm_rope_store` into an FP8 pool: each key and value head stored as the codes and scale of the BF16 row the other writes | 39 | 0 | bit-identical to `kv_fp8_quantize` of `qk_norm_rope_store`'s rows | 4,096 rows: 420 us, 88.5% (the BF16 store: 458 us) |
 | `attention_decode_split_fp8` | `attention_decode_split` over an FP8 pool (then `attention_decode_merge`): each key and value read through `fp8::dequant` | 48 | 16,560 B | the BF16 kernel's, on the dequantized values; bit-identical to `attention_decode` on the dequantized pool | FP8 / BF16 time: 1 row at 4,096 1.00, 32,768 0.62, 131,072 0.75; 16 rows at 4,096 0.57 |
@@ -471,6 +472,56 @@ Speed (`gemv_fp8_bench`, the method of `gemv_bench`: weights rotated through cop
 | 4,096 x 12,288 | 212.0 us, 94.9% | 221.6 us, 90.9% | 226.5 us, 89.0% | 253.6 us, 79.7% | 333.2 us, 61.0% |
 
 With one row, the FP8 GEMV streams at 92 to 96 % of the ceiling, as the BF16 one does: the BF16 walk order costs nothing measurable there. For a layer's seven projections that is about 0.81 ms against about 1.61 ms in BF16 (the same run's `gemv_bench`). The batched kernel holds 86 to 98 % up to 4 rows, and drops to 77 to 87 % at 8 rows and 57 to 63 % at 16. Per byte of weight it does twice the BF16 kernel's arithmetic: two values a byte, each multiplied into every row's accumulator in FP32, with every `x` value widened from BF16 for each row. With 16 rows that work, not memory, sets the time. Widening `x` once, as it is staged (two planes of FP32 in shared memory, 32 KiB a block, the same order and bits), was tried and is slower: in the order before, after, after, before, 187.8 against 175.0 us at 16 rows on 6,144 x 4,096, 693.0 against 645.6 on gate/up and 368.0 against 332.3 on down (6 to 11 % slower), 2 to 3 % slower at 8 rows, one row unchanged (`gemv_fp8_bench`, M4b F3, 10 December 2026). The doubled shared-memory reads cost more than the widening they save, so the kernel keeps BF16 in the stage. Even there the FP8 kernel is faster than `gemv_rows` on BF16 weights: 118.6 against 149.8 us at 4,096 x 4,096, 645.9 against 831.8 us for gate/up, 333.2 against 471.6 us for down.
+
+### NVFP4 weights: `gemv_nvfp4_reference`, `gemv_nvfp4_rows`
+
+What they compute (0.6.0 N3, `crates/torclm-kernels/src/gemv_nvfp4.rs`, its decoding in `gemv_nvfp4/decode.rs` and its launch checks in `gemv_nvfp4/launch.rs`): the decode GEMV of an NVFP4 checkpoint's projections, W4A16. The weight is an `[n][k]` matrix as ModelOpt stores it: `packed`, two E2M1 values a byte (the first in the low nibble), `[n][k / 2]`; `scales`, one E4M3 block scale per 16 values of a row, `[n][k / 16]`; and one FP32 global scale per fused region. Not on the serving path until N5.
+
+**The rule.** Each weight is `bf16(e2m1 × fp32(fp32(scale) × global))`: the block scale widened to FP32 (exact, through `cvt.rn.f16x2.e4m3x2`), times the global scale rounded once in FP32, times the E2M1 value rounded once more, then to BF16 to nearest even (`cvt.rn.bf16x2.f32`). That is ModelOpt's non-fast `NVFP4QTensor.dequantize` and the CPU reference `torclm_model::nvfp4::dequantize_reference`. ModelOpt maps code 8 (`-0`) to `+0`; the kernels' product is `-0` there, which cannot change an output: an accumulator starts at `+0` and can never become `-0` (in round-to-nearest a sum is `-0` only when both terms are `-0`, and an exact cancellation gives `+0`), and adding `±0` to a partial sum that is not `-0` leaves it unchanged, so every output has the bits of the dequantized copy (the checks plant code 8 in every shape).
+
+**Two decode routes** (`gemv_nvfp4::DecodeRoute`), which give the same bits; both build the byte's two values as an FP16 pair and widen it to FP32:
+- `Lookup`: `prmt` picks each value's FP16 high byte from an 8-byte table indexed by the code's three magnitude bits (every E2M1 value is an FP16 value whose low byte is 0), and the sign bits are moved in beside them (the `__byte_perm` lookup other engines use, `CREDITS.md`).
+- `Integer`: the code's exponent and mantissa bits are moved to FP16 bits 11-9, which is the value times `2^-14` (code 1, 0.5, lands on an FP16 subnormal with the same scaling); the block scale is multiplied by `2^14` once, exactly, so each product is the same real number, rounded once. The launchers refuse a global scale of `2^100` or more, which keeps `scale · global · 2^14` an FP32 value.
+
+**The walk.** `gemv_nvfp4_reference` is `gemv_reference`'s walk: one warp per output row, eight rows a block; lane `l` takes the 8-value groups `l`, `l + 32`, ... of the row (4 bytes, and beside them the 16-byte word of `x` with the same positions; group `c` takes block scale `c / 2`); the eight products go into the lane's accumulator in value order, then the same butterfly and one rounding to BF16. A 4-byte load is a quarter of the BF16 kernel's, so a lane loads `GROUPS_AHEAD` groups, their scales and `x` words before it adds the first, and adds them in the same order. `gemv_nvfp4_rows` is `gemv_fp8_rows`' structure for 1 to 16 rows: each group dequantized once and applied to every row of `x`, `x` staged through shared memory 64 words of each row at a time.
+
+Contract: `n` at least 1 (any count: a last block of rows partly filled is fine); `k` a non-zero multiple of 16; `packed` at least `n · k / 2` bytes, on a 4-byte boundary; `scales` exactly `n · k / 16` bytes (a grid of another shape belongs to another matrix); the global scale positive, finite and below `2^100`; `x` on a 16-byte boundary with at least `m · k` values; `y` at least `m · n`; `1 <= m <= 16` for `gemv_nvfp4_rows`. Anything else is refused before a launch. Both are on the decode path, so both have `_pdl` twins in `PDL_KERNELS`; a decode graph's key names the weight format (`GraphKey::weights`), so a graph of NVFP4 GEMVs is never replayed for another format.
+
+Bound: the BF16 GEMV's on the dequantized weights, `dot_output(want, gemv::accumulation_depth(k), sum_abs)`; against the BF16 kernels on the dequantized matrix, zero.
+
+Checks (`crates/torclm-gpu-checks/src/kernels_gemv_nvfp4.rs` and `kernels_gemv_nvfp4/`):
+- `gemv_nvfp4_matches_cpu`: the four served projections and edges (one output row; 13 rows at `k` 16, a partial block of rows and lanes with no group; 1,027 rows at `k` 48; `k` 4,224, a leftover past the groups ahead and a short last stage), both kernels (`gemv_nvfp4_rows` at 1, 2, 3, 4, 8 and 16 rows), against float64.
+- `gemv_nvfp4_exact_inputs`: every E2M1 code, block scales 1, 2 and 4 by block, global 1/4, integer `x` from −16 to 16: every partial sum is a multiple of 1/8 FP32 holds (`k · 768 < 2^24`), bound zero.
+- `gemv_nvfp4_equals_bf16_on_dequantized`: on the matrix the CPU rule dequantizes, `gemv_nvfp4_reference` equals `gemv_reference` and `gemv_nvfp4_rows` equals `gemv_rows` at every `m` from 1 to 16, bit for bit, on q/k/v (6,144 × 4,096), o (4,096 × 4,096), gate/up (24,576 × 4,096), down (4,096 × 12,288) and edges (1 × 4,096, 13 × 16, 1,027 × 48, 24 × 4,224), with global scales that are not BF16 values; and a fixed case (16 × 4,096) with a row of nothing but code 8, a row of codes 8 and 9, subnormal E4M3 block scales and an `x` with negative values and `-0` (added after N3's GPU run; first run with N5).
+- `gemv_nvfp4_rows_equals_gemv`: every row of 1- to 16-row batches against `gemv_nvfp4_reference` on that row alone, bit for bit.
+- `gemv_nvfp4_planted`: five faults, each planted after the float64 reference was made, each failing at its place in both kernels and nowhere else: `nvfp4_planted_nibble_swap` (one byte's nibbles swapped), `nvfp4_planted_next_block_scale` (a row reading each block's scale from the next block), `nvfp4_planted_wrong_region_global` (the other fused region's global scale), `nvfp4_planted_inverted_global` (`1 / global`, the compressed-tensors convention read as ModelOpt's), `nvfp4_planted_byte_flip` (a sign bit flipped).
+- `gemv_nvfp4_refuses_bad_shapes`: every refusal above for both launchers; the launch count does not move, the output keeps its values, aligned views are accepted (`packed` on 4 bytes), and a valid launch still runs.
+- `pdl_order_gemv_nvfp4_reference`, `pdl_order_gemv_nvfp4_rows`, and the SASS gate (`pdl_sass_gate`) on the `_pdl` twins.
+- Compute-sanitizer `memcheck`, `racecheck` and `synccheck` on `gemv_nvfp4_exact_inputs` and `gemv_nvfp4_refuses_bad_shapes`.
+
+Resources: 38 and 72 registers; 16,384 bytes of shared memory for `gemv_nvfp4_rows`; no local memory. Compute-sanitizer: `memcheck`, `racecheck` and `synccheck` clean on `gemv_nvfp4_exact_inputs`; `memcheck` and `synccheck` clean on `gemv_nvfp4_refuses_bad_shapes`, whose `racecheck` run stalled and was capped at 1,800 s (the one-off racecheck stall seen before on other kernels; every sanitizer run is capped, see [checks](checks.md); not re-run).
+
+**The micro-bench** (`gemv_nvfp4_bench`, the night of 22 to 23 December 2026, one row, µs a launch; each variant a rebuild, run in the order below, CI idle; the shipped variant first and last):
+
+| `n` x `k` | lookup, 2 ahead (first) | integer, 2 | lookup, 1 | lookup, 4 | integer, 4 | integer, 1 | lookup, 2 (last) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 6,144 x 4,096 | 65.2 | 66.2 | 68.3 | 66.0 | 65.8 | 67.9 | 66.6 |
+| 4,096 x 4,096 | 44.6 | 45.4 | 47.1 | 45.3 | 44.7 | 47.7 | 46.2 |
+| 24,576 x 4,096 | 255.0 | 256.2 | 266.3 | 256.8 | 259.9 | 267.6 | 256.6 |
+| 4,096 x 12,288 | 131.6 | 131.4 | 141.6 | 131.7 | 133.7 | 138.9 | 136.4 |
+
+One group ahead is 3 to 7 % slower; two and four are level, and so are the two decode routes, within the run-to-run spread. The kernels keep the lookup with two groups ahead (the fewer registers). The batched kernel's times barely change with the route or the groups ahead.
+
+Speed (the kit's run, both passes, the shipped variant; bytes as stored: packed values, block scales, `x`, `y`):
+
+| `n` x `k` | 1 row | `m` = 2 | 4 | 8 | 16 |
+| --- | --- | --- | --- | --- | --- |
+| 6,144 x 4,096 | 64.3 us, 88.4% | 85.7 us, 66.5% | 96.9 us, 58.9% | 125.8 us, 45.7% | 177.7 us, 32.7% |
+| 4,096 x 4,096 | 44.1 us, 86.0% | 59.0 us, 64.4% | 66.0 us, 57.8% | 85.6 us, 44.8% | 121.1 us, 32.1% |
+| 24,576 x 4,096 | 252.9 us, 89.9% | 310.4 us, 73.3% | 350.9 us, 65.0% | 460.5 us, 49.7% | 679.2 us, 34.0% |
+| 4,096 x 12,288 | 135.5 us, 83.9% | 167.5 us, 68.0% | 186.1 us, 61.3% | 240.4 us, 47.7% | 338.2 us, 34.2% |
+
+One row reads at 84 to 91 % of the ceiling, 0.61 to 0.64 of the FP8 GEMV's time. Batched rows are bound by the per-row work (the `x` stage and the products, unchanged from FP8), not by the bytes: at 8 and 16 rows the NVFP4 kernel takes the FP8 kernel's time within about 2 % (24,576 × 4,096 at 16 rows: 660-679 µs against 646 µs), so a 4-bit weight buys nothing there; at 2 and 4 rows it is 15 to 27 % faster than FP8.
 
 ### FP8 KV cache: store and decode
 
