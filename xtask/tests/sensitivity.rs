@@ -134,6 +134,7 @@ fn setup(dir: &Path, nudge: Option<&str>) -> Options {
     Options {
         reference: a,
         nudged: vec![b],
+        second: None,
         third: None,
         out: path_for(&tolerances),
         tolerances,
@@ -357,6 +358,7 @@ fn the_route_nudge_is_checked() {
     let options = setup_both(tmp.path(), 0.001, 0.004, 0.008);
     // Without the third reference it nudges.
     let no_third = Options {
+        second: None,
         third: None,
         ..options.clone()
     };
@@ -369,7 +371,7 @@ fn the_route_nudge_is_checked() {
     assert!(
         derive(&no_route, "d")
             .unwrap_err()
-            .contains("route nudge only")
+            .contains("for the route nudge or")
     );
     // Two runs of one nudge.
     let twice = Options {
@@ -519,6 +521,7 @@ fn a_configuration_set_needs_both_nudges() {
     // The RoPE nudge alone, or the route alone: refused, nothing written.
     let rope_only = Options {
         nudged: vec![both.nudged[0].clone()],
+        second: None,
         third: None,
         ..both.clone()
     };
@@ -549,4 +552,33 @@ fn a_run_of_other_lengths_is_refused() {
     std::fs::write(&path, doc.to_string()).unwrap();
     let err = derive(&options, "d").unwrap_err();
     assert!(err.contains("teacher-forced positions"), "{err}");
+}
+
+/// `--second` applies the references' own criterion: the file records the widest gap and the
+/// folders, and a prompt whose margin (0.5 here) is below it is sensitive, by that criterion.
+#[test]
+fn second_reference_applies_the_references_criterion() {
+    for (shift, sensitive) in [(0.3, false), (0.6, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut options = setup_both(tmp.path(), 0.0001, 0.0001, 0.0001);
+        let second = tmp.path().join("r-bf16p-sdpa");
+        write_run(&second, &nudged(shift), None, "sdpa");
+        options.second = Some(second);
+        derive(&options, "2026-12-22").unwrap();
+        let file = torclm_oracle::Sensitivity::read(&options.out).unwrap();
+        let c = file.reference_criterion.as_ref().unwrap();
+        assert_eq!(c.others, ["r-bf16p-sdpa", "r-bf16p-gemm"]);
+        assert!((c.widest_gap - shift).abs() < 1e-9, "{c:?}");
+        let p = &file.prompts[0];
+        assert_eq!(p.sensitive, sensitive, "{p:?}");
+        assert_eq!(
+            p.by.contains(&torclm_oracle::sensitivity::CRITERION_MARGIN.to_string()),
+            sensitive
+        );
+    }
+    // A nudged run or a third reference given as the second is refused.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut options = setup_both(tmp.path(), 0.0001, 0.0001, 0.0001);
+    options.second = options.third.clone();
+    assert!(derive(&options, "d").unwrap_err().contains("--second"));
 }

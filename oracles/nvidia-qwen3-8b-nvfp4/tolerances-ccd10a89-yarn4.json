@@ -1,0 +1,117 @@
+{
+  "reference": "ccd10a893cbca613259517c3efe08e151ddf2b8e-fp32r-yarn4",
+  "second_reference": "ccd10a893cbca613259517c3efe08e151ddf2b8e-fp32r-yarn4-sdpa",
+  "multiplier": 2,
+  "spread": {
+    "gap_shift": 0.75,
+    "top1": 0.3664528727531433,
+    "mean_abs": 0.1590220067298148,
+    "nll": 0.026112292084101627,
+    "nll_corpus": 0.002979028791651248,
+    "nll_corpus_standard_error": 0.0027974339432303374
+  },
+  "corpus_limit": "epsilon_nll_corpus is the larger of two terms over the references given (two, or three: first and second, first and third, second and third): twice the widest pairwise standard error of the corpus NLL difference (for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts), and twice the widest pairwise corpus NLL difference (|sum over prompts of S_i| / N), so the limit is never smaller than twice the gap two correct references show, as every other limit is twice a spread; epsilon_nll_corpus_terms records both terms, their pairs and which set the limit; the engine's numbers play no part (the owner's decisions of 10 and 11 December 2026); the other tolerances are twice the first pair's spread",
+  "delta": 1.5,
+  "epsilon": 0.7329057455062866,
+  "epsilon_mean": 0.3180440134596296,
+  "epsilon_nll": 0.052224584168203254,
+  "epsilon_nll_corpus": 0.005973694806232153,
+  "uncertain_gap": 1.0,
+  "plausible_logprob": -10.0,
+  "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
+  "free_run_consequences": [
+    {
+      "prompt": "01-one-line",
+      "positions": 8,
+      "compared_exactly": 8,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "02-long-text",
+      "positions": 64,
+      "compared_exactly": 7,
+      "stopped_at_near_tie": 7
+    },
+    {
+      "prompt": "03-three-turns",
+      "positions": 24,
+      "compared_exactly": 24,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "04-tools",
+      "positions": 62,
+      "compared_exactly": 62,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "05-thinking-on",
+      "positions": 64,
+      "compared_exactly": 26,
+      "stopped_at_near_tie": 26
+    },
+    {
+      "prompt": "06-thinking-off",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "07-french-chinese",
+      "positions": 17,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": 1
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    }
+  ],
+  "date": "2026-12-22",
+  "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
+  "third_reference": "ccd10a893cbca613259517c3efe08e151ddf2b8e-fp32r-yarn4-gemm",
+  "spread_third": {
+    "gap_shift": 0.75,
+    "top1": 0.35186243057250977,
+    "mean_abs": 0.15157189197035167,
+    "nll": 0.027862556007248178,
+    "nll_corpus": 0.0027017391416015793,
+    "nll_corpus_standard_error": 0.0029868474031160765
+  },
+  "corpus_standard_errors": [
+    {
+      "pair": [
+        "first",
+        "second"
+      ],
+      "nll_corpus_standard_error": 0.0027974339432303374
+    },
+    {
+      "pair": [
+        "first",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.0029868474031160765
+    },
+    {
+      "pair": [
+        "second",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.0008612866450245593
+    }
+  ],
+  "epsilon_nll_corpus_terms": {
+    "twice_standard_error": {
+      "value": 0.005973694806232153,
+      "pair": "first and third"
+    },
+    "twice_corpus_difference": {
+      "value": 0.005958057583302496,
+      "pair": "first and second"
+    },
+    "set_by": "twice_standard_error"
+  }
+}

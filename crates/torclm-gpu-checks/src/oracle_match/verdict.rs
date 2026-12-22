@@ -551,8 +551,10 @@ mod tests {
                 sensitive: true,
                 by: Vec::new(),
                 per_nudge: Vec::new(),
+                references: None,
             }],
             nudges: Vec::new(),
+            reference_criterion: None,
         };
         s.write(&path_for(&tolerances)).unwrap();
         let files = [r];

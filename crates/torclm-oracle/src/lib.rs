@@ -26,7 +26,7 @@ pub mod tolerances;
 
 pub use files::{
     Manifest, OracleError, OracleFile, PositionScores, TeacherForced, WEIGHTS_FP8_DEQUANTIZED,
-    read_dir,
+    WEIGHTS_NVFP4_DEQUANTIZED, read_dir,
 };
 pub use quality::Quality;
 pub use rope_dump::{RopeDump, RopeDumpTable};

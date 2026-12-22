@@ -56,8 +56,9 @@ pub struct Manifest {
     /// configured: the engine must run with the same to be compared with them.
     #[serde(default)]
     pub hf_overrides: Option<serde_json::Value>,
-    /// The weights the references were computed with: `bf16`, or `fp8 e4m3 dequantized to bf16`
-    /// (an FP8 checkpoint dequantized by `oracle/fp8_dequantize.py`); absent in the manifests
+    /// The weights the references were computed with: `bf16`, `fp8 e4m3 dequantized to bf16`
+    /// (an FP8 checkpoint dequantized by `oracle/fp8_dequantize.py`) or `nvfp4 e2m1 dequantized
+    /// to bf16` (`oracle/nvfp4_dequantize.py`); absent in the manifests
     /// made before FP8 checkpoints, which are all BF16.
     #[serde(default)]
     pub weights: Option<String>,
@@ -70,13 +71,17 @@ pub struct Manifest {
     #[serde(default)]
     pub kv_cache_dtype: Option<String>,
     /// The GEMM route's activations the references reproduce, in the engine's spelling (`fp8`,
-    /// `fp8-except-<projection>`: `oracle/generate.py --gemm-a`); absent for BF16.
+    /// `fp8-except-<projection>`, `fp4`: `oracle/generate.py --gemm-a`); absent for BF16.
     #[serde(default)]
     pub gemm_a: Option<String>,
 }
 
 /// The `weights` of references computed from an FP8 checkpoint's dequantized BF16 copy.
 pub const WEIGHTS_FP8_DEQUANTIZED: &str = "fp8 e4m3 dequantized to bf16";
+
+/// The `weights` of references computed from an NVFP4 checkpoint's dequantized BF16 copy
+/// (`oracle/generate.py --dequantize-nvfp4`, ModelOpt's rule).
+pub const WEIGHTS_NVFP4_DEQUANTIZED: &str = "nvfp4 e2m1 dequantized to bf16";
 
 impl Manifest {
     /// The weights the references were computed with; a manifest without the field is BF16.

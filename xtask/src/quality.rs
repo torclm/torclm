@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use torclm_oracle::quality::{REST_FLOOR, measure, measure_between};
-use torclm_oracle::{WEIGHTS_FP8_DEQUANTIZED, read_dir};
+use torclm_oracle::{WEIGHTS_FP8_DEQUANTIZED, WEIGHTS_NVFP4_DEQUANTIZED, read_dir};
 
 use crate::tolerances::civil_date;
 
@@ -113,7 +113,8 @@ fn forced_from(dir: &Path) -> Result<Option<String>, String> {
         .map(str::to_string))
 }
 
-/// Refuses a run that is not quantized (FP8 weights or a lossy configuration), is nudged, or is
+/// Refuses a run that is not quantized (FP8 or NVFP4 weights, or a lossy configuration), is
+/// nudged, or is
 /// not teacher-forced from the reference folder `reference_name`.
 fn check_quantized(
     dir: &Path,
@@ -121,10 +122,13 @@ fn check_quantized(
     reference_name: &str,
     what: &str,
 ) -> Result<(), String> {
-    let quantized = manifest.weights() == WEIGHTS_FP8_DEQUANTIZED || lossy(manifest);
+    let quantized = [WEIGHTS_FP8_DEQUANTIZED, WEIGHTS_NVFP4_DEQUANTIZED]
+        .contains(&manifest.weights())
+        || lossy(manifest);
     if !quantized || manifest.nudge.is_some() {
         return Err(format!(
-            "{}: the {what}'s weights are `{}`, not `{WEIGHTS_FP8_DEQUANTIZED}`, and it has \
+            "{}: the {what}'s weights are `{}`, not `{WEIGHTS_FP8_DEQUANTIZED}` or \
+             `{WEIGHTS_NVFP4_DEQUANTIZED}`, and it has \
              no lossy configuration (kv_cache_dtype {}, gemm_a {}), or it is a nudged run",
             dir.display(),
             manifest.weights(),

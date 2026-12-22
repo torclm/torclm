@@ -31,6 +31,10 @@ pub fn all() -> Vec<Check> {
         ("fp4mma_tile_exact", fp4mma_tile_exact),
         ("fp4mma_cvt_matches_cpu", fp4mma_cvt_matches_cpu),
         ("fp4mma_peak", fp4mma_peak),
+        (
+            "fp4mma_accumulation",
+            crate::kernels_fp4mma_accumulation::fp4mma_accumulation,
+        ),
     ]
 }
 
