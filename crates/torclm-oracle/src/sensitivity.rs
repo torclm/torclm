@@ -24,6 +24,16 @@
 //! file of one nudge keeps the shape the first files had (`nudged`, `nudge`); a file of several
 //! lists them (`nudges`), and each prompt says which nudge made it sensitive (`by`) and what
 //! each moved (`per_nudge`).
+//! **The references' own criterion** (0.6.0, the owner's answer of 22 December 2026 to the
+//! design's question 6): given the set's other references (`--second`, `--third`), a prompt is
+//! also sensitive when at any position a reference ranks another top-1 id than the first
+//! ([`CRITERION_TOP1`]), or when a reference's top-1/top-2 margin is below the references' widest
+//! gap ([`CRITERION_MARGIN`]): the largest top-1 log-probability difference any two of them show
+//! over the set ([`apply_reference_criterion`]). It needs no nudge: the near ties two correct
+//! references already split are the ones 0.4.0's nudges missed. The file records the gap and the
+//! folders (`reference_criterion`), and each prompt the positions (`references`). References of
+//! an NVFP4 checkpoint must carry it ([`Sensitivity::check_nudges_for`]).
+//!
 //! The engine's verdict in the default mode reads it: a sensitive prompt over its limit is
 //! reported and does not fail; over twice its limit it fails. Under `--exact` it is not read.
 
@@ -33,7 +43,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::files::{Manifest, OracleError, OracleFile};
+use crate::files::{Manifest, OracleError, OracleFile, WEIGHTS_NVFP4_DEQUANTIZED};
 use crate::tolerances::{Tolerances, prompt_spread, prompt_spread_between};
 
 /// The share of a limit a nudge may move a measure by before the prompt is sensitive.
@@ -45,6 +55,32 @@ pub const NUDGE: &str = "rope inv_freq[0] + 1 FP32 ulp";
 /// The route nudge (the manifest's `nudge`): a third reference's calls of 16 rows or fewer on
 /// the engine's GEMV order.
 pub const NUDGE_ROUTE: &str = "route: decode rows on the GEMV order";
+
+/// The criterion name of a prompt where a reference ranks another top-1 id than the first.
+pub const CRITERION_TOP1: &str = "references: another top-1";
+
+/// The criterion name of a prompt where a top-1/top-2 margin is below the references' widest gap.
+pub const CRITERION_MARGIN: &str = "references: margin below the widest gap";
+
+/// What the references' own criterion found in one prompt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceMeasures {
+    /// Positions where another reference ranks another top-1 id than the first.
+    pub top1_differs_at: Vec<usize>,
+    /// The smallest top-1/top-2 margin any reference shows over the prompt's positions.
+    pub min_margin: f64,
+    /// Positions where some reference's margin is below the widest gap.
+    pub margin_below_at: Vec<usize>,
+}
+
+/// The references' criterion as a file applied it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceCriterion {
+    /// The other references' folder names (filled in by `cargo xtask oracle-sensitivity`).
+    pub others: Vec<String>,
+    /// The widest gap: the largest top-1 log-probability difference between two references.
+    pub widest_gap: f64,
+}
 
 /// One nudge's measures of one prompt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,6 +136,9 @@ pub struct PromptSensitivity {
     /// In a file of several nudges, each nudge's measures, in the file's order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_nudge: Vec<NudgeMeasures>,
+    /// What the references' own criterion found, in a file that applied it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<ReferenceMeasures>,
 }
 
 /// The sensitivity of a set of references.
@@ -129,6 +168,9 @@ pub struct Sensitivity {
     /// oracle-sensitivity` fills it in).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nudges: Vec<NudgeRun>,
+    /// The references' own criterion, in a file that applied it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_criterion: Option<ReferenceCriterion>,
 }
 
 /// One nudge to measure: its name, its runs, and what it is measured against (`None`: the
@@ -259,6 +301,7 @@ pub fn measure_nudges(
             over_half,
             by: if several { by } else { Vec::new() },
             per_nudge: if several { per_nudge } else { Vec::new() },
+            references: None,
         });
     }
     Ok(Sensitivity {
@@ -271,7 +314,120 @@ pub fn measure_nudges(
         share: SENSITIVE_SHARE,
         prompts,
         nudges: Vec::new(),
+        reference_criterion: None,
     })
+}
+
+/// The top-1/top-2 margin of a top-20 list, best first (infinite with fewer than two ids).
+fn margin(top: &[(u32, f64)]) -> f64 {
+    match top {
+        [first, second, ..] => first.1 - second.1,
+        _ => f64::INFINITY,
+    }
+}
+
+/// Applies the references' own criterion to `sensitivity` (measured on `reference`): `others` are
+/// the set's other references, each teacher-forced from it, in the same prompt order. The widest
+/// gap is the largest top-1 measure ([`prompt_spread`]'s clause (c)) between any two of the
+/// references over the set; a prompt is made sensitive where a reference ranks another top-1 id
+/// than the first, or where a reference's top-1/top-2 margin is below the widest gap, and `by`
+/// names which. Returns the widest gap. A NaN is refused.
+pub fn apply_reference_criterion(
+    sensitivity: &mut Sensitivity,
+    reference: &[OracleFile],
+    others: &[&[OracleFile]],
+) -> Result<f64, OracleError> {
+    if others.is_empty() {
+        return Err(OracleError::Inconsistent(
+            "the references' criterion needs the set's other references".into(),
+        ));
+    }
+    if others.iter().any(|o| o.len() != reference.len())
+        || sensitivity.prompts.len() != reference.len()
+    {
+        return Err(OracleError::Inconsistent(
+            "the references and the sensitivity hold different prompts".into(),
+        ));
+    }
+    let mut widest: f64 = 0.0;
+    for (i, r) in reference.iter().enumerate() {
+        for (j, a) in others.iter().enumerate() {
+            widest = widest.max(prompt_spread(r, &a[i], "another reference")?.top1);
+            for b in &others[j + 1..] {
+                let p = prompt_spread_between(
+                    r,
+                    (&a[i], "another reference"),
+                    (&b[i], "another reference"),
+                )?;
+                widest = widest.max(p.top1);
+            }
+        }
+    }
+    if widest.is_nan() {
+        return Err(OracleError::Inconsistent(
+            "the references' widest gap is NaN".into(),
+        ));
+    }
+    for (i, r) in reference.iter().enumerate() {
+        let mut found = ReferenceMeasures {
+            top1_differs_at: Vec::new(),
+            min_margin: f64::INFINITY,
+            margin_below_at: Vec::new(),
+        };
+        for (pos, own) in r.top_logprobs.iter().enumerate() {
+            let mut margins = vec![margin(own)];
+            let mut differs = false;
+            for o in others {
+                let tf = o[i].teacher_forced.as_ref().ok_or_else(|| {
+                    OracleError::Inconsistent(format!(
+                        "{}: a reference is not teacher-forced",
+                        r.id
+                    ))
+                })?;
+                let s = tf.scores.get(pos).ok_or_else(|| {
+                    OracleError::Inconsistent(format!(
+                        "{}: a reference has fewer teacher-forced positions",
+                        r.id
+                    ))
+                })?;
+                differs |= s.top.first().map(|t| t.0) != own.first().map(|t| t.0);
+                margins.push(margin(&s.top));
+            }
+            let least = margins.iter().copied().fold(f64::INFINITY, f64::min);
+            if least.is_nan() {
+                return Err(OracleError::Inconsistent(format!("{}: a NaN margin", r.id)));
+            }
+            found.min_margin = found.min_margin.min(least);
+            if differs {
+                found.top1_differs_at.push(pos);
+            }
+            if least < widest {
+                found.margin_below_at.push(pos);
+            }
+        }
+        let p = &mut sensitivity.prompts[i];
+        if p.prompt != r.id {
+            return Err(OracleError::Inconsistent(format!(
+                "the sensitivity's prompt {} is the references' {}",
+                p.prompt, r.id
+            )));
+        }
+        for (hit, name) in [
+            (!found.top1_differs_at.is_empty(), CRITERION_TOP1),
+            (!found.margin_below_at.is_empty(), CRITERION_MARGIN),
+        ] {
+            if hit {
+                p.sensitive = true;
+                p.by.push(name.to_string());
+            }
+        }
+        p.references = Some(found);
+    }
+    sensitivity.reference_criterion = Some(ReferenceCriterion {
+        others: Vec::new(),
+        widest_gap: widest,
+    });
+    Ok(widest)
 }
 
 impl Sensitivity {
@@ -360,9 +516,17 @@ impl Sensitivity {
     /// Refuses a file that lacks a nudge the references need: references of one of 0.4.0's
     /// configurations (a manifest with a `kv_cache_dtype` or `gemm_a` other than `bf16`) are
     /// sets made since the route nudge joined the method (the owner's decision of 11 December
-    /// 2026), so their file must list both [`NUDGE`] and [`NUDGE_ROUTE`]. Other references (the
-    /// files made before) are accepted as they are.
+    /// 2026), so their file must list both [`NUDGE`] and [`NUDGE_ROUTE`]; references of an NVFP4
+    /// checkpoint must also carry the references' own criterion. Other references (the files
+    /// made before) are accepted as they are.
     pub fn check_nudges_for(&self, manifest: &Manifest) -> Result<(), OracleError> {
+        if manifest.weights() == WEIGHTS_NVFP4_DEQUANTIZED && self.reference_criterion.is_none() {
+            return Err(OracleError::Inconsistent(
+                "references of an NVFP4 checkpoint are classed with the references' own \
+                 criterion too (0.6.0): give the set's other references"
+                    .into(),
+            ));
+        }
         if (manifest.kv_cache_dtype(), manifest.gemm_a()) == ("bf16", "bf16") {
             return Ok(());
         }

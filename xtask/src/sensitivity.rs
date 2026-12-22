@@ -1,5 +1,5 @@
 //! `cargo xtask oracle-sensitivity --reference <dir> --nudged <dir> [--nudged <dir>]
-//! [--third <dir>] --tolerances <file> --out <file>`
+//! [--second <dir>] [--third <dir>] --tolerances <file> --out <file>`
 //!
 //! Classes each prompt of a set of references as sensitive or not (`torclm_oracle::sensitivity`,
 //! the owner's rule of 7 December 2026 for lossy modes). `--nudged` is repeatable, one folder per
@@ -12,7 +12,11 @@
 //!   the third reference, `--third`, which it nudges.
 //!
 //! A prompt whose measure any nudge moves by more than half its limit is sensitive, and the file
-//! records which nudge did. Each nudged run must differ from what it is measured against by its
+//! records which nudge did. With `--second` (0.6.0) the references' own criterion applies too
+//! (`torclm_oracle::sensitivity::apply_reference_criterion`): the second and, when given, the
+//! third reference against the first; a prompt where one ranks another top-1, or where a
+//! top-1/top-2 margin is below the references' widest gap, is sensitive. References of an NVFP4
+//! checkpoint need it. Each nudged run must differ from what it is measured against by its
 //! nudge only (the same model, revision, weights, overrides and configuration) and must have
 //! changed something. The tolerances are read with the reference's own check (they must have
 //! been derived for that folder). `--out` must be `<tolerances stem>.sensitivity.json` beside the
@@ -23,12 +27,14 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
-use torclm_oracle::sensitivity::{NUDGE, NUDGE_ROUTE, NudgeRun, Nudged, measure_nudges, path_for};
+use torclm_oracle::sensitivity::{
+    NUDGE, NUDGE_ROUTE, NudgeRun, Nudged, apply_reference_criterion, measure_nudges, path_for,
+};
 use torclm_oracle::{Manifest, OracleFile, read_dir, read_tolerances_for};
 
 use crate::tolerances::civil_date;
 
-const USAGE: &str = "usage: cargo xtask oracle-sensitivity --reference <dir> --nudged <dir> [--nudged <dir>] [--third <dir>] --tolerances <file> --out <tolerances stem>.sensitivity.json";
+const USAGE: &str = "usage: cargo xtask oracle-sensitivity --reference <dir> --nudged <dir> [--nudged <dir>] [--second <dir>] [--third <dir>] --tolerances <file> --out <tolerances stem>.sensitivity.json";
 
 /// The command line, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +43,10 @@ pub struct Options {
     pub reference: PathBuf,
     /// The nudged runs' folders, each teacher-forced from the reference, at most one per nudge.
     pub nudged: Vec<PathBuf>,
-    /// The third reference, which the route nudge is measured against (with it only).
+    /// The second reference, for the references' own criterion.
+    pub second: Option<PathBuf>,
+    /// The third reference, which the route nudge is measured against, and which the references'
+    /// criterion reads beside the second.
     pub third: Option<PathBuf>,
     /// The tolerances derived for the reference.
     pub tolerances: PathBuf,
@@ -47,7 +56,8 @@ pub struct Options {
 
 /// Parses the arguments after `oracle-sensitivity`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
-    let (mut reference, mut third, mut tolerances, mut out) = (None, None, None, None);
+    let (mut reference, mut second, mut third, mut tolerances, mut out) =
+        (None, None, None, None, None);
     let mut nudged = Vec::new();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -60,6 +70,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 nudged.push(PathBuf::from(value));
                 continue;
             }
+            "--second" => &mut second,
             "--third" => &mut third,
             "--tolerances" => &mut tolerances,
             "--out" => &mut out,
@@ -71,6 +82,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         (Some(reference), Some(tolerances), Some(out)) if !nudged.is_empty() => Ok(Options {
             reference,
             nudged,
+            second,
             third,
             tolerances,
             out,
@@ -305,6 +317,40 @@ fn read_third(
     Ok((third, files))
 }
 
+/// The second reference, checked: a reference (no nudge, not a third reference) of the
+/// reference's run apart from its attention, teacher-forced from the reference.
+fn read_second(
+    dir: &Path,
+    reference_dir: &Path,
+    manifest: &Manifest,
+    prompts: usize,
+) -> Result<Vec<OracleFile>, String> {
+    let (second, files) = read_dir(dir).map_err(|e| e.to_string())?;
+    if second.nudge.is_some() || second.attention.starts_with("torclm_gemm") {
+        return Err(format!(
+            "--second {}: a second reference (no nudge, not torclm_gemm*) is expected, not {} \
+             (nudge {:?})",
+            dir.display(),
+            second.attention,
+            second.nudge
+        ));
+    }
+    let as_reference = Manifest {
+        attention: second.attention.clone(),
+        ..manifest.clone()
+    };
+    same_run(&second, &as_reference, "the reference")
+        .map_err(|e| format!("--second {}: {e}", dir.display()))?;
+    forced_from_reference(dir, reference_dir)?;
+    if files.len() != prompts {
+        return Err(format!(
+            "--second {}: another number of prompts",
+            dir.display()
+        ));
+    }
+    Ok(files)
+}
+
 /// A nudged run: its nudge, folder, manifest and files.
 type Run = (String, PathBuf, Manifest, Vec<OracleFile>);
 
@@ -373,7 +419,15 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
                  nudges: give --third"
             ));
         }
-        (Some(_), false) => return Err("--third is for the route nudge only".to_string()),
+        (Some(dir), false) if options.second.is_some() => {
+            Some(read_third(dir, &options.reference, &manifest)?)
+        }
+        (Some(_), false) => {
+            return Err(
+                "--third is for the route nudge or, with --second, the references' criterion"
+                    .to_string(),
+            );
+        }
     };
     let against = |nudge: &str| match (nudge, &third) {
         (NUDGE_ROUTE, Some((_, files))) => Some(files.as_slice()),
@@ -424,6 +478,20 @@ pub fn derive(options: &Options, date: &str) -> Result<String, String> {
         })
         .collect();
     let mut sensitivity = measure_nudges(&reference, &nudges, &tol).map_err(|e| e.to_string())?;
+    if let Some(dir) = &options.second {
+        let second = read_second(dir, &options.reference, &manifest, reference.len())?;
+        let mut others: Vec<&[OracleFile]> = vec![&second];
+        let mut names = vec![name(dir)];
+        if let (Some((_, files)), Some(t)) = (&third, &options.third) {
+            others.push(files);
+            names.push(name(t));
+        }
+        apply_reference_criterion(&mut sensitivity, &reference, &others)
+            .map_err(|e| e.to_string())?;
+        if let Some(c) = sensitivity.reference_criterion.as_mut() {
+            c.others = names;
+        }
+    }
     let bytes = std::fs::read(&options.tolerances).map_err(|e| e.to_string())?;
     sensitivity.reference = name(&options.reference);
     sensitivity.tolerances = name(&options.tolerances);

@@ -95,7 +95,9 @@ oracle-tolerances`, see `docs/checks.md`).
   and `fp8_kv.py` on a tiny synthetic one; without them those tests are skipped. With a GPU (the
   oracle image) it also checks the rounding vectors there and `gemv_route.py`'s Triton kernel
   against its plain model. Run it from the repository: `test_fp8_rows.py` reads the engine's
-  vectors in `crates/torclm-reference/tests/data/`.
+  vectors in `crates/torclm-reference/tests/data/`. `test_nvfp4_dequantize.py` and
+  `test_w4a4.py` (0.6.0) need torch and safetensors; their ModelOpt comparisons run when
+  `TORCLM_MODELOPT_NVFP4` names ModelOpt's `nvfp4_tensor.py` at the pin.
 
 ## The default mode's references: `torclm_bf16p`
 
@@ -398,6 +400,86 @@ fast path instead (`w8a8.py`). Host memory adds the checkpoint's codes (one byte
 dequantized load's peak. Measured for 0.4.0 on GB10 (`--reruns 2`, the standard 8 prompts): a
 `fake` reference about 5 to 10 minutes, a `blocked` one (`truncated:26`, fast path) about 38
 minutes.
+
+## NVFP4 checkpoints (0.6.0)
+
+TorcLM serves an NVFP4 checkpoint (ModelOpt's layout: E2M1 values two a byte, an E4M3 scale per
+16 values, one FP32 global scale per matrix) in two modes: **W4A16**, the weights converted to
+BF16 inside the kernels, held bit for bit to the checkpoint's dequantized BF16 copy; and
+**W4A4** (`--gemm-a fp4`), FP4 activations on the GEMM route, a lossy mode with its own
+references. transformers cannot load pre-quantized NVFP4 files, so the references are again
+those of the **dequantized copy**, made by `nvfp4_dequantize.py` and the tooling above.
+
+**The rule** (`nvfp4_dequantize.py`, the same as the engine's `torclm_model::nvfp4::dequantize_reference`):
+ModelOpt's own `NVFP4QTensor.dequantize`, non-fast path, at Model-Optimizer
+`3f0dba668941fd674db1f7b4c708453c547a93d3`: `per_block = fp32(scale) × weight_scale_2` (one FP32
+rounding), `e2m1 × per_block` in FP32 (a second), then BF16 (a third); the first value of a byte
+in its low nibble; ModelOpt's table reads code 8 (the format's -0) as +0. Refused, naming the
+tensor: a `quantization_config` the engine's loader refuses, a missing scale, a scale grid of the
+wrong shape, a NaN or negative block scale, a global or input scale that is not finite and
+positive, fused partners (q, k, v; gate, up) with different global or input scales. The engine's
+fixture (`crates/torclm-model/tests/fixtures/nvfp4/q-proj-slice.json`) is checked against the
+script bit for bit (`test_nvfp4_dequantize.py`), so the two references are pinned to one file.
+
+**Against ModelOpt.** `python nvfp4_dequantize.py --model <snapshot> --hashes-out <file>
+--cross-check-modelopt <nvfp4_tensor.py>` compares every projection with ModelOpt's own code, bit
+for bit. The oracle image has no ModelOpt and no network, so ModelOpt's `nvfp4_tensor.py` at the
+pin is fetched beside the run (never committed here: other projects' code is read and credited,
+not copied), checked by its SHA-256, and executed as it is, its package-relative imports given by
+stand-ins that `dequantize` does not call (`modelopt_module`).
+
+**References.** `generate.py --dequantize-nvfp4` as `--dequantize-fp8` above: the state built in
+memory, `weights` "nvfp4 e2m1 dequantized to bf16", `nvfp4_dequantize_py_sha256`,
+`dequantized_sha256`. The sets, for `nvidia/Qwen3-8B-NVFP4` at `ccd10a893cbca613259517c3efe08e151ddf2b8e`
+(standard and YaRN-standard 8, three references each; the long sets are run once against the BF16
+long references, informative):
+
+- `--exact` (W4A16, FP32 attention weights, BF16 KV): `<rev>-fp32r`, `-fp32r-sdpa`,
+  `-fp32r-gemm`.
+- default (W4A16, BF16 attention weights, FP8 KV cache: `auto`'s configuration until the W4A4
+  ruling): `<rev>-bf16p-kv8` with `-sdpa`, `-gemm`, `-nudge`, `-route`.
+- W4A4 (FP8 KV cache, `--gemm-a fp4`): `<rev>-bf16p-kv8a4` with the same four.
+- Quality, informative: `<rev>-quality` (W4A16) and `<rev>-kv8a4-quality` (W4A4), teacher-forced
+  from Qwen3-8B's `-fp32r` reference.
+
+**`--gemm-a fp4`** (`w4a4.py`). Every projection call of more than 16 rows quantizes its BF16
+input as ModelOpt's `NVFP4QTensor.quantize` does with the projection's static `input_scale` as
+the second-level scale: per row and per 16 values, `s = amax / fp32(6 × input_scale)` (1 where
+0), clamped to [2⁻⁹, 448] and rounded to E4M3; each value times the FP32 reciprocal of `fp32(s) ×
+input_scale`, rounded to E2M1 (to nearest, ties to the even code, saturated at 6). The product
+takes the checkpoint's own codes and block scales, and the output is multiplied by `alpha =
+fp32(input_scale × weight_scale_2)`, the makers' arrangement. The first and second references
+compute the sum in float64 and round once (`fake`); the third, `torclm_gemm_bf16p`, takes the
+MMA's steps of 64 values, each step's exact sum added to an FP32 accumulator with one rounding,
+then `bf16(fp32(acc × alpha))` (`mma64`; the hardware's own accumulation inside one FP4 MMA has
+not been probed, and the manifest's `fp4_mma_accumulation` says so). Calls of 16 rows or fewer
+keep the BF16 dequantized weight (decode rows stay W4A16 in both modes). `test_w4a4.py` checks the
+rounding against ModelOpt's `quantize` (with `TORCLM_MODELOPT_NVFP4` naming the pinned file), the
+hand-written rule, both orders against exact arithmetic, and the 16-row rule.
+
+**Sensitivity** of the default and W4A4 sets: both nudges, and the references' own criterion
+(`docs/checks.md`): `cargo xtask oracle-sensitivity --reference <first> --nudged <nudge> --nudged
+<route> --second <sdpa> --third <gemm> --tolerances <file> --out <stem>.sensitivity.json`.
+
+The commands (in the container as above; the YaRN sets add `--hf-overrides '<YARN>'` and take the
+`-yarn4` names; `<fp32r>` is Qwen3-8B's `b968826d…-fp32r` folder):
+
+```
+python nvfp4_dequantize.py --model <snapshot> --hashes-out <rev>-dequantized-sha256.json --cross-check-modelopt <nvfp4_tensor.py>
+python generate.py --model <snapshot> --dequantize-nvfp4 --out <rev>-fp32r
+python generate.py --model <snapshot> --dequantize-nvfp4 --attention sdpa --teacher-forced-from <rev>-fp32r --out <rev>-fp32r-sdpa
+python generate.py --model <snapshot> --dequantize-nvfp4 --attention torclm_gemm --teacher-forced-from <rev>-fp32r --out <rev>-fp32r-gemm
+python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4] --attention torclm_bf16p --out <rev>-bf16p-<cfg>
+python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4] --attention sdpa --teacher-forced-from <rev>-bf16p-<cfg> --out <rev>-bf16p-<cfg>-sdpa
+python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4] --attention torclm_gemm_bf16p --teacher-forced-from <rev>-bf16p-<cfg> --out <rev>-bf16p-<cfg>-gemm
+python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4] --attention torclm_bf16p --nudge-rope-freq --teacher-forced-from <rev>-bf16p-<cfg> --out <rev>-bf16p-<cfg>-nudge
+python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4] --attention torclm_gemm_bf16p --nudge-route --teacher-forced-from <rev>-bf16p-<cfg> --out <rev>-bf16p-<cfg>-route
+python generate.py --model <snapshot> --dequantize-nvfp4 [--kv-cache-dtype fp8 --gemm-a fp4] --teacher-forced-from <fp32r> --out <rev>-[kv8a4-]quality
+cargo xtask oracle-tolerances --reference <rev>-fp32r --second <rev>-fp32r-sdpa --third <rev>-fp32r-gemm --corpus-gap-floor --out tolerances-<rev8>.json
+cargo xtask oracle-tolerances --reference <rev>-bf16p-<cfg> --second <rev>-bf16p-<cfg>-sdpa --third <rev>-bf16p-<cfg>-gemm --widest-pair --corpus-gap-floor --out tolerances-<rev8>-bf16p-<cfg>.json
+cargo xtask oracle-sensitivity --reference <rev>-bf16p-<cfg> --nudged <rev>-bf16p-<cfg>-nudge --nudged <rev>-bf16p-<cfg>-route --second <rev>-bf16p-<cfg>-sdpa --third <rev>-bf16p-<cfg>-gemm --tolerances tolerances-<rev8>-bf16p-<cfg>.json --out tolerances-<rev8>-bf16p-<cfg>.sensitivity.json
+cargo xtask oracle-quality --reference <fp32r> --candidate <rev>-[kv8a4-]quality --out quality-<rev8>[-kv8a4].json
+```
 
 ## Long contexts: YaRN
 

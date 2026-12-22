@@ -3,8 +3,8 @@
     python generate.py --model <snapshot folder> --out <new folder>
                        [--attention eager|sdpa|torclm_bf16p|torclm_gemm|torclm_gemm_bf16p]
                        [--teacher-forced-from <oracle folder>] [--reruns 2]
-                       [--dequantize-fp8] [--nudge-rope-freq | --nudge-route]
-                       [--kv-cache-dtype bf16|fp8] [--gemm-a bf16|fp8[:keep=<projection>]]
+                       [--dequantize-fp8 | --dequantize-nvfp4] [--nudge-rope-freq | --nudge-route]
+                       [--kv-cache-dtype bf16|fp8] [--gemm-a bf16|fp8[:keep=<projection>]|fp4]
                        [--mma-accumulation wider|fp32-rn|narrower:<bits>|truncated:<bits>]
                        [--dump-hidden <prompt id> --dump-dir <folder>]
                        [--hf-overrides <json>]
@@ -62,6 +62,11 @@ The manifest records `weights` ("fp8 e4m3 dequantized to bf16"), `fp8_dequantize
 teacher-forced from the BF16 model's reference (another revision), with eager attention: the
 checkpoint's quality run (`cargo xtask oracle-quality`).
 
+`--dequantize-nvfp4` is the same for an NVFP4 checkpoint (ModelOpt's layout, TorcLM 0.6.0): the
+weights dequantized by `nvfp4_dequantize.py` (ModelOpt's own rule), `weights` "nvfp4 e2m1
+dequantized to bf16", `nvfp4_dequantize_py_sha256` and `dequantized_sha256`. One of the two is
+given for a quantized checkpoint, the one its `quantization_config` names.
+
 `--nudge-rope-freq` is the sensitivity run of the lossy-mode rule: RoPE's `inv_freq[0]` raised to
 the next FP32 value, nothing else changed, teacher-forced from the reference it nudges (same
 attention); the manifest records `nudge` and the two values (`cargo xtask oracle-sensitivity`).
@@ -81,10 +86,17 @@ engine rounds (both use the row rounding of `fp8_rows.py`, the engine's vectors)
   `fp8-except-<projection>`. The first and second references take the formula's value in float64
   (`fake`); the third (`torclm_gemm_bf16p`) the kernel's order, which needs the FP8 MMA's
   accumulation model, `--mma-accumulation` (`blocked`).
+- `--gemm-a fp4` (an NVFP4 checkpoint, with `--dequantize-nvfp4`; TorcLM 0.6.0's W4A4): the
+  same projections of every call of more than 16 rows take FP4 activations, quantized with the
+  checkpoint's static `input_scale` as ModelOpt does, with the checkpoint's own E2M1 weights and
+  scales and the output times `alpha` (`w4a4.py`); calls of 16 rows or fewer keep the BF16
+  dequantized weight (W4A16). The first and second references take the value in float64
+  (`fake`); the third the MMA's steps of 64 values with an FP32 accumulator (`mma64`), recorded
+  as `fp4_mma_accumulation`.
 
 The manifest records `kv_cache_dtype` and `gemm_a` (the engine's spelling) only when they are
 not BF16, with the SHA-256 of the files that computed them (`fp8_rows_py_sha256`,
-`fp8_kv_py_sha256`, `w8a8_py_sha256`) and `mma_accumulation`. A run teacher-forced from a
+`fp8_kv_py_sha256`, `w8a8_py_sha256`, `w4a4_py_sha256`) and `mma_accumulation`. A run teacher-forced from a
 reference must have its configuration, except the quality run (eager, from a reference with
 neither option). `--attention torclm_gemm` (the `--exact` sets') takes neither option.
 
@@ -117,6 +129,7 @@ ATTENTIONS = ["eager", "sdpa", "torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p
 # Third references: teacher-forced from their set's first, standard prompts only.
 THIRD_REFERENCES = ("torclm_gemm", "torclm_gemm_bf16p")
 WEIGHTS_BF16, WEIGHTS_FP8 = "bf16", "fp8 e4m3 dequantized to bf16"
+WEIGHTS_NVFP4 = "nvfp4 e2m1 dequantized to bf16"
 NUDGE = "rope inv_freq[0] + 1 FP32 ulp"
 NUDGE_ROUTE = "route: decode rows on the GEMV order"
 KV_DTYPES = ("bf16", "fp8")
@@ -201,18 +214,33 @@ def parse_overrides(text):
     return out
 
 
-def weights_of(config, dequantize_fp8):
+def is_nvfp4(config):
+    """True when a `config.json` (a dict) names ModelOpt's NVFP4 quantization."""
+    q = config.get("quantization_config")
+    return isinstance(q, dict) and q.get("quant_algo") == "NVFP4"
+
+
+def weights_of(config, dequantize_fp8, dequantize_nvfp4=False):
     """The references' `weights` for a checkpoint's `config.json` (a dict): `--dequantize-fp8` is
-    required for an FP8 checkpoint (a `quantization_config`) and refused for a BF16 one. Raises
-    ValueError with the reason."""
+    required for an FP8 checkpoint (a `quantization_config`), `--dequantize-nvfp4` for an NVFP4
+    one (`quant_algo` NVFP4), and both are refused for a BF16 one. Raises ValueError with the
+    reason."""
     quantized = "quantization_config" in config
-    if quantized and not dequantize_fp8:
+    nvfp4 = is_nvfp4(config)
+    if quantized and not (dequantize_fp8 or dequantize_nvfp4):
+        flag = "--dequantize-nvfp4" if nvfp4 else "--dequantize-fp8"
         raise ValueError("the checkpoint is quantized (config.json has quantization_config): "
-                         "give --dequantize-fp8 (no reference runs transformers' own FP8 path)")
-    if dequantize_fp8 and not quantized:
-        raise ValueError("--dequantize-fp8 is for an FP8 checkpoint; config.json has no "
-                         "quantization_config")
-    return WEIGHTS_FP8 if quantized else WEIGHTS_BF16
+                         f"give {flag} (no reference runs transformers' own quantized path)")
+    if (dequantize_fp8 or dequantize_nvfp4) and not quantized:
+        raise ValueError("--dequantize-fp8 and --dequantize-nvfp4 are for a quantized checkpoint; "
+                         "config.json has no quantization_config")
+    if dequantize_nvfp4 and not nvfp4:
+        raise ValueError("--dequantize-nvfp4 is for an NVFP4 checkpoint (quant_algo NVFP4)")
+    if dequantize_fp8 and nvfp4:
+        raise ValueError("the checkpoint is NVFP4 (quant_algo NVFP4): give --dequantize-nvfp4")
+    if not quantized:
+        return WEIGHTS_BF16
+    return WEIGHTS_NVFP4 if nvfp4 else WEIGHTS_FP8
 
 
 def load_config(model_path, overrides, config_dict=None):
@@ -252,14 +280,15 @@ def rope_facts(model, overrides):
 
 
 def parse_gemm_a(text):
-    """`--gemm-a`: `bf16`, `fp8` or `fp8:keep=<projection>` to `(gemm_a, keep)`, `gemm_a` in the
-    engine's spelling (`bf16`, `fp8`, `fp8-except-<projection>`). Raises ValueError."""
-    if text in ("bf16", "fp8"):
+    """`--gemm-a`: `bf16`, `fp8`, `fp8:keep=<projection>` or `fp4` to `(gemm_a, keep)`, `gemm_a`
+    in the engine's spelling (`bf16`, `fp8`, `fp8-except-<projection>`, `fp4`). Raises
+    ValueError."""
+    if text in ("bf16", "fp8", "fp4"):
         return text, None
     head, _, keep = text.partition(":keep=")
     if head == "fp8" and keep in KEEP_PROJECTIONS:
         return f"fp8-except-{keep}", keep
-    raise ValueError(f"{text!r}: bf16, fp8 or fp8:keep=<{'|'.join(KEEP_PROJECTIONS)}>")
+    raise ValueError(f"{text!r}: bf16, fp8, fp8:keep=<{'|'.join(KEEP_PROJECTIONS)}> or fp4")
 
 
 def configuration(manifest):
@@ -275,7 +304,12 @@ def option_fields(args, here):
         fields.update({"kv_cache_dtype": args.kv_cache_dtype,
                        "fp8_rows_py_sha256": sha256(here / "fp8_rows.py"),
                        "fp8_kv_py_sha256": sha256(here / "fp8_kv.py")})
-    if args.gemm_a != "bf16":
+    if args.gemm_a == "fp4":
+        fields.update({"gemm_a": args.gemm_a, "w4a4_py_sha256": sha256(here / "w4a4.py")})
+        if args.attention in THIRD_REFERENCES:
+            import w4a4
+            fields["fp4_mma_accumulation"] = w4a4.ACCUMULATION
+    elif args.gemm_a != "bf16":
         fields.update({"gemm_a": args.gemm_a,
                        "fp8_rows_py_sha256": sha256(here / "fp8_rows.py"),
                        "w8a8_py_sha256": sha256(here / "w8a8.py")})
@@ -309,6 +343,8 @@ def parse_args(argv=None):
                     help="the only SDPA backend allowed (long-prompt mode)")
     ap.add_argument("--dequantize-fp8", action="store_true",
                     help="an FP8 checkpoint: its weights dequantized to BF16 by fp8_dequantize.py")
+    ap.add_argument("--dequantize-nvfp4", action="store_true",
+                    help="an NVFP4 checkpoint: its weights dequantized to BF16 by nvfp4_dequantize.py")
     ap.add_argument("--nudge-rope-freq", action="store_true",
                     help="the sensitivity run: RoPE inv_freq[0] raised by one FP32 step")
     ap.add_argument("--nudge-route", action="store_true",
@@ -316,8 +352,9 @@ def parse_args(argv=None):
                          "GEMV order (gemv_route.py)")
     ap.add_argument("--kv-cache-dtype", choices=KV_DTYPES, default="bf16",
                     help="fp8: keys and values rounded as the engine's FP8 pool stores them")
-    ap.add_argument("--gemm-a", default="bf16", metavar="bf16|fp8[:keep=<projection>]",
-                    help="fp8: FP8 activations on the GEMM route's projections (W8A8)")
+    ap.add_argument("--gemm-a", default="bf16", metavar="bf16|fp8[:keep=<projection>]|fp4",
+                    help="fp8: FP8 activations on the GEMM route's projections (W8A8); fp4: FP4 "
+                         "activations on an NVFP4 checkpoint's (W4A4)")
     ap.add_argument("--mma-accumulation", metavar="MODEL",
                     help="the FP8 MMA's accumulation (wider, fp32-rn, narrower:<bits>, truncated:<bits>; "
                          "the GB10: truncated:26), for the "
@@ -328,12 +365,18 @@ def parse_args(argv=None):
     except ValueError as e:
         ap.error(f"--gemm-a: {e}")
     lossy = args.kv_cache_dtype != "bf16" or args.gemm_a != "bf16"
-    if args.gemm_a != "bf16" and not args.dequantize_fp8:
+    if args.dequantize_fp8 and args.dequantize_nvfp4:
+        ap.error("--dequantize-fp8 and --dequantize-nvfp4: one checkpoint format a run")
+    fp8_a = args.gemm_a.startswith("fp8")
+    if fp8_a and not args.dequantize_fp8:
         ap.error("--gemm-a fp8 runs an FP8 checkpoint's own weights: it needs --dequantize-fp8")
+    if args.gemm_a == "fp4" and not args.dequantize_nvfp4:
+        ap.error("--gemm-a fp4 runs an NVFP4 checkpoint's own weights: it needs "
+                 "--dequantize-nvfp4")
     if lossy and args.attention == "torclm_gemm":
         ap.error("--attention torclm_gemm is the --exact sets' third reference, and --exact "
                  "keeps a BF16 KV cache and BF16 activations")
-    blocked = args.gemm_a != "bf16" and args.attention in THIRD_REFERENCES
+    blocked = fp8_a and args.attention in THIRD_REFERENCES
     if blocked and not args.mma_accumulation:
         ap.error("the third reference under --gemm-a fp8 computes in the kernel's order: it "
                  "needs --mma-accumulation (the FP8 MMA's model, from the engine's probe)")
@@ -371,7 +414,8 @@ def parse_args(argv=None):
     config_file = Path(args.model) / "config.json"
     if config_file.is_file():
         try:
-            weights_of(json.loads(config_file.read_text(encoding="utf-8")), args.dequantize_fp8)
+            weights_of(json.loads(config_file.read_text(encoding="utf-8")), args.dequantize_fp8,
+                       args.dequantize_nvfp4)
         except ValueError as e:
             ap.error(str(e))
     if args.long_prompts and args.dump_hidden:
@@ -494,21 +538,29 @@ def dump_hidden(torch, model, tok, prompt, dump_dir, cache=None):
     print("hidden states of", prompt["id"], "->", target.name, flush=True)
 
 
-def load_model(torch, model_path, overrides, attention, dequantize_fp8):
-    """The model on the CPU, BF16, and its manifest fields (`weights`, and for an FP8 checkpoint
-    `fp8_dequantize_py_sha256` and `dequantized_sha256`). An FP8 checkpoint is dequantized by
-    `fp8_dequantize.py` in memory and built by `from_pretrained` from that state dict, with the
-    snapshot's generation config; every loaded projection must have the dequantized bits."""
+def load_model(torch, model_path, overrides, attention, dequantize_fp8, dequantize_nvfp4=False):
+    """The model on the CPU, BF16, and its manifest fields (`weights`, and for a quantized
+    checkpoint `fp8_dequantize_py_sha256` or `nvfp4_dequantize_py_sha256`, and
+    `dequantized_sha256`). A quantized checkpoint is dequantized by its script in memory and built
+    by `from_pretrained` from that state dict, with the snapshot's generation config; every loaded
+    projection must have the dequantized bits."""
     from transformers import MODEL_FOR_CAUSAL_LM_MAPPING, AutoModelForCausalLM, GenerationConfig
     here = Path(__file__).resolve().parent
-    if not dequantize_fp8:
+    if not (dequantize_fp8 or dequantize_nvfp4):
         config = load_config(model_path, overrides)
         model = AutoModelForCausalLM.from_pretrained(
             model_path, config=config, dtype=torch.bfloat16, attn_implementation=attention)
         return model, {"weights": WEIGHTS_BF16}
     sys.path.insert(0, str(here))
     import fp8_dequantize
-    config_dict, state, projections = fp8_dequantize.dequantize_with_names(model_path)
+    flag = "--dequantize-nvfp4" if dequantize_nvfp4 else "--dequantize-fp8"
+    if dequantize_nvfp4:
+        import nvfp4_dequantize
+        config_dict, state, projections = nvfp4_dequantize.dequantize_with_names(model_path)
+        script, weights = "nvfp4_dequantize.py", WEIGHTS_NVFP4
+    else:
+        config_dict, state, projections = fp8_dequantize.dequantize_with_names(model_path)
+        script, weights = "fp8_dequantize.py", WEIGHTS_FP8
     hashes = fp8_dequantize.hashes_json(state, projections)
     config = load_config(model_path, overrides, config_dict)
     # The class AutoModelForCausalLM would pick; from_pretrained with no folder and a state dict
@@ -519,13 +571,13 @@ def load_model(torch, model_path, overrides, attention, dequantize_fp8):
     del state
     left = {k: v for k, v in info.items() if v}
     if left:
-        sys.exit(f"--dequantize-fp8: the dequantized state did not load exactly: {left}")
+        sys.exit(f"{flag}: the dequantized state did not load exactly: {left}")
     if fp8_dequantize.hashes_json(model.state_dict(), projections) != hashes:
-        sys.exit("--dequantize-fp8: a loaded projection differs from its dequantized bits")
+        sys.exit(f"{flag}: a loaded projection differs from its dequantized bits")
     model.generation_config = GenerationConfig.from_pretrained(model_path)
     return model, {
-        "weights": WEIGHTS_FP8,
-        "fp8_dequantize_py_sha256": sha256(here / "fp8_dequantize.py"),
+        "weights": weights,
+        script.replace(".", "_") + "_sha256": sha256(here / script),
         "dequantized_sha256": hashlib.sha256(hashes).hexdigest(),
     }
 
@@ -586,7 +638,7 @@ def main():
         if "nudge" in ref_manifest:
             sys.exit("--teacher-forced-from is a sensitivity run, not a reference")
         # Another revision only for an FP8 checkpoint's quality run: eager, from a BF16 reference.
-        quality_run = (args.dequantize_fp8 and args.attention == "eager"
+        quality_run = ((args.dequantize_fp8 or args.dequantize_nvfp4) and args.attention == "eager"
                        and not args.nudge_rope_freq
                        and ref_manifest.get("weights", WEIGHTS_BF16) == WEIGHTS_BF16)
         if ref_manifest["revision"] != revision and not quality_run:
@@ -655,19 +707,23 @@ def main():
     tok = AutoTokenizer.from_pretrained(Path(args.model))
     try:
         weights_of(json.loads((model_dir / "config.json").read_text(encoding="utf-8")),
-                   args.dequantize_fp8)
+                   args.dequantize_fp8, args.dequantize_nvfp4)
     except ValueError as e:
         sys.exit(str(e))
     model, weight_fields = load_model(torch, Path(args.model), args.hf_overrides, args.attention,
-                                      args.dequantize_fp8)
+                                      args.dequantize_fp8, args.dequantize_nvfp4)
     if ref_manifest is not None and ref_manifest["revision"] != revision:
         base = load_config(base_snapshot(model_dir, ref_manifest), args.hf_overrides)
         differ = config_differences(model.config, base)
         if differ:
             sys.exit(f"the quality run's reference model {ref_manifest['model']} is not this "
                      f"checkpoint's BF16 model: their configurations differ in {differ}")
-    fp8_weights = None
-    if args.gemm_a != "bf16":
+    fp8_weights = nvfp4_weights = None
+    if args.gemm_a == "fp4":
+        import nvfp4_dequantize, w4a4
+        nvfp4_weights = nvfp4_dequantize.load_nvfp4(model_dir)
+        w4a4.check_codes(model, nvfp4_weights)  # the codes are the loaded weights, bit for bit
+    elif args.gemm_a != "bf16":
         import w8a8
         fp8_weights = w8a8.load_fp8(model_dir)
         w8a8.check_codes(model, fp8_weights)  # the codes are the loaded weights, bit for bit
@@ -682,7 +738,14 @@ def main():
         routed = gemv_route.route_small_calls(model)
         if routed != expected:
             sys.exit(f"--nudge-route routed {routed} projections, expected {expected}")
-    if args.gemm_a != "bf16":
+    if args.gemm_a == "fp4":
+        order = "mma64" if args.attention in THIRD_REFERENCES else "fake"
+        routed = w4a4.route_linears(model, order, nvfp4_weights)
+        if routed != 7 * model.config.num_hidden_layers:
+            sys.exit(f"--gemm-a fp4 routed {routed} projections, expected "
+                     f"{7 * model.config.num_hidden_layers}")
+        del nvfp4_weights  # each routed projection holds its own codes on the device
+    elif args.gemm_a != "bf16":
         order = "blocked" if args.attention in THIRD_REFERENCES else "fake"
         accumulation = (w8a8.parse_accumulation(args.mma_accumulation)
                         if order == "blocked" else None)
