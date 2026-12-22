@@ -81,6 +81,22 @@ class Rounding(unittest.TestCase):
             self.assertTrue(torch.equal(packed, ours))
 
 
+def rz_f32(fr):
+    """The FP32 value nearest `fr` toward zero (as float)."""
+    import math
+    if fr == 0:
+        return 0.0
+    sign = -1 if fr < 0 else 1
+    a = abs(fr)
+    e = math.floor(math.log2(a))
+    while Fraction(2) ** e > a:
+        e -= 1
+    while Fraction(2) ** (e + 1) <= a:
+        e += 1
+    q = Fraction(2) ** (e - 23)
+    return sign * float(math.floor(a / q) * q)
+
+
 def exact_output(x2, packed, w_scale, w_global, input_scale):
     """The W4A4 formula in exact rational arithmetic, times alpha (FP32), as Fractions."""
     codes, s8 = w4a4.quantize_rows(x2, input_scale)
@@ -142,6 +158,31 @@ class Product(unittest.TestCase):
         acc = (acc.double() + av[:, 64:] @ wv[:, 64:].T).float()
         alpha = self.a * self.g
         self.assertTrue(torch.equal(mma, (acc * alpha).bfloat16().float()))
+
+    def test_mma64_rz_truncates_each_step(self):
+        """`rz`: each 64-value step's exact sum added to the accumulator, truncated toward zero."""
+        mma = w4a4.w4a4_matmul(self.x, self.packed, self.scale, self.g, self.a, "mma64",
+                               "rz").float()
+        codes, s8 = w4a4.quantize_rows(self.x, self.a)
+        av = w4a4.values(codes, s8)
+        wc = torch.stack((self.packed & 0x0F, self.packed >> 4), dim=-1).reshape(8, 128)
+        wv = w4a4.values(wc, self.scale)
+        acc = [[Fraction(0)] * 8 for _ in range(20)]
+        for k0 in (0, 64):
+            part = av[:, k0:k0 + 64] @ wv[:, k0:k0 + 64].T
+            for r in range(20):
+                for c in range(8):
+                    acc[r][c] = Fraction(rz_f32(acc[r][c] + Fraction(float(part[r, c]))))
+        alpha = (self.a * self.g)
+        want = (torch.tensor([[float(v) for v in row] for row in acc]).float() * alpha)
+        self.assertTrue(torch.equal(mma, want.bfloat16().float()))
+
+    def test_rz32_add_is_exact_truncation(self):
+        a = torch.tensor([16.0, -16.0, 1.0, 3.0], dtype=torch.float64)
+        b = torch.tensor([2.0 ** -40, -(2.0 ** -40), -(2.0 ** -60), 2.0 ** -30], dtype=torch.float64)
+        got = w4a4.rz32_add(a, b).tolist()
+        want = [rz_f32(Fraction(x) + Fraction(y)) for x, y in zip(a.tolist(), b.tolist())]
+        self.assertEqual(got, want)
 
     def test_sixteen_rows_or_fewer_keep_the_bf16_forward(self):
         lin = torch.nn.Linear(128, 8, bias=False).bfloat16()

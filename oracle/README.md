@@ -456,7 +456,9 @@ then `bf16(fp32(acc × alpha))` (`mma64`). Before the references are made, the e
 truncation toward zero, and the truncated alignments `w8a8.py` models) and prints
 `FP4_ACCUMULATION=<model>`; the third reference takes it as `--fp4-mma-accumulation`, and its
 manifest's `fp4_mma_accumulation` says whether `wider` was measured or, the probe matching no
-model, assumed. The accumulator carried between MMAs is not probed. Calls of 16 rows or fewer
+model, assumed. The accumulator carried between MMAs is not probed. On the GB10 the probe
+found `rz` (2,048 outputs: the exact sum truncated toward zero to FP32; `wider` differs on 29), so
+the W4A4 third reference adds each step with `rz32(C + sum)`. Calls of 16 rows or fewer
 keep the BF16 dequantized weight (decode rows stay W4A16 in both modes). `test_w4a4.py` checks the
 rounding against ModelOpt's `quantize` (with `TORCLM_MODELOPT_NVFP4` naming the pinned file), the
 hand-written rule, both orders against exact arithmetic, and the 16-row rule.

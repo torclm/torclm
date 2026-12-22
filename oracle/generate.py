@@ -361,7 +361,7 @@ def parse_args(argv=None):
                          "third reference under --gemm-a fp8")
     ap.add_argument("--fp4-mma-accumulation", metavar="MODEL",
                     help="the FP4 MMA's accumulation as the engine's fp4mma_accumulation check "
-                         "printed (wider, or undetermined), for the third reference under "
+                         "printed (wider, rz, or undetermined), for the third reference under "
                          "--gemm-a fp4")
     args = ap.parse_args(argv)
     try:
@@ -385,9 +385,9 @@ def parse_args(argv=None):
         ap.error("the third reference under --gemm-a fp8 computes in the kernel's order: it "
                  "needs --mma-accumulation (the FP8 MMA's model, from the engine's probe)")
     fp4_third = args.gemm_a == "fp4" and args.attention in THIRD_REFERENCES
-    if fp4_third and args.fp4_mma_accumulation not in ("wider", "undetermined"):
-        ap.error("the third reference under --gemm-a fp4 needs --fp4-mma-accumulation wider or "
-                 "undetermined (what the engine's fp4mma_accumulation check printed; another "
+    if fp4_third and args.fp4_mma_accumulation not in ("wider", "rz", "undetermined"):
+        ap.error("the third reference under --gemm-a fp4 needs --fp4-mma-accumulation wider, rz "
+                 "or undetermined (what the engine's fp4mma_accumulation check printed; another "
                  "model needs its own order in w4a4.py first)")
     if args.fp4_mma_accumulation and not fp4_third:
         ap.error("--fp4-mma-accumulation is for the third reference under --gemm-a fp4")
@@ -751,7 +751,8 @@ def main():
             sys.exit(f"--nudge-route routed {routed} projections, expected {expected}")
     if args.gemm_a == "fp4":
         order = "mma64" if args.attention in THIRD_REFERENCES else "fake"
-        routed = w4a4.route_linears(model, order, nvfp4_weights)
+        routed = w4a4.route_linears(model, order, nvfp4_weights,
+                                    w4a4.model_of(args.fp4_mma_accumulation or "wider"))
         if routed != 7 * model.config.num_hidden_layers:
             sys.exit(f"--gemm-a fp4 routed {routed} projections, expected "
                      f"{7 * model.config.num_hidden_layers}")

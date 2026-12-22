@@ -32,8 +32,8 @@ weight_scale_e4m3` (each exact in FP32: at most 6 significant bits), the output 
 - `mma64` (the third, which computes as the GPU does): the `mxf4nvf4` MMA takes `k` in steps of
   64; for each step in ascending order its 64 scaled products are summed (in float64: exact
   unless the scales of one step span more than about 2^29) and added to an FP32 accumulator with
-  one rounding (`rn32(C + sum)`, the accumulation model called `wider` in `w8a8.py`), then
-  `y = bf16(fp32(acc * alpha))`. The engine's GPU check `fp4mma_accumulation` measures which
+  one rounding: to nearest (`wider`, `rn32(C + sum)`) or toward zero (`rz`, `rz32(C + sum)`,
+  what the GB10 measured), then `y = bf16(fp32(acc * alpha))`. The engine's GPU check `fp4mma_accumulation` measures which
   model the hardware's FP4 MMA follows from zero before the references are made; `generate.py
   --fp4-mma-accumulation` passes its answer, and the manifest records whether `wider` was measured
   or, the probe matching no model, assumed (`accumulation_field`).
@@ -45,27 +45,51 @@ never the dequantized BF16 copy. `check_codes` ties them to the loaded model: de
 import torch
 
 import nvfp4_dequantize as nd
-from w8a8 import bf16_from_f64, rn32_add
+from w8a8 import bf16_from_f64, rn32_add, rz32
 
 GROUP = 16
 MMA_K = 64
 GEMV_MAX_ROWS = 16
 E2M1_MAX, E4M3_MAX = 6.0, 448.0
 ORDERS = ("fake", "mma64")
-ACCUMULATION = "wider: rn32(C + the sum of one MMA's 64 scaled products)"
-# What the engine's `fp4mma_accumulation` GPU check printed (`FP4_ACCUMULATION=<model>`): the
-# models `mma64` reproduces, and `undetermined` (the probe matched none: `wider` kept, assumed).
-PROBED = ("wider", "undetermined")
+# The accumulation models `mma64` reproduces, by the name the engine's `fp4mma_accumulation`
+# GPU check prints (`FP4_ACCUMULATION=<model>`); `undetermined` (the probe matched none) keeps
+# `wider`, assumed.
+MODELS = {
+    "wider": "wider: rn32(C + the exact sum of one MMA's 64 scaled products)",
+    "rz": "rz: rz32(C + the exact sum of one MMA's 64 scaled products), truncated toward zero",
+}
+PROBED = ("wider", "rz", "undetermined")
+
+
+def model_of(probed):
+    """The model `mma64` runs for the probe's answer `probed`."""
+    if probed not in PROBED:
+        raise ValueError(f"FP4 MMA accumulation {probed!r}: mma64 reproduces {PROBED}; another "
+                         "model needs its own order here first")
+    return "wider" if probed == "undetermined" else probed
 
 
 def accumulation_field(probed):
     """The manifest's `fp4_mma_accumulation` for the probe's answer `probed`."""
-    if probed not in PROBED:
-        raise ValueError(f"FP4 MMA accumulation {probed!r}: mma64 reproduces {PROBED}; another "
-                         "model needs its own order here first")
-    how = "measured by fp4mma_accumulation" if probed == "wider" else \
-        "assumed: fp4mma_accumulation matched no model"
-    return f"{ACCUMULATION} ({how})"
+    model = model_of(probed)
+    how = ("assumed: fp4mma_accumulation matched no model" if probed == "undetermined" else
+           "measured by fp4mma_accumulation from a zero accumulator; the accumulator carried "
+           "between MMAs taken as one more term of the same sum")
+    return f"{MODELS[model]} ({how})"
+
+
+def rz32_add(a, b):
+    """`rz32(a + b)` for float64 `a`, `b` holding exact values: the sum taken exactly and truncated
+    toward zero to FP32, as float64. The float64 sum `s` with its exact error `e` (TwoSum): when
+    `s` is itself an FP32 value and `e` points toward zero, the exact sum lies just inside it."""
+    s = a + b
+    bb = s - a
+    e = (a - (s - bb)) + (b - bb)
+    r = rz32(s)
+    inside = (r == s) & (e != 0) & (torch.sign(e) == -torch.sign(s))
+    step = torch.nextafter(r.float(), torch.zeros_like(r.float())).double()
+    return torch.where(inside, step, r)
 # ModelOpt's `e2m1_bounds`: the midpoints between E2M1 magnitudes.
 BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
@@ -107,11 +131,13 @@ def values(codes, scales):
     return (v * scales.double().unsqueeze(-1)).view(r, k)
 
 
-def w4a4_matmul(x2, packed, w_scale, w_global, input_scale, order):
+def w4a4_matmul(x2, packed, w_scale, w_global, input_scale, order, accumulation="wider"):
     """The W4A4 output of BF16 `x2` [m, k] with the checkpoint's `packed` [n, k / 2], `w_scale`
     [n, k / 16] (E4M3), `w_global` and `input_scale` (0-d FP32), in `order`. BF16 [m, n]."""
     if order not in ORDERS:
         raise ValueError(f"order {order!r}: one of {ORDERS}")
+    if accumulation not in MODELS:
+        raise ValueError(f"accumulation {accumulation!r}: one of {tuple(MODELS)}")
     m, k = x2.shape
     n = packed.shape[0]
     if packed.shape[1] * 2 != k or tuple(w_scale.shape) != (n, k // GROUP) or k % MMA_K:
@@ -127,7 +153,7 @@ def w4a4_matmul(x2, packed, w_scale, w_global, input_scale, order):
     acc = torch.zeros(m, n, dtype=torch.float64, device=x2.device)
     for k0 in range(0, k, MMA_K):
         part = a[:, k0:k0 + MMA_K] @ w[:, k0:k0 + MMA_K].T
-        acc = rn32_add(part, acc)
+        acc = rn32_add(part, acc) if accumulation == "wider" else rz32_add(acc, part)
     return (acc.float() * alpha32).to(torch.bfloat16)
 
 
@@ -144,7 +170,7 @@ def check_codes(model, nvfp4):
     return len(nvfp4)
 
 
-def route_linears(model, order, nvfp4):
+def route_linears(model, order, nvfp4, accumulation="wider"):
     """Routes each projection of `model` (the seven of every layer) through `w4a4_matmul` for
     calls of more than 16 rows, with its codes and scales from `nvfp4` (`load_nvfp4`, moved to the
     model's device), in `order`. Calls of 16 rows or fewer, and `lm_head`, keep their current
@@ -163,7 +189,7 @@ def route_linears(model, order, nvfp4):
             k = x.shape[-1]
             if x.numel() // k <= GEMV_MAX_ROWS:
                 return previous(x)
-            y = w4a4_matmul(x.reshape(-1, k), packed, scale, g, a_s, order)
+            y = w4a4_matmul(x.reshape(-1, k), packed, scale, g, a_s, order, accumulation)
             return y.reshape(*x.shape[:-1], packed.shape[0])
 
         module.forward = forward
