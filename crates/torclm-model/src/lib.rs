@@ -44,8 +44,8 @@ pub use family::{
     read_config, stage,
 };
 pub use precision::{
-    AttentionP, AutoDefaults, GemmInput, GemmInputChoice, KvCacheChoice, PrecisionConfig,
-    PrecisionRequest, Projection,
+    AttentionP, AutoDefaults, GemmInput, GemmInputChoice, KvCacheChoice, NVFP4_AUTO_GEMM_A,
+    PrecisionConfig, PrecisionRequest, Projection,
 };
 pub use quant::WeightFormat;
 pub use state::{KvCache, KvDtype, KvHost, LayerKv, LayerKvMut, LayerState, PoolSlots, StateSpec};

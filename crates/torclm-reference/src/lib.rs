@@ -14,4 +14,5 @@ pub mod fp8_rows;
 pub mod mma_accumulation;
 pub mod ops;
 pub mod rope_match;
+pub mod w4a4;
 pub mod w8a8;

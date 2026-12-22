@@ -314,6 +314,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
                 GemmInput::Fp8 { .. } => {
                     Workspace::a8_bytes(family.shape(), options.max_num_batched_tokens)
                 }
+                GemmInput::Fp4 => {
+                    Workspace::a4_bytes(family.shape(), options.max_num_batched_tokens)
+                }
             };
             let steps = StepGeometry {
                 rows: options.max_num_batched_tokens,

@@ -35,11 +35,17 @@ pub struct PrecisionConfig {
     /// The KV cache's element type. Default and exact [`KvDtype::Bf16`]; [`KvDtype::Fp8E4m3`]
     /// with `--kv-cache-dtype fp8`, and by `auto` for FP8 weights ([`PrecisionConfig::auto_for`]).
     pub kv: KvDtype,
-    /// The GEMM route's activations for FP8 weights. Exact [`GemmInput::Bf16`]; [`GemmInput::Fp8`]
-    /// with `--gemm-a fp8` or `fp8:keep=<p>` (FP8 weights only), and by `auto` per weight format
-    /// ([`PrecisionConfig::auto_for`]), the configuration that passed its references and speed bar.
+    /// The GEMM route's activations for FP8 and NVFP4 weights. Exact [`GemmInput::Bf16`];
+    /// [`GemmInput::Fp8`] with `--gemm-a fp8` or `fp8:keep=<p>` (FP8 weights only),
+    /// [`GemmInput::Fp4`] with `--gemm-a fp4` (NVFP4 weights only), and by `auto` per weight
+    /// format ([`PrecisionConfig::auto_for`]).
     pub gemm_a: GemmInput,
 }
+
+/// What `auto` gives an NVFP4 checkpoint's GEMM route: W4A16 ([`GemmInput::Bf16`]) or W4A4
+/// ([`GemmInput::Fp4`]). The one line the controller's ruling on the W4A4 default sets (0.6.0
+/// N6); `--gemm-a bf16` and `--gemm-a fp4` choose either way, and `--exact` keeps W4A16.
+pub const NVFP4_AUTO_GEMM_A: GemmInput = GemmInput::Bf16;
 
 /// What `auto` chooses for a weight format ([`PrecisionConfig::auto_for`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +83,8 @@ pub enum GemmInputChoice {
         /// The one projection kept on BF16 activations, if any.
         keep_bf16: Option<Projection>,
     },
-    /// FP4 activations on the prompt rows (W4A4, NVFP4 weights only; decode rows stay W4A16).
-    /// Refused until its kernels exist.
+    /// FP4 activations on the GEMM route (W4A4, NVFP4 weights only): steps of more than 16 rows,
+    /// the prompts; decode steps of up to 16 rows stay on the W4A16 GEMV.
     Fp4,
 }
 
@@ -195,7 +201,8 @@ impl PrecisionConfig {
     /// gives [`PrecisionConfig::EXACT`]; `auto` gives [`PrecisionConfig::auto_for`] the weight
     /// format; `bf16` and `fp8` force either way. Refused: `--exact` with an FP8 or FP4 choice,
     /// FP8 activations on weights that are not FP8 (W8A8 needs FP8 weights), and FP4 activations
-    /// (W4A4) on weights that are not NVFP4, and on NVFP4 until the W4A4 kernels are built.
+    /// (W4A4) on weights that are not NVFP4. (An NVFP4 checkpoint without its `input_scale`
+    /// tensors, which W4A4 multiplies by, is refused at load whatever the mode.)
     pub fn resolve(
         req: PrecisionRequest,
         weights: WeightFormat,
@@ -212,18 +219,12 @@ impl PrecisionConfig {
                 theirs()
             )));
         }
-        if req.gemm_a == GemmInputChoice::Fp4 {
-            return Err(ModelError::Precision(if weights.is_nvfp4() {
-                "`--gemm-a fp4`: FP4 activations (W4A4) are not built yet in this version; \
-                 `--gemm-a bf16` (W4A16) serves this checkpoint"
-                    .to_string()
-            } else {
-                format!(
-                    "`--gemm-a fp4`: FP4 activations (W4A4) need NVFP4 weights; this \
-                     checkpoint's are {}",
-                    theirs()
-                )
-            }));
+        if req.gemm_a == GemmInputChoice::Fp4 && !weights.is_nvfp4() {
+            return Err(ModelError::Precision(format!(
+                "`--gemm-a fp4`: FP4 activations (W4A4) need NVFP4 weights; this checkpoint's \
+                 are {}",
+                theirs()
+            )));
         }
         if req.exact {
             return Ok(PrecisionConfig::EXACT);
@@ -240,8 +241,7 @@ impl PrecisionConfig {
                 GemmInputChoice::Auto => auto.gemm_a,
                 GemmInputChoice::Bf16 => GemmInput::Bf16,
                 GemmInputChoice::Fp8 { keep_bf16 } => GemmInput::Fp8 { keep_bf16 },
-                // Refused above.
-                GemmInputChoice::Fp4 => GemmInput::Bf16,
+                GemmInputChoice::Fp4 => GemmInput::Fp4,
             },
         })
     }
@@ -259,11 +259,12 @@ impl PrecisionConfig {
     /// - FP8 with per-tensor scales (ModelOpt's): FP8 activations except
     ///   `qkv`, the projection the W8A8 ablation named, which passed its own references when
     ///   all-FP8 did not (K6b's receipts).
-    /// - NVFP4 weights: an FP8 KV cache, as for FP8 weights (0.6.0 design, answer 4), and BF16
-    ///   activations (W4A16, the exact path) until the controller rules on FP4 activations.
+    /// - NVFP4 weights: an FP8 KV cache, as for FP8 weights (0.6.0 design, answer 4), and the
+    ///   GEMM route's activations of [`NVFP4_AUTO_GEMM_A`] (the controller's ruling on W4A4).
     pub const fn auto_for(weights: WeightFormat) -> AutoDefaults {
         let gemm_a = match weights {
-            WeightFormat::Bf16 | WeightFormat::Nvfp4 => GemmInput::Bf16,
+            WeightFormat::Bf16 => GemmInput::Bf16,
+            WeightFormat::Nvfp4 => NVFP4_AUTO_GEMM_A,
             WeightFormat::Fp8Block128 => GemmInput::Fp8 { keep_bf16: None },
             WeightFormat::Fp8PerTensor => GemmInput::Fp8 {
                 keep_bf16: Some(Projection::Qkv),
@@ -296,8 +297,14 @@ impl PrecisionConfig {
             return None;
         }
         let why = if weights.is_nvfp4() {
-            "NVFP4 weights: an FP8 KV cache as for FP8 weights, BF16 activations (W4A16)"
-                .to_string()
+            format!(
+                "NVFP4 weights: an FP8 KV cache as for FP8 weights, {}",
+                if NVFP4_AUTO_GEMM_A == GemmInput::Fp4 {
+                    "FP4 activations on the prompts (W4A4; --gemm-a bf16 for W4A16)"
+                } else {
+                    "BF16 activations (W4A16; --gemm-a fp4 for W4A4)"
+                }
+            )
         } else if !weights.is_fp8() {
             "BF16 weights: an FP8 KV cache is an opt-in, --kv-cache-dtype fp8".to_string()
         } else {

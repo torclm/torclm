@@ -482,3 +482,26 @@ fn block_scale_scan_cost() {
         start.elapsed().as_secs_f64()
     );
 }
+
+/// W4A4 multiplies by each region's `input_scale` (0.6.0 N6): an NVFP4 file without one is
+/// refused before anything is allocated, naming the tensor, whatever `--gemm-a` asks (ModelOpt's
+/// `quantization_config` declares static input scales, so `fp4` never meets a file without them).
+#[test]
+fn fp4_needs_the_input_scales() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = write_tiny(dir.path(), &|_| 2e-4, &|_| 1e-3);
+    let path = dir.path().join("model.safetensors");
+    let bytes = std::fs::read(&path).unwrap();
+    let file = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+    let missing = "model.layers.0.mlp.down_proj.input_scale";
+    let kept: Vec<_> = file
+        .tensors()
+        .into_iter()
+        .filter(|(name, _)| name != missing)
+        .collect();
+    assert_eq!(kept.len() + 1, file.len());
+    safetensors::serialize_to_file(kept, None, &path).unwrap();
+    let ckpt = Checkpoint::open(dir.path()).unwrap();
+    let text = family.loadable(&ckpt).unwrap_err().to_string();
+    assert!(text.contains(missing), "{text}");
+}

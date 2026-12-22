@@ -44,7 +44,11 @@
 //! fused region: the loader refuses partners that differ, and bind checks it again), through
 //! `blocks::linear`'s NVFP4 kernels. Each gives the bits its BF16 kernel gives on the matrix
 //! ModelOpt's rule dequantizes, so the result is the checkpoint's dequantized BF16 copy's, bit for
-//! bit (the `nvfp4_model_equals_dequantized_copy` check). FP8 activations never apply.
+//! bit (the `nvfp4_model_equals_dequantized_copy` check). FP8 activations never apply. With FP4
+//! activations (W4A4, `gemm_a=fp4`) the products of the GEMM route quantize their input with the
+//! region's `input_scale` (one per fused region, read and checked as the global scale) inside
+//! `blocks::linear`: no producer is fused for it, the GEMV route (decode steps of up to 16 rows)
+//! stays W4A16, and the result is held to the W4A4 references.
 //!
 //! **FP8 activations** (W8A8, `gemm_a=fp8`, 0.4.0): each product names its projection
 //! (`Projection::Qkv`, `O`, `GateUp`, `Down`), and `blocks::linear` multiplies FP8 activations on
@@ -102,10 +106,11 @@ pub struct Qwen3Forward {
 
 /// One layer's NVFP4 scales, in the products' order (q/k/v fused, `o_proj`, gate/up fused,
 /// `down_proj`): the E4M3 block scales' regions (a fused weight's members' stacked) and each
-/// product's FP32 global scale.
+/// product's FP32 global scale and static `input_scale` (W4A4's).
 struct Nvfp4Scales {
     blocks: [Region; 4],
     globals: [f32; 4],
+    inputs: [f32; 4],
 }
 
 /// A layer's four product weights (q/k/v fused, `o_proj`, gate/up fused, `down_proj`) as views of
@@ -115,8 +120,13 @@ struct Nvfp4Scales {
 enum Products<'a> {
     Bf16([RegionView<'a, Bf16>; 4]),
     Fp8([RegionView<'a, u8>; 4], &'a LayerGrids),
-    /// The packed values, the block scales and the global scales.
-    Nvfp4([RegionView<'a, u8>; 4], [RegionView<'a, u8>; 4], [f32; 4]),
+    /// The packed values, the block scales, the global scales and the input scales.
+    Nvfp4(
+        [RegionView<'a, u8>; 4],
+        [RegionView<'a, u8>; 4],
+        [f32; 4],
+        [f32; 4],
+    ),
 }
 
 impl Products<'_> {
@@ -128,11 +138,14 @@ impl Products<'_> {
                 w: &w[i],
                 scales: [&g.qkv, &g.o, &g.gate_up, &g.down][i],
             },
-            Products::Nvfp4(packed, scales, globals) => LinearWeight::Nvfp4(Nvfp4Weight {
-                packed: &packed[i],
-                scales: &scales[i],
-                global: globals[i],
-            }),
+            Products::Nvfp4(packed, scales, globals, inputs) => LinearWeight::Nvfp4 {
+                w: Nvfp4Weight {
+                    packed: &packed[i],
+                    scales: &scales[i],
+                    global: globals[i],
+                },
+                input_scale: inputs[i],
+            },
         }
     }
 }
@@ -256,6 +269,7 @@ impl Qwen3Forward {
                     try_views(regions, |r| arena.view_as::<u8>(gpu, r))?,
                     try_views([a, b, c, d], |r| arena.view_as::<u8>(gpu, r))?,
                     s.globals,
+                    s.inputs,
                 )
             }
             (None, None) => Products::Bf16(try_views(regions, |r| arena.view_as::<Bf16>(gpu, r))?),
@@ -343,11 +357,11 @@ fn nvfp4_scales(c: &Qwen3Config, weights: &WeightMap) -> Result<Vec<Nvfp4Scales>
                 name: name.to_string(),
             })
     };
-    let global = |region: &str, members: &[&String]| {
+    let shared = |what: &str, region: &str, members: &[&String]| {
         let values = members
             .iter()
             .map(|m| {
-                let name = beside(m, "weight_scale_2");
+                let name = beside(m, what);
                 let info = weights
                     .host
                     .get(&name)
@@ -359,8 +373,10 @@ fn nvfp4_scales(c: &Qwen3Config, weights: &WeightMap) -> Result<Vec<Nvfp4Scales>
                 ))
             })
             .collect::<Result<Vec<_>, ModelError>>()?;
-        torclm_model::nvfp4::one_scale(region, "weight_scale_2", &values)
+        torclm_model::nvfp4::one_scale(region, what, &values)
     };
+    let global = |region: &str, members: &[&String]| shared("weight_scale_2", region, members);
+    let input = |region: &str, members: &[&String]| shared("input_scale", region, members);
     (0..c.num_hidden_layers)
         .map(|layer| {
             let n = LayerTensors::names(layer);
@@ -387,7 +403,17 @@ fn nvfp4_scales(c: &Qwen3Config, weights: &WeightMap) -> Result<Vec<Nvfp4Scales>
                 global(&gate_up, &[&n.gate_proj, &n.up_proj])?,
                 global(&n.down_proj, &[&n.down_proj])?,
             ];
-            Ok(Nvfp4Scales { blocks, globals })
+            let inputs = [
+                input(&qkv, &[&n.q_proj, &n.k_proj, &n.v_proj])?,
+                input(&n.o_proj, &[&n.o_proj])?,
+                input(&gate_up, &[&n.gate_proj, &n.up_proj])?,
+                input(&n.down_proj, &[&n.down_proj])?,
+            ];
+            Ok(Nvfp4Scales {
+                blocks,
+                globals,
+                inputs,
+            })
         })
         .collect()
 }

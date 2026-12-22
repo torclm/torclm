@@ -299,22 +299,36 @@ fn fp8_keep_names_one_projection() {
 
 #[test]
 fn gemm_a_resolution_table() {
-    // Review focus 5 (0.6.0), the W4A16 rows: what each `--gemm-a` gives on each weight format,
-    // and what is refused, with the reason.
+    // Review focus 5 (0.6.0): what each `--gemm-a` gives on each weight format, and what is
+    // refused, with the reason (N1's W4A16 rows, N6's W4A4 rows).
     let nvfp4 = WeightFormat::Nvfp4;
     let refusal = |req: PrecisionRequest, weights| match PrecisionConfig::resolve(req, weights) {
         Err(ModelError::Precision(text)) => text,
         other => panic!("{req:?} on {weights:?}: {other:?}"),
     };
     assert_eq!("fp4".parse::<GemmInputChoice>(), Ok(GemmInputChoice::Fp4));
-    // `auto` on NVFP4: BF16 activations (W4A16) and an FP8 KV cache, until the W4A4 ruling.
+    // `auto` on NVFP4: the ruled GEMM activations (`NVFP4_AUTO_GEMM_A`) and an FP8 KV cache;
+    // the start-up line names the mode and the flag for the other.
+    let ruled = torclm_model::NVFP4_AUTO_GEMM_A;
+    assert!(matches!(ruled, GemmInput::Bf16 | GemmInput::Fp4));
     let auto = PrecisionConfig::resolve(PrecisionRequest::default(), nvfp4).unwrap();
-    assert_eq!(auto.gemm_a, GemmInput::Bf16);
+    assert_eq!(auto.gemm_a, ruled);
     assert_eq!(auto.kv, KvDtype::Fp8E4m3);
-    assert_eq!(auto.to_string(), "attention_p=bf16 kv=fp8 gemm_a=bf16");
+    assert_eq!(
+        auto.to_string(),
+        format!("attention_p=bf16 kv=fp8 gemm_a={}", ruled.as_str())
+    );
     let line = PrecisionConfig::auto_line(PrecisionRequest::default(), nvfp4).unwrap();
+    let other = if ruled == GemmInput::Fp4 {
+        "--gemm-a bf16"
+    } else {
+        "--gemm-a fp4"
+    };
     assert!(
-        line.starts_with("auto chose kv=fp8 gemm_a=bf16 (NVFP4 weights"),
+        line.starts_with(&format!(
+            "auto chose kv=fp8 gemm_a={} (NVFP4 weights",
+            ruled.as_str()
+        )) && line.contains(other),
         "{line}"
     );
     assert_eq!(
@@ -323,6 +337,17 @@ fn gemm_a_resolution_table() {
             .gemm_a,
         GemmInput::Bf16
     );
+    // `--gemm-a fp4` on NVFP4: W4A4, the KV cache as asked.
+    let fp4 = PrecisionConfig::resolve(request(false, "auto", "fp4"), nvfp4).unwrap();
+    assert_eq!(fp4.gemm_a, GemmInput::Fp4);
+    assert_eq!(fp4.to_string(), "attention_p=bf16 kv=fp8 gemm_a=fp4");
+    assert_eq!(
+        PrecisionConfig::resolve(request(false, "bf16", "fp4"), nvfp4)
+            .unwrap()
+            .kv,
+        KvDtype::Bf16
+    );
+    // `--exact` gives W4A16 whatever `auto` was ruled.
     assert_eq!(
         PrecisionConfig::resolve(request(true, "auto", "auto"), nvfp4).unwrap(),
         PrecisionConfig::EXACT
@@ -333,12 +358,7 @@ fn gemm_a_resolution_table() {
         text.contains("need FP8 weights") && text.contains("NVFP4"),
         "{text}"
     );
-    // `fp4` on NVFP4: not built yet; on any other format: it needs NVFP4 weights.
-    let text = refusal(request(false, "auto", "fp4"), nvfp4);
-    assert!(
-        text.contains("not built yet") && text.contains("--gemm-a bf16"),
-        "{text}"
-    );
+    // `fp4` on any other format: it needs NVFP4 weights.
     for weights in FORMATS {
         let text = refusal(request(false, "auto", "fp4"), weights);
         assert!(text.contains("need NVFP4 weights"), "{weights:?}: {text}");

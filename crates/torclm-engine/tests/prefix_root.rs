@@ -184,3 +184,37 @@ fn kv_and_gemm_a_change_the_root() {
     assert_eq!(names.len(), 64);
     assert_eq!(distinct(&names), 64, "and every block name is its own");
 }
+
+#[test]
+fn prefix_root_names_the_gemm_a_mode() {
+    // Review focus 4 of the 0.6.0 plan: KV blocks written under W4A4 (`gemm_a=fp4`) are never
+    // served to a W4A16 session of the same NVFP4 checkpoint, nor the other way, in either mode;
+    // the root spells the mode as the start-up line does.
+    use torclm_model::{GemmInput, KvDtype};
+    let checkpoint = "folder m; config.json sha256 nvfp4";
+    let tokens: Vec<u32> = (0..(2 * BLOCK_SIZE) as u32).collect();
+    let at = |gemm_a, reproducible| {
+        let precision = PrecisionConfig {
+            kv: KvDtype::Fp8E4m3,
+            gemm_a,
+            ..D
+        };
+        assert!(
+            precision
+                .to_string()
+                .ends_with(&format!("gemm_a={}", gemm_a.as_str()))
+        );
+        prefix_root(checkpoint, ROPE_AS_CONFIGURED, precision, reproducible)
+    };
+    assert_eq!(GemmInput::Fp4.as_str(), "fp4");
+    for reproducible in [false, true] {
+        let (w4a16, w4a4) = (
+            at(GemmInput::Bf16, reproducible),
+            at(GemmInput::Fp4, reproducible),
+        );
+        assert_ne!(w4a16, w4a4);
+        let (a, b) = (chain_hashes(w4a16, &tokens), chain_hashes(w4a4, &tokens));
+        assert!(a.iter().all(|h| !b.contains(h)), "no block name is shared");
+        assert_eq!(w4a4, at(GemmInput::Fp4, reproducible), "one mode, one root");
+    }
+}
