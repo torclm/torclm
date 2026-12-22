@@ -16,7 +16,7 @@
 //! ([`dequantized_copy`]), not from the grids the forward pass uploads (which stack the fused
 //! members' grids): a grid stacked or bound wrongly shows as a difference.
 
-mod compare;
+pub(crate) mod compare;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,6 +35,15 @@ use torclm_model::fp8::scale_grid;
 use torclm_model::{
     Checkpoint, Dtype, Family, GemmInput, TensorInfo, WeightFormat, WeightMap, load,
 };
+
+/// How `main` runs a set of identity checks (this module's [`run`], `nvfp4_identity::run`).
+pub type IdentityRun = fn(
+    &Gpu,
+    &Path,
+    Option<&Path>,
+    &dyn Fn(&str) -> bool,
+    &mut dyn FnMut(&str, Result<CheckOutcome, String>),
+);
 
 /// The FP8 checks' names (for `--only`), in the order they run.
 pub const NAMES: [&str; 3] = [NAN_BYTES, HASHES, IDENTITY];
@@ -136,6 +145,7 @@ pub fn run(
             weights,
             copy,
             copy_weights,
+            decode_steps: compare::FP8_DECODE_STEPS,
         };
         report(IDENTITY, compare::model_equals_copy(gpu, oracle_dir, parts));
     }
@@ -357,6 +367,27 @@ fn hashes_match(
     copy: &Arena,
     copy_weights: &WeightMap,
 ) -> Result<CheckOutcome, String> {
+    // The projections the copy dequantized: FP8 in the checkpoint's own headers.
+    let is_projection = |t: &TensorInfo| t.dtype == Dtype::F8E4M3;
+    hashes_equal(
+        gpu,
+        model_dir,
+        oracle_dir,
+        (copy, copy_weights),
+        &is_projection,
+    )
+}
+
+/// Every projection of the checkpoint (`is_projection` on its headers), as the copy holds it, has
+/// the SHA-256 the oracle script recorded (`<revision>-dequantized-sha256.json` beside the
+/// `--oracle-dir` folder), and the file lists exactly those projections.
+pub(crate) fn hashes_equal(
+    gpu: &Gpu,
+    model_dir: &Path,
+    oracle_dir: &Path,
+    (copy, copy_weights): (&Arena, &WeightMap),
+    is_projection: &dyn Fn(&TensorInfo) -> bool,
+) -> Result<CheckOutcome, String> {
     let (_, revision) = crate::oracle_match::snapshot_of(model_dir)
         .ok_or("--model-dir is not a Hugging Face cache snapshot folder: no revision to name")?;
     let folder = oracle_dir
@@ -366,17 +397,16 @@ fn hashes_match(
     let json = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let want: BTreeMap<String, String> =
         serde_json::from_str(&json).map_err(|e| format!("{}: {e}", path.display()))?;
-    // The projections the copy dequantized: FP8 in the checkpoint's own headers.
     let ckpt = Checkpoint::open(model_dir).map_err(text)?;
     let projections: Vec<&String> = ckpt
         .tensors
         .values()
-        .filter(|t| t.dtype == Dtype::F8E4M3)
+        .filter(|t| is_projection(t))
         .map(|t| &t.name)
         .collect();
     if let Some(extra) = want.keys().find(|n| !projections.contains(n)) {
         return Err(format!(
-            "{} names `{extra}`, which is not FP8 here",
+            "{} names `{extra}`, which is not a quantized projection here",
             path.display()
         ));
     }

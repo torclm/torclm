@@ -86,6 +86,12 @@ On these eight prompts both checkpoints pick the BF16 model's token at about 99 
 
 On the KL, every configuration but one stays under the noise floor: on these prompts the FP8 cache and FP8 activations move the distributions less than the choice between the two publishers' FP8 weights does. The exception is NVIDIA's all-FP8 combination (0.0106), which is not a default. Top-1 agreement varies more, 97.8 to 100 %, on eight short prompts.
 
+## NVFP4 checkpoints
+
+`nvidia/Qwen3-8B-NVFP4` (revision `ccd10a89`, ModelOpt's NVFP4) stores each projection as packed E2M1 values (two a byte, the first in the low nibble, `[n][k / 2]`), one E4M3 block scale per 16 values (`weight_scale`, `[n][k / 16]`) and one FP32 global scale (`weight_scale_2`); the embedding, the norms and `lm_head` stay BF16. The start-up line prints `weights nvfp4 e2m1, 16-value e4m3 scales, per-tensor fp32 scale`. The loader keeps the packed values and the block scales in the arena as stored, a fused weight's members and their block scales stacked alike (q, k, v; gate, up), and reads the global scales on the host. Before anything is allocated it refuses a file whose fused partners do not share one `weight_scale_2` and one `input_scale`, and any NaN or negative block scale, naming the tensor; binding checks the shared global scale again.
+
+The forward pass runs the NVFP4 kernels of each route (the decode GEMV for one row, `gemv_rows` for 2 to 16, the tensor-core GEMM above, and every row on the GEMM under `--reproducible`), each of which dequantizes by ModelOpt's rule in registers and then computes as its BF16 kernel does. So a run (W4A16, `gemm_a=bf16`, the default and `--exact`) is, bit for bit, a run of the checkpoint's dequantized BF16 copy: `dequant_equals_script` holds every projection, dequantized on the GPU, to the SHA-256 the references' script recorded for ModelOpt's dequantization, and `nvfp4_model_equals_dequantized_copy` holds the model's logits to the copy's on the oracle prompts with 64 decode steps, in both routes. Its references are that copy's (`oracles/nvidia-qwen3-8b-nvfp4/`). The `input_scale` and the KV cache scales are recognised and not used in W4A16.
+
 ## Where the code is
 
 `crates/torclm-model/src/`: `checkpoint.rs` (reading and validation), `load.rs`, `verify.rs`, `error.rs`, `quant.rs` (the `quantization_config` reader). The tests, with small crafted files for every refusal in the table, are in `crates/torclm-model/tests/checkpoint.rs`.
@@ -93,6 +99,6 @@ On the KL, every configuration but one stays under the noise floor: on these pro
 ## Not done yet
 
 - No family knows its weight names, so nothing says "this checkpoint is the model it claims to be": only that it is a sound safetensors checkpoint.
-- Quantized layouts load as plain bytes; their meaning belongs to a model family (for FP8, the Qwen3 family builds the scale grids, [above](#fp8-checkpoints)). Packed FP4 (NVFP4) is not read yet.
+- Quantized layouts load as plain bytes; their meaning belongs to a model family (for FP8, the Qwen3 family builds the scale grids, [above](#fp8-checkpoints); for NVFP4 it binds the block and global scales, [above](#nvfp4-checkpoints)).
 - No download, no checksum of the whole checkpoint against a published hash.
 - One device and one arena; no loading of part of a checkpoint.

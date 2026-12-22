@@ -126,17 +126,12 @@ impl Family for Qwen3 {
     }
 
     /// The configuration without its `quantization_config`: the projections read as BF16 (a
-    /// check's dequantized copy). Refused for a BF16 checkpoint, and for NVFP4 until its
-    /// dequantization on the device exists.
+    /// check's dequantized copy, FP8 or NVFP4). Refused for a BF16 checkpoint.
     fn dequantized(&self) -> Result<Box<dyn Family>, ModelError> {
-        if !self.config.weight_format.is_fp8() {
+        if self.config.weight_format == WeightFormat::Bf16 {
             return Err(ModelError::Config {
                 field: "quantization_config".to_string(),
-                detail: if self.config.weight_format.is_nvfp4() {
-                    "NVFP4 weights have no dequantized copy yet".to_string()
-                } else {
-                    "the checkpoint is BF16 already".to_string()
-                },
+                detail: "the checkpoint is BF16 already".to_string(),
             });
         }
         let mut config = self.config.clone();
@@ -191,17 +186,8 @@ impl Family for Qwen3 {
         weights::check_nvfp4_block_scales(&self.config, |name| Ok(ckpt.read_tensor_bytes(name)?))
     }
 
-    /// The forward pass; refused for NVFP4 weights, whose kernels are not built yet (the
-    /// checkpoint loads and plans, then stops here, before any forward pass).
+    /// The forward pass, in the checkpoint's format (BF16, FP8 or NVFP4).
     fn bind(&self, gpu: &Gpu, weights: &WeightMap) -> Result<Box<dyn Forward>, ModelError> {
-        if self.config.weight_format.is_nvfp4() {
-            return Err(ModelError::Config {
-                field: "quantization_config".to_string(),
-                detail: "NVFP4 kernels are not built yet in this version: the checkpoint loads \
-                         and plans, and stops before any forward pass"
-                    .to_string(),
-            });
-        }
         Ok(Box::new(Qwen3Forward::bind(&self.config, gpu, weights)?))
     }
 }

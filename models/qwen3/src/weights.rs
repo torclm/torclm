@@ -183,7 +183,7 @@ pub fn fused_scale_names(layer: usize) -> (String, String) {
 
 /// The tensor `scalar` (`weight_scale_2`, `input_scale`, `weight_scale`) of the projection
 /// `weight` (`….weight`).
-fn beside(weight: &str, scalar: &str) -> String {
+pub(crate) fn beside(weight: &str, scalar: &str) -> String {
     format!("{}{scalar}", weight.trim_end_matches("weight"))
 }
 

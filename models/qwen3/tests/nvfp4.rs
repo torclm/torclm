@@ -85,7 +85,10 @@ fn nvfp4_config_parses_nvidia_8b() {
     );
     // No FP8 scale grid is uploaded: the block scales are in the arena.
     assert_eq!(family.bound_bytes(), 0);
-    assert!(family.dequantized().is_err());
+    // The dequantized copy reads the projections as BF16, without the KV cache scales.
+    let copy = family.dequantized().unwrap();
+    assert_eq!(copy.weight_format(), WeightFormat::Bf16);
+    assert!(copy.host_tensors().is_empty());
 }
 
 #[test]

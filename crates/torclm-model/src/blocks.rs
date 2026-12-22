@@ -42,8 +42,8 @@ pub use attention::{
 };
 use linear::linear_with;
 pub use linear::{
-    A8Scratch, LinearKernel, LinearLaunch, LinearWeight, check_linear, linear, linear_from_a8,
-    linear_kernel, linear_launch, takes_a8,
+    A8Scratch, LinearFormat, LinearKernel, LinearLaunch, LinearWeight, check_linear, linear,
+    linear_from_a8, linear_kernel, linear_launch, takes_a8,
 };
 
 fn shape_error(block: &'static str, detail: String) -> ModelError {

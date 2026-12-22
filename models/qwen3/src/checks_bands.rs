@@ -25,7 +25,7 @@ use torclm_gpu::{
 };
 use torclm_kernels::Bf16;
 use torclm_kernels::registry::{Kernels, Projection};
-use torclm_model::blocks::{A8Scratch, LinearWeight, linear, linear_launch};
+use torclm_model::blocks::{A8Scratch, LinearFormat, LinearWeight, linear, linear_launch};
 use torclm_model::fp8::{grid_cells, scale_grid};
 use torclm_model::{Checkpoint, Dtype, Family, HfOverrides, WeightFormat, WeightMap, load};
 
@@ -77,7 +77,8 @@ pub fn fused_bands_match(gpu: &Gpu, model_dir: &Path) -> Result<Option<String>, 
         forward: &forward,
     };
     for rows in ROWS {
-        let route = linear_launch(rows, kernels.linear_route, true, false).kernel_name();
+        let route =
+            linear_launch(rows, kernels.linear_route, LinearFormat::Fp8, false).kernel_name();
         let qkv = fused.equals_members(&c, rows, FusedProduct::Qkv)?;
         let gate_up = fused.equals_members(&c, rows, FusedProduct::GateUp)?;
         lines.push(format!(

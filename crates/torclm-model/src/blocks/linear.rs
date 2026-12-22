@@ -19,6 +19,7 @@ use cuda_core::DeviceBuffer;
 use torclm_gpu::{Gpu, PrefixMut, prefix_mut};
 use torclm_kernels::Bf16;
 use torclm_kernels::gemv::MAX_ROWS as GEMV_MAX_ROWS;
+use torclm_kernels::gemv_nvfp4::Nvfp4Weight;
 use torclm_kernels::registry::{Kernels, LinearRoute, Projection};
 
 use super::{holds, product, shape_error};
@@ -84,14 +85,41 @@ pub enum LinearWeight<'a> {
         /// The FP32 scale grid.
         scales: &'a DeviceBuffer<f32>,
     },
+    /// An NVFP4 `[n][k]` matrix as ModelOpt stores it (two E2M1 values a byte, E4M3 block scales
+    /// per 16 values, one FP32 global scale). The NVFP4 kernels dequantize each weight by
+    /// ModelOpt's rule, then compute as the BF16 kernel of the same [`LinearKernel`]: the bits of
+    /// the BF16 path on the dequantized matrix (W4A16).
+    Nvfp4(Nvfp4Weight<'a>),
+}
+
+/// A weight's format, as [`linear_launch`] picks the kernel family by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearFormat {
+    /// BF16 values.
+    Bf16,
+    /// FP8 e4m3 values with a scale grid.
+    Fp8,
+    /// NVFP4 values with block and global scales.
+    Nvfp4,
 }
 
 impl LinearWeight<'_> {
-    /// Values in the weight buffer (BF16 values or FP8 bytes: one each).
+    /// Values of the matrix the buffer holds (BF16 values or FP8 bytes: one a byte; NVFP4: two a
+    /// byte).
     pub fn len(&self) -> usize {
         match self {
             LinearWeight::Bf16(w) => w.len(),
             LinearWeight::Fp8 { w, .. } => w.len(),
+            LinearWeight::Nvfp4(w) => w.packed.len().saturating_mul(2),
+        }
+    }
+
+    /// The weight's format.
+    pub fn format(&self) -> LinearFormat {
+        match self {
+            LinearWeight::Bf16(_) => LinearFormat::Bf16,
+            LinearWeight::Fp8 { .. } => LinearFormat::Fp8,
+            LinearWeight::Nvfp4(_) => LinearFormat::Nvfp4,
         }
     }
 
@@ -124,6 +152,12 @@ pub enum LinearLaunch {
     GemmMmaFp8,
     /// `gemm_w8a8` (its configuration for the shape), after the activations' quantization.
     GemmW8a8,
+    /// `gemv_nvfp4_reference`.
+    GemvNvfp4Reference,
+    /// `gemv_nvfp4_rows`.
+    GemvNvfp4Rows,
+    /// `gemm_mma_nvfp4` (its configuration for the shape).
+    GemmMmaNvfp4,
 }
 
 impl LinearLaunch {
@@ -138,25 +172,38 @@ impl LinearLaunch {
             LinearLaunch::GemvFp8Rows => "gemv_fp8_rows",
             LinearLaunch::GemmMmaFp8 => "gemm_mma_fp8",
             LinearLaunch::GemmW8a8 => "gemm_w8a8",
+            LinearLaunch::GemvNvfp4Reference => "gemv_nvfp4_reference",
+            LinearLaunch::GemvNvfp4Rows => "gemv_nvfp4_rows",
+            LinearLaunch::GemmMmaNvfp4 => "gemm_mma_nvfp4",
         }
     }
 }
 
-/// What [`linear`] launches for `rows` rows under `route` on a weight that is FP8 (`fp8`) or
-/// not, with FP8 activations asked for the projection (`a8`, `gemm_a.applies_to`) or not: the one
-/// decision `linear` dispatches on. The format picks the kernel family, never the route
+/// What [`linear`] launches for `rows` rows under `route` on a weight of `format`, with FP8
+/// activations asked for the projection (`a8`, `gemm_a.applies_to`) or not: the one decision
+/// `linear` dispatches on. The format picks the kernel family, never the route
 /// ([`linear_kernel`] is the same for all). FP8 activations apply to FP8 weights on the GEMM
 /// route only, whatever the row count: every [`LinearKernel::Mma`] step, the reproducible mode's
-/// single rows included, and no GEMV step.
-pub fn linear_launch(rows: usize, route: LinearRoute, fp8: bool, a8: bool) -> LinearLaunch {
-    match (linear_kernel(rows, route), fp8) {
-        (LinearKernel::Gemv, false) => LinearLaunch::GemvReference,
-        (LinearKernel::GemvRows, false) => LinearLaunch::GemvRows,
-        (LinearKernel::Mma, false) => LinearLaunch::GemmMma,
-        (LinearKernel::Gemv, true) => LinearLaunch::GemvFp8Reference,
-        (LinearKernel::GemvRows, true) => LinearLaunch::GemvFp8Rows,
-        (LinearKernel::Mma, true) if a8 => LinearLaunch::GemmW8a8,
-        (LinearKernel::Mma, true) => LinearLaunch::GemmMmaFp8,
+/// single rows included, and no GEMV step; never to BF16 or NVFP4 weights.
+pub fn linear_launch(
+    rows: usize,
+    route: LinearRoute,
+    format: LinearFormat,
+    a8: bool,
+) -> LinearLaunch {
+    use LinearFormat as F;
+    use LinearKernel as K;
+    match (linear_kernel(rows, route), format) {
+        (K::Gemv, F::Bf16) => LinearLaunch::GemvReference,
+        (K::GemvRows, F::Bf16) => LinearLaunch::GemvRows,
+        (K::Mma, F::Bf16) => LinearLaunch::GemmMma,
+        (K::Gemv, F::Fp8) => LinearLaunch::GemvFp8Reference,
+        (K::GemvRows, F::Fp8) => LinearLaunch::GemvFp8Rows,
+        (K::Mma, F::Fp8) if a8 => LinearLaunch::GemmW8a8,
+        (K::Mma, F::Fp8) => LinearLaunch::GemmMmaFp8,
+        (K::Gemv, F::Nvfp4) => LinearLaunch::GemvNvfp4Reference,
+        (K::GemvRows, F::Nvfp4) => LinearLaunch::GemvNvfp4Rows,
+        (K::Mma, F::Nvfp4) => LinearLaunch::GemmMmaNvfp4,
     }
 }
 
@@ -165,7 +212,12 @@ pub fn linear_launch(rows: usize, route: LinearRoute, fp8: bool, a8: bool) -> Li
 /// input then quantizes as it writes (the forward asks before it launches the producer).
 pub fn takes_a8(kernels: &Kernels, rows: usize, fp8: bool, projection: Projection) -> bool {
     let a8 = kernels.gemm_a.applies_to(projection);
-    linear_launch(rows, kernels.linear_route, fp8, a8) == LinearLaunch::GemmW8a8
+    let format = if fp8 {
+        LinearFormat::Fp8
+    } else {
+        LinearFormat::Bf16
+    };
+    linear_launch(rows, kernels.linear_route, format, a8) == LinearLaunch::GemmW8a8
 }
 
 /// What a producer's codes stand for.
@@ -370,7 +422,7 @@ pub(super) fn linear_with(
     y: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
     use LinearLaunch as L;
-    use LinearWeight::{Bf16 as B, Fp8};
+    use LinearWeight::{Bf16 as B, Fp8, Nvfp4};
     check_linear(rows, n, k, x.len(), w.len(), y.len())?;
     let s = gpu.stream();
     let applies = a8
@@ -382,7 +434,7 @@ pub(super) fn linear_with(
         None => false,
     };
     match (
-        linear_launch(rows, kernels.linear_route, w.is_fp8(), applies),
+        linear_launch(rows, kernels.linear_route, w.format(), applies),
         w,
     ) {
         (L::GemvReference, B(w)) => kernels.gemv.reference(s, x, w, n, k, y)?,
@@ -397,6 +449,9 @@ pub(super) fn linear_with(
         (L::GemmMmaFp8, Fp8 { w, scales }) => kernels
             .gemm_mma_fp8
             .matmul_t(s, x, w, scales, rows, n, k, y)?,
+        (L::GemvNvfp4Reference, Nvfp4(w)) => kernels.gemv_nvfp4.reference(s, x, w, n, k, y)?,
+        (L::GemvNvfp4Rows, Nvfp4(w)) => kernels.gemv_nvfp4.rows(s, x, w, rows, n, k, y)?,
+        (L::GemmMmaNvfp4, Nvfp4(w)) => kernels.gemm_mma_nvfp4.matmul_t(s, x, w, rows, n, k, y)?,
         (L::GemmW8a8, Fp8 { w, scales: grid }) => {
             // `applies` is true only with a scratch.
             let Some((_, a8)) = a8 else {
@@ -505,81 +560,4 @@ fn not_fp8() -> ModelError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ROWS: usize = 17;
-    const K: usize = 256;
-
-    fn mark(source: A8Source, rows: usize, k: usize) -> Option<A8Ready> {
-        Some(A8Ready { source, rows, k })
-    }
-
-    #[test]
-    fn a_bf16_mark_is_taken_by_its_own_input_only() {
-        let x = A8Source::Buffer(0x1000);
-        assert!(take_mark(mark(x, ROWS, K), x, ROWS, K).unwrap());
-        // Another buffer, row count or width: the product quantizes its input itself.
-        assert!(!take_mark(mark(x, ROWS, K), A8Source::Buffer(0x2000), ROWS, K).unwrap());
-        assert!(!take_mark(mark(x, ROWS, K), x, ROWS + 1, K).unwrap());
-        assert!(!take_mark(mark(x, ROWS, K), x, ROWS, K + 128).unwrap());
-        assert!(!take_mark(None, x, ROWS, K).unwrap());
-    }
-
-    #[test]
-    fn the_product_from_the_codes_refuses_before_launching() {
-        // K6b step 0 review M-2: `linear_from_a8`'s refusals, on the CPU, in its order.
-        const N: usize = 128;
-        let codes = mark(A8Source::CodesOnly, ROWS, K);
-        let lens = (N * K, ROWS * N);
-        let checks = |mark, fp8, takes| {
-            from_a8_checks(mark, Projection::Down, (ROWS, N, K), lens, fp8, takes)
-        };
-        assert!(checks(codes, true, true).unwrap());
-        // The mark comes first: missing or of another shape, refused whatever else holds.
-        for other in [None, mark(A8Source::CodesOnly, ROWS + 1, K)] {
-            let refused = checks(other, false, false).unwrap_err().to_string();
-            assert!(refused.contains("no producer wrote"), "{refused}");
-        }
-        let refused = checks(codes, false, true).unwrap_err().to_string();
-        assert!(refused.contains("need FP8 weights"), "{refused}");
-        let refused = checks(codes, true, false).unwrap_err().to_string();
-        assert!(refused.contains("does not take W8A8 here"), "{refused}");
-        // Lengths before the weights' format.
-        let short = from_a8_checks(
-            codes,
-            Projection::Down,
-            (ROWS, N, K),
-            (N * K - 1, ROWS * N),
-            false,
-            true,
-        );
-        assert!(short.unwrap_err().to_string().contains("w has"));
-        // No rows: nothing to launch.
-        let none = mark(A8Source::CodesOnly, 0, K);
-        assert!(!from_a8_checks(none, Projection::Down, (0, N, K), lens, true, true).unwrap());
-    }
-
-    #[test]
-    fn codes_with_no_bf16_copy_are_read_only_from_the_codes() {
-        // K6 review M-1: SwiGLU under W8A8 writes only the codes. A product reading a BF16
-        // buffer after it (the unwritten activation, say) is refused, never fed stale values.
-        let codes = mark(A8Source::CodesOnly, ROWS, K);
-        let refused = take_mark(codes, A8Source::Buffer(0x1000), ROWS, K).unwrap_err();
-        assert!(refused.to_string().contains("no BF16 copy"), "{refused}");
-        assert!(take_mark(codes, A8Source::CodesOnly, ROWS, K).unwrap());
-        // The product from the codes needs codes of its own shape, and a producer's mark.
-        for other in [
-            mark(A8Source::CodesOnly, ROWS + 1, K),
-            mark(A8Source::CodesOnly, ROWS, K + 128),
-            mark(A8Source::Buffer(0x1000), ROWS, K),
-            None,
-        ] {
-            let refused = take_mark(other, A8Source::CodesOnly, ROWS, K).unwrap_err();
-            assert!(
-                refused.to_string().contains("no producer wrote"),
-                "{refused}"
-            );
-        }
-    }
-}
+mod tests;
