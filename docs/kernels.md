@@ -102,6 +102,7 @@ Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of
 | `mma_probe_fp8_accumulation` | How the plain FP8 MMA accumulates: crafted tiles, one MMA or four chained through `C` (0.4.0 K5a; not on any engine path) | 44 | 0 | zero (integer inputs); every output explained bit for bit by one model (`truncated:26`) | — (one warp a case) |
 | `gemm_mma_small`, `gemm_mma_large`, `gemm_mma_deep` | Every projection of more than 16 rows (`lm_head`: more than 16 rows wanting logits); every one in the reproducible mode (tensor cores); `deep` for `down` from 1,024 rows | 54, 116, 170 | 12 KiB, 48 KiB dynamic, 96 KiB dynamic | `dot_mma_output`, depth `k`; zero on exact inputs; rows bit-invariant across the three | `m` 4,096, fused gate/up 24,576 x 4,096: 77.1 TFLOP/s (66.3% of the 116.2 TFLOP/s peak, M4a S4); `m` 2 to 16: 59 to 82% of the ceiling (since Task 13b the small configuration serves only the reproducible mode) |
 | `gemm_mma_fp8_small`, `gemm_mma_fp8_large`, `gemm_mma_fp8_deep`, `gemm_fp8_reference` | `gemm_mma` and `gemm_reference` on FP8 weights (W8A16): each weight dequantized to BF16 before the tensor cores (fragments in `small` and `large`, once per stage in `deep`); every FP8 projection of a prompt (every row, reproducible) since M4b F5 | 39, 122, 172, 37 | 8 KiB, 36 KiB dynamic, 88 KiB dynamic, 2,176 B | `dot_mma_output` (`dot_output` for the reference) on the dequantized weights; bit-identical to `gemm_mma` / `gemm_reference` on the dequantized matrix | prompts 0.92 to 1.11 of `gemm_mma`'s time; `m` 4,096, gate/up: 72.9 TFLOP/s (62.7%) (M4b F4) |
+| `gemm_mma_nvfp4_small`, `gemm_mma_nvfp4_large`, `gemm_mma_nvfp4_deep`, `gemm_nvfp4_reference` | `gemm_mma` and `gemm_reference` on NVFP4 weights (W4A16, 0.6.0): each stage dequantized once by ModelOpt's rule into `gemm_mma`'s BF16 tile | 44, 128, 182, 34 | 8 KiB, 38 KiB dynamic, 80 KiB dynamic, 2,176 B | `dot_mma_output` (`dot_output` for the reference) on the dequantized weights; bit-identical to `gemm_mma` / `gemm_reference` on the dequantized matrix | prompts 1.06 to 1.26 of `gemm_mma`'s time (60 to 66 TFLOP/s); `m` 2 to 16: 0.44 to 0.55 (0.6.0 N4) |
 | `gemm_w8a8_quantize`, `gemm_w8a8_small`, `gemm_w8a8_large`, `gemm_w8a8_deep`, `gemm_w8a8_reference` | W8A8 (0.4.0 K5b; no engine path until K6): FP8 activations, quantized per row and 128 values, times FP8 weights on the e4m3 tensor cores, the checkpoint's scales as shipped | 25, 96, 222, 226, 54 | 0, 24 KiB, 64 KiB dynamic, 96 KiB dynamic, 0 | quantizer zero; `dot_w8a8_output` (`dot_mma_output` at depth `128 + 1 + k / 128`); the configurations bit-identical to the reference, the reference to the CPU model (`truncated:26`, `PerBlock`) | `m` 4,096, gate/up: 110 TFLOP/s with the quantizer (46.7% of the 235 TFLOP/s e4m3 peak); 1.37 to 1.59 times faster than `gemm_mma_fp8` from 512 rows |
 
 No kernel uses local memory (`local_bytes = 0` for all).
@@ -754,7 +755,18 @@ Checks (`crates/torclm-gpu-checks/src/kernels_gemm_mma_nvfp4.rs` and `kernels_ge
 - `gemm_mma_nvfp4_refuses_bad_shapes`: every refusal above, for both launchers, at 7 and 17 rows, each refused for its own reason (a fragment of the message is matched), the launch count unmoved, the output untouched; aligned regions accepted (`packed` on 4 bytes for the reference), a `k` of 48 accepted by the reference, and a valid launch still runs.
 - Compute-sanitizer `memcheck`, `racecheck` and `synccheck` on `gemm_mma_nvfp4_exact_inputs` and `gemm_mma_nvfp4_refuses_bad_shapes`, each run capped.
 
-RESULTS_PLACEHOLDER
+Resources: `gemm_mma_nvfp4_small` 44 registers, 8,192 bytes of static shared memory; `gemm_mma_nvfp4_large` 128 registers, 38,912 bytes dynamic (`gemm_mma_large`: 116, 49,152); `gemm_mma_nvfp4_deep` 182 registers, 81,920 bytes dynamic (`gemm_mma_deep`: 170, 98,304); `gemm_nvfp4_reference` 34 registers, 2,176 bytes; no local memory. Compute-sanitizer: 0 errors and 0 hazards on both checks.
+
+**Speed beside `gemm_mma`** (`gemm_mma_nvfp4_bench`, both kernels on the same shapes in the same process, two passes, 23 December 2026). The NVFP4 time over the BF16 time:
+
+| Projection `n` x `k` | `m` = 512 | 1,024 | 2,048 | 4,096 |
+| --- | --- | --- | --- | --- |
+| q/k/v 6,144 x 4,096 (large) | 1.07 | 1.25 | 1.22 | 1.23 |
+| o 4,096 x 4,096 (large) | 1.13 | 1.21 | 1.23 | 1.22 |
+| gate/up 24,576 x 4,096 (large) | 1.12 | 1.22 | 1.23 | 1.23 |
+| down 4,096 x 12,288 (large at 512, then deep) | 1.06 | 1.21 | 1.15 | 1.15 |
+
+The prompt shapes take 1.06 to 1.26 of BF16's time: about 60 to 66 TFLOP/s (52 to 57 % of the measured peak) against 72 to 76 for `gemm_mma`. That misses the design's 10 % target from 1,024 rows. The cost is the second barrier a stage and the conversions in front of the MMAs: half the threads' time each stage goes into dequantizing 16 values. The fragment route would also repeat the conversions per warp row. Faster prompts for NVFP4 checkpoints come from W4A4 (FP4 activations on the FP4 tensor cores, 0.6.0 N6), not from this kernel. Decode batches of 2 to 16 rows on `gemm_mma_nvfp4_small` (the reproducible mode only) take 0.44 to 0.55 of `gemm_mma_small`'s time, at 41 to 50 % of the streaming ceiling.
 
 ### W8A8: `gemm_w8a8_quantize` and the FP8-activation GEMM
 
