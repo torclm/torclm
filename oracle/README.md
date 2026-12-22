@@ -451,8 +451,12 @@ takes the checkpoint's own codes and block scales, and the output is multiplied 
 fp32(input_scale × weight_scale_2)`, the makers' arrangement. The first and second references
 compute the sum in float64 and round once (`fake`); the third, `torclm_gemm_bf16p`, takes the
 MMA's steps of 64 values, each step's exact sum added to an FP32 accumulator with one rounding,
-then `bf16(fp32(acc × alpha))` (`mma64`; the hardware's own accumulation inside one FP4 MMA has
-not been probed, and the manifest's `fp4_mma_accumulation` says so). Calls of 16 rows or fewer
+then `bf16(fp32(acc × alpha))` (`mma64`). Before the references are made, the engine's GPU check
+`fp4mma_accumulation` measures how the FP4 MMA adds its 64 scaled products (against `wider`,
+truncation toward zero, and the truncated alignments `w8a8.py` models) and prints
+`FP4_ACCUMULATION=<model>`; the third reference takes it as `--fp4-mma-accumulation`, and its
+manifest's `fp4_mma_accumulation` says whether `wider` was measured or, the probe matching no
+model, assumed. The accumulator carried between MMAs is not probed. Calls of 16 rows or fewer
 keep the BF16 dequantized weight (decode rows stay W4A16 in both modes). `test_w4a4.py` checks the
 rounding against ModelOpt's `quantize` (with `TORCLM_MODELOPT_NVFP4` naming the pinned file), the
 hand-written rule, both orders against exact arithmetic, and the 16-row rule.
@@ -471,9 +475,9 @@ python generate.py --model <snapshot> --dequantize-nvfp4 --attention sdpa --teac
 python generate.py --model <snapshot> --dequantize-nvfp4 --attention torclm_gemm --teacher-forced-from <rev>-fp32r --out <rev>-fp32r-gemm
 python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4] --attention torclm_bf16p --out <rev>-bf16p-<cfg>
 python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4] --attention sdpa --teacher-forced-from <rev>-bf16p-<cfg> --out <rev>-bf16p-<cfg>-sdpa
-python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4] --attention torclm_gemm_bf16p --teacher-forced-from <rev>-bf16p-<cfg> --out <rev>-bf16p-<cfg>-gemm
+python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4 --fp4-mma-accumulation <probe>] --attention torclm_gemm_bf16p --teacher-forced-from <rev>-bf16p-<cfg> --out <rev>-bf16p-<cfg>-gemm
 python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4] --attention torclm_bf16p --nudge-rope-freq --teacher-forced-from <rev>-bf16p-<cfg> --out <rev>-bf16p-<cfg>-nudge
-python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4] --attention torclm_gemm_bf16p --nudge-route --teacher-forced-from <rev>-bf16p-<cfg> --out <rev>-bf16p-<cfg>-route
+python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 [--gemm-a fp4 --fp4-mma-accumulation <probe>] --attention torclm_gemm_bf16p --nudge-route --teacher-forced-from <rev>-bf16p-<cfg> --out <rev>-bf16p-<cfg>-route
 python generate.py --model <snapshot> --dequantize-nvfp4 [--kv-cache-dtype fp8 --gemm-a fp4] --teacher-forced-from <fp32r> --out <rev>-[kv8a4-]quality
 cargo xtask oracle-tolerances --reference <rev>-fp32r --second <rev>-fp32r-sdpa --third <rev>-fp32r-gemm --corpus-gap-floor --out tolerances-<rev8>.json
 cargo xtask oracle-tolerances --reference <rev>-bf16p-<cfg> --second <rev>-bf16p-<cfg>-sdpa --third <rev>-bf16p-<cfg>-gemm --widest-pair --corpus-gap-floor --out tolerances-<rev8>-bf16p-<cfg>.json

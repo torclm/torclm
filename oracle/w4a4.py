@@ -32,9 +32,11 @@ weight_scale_e4m3` (each exact in FP32: at most 6 significant bits), the output 
 - `mma64` (the third, which computes as the GPU does): the `mxf4nvf4` MMA takes `k` in steps of
   64; for each step in ascending order its 64 scaled products are summed (in float64: exact
   unless the scales of one step span more than about 2^29) and added to an FP32 accumulator with
-  one rounding (`rn32(C + sum)`, the accumulation model called `wider` in `w8a8.py`; the
-  hardware's own model inside an FP4 MMA has not been probed, so this is the assumption the
-  manifest records), then `y = bf16(fp32(acc * alpha))`.
+  one rounding (`rn32(C + sum)`, the accumulation model called `wider` in `w8a8.py`), then
+  `y = bf16(fp32(acc * alpha))`. The engine's GPU check `fp4mma_accumulation` measures which
+  model the hardware's FP4 MMA follows from zero before the references are made; `generate.py
+  --fp4-mma-accumulation` passes its answer, and the manifest records whether `wider` was measured
+  or, the probe matching no model, assumed (`accumulation_field`).
 
 The weights are the checkpoint's codes and scales as stored (`nvfp4_dequantize.load_nvfp4`),
 never the dequantized BF16 copy. `check_codes` ties them to the loaded model: dequantized by
@@ -50,7 +52,20 @@ MMA_K = 64
 GEMV_MAX_ROWS = 16
 E2M1_MAX, E4M3_MAX = 6.0, 448.0
 ORDERS = ("fake", "mma64")
-ACCUMULATION = "wider (assumed): rn32(C + the sum of one MMA's 64 scaled products)"
+ACCUMULATION = "wider: rn32(C + the sum of one MMA's 64 scaled products)"
+# What the engine's `fp4mma_accumulation` GPU check printed (`FP4_ACCUMULATION=<model>`): the
+# models `mma64` reproduces, and `undetermined` (the probe matched none: `wider` kept, assumed).
+PROBED = ("wider", "undetermined")
+
+
+def accumulation_field(probed):
+    """The manifest's `fp4_mma_accumulation` for the probe's answer `probed`."""
+    if probed not in PROBED:
+        raise ValueError(f"FP4 MMA accumulation {probed!r}: mma64 reproduces {PROBED}; another "
+                         "model needs its own order here first")
+    how = "measured by fp4mma_accumulation" if probed == "wider" else \
+        "assumed: fp4mma_accumulation matched no model"
+    return f"{ACCUMULATION} ({how})"
 # ModelOpt's `e2m1_bounds`: the midpoints between E2M1 magnitudes.
 BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")

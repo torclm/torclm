@@ -230,13 +230,18 @@ class Arguments(unittest.TestCase):
             write_checkpoint(d)
             self.assertTrue(self.parse(d, "--dequantize-nvfp4").dequantize_nvfp4)
             a = self.parse(d, "--dequantize-nvfp4", "--gemm-a", "fp4", "--kv-cache-dtype", "fp8",
-                           "--attention", "torclm_gemm_bf16p", "--teacher-forced-from", d)
+                           "--attention", "torclm_gemm_bf16p", "--teacher-forced-from", d,
+                           "--fp4-mma-accumulation", "wider")
             self.assertEqual(a.gemm_a, "fp4")
             for bad in ([], ["--dequantize-fp8"], ["--dequantize-nvfp4", "--gemm-a", "fp8"],
                         ["--dequantize-nvfp4", "--dequantize-fp8"],
                         ["--dequantize-nvfp4", "--gemm-a", "fp4", "--attention",
                          "torclm_gemm_bf16p", "--teacher-forced-from", d,
-                         "--mma-accumulation", "wider"]):
+                         "--mma-accumulation", "wider"],
+                        ["--dequantize-nvfp4", "--gemm-a", "fp4", "--attention",
+                         "torclm_gemm_bf16p", "--teacher-forced-from", d],
+                        ["--dequantize-nvfp4", "--gemm-a", "fp4", "--fp4-mma-accumulation",
+                         "wider"]):
                 with self.assertRaises(SystemExit, msg=str(bad)), \
                         contextlib.redirect_stderr(io.StringIO()):
                     self.parse(d, *bad)
