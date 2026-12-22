@@ -32,6 +32,7 @@ mod kernels_rows;
 mod kit;
 mod load_check;
 mod model_state;
+mod nvfp4_identity;
 mod oracle_match;
 mod padding;
 mod pdl_order;
@@ -203,31 +204,38 @@ fn main() -> ExitCode {
             }
         }
     }
-    // The FP8 checks of a real FP8 checkpoint: no NaN byte, the dequantized weights against the
-    // references' hashes, the model against its dequantized copy (skipped for BF16).
-    if fp8_identity::NAMES.iter().any(|n| selected(n)) {
-        match &model_dir {
-            Some(model) => fp8_identity::run(
-                &gpu,
-                Path::new(model),
-                oracle_dir.as_deref().map(Path::new),
-                &selected,
-                &mut |name, result| match result {
-                    Ok(CheckOutcome::Pass) => println!("PASS {name}"),
-                    Ok(CheckOutcome::PassWith(detail)) => println!("PASS {name}: {detail}"),
-                    Ok(CheckOutcome::Skip(why)) => println!("INFO {name} skipped: {why}"),
-                    Err(detail) => {
-                        failed = true;
-                        println!("FAIL {name}: {detail}");
-                    }
-                },
-            ),
-            None => {
-                for name in fp8_identity::NAMES.iter().filter(|n| selected(n)) {
-                    println!("INFO {name} skipped: needs --model-dir");
-                }
-            }
+    // The FP8, then the NVFP4 checks of a real checkpoint (the dequantized weights against the
+    // references' hashes, the model against its dequantized copy); skipped for other formats.
+    let identity_sets: [(&[&str], fp8_identity::IdentityRun); 2] = [
+        (&fp8_identity::NAMES, fp8_identity::run),
+        (&nvfp4_identity::NAMES, nvfp4_identity::run),
+    ];
+    for (names, run) in identity_sets {
+        if !names.iter().any(|n| selected(n)) {
+            continue;
         }
+        let Some(model) = &model_dir else {
+            for name in names.iter().filter(|n| selected(n)) {
+                println!("INFO {name} skipped: needs --model-dir");
+            }
+            continue;
+        };
+        let oracle = oracle_dir.as_deref().map(Path::new);
+        run(
+            &gpu,
+            Path::new(model),
+            oracle,
+            &selected,
+            &mut |name, result| match result {
+                Ok(CheckOutcome::Pass) => println!("PASS {name}"),
+                Ok(CheckOutcome::PassWith(detail)) => println!("PASS {name}: {detail}"),
+                Ok(CheckOutcome::Skip(why)) => println!("INFO {name} skipped: {why}"),
+                Err(detail) => {
+                    failed = true;
+                    println!("FAIL {name}: {detail}");
+                }
+            },
+        );
     }
     // The engine against the transformers references: M2's verdict.
     let tolerances = arg_value("--tolerances");
@@ -479,6 +487,7 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
         .chain(pdl_tokens::NAMES)
         .chain(graphs::NAMES)
         .chain(fp8_identity::NAMES)
+        .chain(nvfp4_identity::NAMES)
         .chain(oracle_match::SETS.iter().map(|set| set.name))
         .any(|name| name.starts_with(prefix))
         || engine_equality::names().any(|name| name.starts_with(prefix))

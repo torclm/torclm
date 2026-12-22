@@ -326,6 +326,11 @@ pub fn read_weight_f64(
     format: WeightFormat,
     reading: ScaleReading,
 ) -> Result<Vec<f64>, ModelError> {
+    if format.is_nvfp4()
+        && let Some(info) = ckpt.tensors.get(name).filter(|t| t.dtype == Dtype::U8)
+    {
+        return read_nvfp4_f64(ckpt, name, info, reading);
+    }
     let Some(info) = ckpt.tensors.get(name).filter(|t| t.dtype == Dtype::F8E4M3) else {
         return read_f64(ckpt, name);
     };
@@ -359,6 +364,41 @@ pub fn read_weight_f64(
         .into_iter()
         .map(|b| f64::from(f32::from_bits(u32::from(b) << 16)))
         .collect())
+}
+
+/// An NVFP4 projection `name` (packed `[n][k / 2]`) dequantized by the CPU reference
+/// (`torclm_model::nvfp4::dequantize_reference`, ModelOpt's rule) with its block scales and
+/// `weight_scale_2` (its neighbour's under [`ScaleReading::Neighbours`]), then widened.
+fn read_nvfp4_f64(
+    ckpt: &Checkpoint,
+    name: &str,
+    info: &torclm_model::TensorInfo,
+    reading: ScaleReading,
+) -> Result<Vec<f64>, ModelError> {
+    let [n, half_k] = info.shape[..] else {
+        return Err(ModelError::Scale {
+            name: name.to_string(),
+            detail: format!("NVFP4 values of shape {:?}", info.shape),
+        });
+    };
+    let owner = match reading {
+        ScaleReading::Neighbours => neighbour(name),
+        _ => name.to_string(),
+    };
+    let base = owner.trim_end_matches("weight");
+    let scales = ckpt.read_tensor_bytes(&format!("{base}weight_scale"))?;
+    let global_name = format!("{base}weight_scale_2");
+    let global =
+        torclm_model::nvfp4::f32_scalar(&global_name, &ckpt.read_tensor_bytes(&global_name)?)?;
+    let packed = ckpt.read_tensor_bytes(name)?;
+    let w = torclm_model::nvfp4::dequantize_reference(
+        &packed,
+        &scales,
+        global,
+        n as usize,
+        2 * half_k as usize,
+    )?;
+    Ok(w.into_iter().map(|v| f64::from(v.to_f32())).collect())
 }
 
 /// The whole model's weights read back from the checkpoint's files, as float64 (FP8 projections

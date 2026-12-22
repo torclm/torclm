@@ -1,7 +1,8 @@
-//! `fp8_model_equals_dequantized_copy`: the FP8 model and its dequantized BF16 copy, two sessions
-//! in one process, run in lockstep on the references' prompts and compared logit by logit, bit
-//! for bit: the prompts prefilled in one step, then [`DECODE_STEPS`] decode steps (each request
-//! fed its greedy id), as one batch of every prompt and with each prompt alone, in the default
+//! `fp8_model_equals_dequantized_copy` and `nvfp4_model_equals_dequantized_copy`: the quantized
+//! model and its dequantized BF16 copy, two sessions in one process, run in lockstep on the
+//! references' prompts and compared logit by logit, bit for bit: the prompts prefilled in one
+//! step, then a number of decode steps ([`FP8_DECODE_STEPS`], [`NVFP4_DECODE_STEPS`]; each
+//! request fed its greedy id), as one batch of every prompt and with each prompt alone, in the default
 //! route (decode rows on the GEMV kernels, prompt rows on the tensor-core GEMM) and the
 //! reproducible one (every row on the GEMM), under the run's precision (`--exact` or not).
 //!
@@ -21,8 +22,11 @@ use torclm_oracle::read_dir;
 
 use super::text;
 
-/// Decode steps after each prefill.
-const DECODE_STEPS: usize = 16;
+/// Decode steps after each prefill, for an FP8 checkpoint (0.3.0's).
+pub(crate) const FP8_DECODE_STEPS: usize = 16;
+
+/// Decode steps after each prefill, for an NVFP4 checkpoint (0.6.0's: 64).
+pub(crate) const NVFP4_DECODE_STEPS: usize = 64;
 
 /// The longest request (`02-long-text` is 1,143 prompt tokens).
 const CONTEXT: usize = 4096;
@@ -36,17 +40,19 @@ const STEP_ROWS: usize = 2048;
 /// A prompt: its id and its token ids.
 type Prompt<'a> = (&'a str, &'a [u32]);
 
-/// What the check runs on: the FP8 model's family, arena and map, and the copy's.
-pub(super) struct Parts {
+/// What the check runs on: the quantized model's family, arena and map, the copy's, and the
+/// decode steps after each prefill.
+pub(crate) struct Parts {
     pub family: Box<dyn Family>,
     pub arena: Arena,
     pub weights: WeightMap,
     pub copy: Arena,
     pub copy_weights: WeightMap,
+    pub decode_steps: usize,
 }
 
 /// The pools and workspaces of the two sessions (the memory plan's share besides the weights).
-pub(super) fn sessions_bytes(family: &dyn Family) -> u64 {
+pub(crate) fn sessions_bytes(family: &dyn Family) -> u64 {
     let request = serve_request(
         0,
         &family.state_spec().with_kv(crate::precision().kv),
@@ -72,7 +78,7 @@ fn options() -> SessionOptions {
     }
 }
 
-pub(super) fn model_equals_copy(
+pub(crate) fn model_equals_copy(
     gpu: &Gpu,
     oracle_dir: &Path,
     parts: Parts,
@@ -88,6 +94,7 @@ pub(super) fn model_equals_copy(
         weights,
         copy,
         copy_weights,
+        decode_steps,
     } = parts;
     let options = options();
     let as_bf16 = || family.dequantized().map_err(text);
@@ -98,7 +105,7 @@ pub(super) fn model_equals_copy(
     let (swapped, planted_weights) = swap_first_pair(&copy_weights)?;
     let mut planted =
         Session::from_weights(gpu, bf16_planted, copy, &planted_weights, &options).map_err(text)?;
-    let caught = lockstep(&mut fp8, &mut planted, &prompts[..1]);
+    let caught = lockstep(&mut fp8, &mut planted, &prompts[..1], decode_steps);
     let planted_line = match caught {
         Err(Difference::Logits(at)) => format!("planted ({swapped}) differs at {at}"),
         Err(Difference::Run(e)) => return Err(format!("the planted run: {e}")),
@@ -124,10 +131,13 @@ pub(super) fn model_equals_copy(
             vec![("the 8 prompts batched".to_string(), prompts.clone())];
         schedules.extend(prompts.iter().map(|p| (format!("{} alone", p.0), vec![*p])));
         for (label, batch) in schedules {
-            let (s, r) = lockstep(&mut fp8, &mut copy, &batch).map_err(|d| match d {
-                Difference::Logits(at) => format!("{route} route, {label}: logits differ at {at}"),
-                Difference::Run(e) => format!("{route} route, {label}: {e}"),
-            })?;
+            let (s, r) =
+                lockstep(&mut fp8, &mut copy, &batch, decode_steps).map_err(|d| match d {
+                    Difference::Logits(at) => {
+                        format!("{route} route, {label}: logits differ at {at}")
+                    }
+                    Difference::Run(e) => format!("{route} route, {label}: {e}"),
+                })?;
             runs += 1;
             steps += s;
             rows += r;
@@ -136,7 +146,8 @@ pub(super) fn model_equals_copy(
     let vocab = fp8.vocab();
     Ok(torclm_families::CheckOutcome::PassWith(format!(
         "{} (default and reproducible routes, the prompts batched and each alone): {runs} runs, \
-         {steps} steps, {rows} logit rows of {vocab}, every bit equal; {planted_line}",
+         {steps} steps ({decode_steps} decode steps a run), {rows} logit rows of {vocab}, every \
+         bit equal; {planted_line}",
         crate::precision().line()
     )))
 }
@@ -150,19 +161,20 @@ enum Difference {
 }
 
 /// Runs `prompts` (ids) on both sessions in lockstep: one prefill step of every prompt, then
-/// [`DECODE_STEPS`] decode steps of one row each, each request fed the greedy id of its last
+/// `decode_steps` decode steps of one row each, each request fed the greedy id of its last
 /// logits (the lowest id among equal maxima). Compares every step's logits by their bits. The
 /// requests' blocks are consecutive in the pool. Returns the steps and the logit rows compared.
 fn lockstep(
     a: &mut Session<'_>,
     b: &mut Session<'_>,
     prompts: &[Prompt<'_>],
+    decode_steps: usize,
 ) -> Result<(usize, usize), Difference> {
     let run = |e: String| Difference::Run(e);
     let mut tables = Vec::new();
     let mut next = 0u32;
     for (i, (_, ids)) in prompts.iter().enumerate() {
-        let blocks = blocks_for(ids.len() + DECODE_STEPS) as u32;
+        let blocks = blocks_for(ids.len() + decode_steps) as u32;
         tables.push(SeqBlocks {
             request: RequestId(i as u64 + 1),
             blocks: (next..next + blocks).collect(),
@@ -189,7 +201,7 @@ fn lockstep(
     let (mut steps, mut compared) = (0, 0);
     let mut batch =
         StepBatch::with_tables(rows, logit_rows, tables.clone()).map_err(|e| run(text(e)))?;
-    for step in 0..=DECODE_STEPS {
+    for step in 0..=decode_steps {
         let x = a.step(&batch).map_err(|e| run(text(e)))?;
         let y = b.step(&batch).map_err(|e| run(text(e)))?;
         if x.len() != y.len() {
@@ -217,7 +229,7 @@ fn lockstep(
         }
         steps += 1;
         compared += x.len();
-        if step == DECODE_STEPS {
+        if step == decode_steps {
             break;
         }
         let rows: Vec<Row> = prompts

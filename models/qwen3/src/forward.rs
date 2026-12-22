@@ -38,6 +38,14 @@
 //! listing above, and every bit of the result, is that of the checkpoint's dequantized BF16 copy
 //! (the `fp8_model_equals_dequantized_copy` check).
 //!
+//! **NVFP4 weights** (`quantization_config` NVFP4, ModelOpt's; W4A16): the four products read
+//! the packed E2M1 values and their E4M3 block scales from the arena (a fused weight's members
+//! and their scales stacked alike) with the region's FP32 global scale (`weight_scale_2`, one per
+//! fused region: the loader refuses partners that differ, and bind checks it again), through
+//! `blocks::linear`'s NVFP4 kernels. Each gives the bits its BF16 kernel gives on the matrix
+//! ModelOpt's rule dequantizes, so the result is the checkpoint's dequantized BF16 copy's, bit for
+//! bit (the `nvfp4_model_equals_dequantized_copy` check). FP8 activations never apply.
+//!
 //! **FP8 activations** (W8A8, `gemm_a=fp8`, 0.4.0): each product names its projection
 //! (`Projection::Qkv`, `O`, `GateUp`, `Down`), and `blocks::linear` multiplies FP8 activations on
 //! the GEMM route of the projections `gemm_a` names. The kernel that writes a projection's input
@@ -54,6 +62,7 @@ use std::ops::Range;
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{Arena, Gpu, Region, RegionView};
 use torclm_kernels::Bf16;
+use torclm_kernels::gemv_nvfp4::Nvfp4Weight;
 use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_kernels::registry::Projection::{Down, GateUp, O, Qkv};
 use torclm_model::blocks::{
@@ -64,7 +73,7 @@ use torclm_model::rope::{upload_rope_table, upload_rope_table_from_pos_freqs};
 use torclm_model::{Dtype, Forward, ModelError, ModelShape, Run, StepBatch, WeightMap};
 
 use crate::fp8::{LayerGrids, upload_grids};
-use crate::weights::projection_names;
+use crate::weights::{beside, fused_scale_names, projection_names};
 use crate::{EMBED, FINAL_NORM, LM_HEAD, LayerTensors, Qwen3Config, fused_names};
 
 /// A layer's two fused weights: q/k/v, then gate/up.
@@ -84,15 +93,30 @@ pub struct Qwen3Forward {
     final_norm: Region,
     lm_head: Region,
     rope_table: DeviceBuffer<Bf16>,
-    /// Each layer's scale grids when the projections are FP8; `None` for BF16.
+    /// Each layer's scale grids when the projections are FP8; `None` otherwise.
     grids: Option<Vec<LayerGrids>>,
+    /// Each layer's block scales and global scales when the projections are NVFP4; `None`
+    /// otherwise.
+    nvfp4: Option<Vec<Nvfp4Scales>>,
+}
+
+/// One layer's NVFP4 scales, in the products' order (q/k/v fused, `o_proj`, gate/up fused,
+/// `down_proj`): the E4M3 block scales' regions (a fused weight's members' stacked) and each
+/// product's FP32 global scale.
+struct Nvfp4Scales {
+    blocks: [Region; 4],
+    globals: [f32; 4],
 }
 
 /// A layer's four product weights (q/k/v fused, `o_proj`, gate/up fused, `down_proj`) as views of
 /// the arena: BF16, or FP8 with the layer's grids.
+// Built on the stack once per layer call and dropped with it: no box is worth its allocation.
+#[allow(clippy::large_enum_variant)]
 enum Products<'a> {
     Bf16([RegionView<'a, Bf16>; 4]),
     Fp8([RegionView<'a, u8>; 4], &'a LayerGrids),
+    /// The packed values, the block scales and the global scales.
+    Nvfp4([RegionView<'a, u8>; 4], [RegionView<'a, u8>; 4], [f32; 4]),
 }
 
 impl Products<'_> {
@@ -104,6 +128,11 @@ impl Products<'_> {
                 w: &w[i],
                 scales: [&g.qkv, &g.o, &g.gate_up, &g.down][i],
             },
+            Products::Nvfp4(packed, scales, globals) => LinearWeight::Nvfp4(Nvfp4Weight {
+                packed: &packed[i],
+                scales: &scales[i],
+                global: globals[i],
+            }),
         }
     }
 }
@@ -120,6 +149,8 @@ impl Qwen3Forward {
     pub fn bind(c: &Qwen3Config, gpu: &Gpu, weights: &WeightMap) -> Result<Self, ModelError> {
         let dtype = if c.weight_format.is_fp8() {
             Dtype::F8E4M3
+        } else if c.weight_format.is_nvfp4() {
+            Dtype::U8
         } else {
             Dtype::BF16
         };
@@ -190,6 +221,11 @@ impl Qwen3Forward {
             } else {
                 None
             },
+            nvfp4: if c.weight_format.is_nvfp4() {
+                Some(nvfp4_scales(c, weights)?)
+            } else {
+                None
+            },
         })
     }
 
@@ -208,12 +244,21 @@ impl Qwen3Forward {
     ) -> Result<Products<'a>, ModelError> {
         let (fused, w) = (&self.fused[i], &self.layers[i]);
         let regions = [&fused.qkv, &w.o_proj, &fused.gate_up, &w.down_proj];
-        Ok(match &self.grids {
-            None => Products::Bf16(try_views(regions, |r| arena.view_as::<Bf16>(gpu, r))?),
-            Some(grids) => Products::Fp8(
+        Ok(match (&self.grids, &self.nvfp4) {
+            (Some(grids), _) => Products::Fp8(
                 try_views(regions, |r| arena.view_as::<u8>(gpu, r))?,
                 &grids[i],
             ),
+            (None, Some(scales)) => {
+                let s = &scales[i];
+                let [a, b, c, d] = &s.blocks;
+                Products::Nvfp4(
+                    try_views(regions, |r| arena.view_as::<u8>(gpu, r))?,
+                    try_views([a, b, c, d], |r| arena.view_as::<u8>(gpu, r))?,
+                    s.globals,
+                )
+            }
+            (None, None) => Products::Bf16(try_views(regions, |r| arena.view_as::<Bf16>(gpu, r))?),
         })
     }
 
@@ -281,6 +326,70 @@ impl Qwen3Forward {
         ws.swap_streams();
         Ok(())
     }
+}
+
+/// Every layer's NVFP4 scales: the block scales' regions (the fused ones checked to hold their
+/// members' scales back to back, as [`fused_region`]) and the global scales, read from the host
+/// tensors `weight_scale_2`. Fused partners must share one global scale (refused naming the
+/// region otherwise: `loadable` refuses such a file before the load, this holds it at bind too,
+/// for a map that did not come through it); a missing tensor is refused naming it.
+fn nvfp4_scales(c: &Qwen3Config, weights: &WeightMap) -> Result<Vec<Nvfp4Scales>, ModelError> {
+    let entry = |name: &str| {
+        weights
+            .entries
+            .get(name)
+            .map(|(region, _)| *region)
+            .ok_or_else(|| ModelError::MissingTensor {
+                name: name.to_string(),
+            })
+    };
+    let global = |region: &str, members: &[&String]| {
+        let values = members
+            .iter()
+            .map(|m| {
+                let name = beside(m, "weight_scale_2");
+                let info = weights
+                    .host
+                    .get(&name)
+                    .ok_or_else(|| ModelError::MissingTensor { name: name.clone() })?;
+                let bytes = info.read_bytes()?;
+                Ok((
+                    name.clone(),
+                    torclm_model::nvfp4::f32_scalar(&name, &bytes)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, ModelError>>()?;
+        torclm_model::nvfp4::one_scale(region, "weight_scale_2", &values)
+    };
+    (0..c.num_hidden_layers)
+        .map(|layer| {
+            let n = LayerTensors::names(layer);
+            let scale = |w: &String| entry(&beside(w, "weight_scale"));
+            let (qkv, gate_up) = fused_names(layer);
+            let (qkv_scales, gate_up_scales) = fused_scale_names(layer);
+            let blocks = [
+                fused_region(
+                    weights,
+                    &qkv_scales,
+                    &[scale(&n.q_proj)?, scale(&n.k_proj)?, scale(&n.v_proj)?],
+                )?,
+                scale(&n.o_proj)?,
+                fused_region(
+                    weights,
+                    &gate_up_scales,
+                    &[scale(&n.gate_proj)?, scale(&n.up_proj)?],
+                )?,
+                scale(&n.down_proj)?,
+            ];
+            let globals = [
+                global(&qkv, &[&n.q_proj, &n.k_proj, &n.v_proj])?,
+                global(&n.o_proj, &[&n.o_proj])?,
+                global(&gate_up, &[&n.gate_proj, &n.up_proj])?,
+                global(&n.down_proj, &[&n.down_proj])?,
+            ];
+            Ok(Nvfp4Scales { blocks, globals })
+        })
+        .collect()
 }
 
 /// `view` of each of the four regions, stopping at the first error.

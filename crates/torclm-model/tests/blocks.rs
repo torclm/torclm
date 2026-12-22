@@ -4,8 +4,8 @@ use torclm_kernels::Bf16;
 use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_kernels::registry::LinearRoute;
 use torclm_model::blocks::{
-    LinearKernel, LinearLaunch, RopeLens, check_add, check_add_rms_norm, check_attention,
-    check_embed, check_gather_logit_rows, check_linear, check_lm_head,
+    LinearFormat, LinearKernel, LinearLaunch, RopeLens, check_add, check_add_rms_norm,
+    check_attention, check_embed, check_gather_logit_rows, check_linear, check_lm_head,
     check_qk_norm_rope_and_store, check_rms_norm, check_swiglu, linear_kernel, linear_launch,
 };
 use torclm_model::rope::rope_table;
@@ -52,15 +52,36 @@ fn linear_routes_fp8_weights_to_fp8_kernels() {
     for (rows, route, bf16, fp8) in want {
         let at = format!("{rows} rows, {route:?}");
         assert_eq!(
-            linear_launch(rows, route, false, false).kernel_name(),
+            linear_launch(rows, route, LinearFormat::Bf16, false).kernel_name(),
             bf16,
             "{at}"
         );
         assert_eq!(
-            linear_launch(rows, route, true, false).kernel_name(),
+            linear_launch(rows, route, LinearFormat::Fp8, false).kernel_name(),
             fp8,
             "{at}"
         );
+    }
+}
+
+/// NVFP4 weights (0.6.0 N5) take their own kernel of the same route: the NVFP4 GEMV for one
+/// row, the NVFP4 `gemv_rows` for 2 to 16, the NVFP4 GEMM above (and for every row count under
+/// the reproducible route); FP8 activations never apply to them.
+#[test]
+fn linear_launch_nvfp4_follows_the_route() {
+    use LinearRoute::{GemvForSmallBatches, MmaAlways};
+    for rows in (0..=64).chain([1024, 4096, 65_536]) {
+        for route in [GemvForSmallBatches, MmaAlways] {
+            let want = match linear_kernel(rows, route) {
+                LinearKernel::Gemv => "gemv_nvfp4_reference",
+                LinearKernel::GemvRows => "gemv_nvfp4_rows",
+                LinearKernel::Mma => "gemm_mma_nvfp4",
+            };
+            for a8 in [false, true] {
+                let got = linear_launch(rows, route, LinearFormat::Nvfp4, a8).kernel_name();
+                assert_eq!(got, want, "{rows} rows, {route:?}, a8 {a8}");
+            }
+        }
     }
 }
 
@@ -78,31 +99,44 @@ fn linear_launch_w8a8_follows_the_route() {
         for route in [GemvForSmallBatches, MmaAlways] {
             let at = format!("{rows} rows, {route:?}");
             let mma = linear_kernel(rows, route) == LinearKernel::Mma;
-            let launch = linear_launch(rows, route, true, true);
+            let launch = linear_launch(rows, route, LinearFormat::Fp8, true);
             assert_eq!(launch == GemmW8a8, mma, "{at}: {launch:?}");
             if !mma {
                 assert!(launch.kernel_name().starts_with("gemv"), "{at}: {launch:?}");
             }
             w8a8 += usize::from(launch == GemmW8a8);
             // Not asked for: W8A16 on the same route.
-            let w8a16 = linear_launch(rows, route, true, false);
+            let w8a16 = linear_launch(rows, route, LinearFormat::Fp8, false);
             assert_ne!(w8a16, GemmW8a8, "{at}");
             assert_eq!(w8a16 == GemmMmaFp8, mma, "{at}");
             // BF16 weights never take it, asked for or not.
-            assert_ne!(linear_launch(rows, route, false, true), GemmW8a8, "{at}");
+            assert_ne!(
+                linear_launch(rows, route, LinearFormat::Bf16, true),
+                GemmW8a8,
+                "{at}"
+            );
         }
     }
     // Every row count under the reproducible route, rows 0 and 17.. under the default one.
     assert_eq!(w8a8, 74 + 1 + (74 - 17), "W8A8 launches counted");
-    assert_eq!(linear_launch(1, MmaAlways, true, true), GemmW8a8);
-    assert_eq!(linear_launch(16, MmaAlways, true, true), GemmW8a8);
-    assert_eq!(linear_launch(17, GemvForSmallBatches, true, true), GemmW8a8);
     assert_eq!(
-        linear_launch(16, GemvForSmallBatches, true, true).kernel_name(),
+        linear_launch(1, MmaAlways, LinearFormat::Fp8, true),
+        GemmW8a8
+    );
+    assert_eq!(
+        linear_launch(16, MmaAlways, LinearFormat::Fp8, true),
+        GemmW8a8
+    );
+    assert_eq!(
+        linear_launch(17, GemvForSmallBatches, LinearFormat::Fp8, true),
+        GemmW8a8
+    );
+    assert_eq!(
+        linear_launch(16, GemvForSmallBatches, LinearFormat::Fp8, true).kernel_name(),
         "gemv_fp8_rows"
     );
     assert_eq!(
-        linear_launch(1, GemvForSmallBatches, true, true).kernel_name(),
+        linear_launch(1, GemvForSmallBatches, LinearFormat::Fp8, true).kernel_name(),
         "gemv_fp8_reference"
     );
 }
