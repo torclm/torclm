@@ -9,7 +9,7 @@ use torclm_kernels::{Bf16, launches};
 
 use super::{activations, bits_of, device_u8};
 use crate::kernels_gemv_fp8::{bits, same_bits, upload_bf16};
-use crate::kernels_rows::text;
+use crate::kernels_rows::{text, zeroed};
 
 pub(super) fn gemm_w4a4_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let w4a4 = GemmW4a4Kernels::load(gpu.context()).map_err(text)?;
@@ -87,10 +87,11 @@ pub(super) fn gemm_w4a4_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Result
         "b_scales holds",
         w4a4.matmul_t(s, (&a, &sa), (&b, &short_sb), 0.1, m, n, k, &mut y),
     ));
+    let mut short_y = zeroed(gpu, m * n - 1)?;
     outcomes.push((
         "y short",
         "y holds",
-        w4a4.matmul_t(s, (&a, &sa), (&b, &sb), 0.1, m + 1, n, k, &mut y),
+        w4a4.matmul_t(s, (&a, &sa), (&b, &sb), 0.1, m, n, k, &mut short_y),
     ));
     for (what, why, result) in outcomes {
         match result {
