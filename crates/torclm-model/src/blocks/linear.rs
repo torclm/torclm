@@ -14,16 +14,28 @@
 //! otherwise quantizes its input itself, `gemm_w8a8_quantize`); [`swiglu_a8`](super::swiglu_a8)
 //! writes only the codes, which [`linear_from_a8`] multiplies. Either way the codes and scales are
 //! the same bits.
+//!
+//! **W4A4** (0.6.0, `gemm_a=fp4`): on NVFP4 weights, a projection that takes the tensor-core GEMM
+//! quantizes its BF16 input to NVFP4 with the projection's static `input_scale`
+//! (`gemm_w4a4_quantize`, into the scratch made by [`A8Scratch::new_a4`]) and multiplies the
+//! codes on the FP4 tensor cores (`gemm_w4a4_mma`). As for W8A8 the route decides, never the
+//! kind of row: every step of more than 16 rows (every step, reproducible), and no GEMV step,
+//! which keeps BF16 activations (W4A16).
 
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Gpu, PrefixMut, prefix_mut};
+use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 use torclm_kernels::gemv::MAX_ROWS as GEMV_MAX_ROWS;
 use torclm_kernels::gemv_nvfp4::Nvfp4Weight;
 use torclm_kernels::registry::{Kernels, LinearRoute, Projection};
 
 use super::{holds, product, shape_error};
+
+mod scratch;
+
 use crate::ModelError;
+pub use scratch::A8Scratch;
+use scratch::{A8Ready, A8Source, take_mark};
 
 /// `y = x . w^T` for `rows` rows of `k` values and a `[n][k]` weight; `k` a multiple of 8 (the
 /// kernels read 16-byte words).
@@ -89,7 +101,13 @@ pub enum LinearWeight<'a> {
     /// per 16 values, one FP32 global scale). The NVFP4 kernels dequantize each weight by
     /// ModelOpt's rule, then compute as the BF16 kernel of the same [`LinearKernel`]: the bits of
     /// the BF16 path on the dequantized matrix (W4A16).
-    Nvfp4(Nvfp4Weight<'a>),
+    Nvfp4 {
+        /// The packed values, block scales and global scale.
+        w: Nvfp4Weight<'a>,
+        /// The projection's static FP32 `input_scale` (one per fused region), for FP4
+        /// activations (W4A4).
+        input_scale: f32,
+    },
 }
 
 /// A weight's format, as [`linear_launch`] picks the kernel family by it.
@@ -110,7 +128,7 @@ impl LinearWeight<'_> {
         match self {
             LinearWeight::Bf16(w) => w.len(),
             LinearWeight::Fp8 { w, .. } => w.len(),
-            LinearWeight::Nvfp4(w) => w.packed.len().saturating_mul(2),
+            LinearWeight::Nvfp4 { w, .. } => w.packed.len().saturating_mul(2),
         }
     }
 
@@ -119,7 +137,7 @@ impl LinearWeight<'_> {
         match self {
             LinearWeight::Bf16(_) => LinearFormat::Bf16,
             LinearWeight::Fp8 { .. } => LinearFormat::Fp8,
-            LinearWeight::Nvfp4(_) => LinearFormat::Nvfp4,
+            LinearWeight::Nvfp4 { .. } => LinearFormat::Nvfp4,
         }
     }
 
@@ -158,6 +176,8 @@ pub enum LinearLaunch {
     GemvNvfp4Rows,
     /// `gemm_mma_nvfp4` (its configuration for the shape).
     GemmMmaNvfp4,
+    /// `gemm_w4a4_mma`, after the activations' quantization (`gemm_w4a4_quantize`).
+    GemmW4a4,
 }
 
 impl LinearLaunch {
@@ -175,21 +195,24 @@ impl LinearLaunch {
             LinearLaunch::GemvNvfp4Reference => "gemv_nvfp4_reference",
             LinearLaunch::GemvNvfp4Rows => "gemv_nvfp4_rows",
             LinearLaunch::GemmMmaNvfp4 => "gemm_mma_nvfp4",
+            LinearLaunch::GemmW4a4 => "gemm_w4a4",
         }
     }
 }
 
-/// What [`linear`] launches for `rows` rows under `route` on a weight of `format`, with FP8
-/// activations asked for the projection (`a8`, `gemm_a.applies_to`) or not: the one decision
-/// `linear` dispatches on. The format picks the kernel family, never the route
-/// ([`linear_kernel`] is the same for all). FP8 activations apply to FP8 weights on the GEMM
-/// route only, whatever the row count: every [`LinearKernel::Mma`] step, the reproducible mode's
-/// single rows included, and no GEMV step; never to BF16 or NVFP4 weights.
+/// What [`linear`] launches for `rows` rows under `route` on a weight of `format`, with
+/// quantized activations asked for the projection (`quantized`, `gemm_a.applies_to`) or not: the
+/// one decision `linear` dispatches on. The format picks the kernel family, never the route
+/// ([`linear_kernel`] is the same for all). Quantized activations apply on the GEMM route only,
+/// whatever the row count: every [`LinearKernel::Mma`] step, the reproducible mode's single rows
+/// included, and no GEMV step; FP8 (W8A8) to FP8 weights, FP4 (W4A4) to NVFP4 weights, never to
+/// BF16 weights (`gemm_a` names one kind, which the precision configuration only allows on its
+/// weight format).
 pub fn linear_launch(
     rows: usize,
     route: LinearRoute,
     format: LinearFormat,
-    a8: bool,
+    quantized: bool,
 ) -> LinearLaunch {
     use LinearFormat as F;
     use LinearKernel as K;
@@ -199,10 +222,11 @@ pub fn linear_launch(
         (K::Mma, F::Bf16) => LinearLaunch::GemmMma,
         (K::Gemv, F::Fp8) => LinearLaunch::GemvFp8Reference,
         (K::GemvRows, F::Fp8) => LinearLaunch::GemvFp8Rows,
-        (K::Mma, F::Fp8) if a8 => LinearLaunch::GemmW8a8,
+        (K::Mma, F::Fp8) if quantized => LinearLaunch::GemmW8a8,
         (K::Mma, F::Fp8) => LinearLaunch::GemmMmaFp8,
         (K::Gemv, F::Nvfp4) => LinearLaunch::GemvNvfp4Reference,
         (K::GemvRows, F::Nvfp4) => LinearLaunch::GemvNvfp4Rows,
+        (K::Mma, F::Nvfp4) if quantized => LinearLaunch::GemmW4a4,
         (K::Mma, F::Nvfp4) => LinearLaunch::GemmMmaNvfp4,
     }
 }
@@ -218,167 +242,6 @@ pub fn takes_a8(kernels: &Kernels, rows: usize, fp8: bool, projection: Projectio
         LinearFormat::Bf16
     };
     linear_launch(rows, kernels.linear_route, format, a8) == LinearLaunch::GemmW8a8
-}
-
-/// What a producer's codes stand for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum A8Source {
-    /// The BF16 buffer at this device address, which the producer also wrote.
-    Buffer(u64),
-    /// No BF16 copy: the producer wrote only the codes and scales ([`linear_from_a8`] reads them).
-    CodesOnly,
-}
-
-/// The input of a W8A8 product, as a producer wrote it: what it stands for, how many rows of how
-/// many values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct A8Ready {
-    source: A8Source,
-    rows: usize,
-    k: usize,
-}
-
-/// Takes `mark` for a product that reads `want` (`rows x k`): `Ok(true)` when the scratch holds
-/// exactly that input, `Ok(false)` when it holds nothing for it (the product quantizes its input
-/// itself), refused when it holds codes with no BF16 copy for a product that reads a BF16 buffer,
-/// or when a product from the codes finds none (`want` [`A8Source::CodesOnly`]).
-fn take_mark(
-    mark: Option<A8Ready>,
-    want: A8Source,
-    rows: usize,
-    k: usize,
-) -> Result<bool, ModelError> {
-    let want = A8Ready {
-        source: want,
-        rows,
-        k,
-    };
-    match (mark, want.source) {
-        (Some(mark), _) if mark == want => Ok(true),
-        (Some(mark), A8Source::Buffer(_)) if mark.source == A8Source::CodesOnly => {
-            Err(shape_error(
-                "a8",
-                format!(
-                    "the scratch holds the codes of {} x {} values with no BF16 copy, and the next \
-                 product reads a BF16 input; only `linear_from_a8` reads such codes",
-                    mark.rows, mark.k
-                ),
-            ))
-        }
-        (_, A8Source::Buffer(_)) => Ok(false),
-        (_, A8Source::CodesOnly) => Err(shape_error(
-            "a8",
-            format!("no producer wrote the codes of {rows} x {k} values for `linear_from_a8`"),
-        )),
-    }
-}
-
-/// FP8 activations for the W8A8 product: the e4m3 codes (`rows x k`) and the FP32 scales
-/// (`[rows][k / 128]`) of a projection's input, in buffers sized once for the most rows of a
-/// step and the widest input; each launch takes views of exactly its `rows x k`
-/// ([`torclm_gpu::prefix_mut`]), the W8A8 kernels' contract. Empty (and never used) unless
-/// [`A8Scratch::new`] made it with room: the workspace's under `gemm_a=fp8`
-/// (`Workspace::enable_a8`).
-pub struct A8Scratch {
-    /// The codes, one byte a value.
-    pub codes: DeviceBuffer<u8>,
-    /// The scales, one per row and 128 values.
-    pub scales: DeviceBuffer<f32>,
-    /// Set by a producer that wrote the codes of its output; taken by the next [`linear`].
-    ready: Option<A8Ready>,
-}
-
-impl A8Scratch {
-    /// Bytes of a scratch for `rows` rows of up to `max_k` values: `rows · max_k` codes and
-    /// `rows · max_k / 128` FP32 scales. `None` when it overflows.
-    pub fn bytes(rows: usize, max_k: usize) -> Option<u64> {
-        let codes = (rows as u64).checked_mul(max_k as u64)?;
-        codes.checked_add(codes.checked_div(128)?.checked_mul(4)?)
-    }
-
-    /// No room: the scratch of a workspace without W8A8 (nothing is allocated).
-    pub fn empty(gpu: &Gpu) -> Result<A8Scratch, ModelError> {
-        A8Scratch::new(gpu, 0, 0)
-    }
-
-    /// A scratch for `rows` rows of up to `max_k` values (`max_k` a multiple of 128; refused
-    /// otherwise), zeroed.
-    pub fn new(gpu: &Gpu, rows: usize, max_k: usize) -> Result<A8Scratch, ModelError> {
-        if !max_k.is_multiple_of(128) {
-            return Err(shape_error(
-                "a8",
-                format!("rows of {max_k} values; W8A8 inputs are multiples of 128"),
-            ));
-        }
-        let codes = product("a8", rows, max_k)?;
-        Ok(A8Scratch {
-            codes: torclm_gpu::alloc::zeroed(gpu.stream(), codes)?,
-            scales: torclm_gpu::alloc::zeroed(gpu.stream(), codes / 128)?,
-            ready: None,
-        })
-    }
-
-    /// The codes and scales of `rows x k` activations: views of exactly `rows · k` codes and
-    /// `rows · k / 128` scales. Refused when the scratch is smaller, or `k` is not a multiple of
-    /// 128.
-    #[allow(clippy::type_complexity)]
-    pub fn views(
-        &mut self,
-        rows: usize,
-        k: usize,
-    ) -> Result<(PrefixMut<'_, u8>, PrefixMut<'_, f32>), ModelError> {
-        if !k.is_multiple_of(128) {
-            return Err(shape_error(
-                "a8",
-                format!("rows of {k} values; W8A8 inputs are multiples of 128"),
-            ));
-        }
-        let values = product("a8", rows, k)?;
-        holds("a8", "codes", self.codes.len(), values)?;
-        holds("a8", "scales", self.scales.len(), values / 128)?;
-        Ok((
-            prefix_mut(&mut self.codes, values)?,
-            prefix_mut(&mut self.scales, values / 128)?,
-        ))
-    }
-
-    /// Records that the codes and scales now hold `rows x k` values of `source`, quantized, and
-    /// that `source` holds the same values in BF16: what a producer that quantizes as it writes
-    /// both calls after its launch.
-    pub fn mark_ready(&mut self, source: &DeviceBuffer<Bf16>, rows: usize, k: usize) {
-        self.ready = Some(A8Ready {
-            source: A8Source::Buffer(source.cu_deviceptr()),
-            rows,
-            k,
-        });
-    }
-
-    /// Records that the codes and scales now hold `rows x k` quantized values that no BF16 buffer
-    /// holds: what a producer that writes only the codes calls after its launch. Only
-    /// [`linear_from_a8`] takes this mark; any other product refuses it.
-    pub fn mark_codes_only(&mut self, rows: usize, k: usize) {
-        self.ready = Some(A8Ready {
-            source: A8Source::CodesOnly,
-            rows,
-            k,
-        });
-    }
-
-    /// True (once: the mark is taken) when the scratch holds `x`'s `rows x k` values, quantized;
-    /// refused when it holds codes with no BF16 copy.
-    fn take_ready_for(
-        &mut self,
-        x: &DeviceBuffer<Bf16>,
-        rows: usize,
-        k: usize,
-    ) -> Result<bool, ModelError> {
-        take_mark(
-            self.ready.take(),
-            A8Source::Buffer(x.cu_deviceptr()),
-            rows,
-            k,
-        )
-    }
 }
 
 /// `y[r][j] = sum_i x[r][i] * w[j][i]`, rounded once to BF16, for each of `rows` rows of
@@ -422,7 +285,7 @@ pub(super) fn linear_with(
     y: &mut DeviceBuffer<Bf16>,
 ) -> Result<(), ModelError> {
     use LinearLaunch as L;
-    use LinearWeight::{Bf16 as B, Fp8, Nvfp4};
+    use LinearWeight::{Bf16 as B, Fp8};
     check_linear(rows, n, k, x.len(), w.len(), y.len())?;
     let s = gpu.stream();
     let applies = a8
@@ -449,9 +312,40 @@ pub(super) fn linear_with(
         (L::GemmMmaFp8, Fp8 { w, scales }) => kernels
             .gemm_mma_fp8
             .matmul_t(s, x, w, scales, rows, n, k, y)?,
-        (L::GemvNvfp4Reference, Nvfp4(w)) => kernels.gemv_nvfp4.reference(s, x, w, n, k, y)?,
-        (L::GemvNvfp4Rows, Nvfp4(w)) => kernels.gemv_nvfp4.rows(s, x, w, rows, n, k, y)?,
-        (L::GemmMmaNvfp4, Nvfp4(w)) => kernels.gemm_mma_nvfp4.matmul_t(s, x, w, rows, n, k, y)?,
+        (L::GemvNvfp4Reference, LinearWeight::Nvfp4 { w, .. }) => {
+            kernels.gemv_nvfp4.reference(s, x, w, n, k, y)?
+        }
+        (L::GemvNvfp4Rows, LinearWeight::Nvfp4 { w, .. }) => {
+            kernels.gemv_nvfp4.rows(s, x, w, rows, n, k, y)?
+        }
+        (L::GemmMmaNvfp4, LinearWeight::Nvfp4 { w, .. }) => {
+            kernels.gemm_mma_nvfp4.matmul_t(s, x, w, rows, n, k, y)?
+        }
+        (L::GemmW4a4, LinearWeight::Nvfp4 { w, input_scale }) => {
+            // `applies` is true only with a scratch.
+            let Some((_, a4)) = a8 else {
+                return Err(shape_error("linear", "W4A4 without a scratch".to_string()));
+            };
+            if rows == 0 {
+                return Ok(());
+            }
+            let (mut packed, mut scales) = a4.a4_views(rows, k)?;
+            kernels
+                .gemm_w4a4
+                .quantize(s, x, rows, k, input_scale, &mut packed, &mut scales)?;
+            // ModelOpt's `alpha`: the two FP32 scalars' product, rounded once to FP32.
+            let alpha = input_scale * w.global;
+            kernels.gemm_w4a4.matmul_t(
+                s,
+                (&packed, &scales),
+                (w.packed, w.scales),
+                alpha,
+                rows,
+                n,
+                k,
+                y,
+            )?;
+        }
         (L::GemmW8a8, Fp8 { w, scales: grid }) => {
             // `applies` is true only with a scratch.
             let Some((_, a8)) = a8 else {

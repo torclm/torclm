@@ -1,0 +1,127 @@
+//! The W4A4 helpers and host checks (no GPU).
+
+use super::*;
+
+#[test]
+fn e4m3_bytes_read_exactly() {
+    assert_eq!(ue4m3_to_f32(0x00), 0.0);
+    assert_eq!(ue4m3_to_f32(0x01), MIN_SCALE);
+    assert_eq!(ue4m3_to_f32(0x07), 7.0 / 512.0);
+    assert_eq!(ue4m3_to_f32(0x08), 1.0 / 64.0);
+    assert_eq!(ue4m3_to_f32(0x38), 1.0);
+    assert_eq!(ue4m3_to_f32(0x7e), 448.0);
+}
+
+#[test]
+fn block_scale_clamps_and_takes_one_for_zero() {
+    assert_eq!(block_scale(0.0, 0.01), 1.0);
+    assert_eq!(block_scale(1e-9, 1.0), MIN_SCALE);
+    assert_eq!(block_scale(1e9, 1.0), E4M3_MAX);
+    assert_eq!(block_scale(6.0, 1.0), 1.0);
+    assert_eq!(block_inverse(MIN_SCALE, 1e-38), f32::MAX);
+}
+
+#[test]
+fn the_swizzle_keeps_chunks_whole_and_reads_free_of_bank_conflicts() {
+    for r in 0..TILE {
+        for p in 0..4 {
+            let base = swizzled(r, 4 * p);
+            assert_eq!(base % 4, 0);
+            for w in 1..4 {
+                assert_eq!(swizzled(r, 4 * p + w), base + w);
+            }
+        }
+    }
+    // A warp's fragment read: lane (g, t) reads word 8 kk + t (or + 4) of row base + g.
+    for base in (0..TILE).step_by(8) {
+        for kk in 0..2 {
+            for h in 0..2 {
+                let mut banks = [false; 32];
+                for lane in 0..32 {
+                    let (g, t) = (lane / 4, lane % 4);
+                    let bank = swizzled(base + g, 8 * kk + 4 * h + t) % 32;
+                    assert!(!banks[bank], "row tile {base}, kk {kk}, h {h}");
+                    banks[bank] = true;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn quantize_launches_are_refused_or_sized() {
+    let (m, k) = (3usize, 256usize);
+    let lens = (m * k, m * k / 2, m * k / 16);
+    let at = (1u64 << 20, 1u64 << 21);
+    assert_eq!(quantize_grid((m, k, 0.5), lens, at), Ok(Some(1)));
+    assert_eq!(quantize_grid((0, k, 0.5), (0, 0, 0), at), Ok(None));
+    let refused = |r: Result<Option<u32>, String>, why: &str| {
+        let err = r.unwrap_err();
+        assert!(err.contains(why), "{why}: {err}");
+    };
+    refused(quantize_grid((m, 192, 0.5), lens, at), "multiples of 128");
+    refused(quantize_grid((m, 0, 0.5), lens, at), "multiples of 128");
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        refused(quantize_grid((m, k, bad), lens, at), "input_scale");
+    }
+    refused(quantize_grid((usize::MAX, k, 0.5), lens, at), "overflow");
+    refused(
+        quantize_grid((m, k, 0.5), (lens.0 - 1, lens.1, lens.2), at),
+        "x holds",
+    );
+    refused(
+        quantize_grid((m, k, 0.5), (lens.0, lens.1 - 1, lens.2), at),
+        "packed holds",
+    );
+    refused(
+        quantize_grid((m, k, 0.5), (lens.0, lens.1, lens.2 - 1), at),
+        "scales holds",
+    );
+    refused(
+        quantize_grid((m, k, 0.5), lens, (at.0 + 2, at.1)),
+        "x starts",
+    );
+    refused(
+        quantize_grid((m, k, 0.5), lens, (at.0, at.1 + 8)),
+        "packed starts",
+    );
+}
+
+#[test]
+fn matmul_launches_are_refused_or_sized() {
+    let (m, n, k) = (130usize, 256usize, 384usize);
+    let lens = [m * k / 2, m * k / 16, n * k / 2, n * k / 16, m * n];
+    let at = [1u64 << 20, 1 << 21, 1 << 22, 1 << 23];
+    assert_eq!(matmul_grid((m, n, k, 0.5), lens, at), Ok(Some(4)));
+    assert_eq!(
+        matmul_grid((0, n, k, 0.5), [0, 0, n * k / 2, n * k / 16, 0], at),
+        Ok(None)
+    );
+    let refused = |r: Result<Option<u32>, String>, why: &str| {
+        let err = r.unwrap_err();
+        assert!(err.contains(why), "{why}: {err}");
+    };
+    refused(matmul_grid((m, 192, k, 0.5), lens, at), "output columns");
+    refused(matmul_grid((m, 0, k, 0.5), lens, at), "output columns");
+    refused(matmul_grid((m, n, 64, 0.5), lens, at), "multiples of 128");
+    for bad in [0.0, -1.0, f32::NAN] {
+        refused(matmul_grid((m, n, k, bad), lens, at), "alpha");
+    }
+    refused(matmul_grid((usize::MAX, n, k, 0.5), lens, at), "overflow");
+    for (i, what) in ["a ", "a_scales", "b ", "b_scales", "y "]
+        .iter()
+        .enumerate()
+    {
+        let mut short = lens;
+        short[i] -= 1;
+        refused(matmul_grid((m, n, k, 0.5), short, at), what.trim());
+    }
+    for (i, what) in ["a starts", "a_scales starts", "b starts", "b_scales starts"]
+        .iter()
+        .enumerate()
+    {
+        let mut off = at;
+        off[i] += 2;
+        refused(matmul_grid((m, n, k, 0.5), lens, off), what);
+    }
+}

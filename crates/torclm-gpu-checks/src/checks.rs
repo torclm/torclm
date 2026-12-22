@@ -69,6 +69,7 @@ pub fn all() -> Vec<Check> {
     checks.extend(crate::kernels_gemm_mma_fp8::all());
     checks.extend(crate::kernels_gemm_mma_nvfp4::all());
     checks.extend(crate::kernels_gemm_w8a8::all());
+    checks.extend(crate::kernels_gemm_w4a4::all());
     checks.extend(crate::kernels_fused::all());
     checks.extend(crate::kernels_fused_rows::all());
     checks.extend(crate::kernels_fused_a8::all());

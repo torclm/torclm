@@ -64,22 +64,36 @@ fn linear_routes_fp8_weights_to_fp8_kernels() {
     }
 }
 
-/// NVFP4 weights (0.6.0 N5) take their own kernel of the same route: the NVFP4 GEMV for one
+/// NVFP4 weights (0.6.0 N5, N6) take their own kernel of the same route: the NVFP4 GEMV for one
 /// row, the NVFP4 `gemv_rows` for 2 to 16, the NVFP4 GEMM above (and for every row count under
-/// the reproducible route); FP8 activations never apply to them.
+/// the reproducible route). With FP4 activations asked for (W4A4, `gemm_a=fp4`), the GEMM steps
+/// take `gemm_w4a4` and the GEMV steps keep BF16 activations (W4A16): a decode step of up to 16
+/// rows runs the same kernels in both modes, so its rows get the same bits (review focus 3, the
+/// part the route decides).
 #[test]
 fn linear_launch_nvfp4_follows_the_route() {
     use LinearRoute::{GemvForSmallBatches, MmaAlways};
     for rows in (0..=64).chain([1024, 4096, 65_536]) {
         for route in [GemvForSmallBatches, MmaAlways] {
-            let want = match linear_kernel(rows, route) {
-                LinearKernel::Gemv => "gemv_nvfp4_reference",
-                LinearKernel::GemvRows => "gemv_nvfp4_rows",
-                LinearKernel::Mma => "gemm_mma_nvfp4",
+            let (w4a16, w4a4) = match linear_kernel(rows, route) {
+                LinearKernel::Gemv => ("gemv_nvfp4_reference", "gemv_nvfp4_reference"),
+                LinearKernel::GemvRows => ("gemv_nvfp4_rows", "gemv_nvfp4_rows"),
+                LinearKernel::Mma => ("gemm_mma_nvfp4", "gemm_w4a4"),
             };
-            for a8 in [false, true] {
-                let got = linear_launch(rows, route, LinearFormat::Nvfp4, a8).kernel_name();
-                assert_eq!(got, want, "{rows} rows, {route:?}, a8 {a8}");
+            let at = format!("{rows} rows, {route:?}");
+            let got = linear_launch(rows, route, LinearFormat::Nvfp4, false).kernel_name();
+            assert_eq!(got, w4a16, "{at}, W4A16");
+            let got = linear_launch(rows, route, LinearFormat::Nvfp4, true).kernel_name();
+            assert_eq!(got, w4a4, "{at}, W4A4");
+            if route == GemvForSmallBatches && (1..=16).contains(&rows) {
+                assert_eq!(got, w4a16, "{at}: a decode step is W4A16 in both modes");
+            }
+            // FP4 activations never reach BF16 or FP8 weights' kernels.
+            for format in [LinearFormat::Bf16, LinearFormat::Fp8] {
+                assert_ne!(
+                    linear_launch(rows, route, format, true),
+                    LinearLaunch::GemmW4a4
+                );
             }
         }
     }

@@ -23,6 +23,7 @@ use crate::gemm::{self, GemmKernels};
 use crate::gemm_mma::{self, GemmMmaKernels};
 use crate::gemm_mma_fp8::{self, GemmMmaFp8Kernels};
 use crate::gemm_mma_nvfp4::{self, GemmMmaNvfp4Kernels};
+use crate::gemm_w4a4::{self, GemmW4a4Kernels};
 use crate::gemm_w8a8::{self, GemmW8a8Kernels};
 use crate::gemv::{self, GemvKernels};
 use crate::gemv_fp8::{self, GemvFp8Kernels};
@@ -71,6 +72,7 @@ pub const MODULES: &[ModuleInfo] = &[
     gemm_mma_fp8::INFO,
     gemm_mma_nvfp4::INFO,
     gemm_w8a8::INFO,
+    gemm_w4a4::INFO,
     kv_fp8::INFO,
     pdl_probe::INFO,
     fp4mma_probe::INFO,
@@ -132,6 +134,10 @@ pub struct Kernels {
     /// the FP8 tensor cores, the checkpoint's scales as shipped (0.4.0): the GEMM route of FP8
     /// weights under [`GemmInput::Fp8`].
     pub gemm_w8a8: GemmW8a8Kernels,
+    /// The W4A4 GEMM (0.6.0): FP4 activations, quantized per row and 16 values with the
+    /// projection's static `input_scale`, times NVFP4 weights on the FP4 tensor cores: the GEMM
+    /// route of NVFP4 weights under [`GemmInput::Fp4`].
+    pub gemm_w4a4: GemmW4a4Kernels,
     /// FP8 KV rows quantized and read back (the checks' way to build and read an FP8 pool).
     pub kv_fp8: KvFp8Kernels,
     /// The programmatic-dependent-launch probe: a slow writer, the contract-form reader and
@@ -144,8 +150,9 @@ pub struct Kernels {
     /// The precision of prompt attention's weights, which picks its kernel
     /// (`blocks::attention`).
     pub attention_p: AttentionP,
-    /// The type of the GEMM route's activations on FP8 weights: [`GemmInput::Bf16`] (W8A16,
-    /// `gemm_mma_fp8`), or [`GemmInput::Fp8`] (W8A8, `gemm_w8a8`) for the projections it names
+    /// The type of the GEMM route's activations on FP8 and NVFP4 weights: [`GemmInput::Bf16`]
+    /// (W8A16, W4A16), [`GemmInput::Fp8`] (W8A8, `gemm_w8a8`) for the projections it names, or
+    /// [`GemmInput::Fp4`] (W4A4, `gemm_w4a4`)
     /// (`blocks::linear`).
     pub gemm_a: GemmInput,
     /// Whether the kernels of [`PDL_KERNELS`](crate::pdl::PDL_KERNELS) launch with programmatic
@@ -222,8 +229,10 @@ impl Projection {
     }
 }
 
-/// The type of the activations the GEMM route multiplies FP8 weights with (0.4.0's W8A8): BF16,
-/// or FP8 e4m3 with an FP32 scale per row and 128 values, computed from each step's BF16 input.
+/// The type of the activations the GEMM route multiplies quantized weights with: BF16, FP8 e4m3
+/// with an FP32 scale per row and 128 values, computed from each step's BF16 input (0.4.0's
+/// W8A8, FP8 weights), or NVFP4 with an E4M3 scale per row and 16 values and the projection's
+/// static `input_scale` (0.6.0's W4A4, NVFP4 weights).
 /// FP8 may keep one named projection BF16 (the owner's decision of 12 December 2026, should
 /// all-FP8 fail its references). The `gemm_a` field of the model's precision configuration
 /// (`torclm_model::PrecisionConfig`, the GEMM's A operand); `--exact` keeps BF16. Its name avoids
@@ -238,6 +247,8 @@ pub enum GemmInput {
         /// The one projection kept on BF16 activations, if any.
         keep_bf16: Option<Projection>,
     },
+    /// FP4 activations (W4A4) on every projection of the GEMM route of NVFP4 weights.
+    Fp4,
 }
 
 impl GemmInput {
@@ -247,6 +258,7 @@ impl GemmInput {
         match self {
             GemmInput::Bf16 => "bf16",
             GemmInput::Fp8 { keep_bf16: None } => "fp8",
+            GemmInput::Fp4 => "fp4",
             GemmInput::Fp8 { keep_bf16: Some(p) } => match p {
                 Projection::Qkv => "fp8-except-qkv",
                 Projection::O => "fp8-except-o",
@@ -256,11 +268,14 @@ impl GemmInput {
         }
     }
 
-    /// True when projection `p` takes FP8 activations on the GEMM route.
+    /// True when projection `p` takes quantized activations on the GEMM route: FP8 (W8A8) on FP8
+    /// weights, FP4 (W4A4) on NVFP4 weights; the weight's format picks which
+    /// (`blocks::linear_launch`).
     pub fn applies_to(self, p: Projection) -> bool {
         match self {
             GemmInput::Bf16 => false,
             GemmInput::Fp8 { keep_bf16 } => keep_bf16 != Some(p),
+            GemmInput::Fp4 => true,
         }
     }
 }
@@ -294,6 +309,7 @@ impl Kernels {
             gemm_mma_fp8: GemmMmaFp8Kernels::load(ctx)?,
             gemm_mma_nvfp4: GemmMmaNvfp4Kernels::load(ctx)?,
             gemm_w8a8: GemmW8a8Kernels::load(ctx)?,
+            gemm_w4a4: GemmW4a4Kernels::load(ctx)?,
             kv_fp8: KvFp8Kernels::load(ctx)?,
             pdl_probe: PdlProbeKernels::load(ctx)?,
             fp4mma_probe: Fp4mmaProbeKernels::load(ctx)?,
@@ -352,6 +368,7 @@ impl Kernels {
         all.extend(self.gemm_mma_fp8.resources()?);
         all.extend(self.gemm_mma_nvfp4.resources()?);
         all.extend(self.gemm_w8a8.resources()?);
+        all.extend(self.gemm_w4a4.resources()?);
         all.extend(self.kv_fp8.resources()?);
         all.extend(self.pdl_probe.resources()?);
         all.extend(self.fp4mma_probe.resources()?);

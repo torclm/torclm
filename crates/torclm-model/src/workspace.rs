@@ -220,6 +220,20 @@ impl Workspace {
         A8Scratch::bytes(rows, Self::a8_width(shape)).unwrap_or(u64::MAX)
     }
 
+    /// The bytes [`enable_a4`](Workspace::enable_a4) allocates for `rows` rows of `shape`
+    /// ([`A8Scratch::bytes_a4`]); `u64::MAX` when it overflows. The memory plan counts them under
+    /// `gemm_a=fp4`.
+    pub fn a4_bytes(shape: &ModelShape, rows: usize) -> u64 {
+        A8Scratch::bytes_a4(rows, Self::a8_width(shape)).unwrap_or(u64::MAX)
+    }
+
+    /// Makes room for FP4 activations (W4A4, `gemm_a=fp4`): the scratch of
+    /// [`A8Scratch::new_a4`] for the workspace's rows of up to `max_k` values, allocated once.
+    pub fn enable_a4(&mut self, gpu: &Gpu, max_k: usize) -> Result<(), ModelError> {
+        self.a8 = A8Scratch::new_a4(gpu, self.rows, max_k)?;
+        Ok(())
+    }
+
     /// Makes room for FP8 activations (W8A8, `gemm_a=fp8`): a scratch of the workspace's rows of
     /// up to `max_k` values (a multiple of 128, normally [`a8_width`](Workspace::a8_width)),
     /// allocated once. Called at bind when the precision configuration's `gemm_a` is FP8.

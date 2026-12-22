@@ -134,11 +134,19 @@ impl SessionOptions {
     }
 }
 
-/// Refuses FP8 activations (`gemm_a=fp8`) for a family whose projections are not FP8: the W8A8
-/// product multiplies FP8 weights (the precision configuration refuses the pair first, from the
+/// Refuses FP8 activations (`gemm_a=fp8`) for a family whose projections are not FP8, and FP4
+/// activations (`gemm_a=fp4`) for one whose projections are not NVFP4: W8A8 multiplies FP8
+/// weights, W4A4 NVFP4 ones (the precision configuration refuses the pairs first, from the
 /// command line).
 fn check_gemm_a(family: &dyn Family, precision: &PrecisionConfig) -> Result<(), EngineError> {
-    if precision.gemm_a != GemmInput::Bf16 && !family.weight_format().is_fp8() {
+    let weights = family.weight_format();
+    if precision.gemm_a == GemmInput::Fp4 && !weights.is_nvfp4() {
+        return Err(EngineError::Options(format!(
+            "FP4 activations (gemm_a=fp4) need NVFP4 weights; this model's are {}",
+            weights.name()
+        )));
+    }
+    if matches!(precision.gemm_a, GemmInput::Fp8 { .. }) && !weights.is_fp8() {
         return Err(EngineError::Options(format!(
             "FP8 activations (gemm_a={}) need FP8 weights; this model's are {}",
             precision.gemm_a.as_str(),
@@ -148,12 +156,14 @@ fn check_gemm_a(family: &dyn Family, precision: &PrecisionConfig) -> Result<(), 
     Ok(())
 }
 
-/// The bytes of the W8A8 scratch a session of `options` allocates for `family`: the workspace's
-/// [`Workspace::a8_bytes`] under `gemm_a=fp8`, none otherwise.
+/// The bytes of the activation scratch a session of `options` allocates for `family`: the
+/// workspace's [`Workspace::a8_bytes`] under `gemm_a=fp8`, [`Workspace::a4_bytes`] under
+/// `gemm_a=fp4`, none otherwise.
 fn a8_bytes(family: &dyn Family, options: &SessionOptions) -> u64 {
     match options.precision.gemm_a {
         GemmInput::Bf16 => 0,
         GemmInput::Fp8 { .. } => Workspace::a8_bytes(family.shape(), options.step_rows),
+        GemmInput::Fp4 => Workspace::a4_bytes(family.shape(), options.step_rows),
     }
 }
 
@@ -332,8 +342,10 @@ impl<'g> Session<'g> {
         let spec = family.state_spec().with_kv(options.precision.kv);
         let kv = KvCache::new(gpu, &spec, options.kv_tokens)?;
         let mut ws = Workspace::with_geometry(gpu, family.shape(), options.step_geometry())?;
-        if options.precision.gemm_a != GemmInput::Bf16 {
-            ws.enable_a8(gpu, Workspace::a8_width(family.shape()))?;
+        match options.precision.gemm_a {
+            GemmInput::Bf16 => {}
+            GemmInput::Fp8 { .. } => ws.enable_a8(gpu, Workspace::a8_width(family.shape()))?,
+            GemmInput::Fp4 => ws.enable_a4(gpu, Workspace::a8_width(family.shape()))?,
         }
         observe(OpenEvent::Stage {
             name: "KV pool and workspace allocated",

@@ -31,7 +31,13 @@ pub fn references_match_precision(
     precision: &PrecisionConfig,
     cross: bool,
 ) -> Result<Option<String>, String> {
-    let bf16p = manifest.attention == "torclm_bf16p";
+    // The default mode's references, and their third reference (`torclm_gemm_bf16p`: the same
+    // attention with the projections computed as the GPU's GEMM route), which W4A4's correctness
+    // is compared with directly (0.6.0 N2's review ruling).
+    let bf16p = matches!(
+        manifest.attention.as_str(),
+        "torclm_bf16p" | "torclm_gemm_bf16p"
+    );
     if bf16p == precision.is_exact() {
         return Err(format!(
             "{} holds references made with `{}` attention, which are not the references of \
@@ -195,6 +201,17 @@ mod tests {
         assert_eq!(
             references_match_precision(&exact, folder, &PrecisionConfig::EXACT, false),
             Ok(None)
+        );
+        // A default-mode third reference (W4A4's, 0.6.0) is the default mode's.
+        let third = manifest("torclm_gemm_bf16p", Some("fp8"), Some("fp4"));
+        let run_kv8a4 = config(KvDtype::Fp8E4m3, GemmInput::Fp4);
+        assert_eq!(
+            references_match_precision(&third, folder, &run_kv8a4, false),
+            Ok(None)
+        );
+        assert!(references_match_precision(&third, folder, &run_kv8, false).is_err());
+        assert!(
+            references_match_precision(&third, folder, &PrecisionConfig::EXACT, false).is_err()
         );
     }
 
