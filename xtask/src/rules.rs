@@ -29,6 +29,8 @@ pub enum Rule {
     /// `torclm-engine` or a model family, where every allocation goes through
     /// `torclm_gpu::alloc` (which counts them: a step must make none).
     DeviceAlloc,
+    /// Inline assembly outside `INLINE_ASM_FILE`, the one module allowed it (`fp4mma`).
+    InlineAsm,
 }
 
 impl fmt::Display for Rule {
@@ -43,6 +45,7 @@ impl fmt::Display for Rule {
             Rule::Bytecode => "Bytecode",
             Rule::HomePath => "HomePath",
             Rule::DeviceAlloc => "DeviceAlloc",
+            Rule::InlineAsm => "InlineAsm",
         })
     }
 }
@@ -74,6 +77,9 @@ const ENV_FILE: &str = "crates/torclm-cli/src/config.rs";
 /// This file spells the patterns it searches for, so its own literals are exempt from the
 /// ModelName, Unsafe and EnvRead rules (the one exception; everything else in `xtask/` is checked).
 const RULES_FILE: &str = "xtask/src/rules.rs";
+
+/// The one file allowed inline assembly: the NVFP4 tensor-core wrappers.
+const INLINE_ASM_FILE: &str = "crates/torclm-kernels/src/fp4mma.rs";
 
 const MAX_LINES: usize = 600;
 
@@ -343,9 +349,33 @@ fn check_file(rel: &Path, text: &str, out: &mut Vec<Violation>) {
         }
     }
 
+    if !is_self && unix != INLINE_ASM_FILE {
+        for (i, line) in code_lines(text) {
+            if inline_asm(line) {
+                push(
+                    i,
+                    Rule::InlineAsm,
+                    format!("inline assembly outside {INLINE_ASM_FILE}"),
+                );
+            }
+        }
+    }
+
     if let Some(module) = kernel_module(&unix) {
         check_kernel_prefix(text, module, &mut push);
     }
+}
+
+/// A line calling `ptx_asm`, `asm` or `global_asm` (spaces before `!` too) or importing one.
+fn inline_asm(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    let import = line.trim_start().starts_with("use ") || line.trim_start().starts_with("pub use ");
+    ["ptx_asm", "asm", "global_asm"].iter().any(|m| {
+        (import && contains_word(line, m))
+            || compact
+                .match_indices(&format!("{m}!"))
+                .any(|(j, _)| !compact[..j].chars().next_back().is_some_and(is_ident))
+    })
 }
 
 /// The sources whose device allocations must go through `torclm_gpu::alloc`.

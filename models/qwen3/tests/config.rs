@@ -471,9 +471,9 @@ fn unsupported_quantization_is_refused_by_field() {
             "[1,128]",
         ),
         (
-            quant_with(FP8_NVIDIA, "/quant_algo", json!("NVFP4")),
+            quant_with(FP8_NVIDIA, "/quant_algo", json!("W4A8_AWQ")),
             "quantization_config.quant_algo",
-            "NVFP4",
+            "W4A8_AWQ",
         ),
         (
             quant_with(

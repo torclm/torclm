@@ -23,6 +23,7 @@ mod fused;
 pub mod generation;
 pub mod graphs;
 mod load;
+pub mod nvfp4;
 mod overrides;
 pub mod plan;
 mod precision;

@@ -19,6 +19,8 @@ pub mod attention_prefill_mma;
 pub mod bandwidth;
 mod bf16;
 pub mod embed;
+pub mod fp4mma;
+pub mod fp4mma_probe;
 pub mod fp8;
 pub mod gemm;
 pub mod gemm_mma;

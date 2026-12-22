@@ -140,8 +140,9 @@ impl SessionOptions {
 fn check_gemm_a(family: &dyn Family, precision: &PrecisionConfig) -> Result<(), EngineError> {
     if precision.gemm_a != GemmInput::Bf16 && !family.weight_format().is_fp8() {
         return Err(EngineError::Options(format!(
-            "FP8 activations (gemm_a={}) need FP8 weights; this model's are BF16",
-            precision.gemm_a.as_str()
+            "FP8 activations (gemm_a={}) need FP8 weights; this model's are {}",
+            precision.gemm_a.as_str(),
+            family.weight_format().name()
         )));
     }
     Ok(())

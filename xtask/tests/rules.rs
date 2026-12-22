@@ -21,8 +21,12 @@ impl Tree {
     fn file(&self, rel: &str, content: &str) -> &Self {
         let path = self.0.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // The word is spelled with a placeholder so this file passes its own Unsafe rule.
-        fs::write(path, content.replace("UNSAFE", "uns\x61fe")).unwrap();
+        // The word and the macro are spelled with placeholders so this file passes its own
+        // Unsafe and InlineAsm rules.
+        let content = content
+            .replace("UNSAFE", "uns\x61fe")
+            .replace("ASM", "\x61sm");
+        fs::write(path, content).unwrap();
         self
     }
 
@@ -413,4 +417,45 @@ fn device_allocations_go_through_torclm_gpu() {
          fn g(b: &MyDeviceBuffer::zeroed) {}\n",
     );
     assert_eq!(t.rules(), []);
+}
+
+#[test]
+fn inline_asm_only_in_fp4mma() {
+    // A planted file with inline PTX outside the one module allowed: flagged, in any crate, test
+    // folders included; the module itself, a comment and a longer name are not.
+    let t = Tree::new();
+    t.file(
+        "crates/torclm-kernels/src/gemm.rs",
+        "fn f() { UNSAFE { ptx_ASM!(\"mov.u32 %0, 1;\", out(\"=r\") x) } }\n",
+    );
+    t.file(
+        "crates/torclm-model/tests/a.rs",
+        "fn g() { core::arch::ASM!(\"nop\") }\n",
+    );
+    t.file(
+        "crates/torclm-kernels/src/fp4mma.rs",
+        "fn h() { ptx_ASM!(\"x\") }\n",
+    );
+    t.file(
+        "crates/torclm-kernels/src/c.rs",
+        "use cuda_device::{kernel, ptx_ASM as p};\nfn k() { core::arch::ASM !(\"nop\") }\n",
+    );
+    t.file(
+        "crates/torclm-kernels/src/b.rs",
+        "// ptx_ASM!(\"x\")\nfn my_asm() {}\n",
+    );
+    let found: Vec<_> = check(t.root())
+        .into_iter()
+        .filter(|v| v.rule == Rule::InlineAsm)
+        .map(|v| v.path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "crates/torclm-kernels/src/c.rs",
+            "crates/torclm-kernels/src/c.rs",
+            "crates/torclm-kernels/src/gemm.rs",
+            "crates/torclm-model/tests/a.rs"
+        ]
+    );
 }

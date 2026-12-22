@@ -12,6 +12,7 @@ mod graphs;
 mod hidden;
 mod kernels_attention;
 mod kernels_attention_fast;
+mod kernels_fp4mma;
 mod kernels_fused;
 mod kernels_fused_a8;
 mod kernels_fused_rows;

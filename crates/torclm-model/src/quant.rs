@@ -13,8 +13,15 @@
 //!   (`dynamic: false`), `ignore` exactly `["lm_head"]`, and a `kv_cache_scheme`, if any, of
 //!   8-bit floats with static scales. One FP32 `weight_scale` per matrix.
 //!
+//! One NVFP4 layout is read (0.6.0), ModelOpt's `quant_algo: NVFP4`: one config group whose
+//! weights and input activations are 4-bit floats (E2M1) in groups of 16 values with static
+//! scales, `ignore` exactly `["lm_head"]`, and a `kv_cache_scheme`, if any, of 8-bit floats with
+//! static scales. Each projection ships its packed values (two a byte), one E4M3 block scale per
+//! 16 values and one FP32 global scale ([`crate::nvfp4`]). compressed-tensors' NVFP4 files are
+//! refused with their format named.
+//!
 //! The weight format belongs to the checkpoint, not to the precision configuration: the engine
-//! computes with BF16 activations either way (W8A16), so `--exact` changes nothing here.
+//! computes with BF16 activations by default (W8A16, W4A16), so `--exact` changes nothing here.
 
 use serde_json::{Map, Value};
 
@@ -30,6 +37,9 @@ pub enum WeightFormat {
     Fp8Block128,
     /// e4m3 projections, one FP32 scale per matrix (`weight_scale`).
     Fp8PerTensor,
+    /// NVFP4 projections (ModelOpt): E2M1 values two a byte (`weight`), one E4M3 scale per 16
+    /// values (`weight_scale`), one FP32 global scale per matrix (`weight_scale_2`).
+    Nvfp4,
 }
 
 impl WeightFormat {
@@ -40,41 +50,55 @@ impl WeightFormat {
             WeightFormat::Bf16 => "weights bf16",
             WeightFormat::Fp8Block128 => "weights fp8 e4m3, 128x128 block scales",
             WeightFormat::Fp8PerTensor => "weights fp8 e4m3, per-tensor scales",
+            WeightFormat::Nvfp4 => {
+                "weights nvfp4 e2m1, 16-value e4m3 scales, per-tensor fp32 scale"
+            }
         }
         .to_string()
     }
 
-    /// A short name for a CSV column: `bf16`, `fp8-e4m3-block128`, `fp8-e4m3-per-tensor`.
+    /// A short name for a CSV column: `bf16`, `fp8-e4m3-block128`, `fp8-e4m3-per-tensor`,
+    /// `nvfp4`.
     pub fn name(&self) -> &'static str {
         match self {
             WeightFormat::Bf16 => "bf16",
             WeightFormat::Fp8Block128 => "fp8-e4m3-block128",
             WeightFormat::Fp8PerTensor => "fp8-e4m3-per-tensor",
+            WeightFormat::Nvfp4 => "nvfp4",
         }
     }
 
-    /// Bytes of one projection weight as stored: 2 (BF16) or 1 (FP8).
-    pub fn projection_bytes(&self) -> u64 {
+    /// Bytes `params` projection values take as stored, with the scales stored beside each value
+    /// in the arena: 2 a value (BF16), 1 (FP8; its FP32 scale grids are counted apart), or half a
+    /// byte plus one E4M3 block scale per 16 values (NVFP4: `params / 2 + params / 16`, the
+    /// FP32 global scales left out). `params` is a whole number of 16-value groups for NVFP4.
+    pub fn stored_bytes(&self, params: u64) -> u64 {
         match self {
-            WeightFormat::Bf16 => 2,
-            WeightFormat::Fp8Block128 | WeightFormat::Fp8PerTensor => 1,
+            WeightFormat::Bf16 => 2 * params,
+            WeightFormat::Fp8Block128 | WeightFormat::Fp8PerTensor => params,
+            WeightFormat::Nvfp4 => params / 2 + params / crate::nvfp4::GROUP as u64,
         }
     }
 
     /// What a projection's scale tensor is called after the projection's `…weight` name:
     /// `weight_scale_inv` (block scales; the value is multiplied despite the name), `weight_scale`
-    /// (per-tensor), or `None` for BF16.
+    /// (per-tensor FP8; NVFP4's E4M3 block scales), or `None` for BF16.
     pub fn scale_suffix(&self) -> Option<&'static str> {
         match self {
             WeightFormat::Bf16 => None,
             WeightFormat::Fp8Block128 => Some("weight_scale_inv"),
-            WeightFormat::Fp8PerTensor => Some("weight_scale"),
+            WeightFormat::Fp8PerTensor | WeightFormat::Nvfp4 => Some("weight_scale"),
         }
     }
 
     /// True for the FP8 formats.
     pub fn is_fp8(&self) -> bool {
-        *self != WeightFormat::Bf16
+        matches!(self, WeightFormat::Fp8Block128 | WeightFormat::Fp8PerTensor)
+    }
+
+    /// True for NVFP4.
+    pub fn is_nvfp4(&self) -> bool {
+        *self == WeightFormat::Nvfp4
     }
 }
 
@@ -137,12 +161,14 @@ pub fn parse_quantization_config(config: &Map<String, Value>) -> Result<WeightFo
     let q = object(value, FIELD)?;
     match q.get("quant_method").and_then(Value::as_str) {
         Some("fp8") => fine_grained_fp8(q),
+        Some("modelopt") if q.get("quant_algo") == Some(&Value::from("NVFP4")) => modelopt_nvfp4(q),
         Some("modelopt") => modelopt_fp8(q),
+        Some("compressed-tensors") => Err(compressed_tensors(q)),
         _ => Err(refuse(
             &format!("{FIELD}.quant_method"),
             format!(
                 "{}; this engine reads \"fp8\" (128 x 128 block scales) and \"modelopt\" \
-                 (FP8, per-tensor scales)",
+                 (FP8, per-tensor scales; NVFP4)",
                 q.get("quant_method")
                     .map_or_else(|| "missing".to_string(), Value::to_string)
             ),
@@ -178,6 +204,23 @@ fn fine_grained_fp8(q: &Map<String, Value>) -> Result<WeightFormat, ModelError> 
 
 /// The ModelOpt layout: FP8, static scales, only `lm_head` left out.
 fn modelopt_fp8(q: &Map<String, Value>) -> Result<WeightFormat, ModelError> {
+    modelopt(q, "FP8", static_fp8).map(|()| WeightFormat::Fp8PerTensor)
+}
+
+/// The ModelOpt NVFP4 layout: 4-bit floats in groups of 16 with static scales, only `lm_head`
+/// left out.
+fn modelopt_nvfp4(q: &Map<String, Value>) -> Result<WeightFormat, ModelError> {
+    modelopt(q, "NVFP4", static_nvfp4).map(|()| WeightFormat::Nvfp4)
+}
+
+/// A ModelOpt configuration of `quant_algo` `algo`: one config group whose weights and input
+/// activations are each a `scheme`, targets `["Linear"]`, `ignore` exactly `["lm_head"]`, and a
+/// `kv_cache_scheme`, if any, of 8-bit floats with static scales.
+fn modelopt(
+    q: &Map<String, Value>,
+    algo: &str,
+    scheme: fn(&Map<String, Value>, &str) -> Result<(), ModelError>,
+) -> Result<(), ModelError> {
     only(
         q,
         FIELD,
@@ -190,7 +233,7 @@ fn modelopt_fp8(q: &Map<String, Value>) -> Result<WeightFormat, ModelError> {
             "producer",
         ],
     )?;
-    equals(q, FIELD, "quant_algo", &Value::from("FP8"))?;
+    equals(q, FIELD, "quant_algo", &Value::from(algo))?;
     let groups_path = format!("{FIELD}.config_groups");
     let groups = object(
         q.get("config_groups")
@@ -209,13 +252,13 @@ fn modelopt_fp8(q: &Map<String, Value>) -> Result<WeightFormat, ModelError> {
         only(group, &path, &["weights", "input_activations", "targets"])?;
         for part in ["weights", "input_activations"] {
             let part_path = format!("{path}.{part}");
-            let scheme = object(
+            let part_scheme = object(
                 group
                     .get(part)
                     .ok_or_else(|| refuse(&part_path, "missing"))?,
                 &part_path,
             )?;
-            static_fp8(scheme, &part_path)?;
+            scheme(part_scheme, &part_path)?;
         }
         equals(group, &path, "targets", &serde_json::json!(["Linear"]))?;
     }
@@ -224,7 +267,43 @@ fn modelopt_fp8(q: &Map<String, Value>) -> Result<WeightFormat, ModelError> {
         let path = format!("{FIELD}.kv_cache_scheme");
         static_fp8(object(kv, &path)?, &path)?;
     }
-    Ok(WeightFormat::Fp8PerTensor)
+    Ok(())
+}
+
+/// A ModelOpt scheme of 4-bit floats in groups of 16 with static scales: `num_bits` 4, `type`
+/// `float`, `group_size` 16, `dynamic` false.
+fn static_nvfp4(scheme: &Map<String, Value>, path: &str) -> Result<(), ModelError> {
+    only(scheme, path, &["num_bits", "type", "dynamic", "group_size"])?;
+    equals(scheme, path, "num_bits", &Value::from(4))?;
+    equals(scheme, path, "type", &Value::from("float"))?;
+    equals(
+        scheme,
+        path,
+        "group_size",
+        &Value::from(crate::nvfp4::GROUP),
+    )?;
+    equals(scheme, path, "dynamic", &Value::from(false))
+}
+
+/// The refusal of a compressed-tensors configuration: its NVFP4 files (`format`
+/// `nvfp4-pack-quantized`, Red Hat's) named as not read yet, anything else as not read.
+fn compressed_tensors(q: &Map<String, Value>) -> ModelError {
+    let format = q.get("format").and_then(Value::as_str);
+    if format == Some("nvfp4-pack-quantized") {
+        return refuse(
+            &format!("{FIELD}.format"),
+            "\"nvfp4-pack-quantized\" (compressed-tensors NVFP4) is not read yet; this engine \
+             reads ModelOpt's NVFP4 (quant_method \"modelopt\", quant_algo \"NVFP4\")",
+        );
+    }
+    refuse(
+        &format!("{FIELD}.quant_method"),
+        format!(
+            "\"compressed-tensors\" (format {}); this engine reads \"fp8\" and \"modelopt\"",
+            q.get("format")
+                .map_or_else(|| "missing".to_string(), Value::to_string)
+        ),
+    )
 }
 
 /// A ModelOpt scheme of 8-bit floats with static scales: `num_bits` 8, `type` `float`,
@@ -266,8 +345,16 @@ mod tests {
             WeightFormat::Fp8PerTensor.line(),
             "weights fp8 e4m3, per-tensor scales"
         );
-        assert_eq!(WeightFormat::Bf16.projection_bytes(), 2);
-        assert_eq!(WeightFormat::Fp8Block128.projection_bytes(), 1);
+        assert_eq!(WeightFormat::Bf16.stored_bytes(32), 64);
+        assert_eq!(WeightFormat::Fp8Block128.stored_bytes(32), 32);
+        // 32 NVFP4 values: 16 bytes of packed pairs and 2 block scales.
+        assert_eq!(WeightFormat::Nvfp4.stored_bytes(32), 18);
+        assert_eq!(
+            WeightFormat::Nvfp4.line(),
+            "weights nvfp4 e2m1, 16-value e4m3 scales, per-tensor fp32 scale"
+        );
+        assert_eq!(WeightFormat::Nvfp4.name(), "nvfp4");
+        assert!(WeightFormat::Nvfp4.is_nvfp4() && !WeightFormat::Nvfp4.is_fp8());
         assert_eq!(
             WeightFormat::Fp8PerTensor.scale_suffix(),
             Some("weight_scale")

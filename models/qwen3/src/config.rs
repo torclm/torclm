@@ -35,8 +35,8 @@ pub struct Qwen3Config {
     /// The output head is the embedding table (`tie_word_embeddings`; Qwen3-0.6B, 1.7B and 4B):
     /// the checkpoint has no `lm_head.weight` and the head reads `model.embed_tokens.weight`.
     pub tie_word_embeddings: bool,
-    /// How the projections are stored (`quantization_config`): BF16, or FP8 with block or
-    /// per-tensor scales.
+    /// How the projections are stored (`quantization_config`): BF16, FP8 with block or
+    /// per-tensor scales, or NVFP4.
     pub weight_format: WeightFormat,
     /// The checkpoint ships a `k_scale` and a `v_scale` per layer (a ModelOpt
     /// `kv_cache_scheme`): checked and not used (an FP8 KV cache computes its own scales).
@@ -331,6 +331,8 @@ impl Qwen3Config {
         }
         let multiple = if self.weight_format.is_fp8() {
             torclm_model::fp8::FP8_BLOCK
+        } else if self.weight_format.is_nvfp4() {
+            torclm_model::nvfp4::GROUP
         } else {
             8
         };

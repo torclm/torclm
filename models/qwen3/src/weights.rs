@@ -12,6 +12,13 @@
 //! layer. The embedding, the norms and `lm_head` stay BF16. Every scale is a host tensor
 //! ([`host_tensors`]): read at bind time (the weight scales) or never (the others: an FP8 KV
 //! cache and FP8 activations compute their own scales), and never placed in the arena.
+//!
+//! With NVFP4 weights (ModelOpt), each projection `[n][k]` is a U8 `weight` `[n, k / 2]` and an
+//! F8_E4M3 `weight_scale` `[n, k / 16]`, both loaded into the arena (fused partners stacked
+//! row-wise, [`fused_weights`]), with two FP32 scalars, `weight_scale_2` (the global scale) and
+//! `input_scale` (for FP4 activations), and the KV cache scales as for NVIDIA's FP8 file: host
+//! tensors, read before the load to check that fused partners share them
+//! ([`check_nvfp4_scalars`]).
 
 use std::collections::BTreeSet;
 
@@ -164,26 +171,61 @@ pub fn fused_names(layer: usize) -> (String, String) {
     )
 }
 
+/// The names of layer `layer`'s two fused NVFP4 block-scale regions (the `weight_scale` of q, k
+/// and v; of gate and up), beside [`fused_names`]' packed values.
+pub fn fused_scale_names(layer: usize) -> (String, String) {
+    let (qkv, gate_up) = fused_names(layer);
+    (
+        format!("{qkv}.weight_scale"),
+        format!("{gate_up}.weight_scale"),
+    )
+}
+
+/// The tensor `scalar` (`weight_scale_2`, `input_scale`, `weight_scale`) of the projection
+/// `weight` (`….weight`).
+fn beside(weight: &str, scalar: &str) -> String {
+    format!("{}{scalar}", weight.trim_end_matches("weight"))
+}
+
 /// Each layer's fused weights: `q_proj`, `k_proj` and `v_proj` loaded as one
 /// `[(heads + 2 kv_heads) head_dim][hidden]` matrix, and `gate_proj` and `up_proj` as one
 /// `[2 intermediate][hidden]` matrix, rows in that order. The forward pass runs one matrix
 /// product for each, whose output row holds the queries, keys and values (the gate, then the up
-/// projection) side by side.
+/// projection) side by side. With NVFP4 weights the members are the packed values, and their
+/// block scales are fused the same way ([`fused_scale_names`]): one row of scales per row of
+/// values, so the stacked scales follow the stacked rows.
 pub fn fused_weights(c: &Qwen3Config) -> Vec<FusedWeight> {
+    let nvfp4 = c.weight_format.is_nvfp4();
     (0..c.num_hidden_layers)
         .flat_map(|layer| {
             let names = LayerTensors::names(layer);
             let (qkv, gate_up) = fused_names(layer);
-            [
-                FusedWeight {
-                    name: qkv,
-                    members: vec![names.q_proj, names.k_proj, names.v_proj],
-                },
-                FusedWeight {
-                    name: gate_up,
-                    members: vec![names.gate_proj, names.up_proj],
-                },
-            ]
+            let qkv_members = vec![names.q_proj, names.k_proj, names.v_proj];
+            let gate_up_members = vec![names.gate_proj, names.up_proj];
+            let mut fused = Vec::new();
+            if nvfp4 {
+                let (qkv_scales, gate_up_scales) = fused_scale_names(layer);
+                let scales = |members: &[String]| {
+                    members.iter().map(|m| beside(m, "weight_scale")).collect()
+                };
+                fused.push(FusedWeight {
+                    name: qkv_scales,
+                    members: scales(&qkv_members),
+                });
+                fused.push(FusedWeight {
+                    name: gate_up_scales,
+                    members: scales(&gate_up_members),
+                });
+            }
+            fused.push(FusedWeight {
+                name: qkv,
+                members: qkv_members,
+            });
+            fused.push(FusedWeight {
+                name: gate_up,
+                members: gate_up_members,
+            });
+            fused
         })
         .collect()
 }
@@ -249,6 +291,16 @@ fn layout(c: &Qwen3Config) -> Vec<Expected> {
         host,
     };
     let scalar = |name: String| tensor(name, Vec::new(), Dtype::F32, true);
+    // A ModelOpt `kv_cache_scheme`'s `k_scale` and `v_scale`, after the key and value projections.
+    let kv_scales = |all: &mut Vec<Expected>, base: &str| {
+        if c.kv_cache_scales {
+            if base.ends_with("self_attn.k_proj.") {
+                all.push(scalar(format!("{base}k_scale")));
+            } else if base.ends_with("self_attn.v_proj.") {
+                all.push(scalar(format!("{base}v_scale")));
+            }
+        }
+    };
     let projections: BTreeSet<String> = (0..c.num_hidden_layers)
         .flat_map(projection_names)
         .collect();
@@ -259,6 +311,16 @@ fn layout(c: &Qwen3Config) -> Vec<Expected> {
             continue;
         };
         let base = name.trim_end_matches("weight").to_string();
+        if format.is_nvfp4() {
+            let (n, k) = (shape[0], shape[1]);
+            let group = torclm_model::nvfp4::GROUP as u64;
+            all.push(tensor(name.clone(), vec![n, k / 2], Dtype::U8, false));
+            all.push(tensor(scale, vec![n, k / group], Dtype::F8E4M3, false));
+            all.push(scalar(format!("{base}weight_scale_2")));
+            all.push(scalar(format!("{base}input_scale")));
+            kv_scales(&mut all, &base);
+            continue;
+        }
         let scale_shape = match format {
             WeightFormat::Fp8Block128 => vec![shape[0] / 128, shape[1] / 128],
             _ => Vec::new(),
@@ -272,19 +334,15 @@ fn layout(c: &Qwen3Config) -> Vec<Expected> {
         if format == WeightFormat::Fp8PerTensor {
             all.push(scalar(format!("{base}input_scale")));
         }
-        if c.kv_cache_scales {
-            if base.ends_with("self_attn.k_proj.") {
-                all.push(scalar(format!("{base}k_scale")));
-            } else if base.ends_with("self_attn.v_proj.") {
-                all.push(scalar(format!("{base}v_scale")));
-            }
-        }
+        kv_scales(&mut all, &base);
     }
     all
 }
 
 /// The scale tensors of an FP8 checkpoint (every weight scale; NVIDIA's input and KV cache
-/// scales too), in model order: read on the host or not at all, never loaded. Empty for BF16.
+/// scales too), or the FP32 scalars of an NVFP4 one (global, input and KV cache scales; its
+/// block scales are loaded), in model order: read on the host or not at all, never loaded.
+/// Empty for BF16.
 pub fn host_tensors(c: &Qwen3Config) -> Vec<String> {
     layout(c)
         .into_iter()
@@ -311,7 +369,14 @@ pub fn weight_notes(ckpt: &Checkpoint) -> Vec<String> {
         .tensors
         .keys()
         .any(|n| n.ends_with(".k_scale") || n.ends_with(".v_scale"));
-    if ships {
+    let nvfp4 = ckpt.tensors.keys().any(|n| n.ends_with(".weight_scale_2"));
+    if ships && nvfp4 {
+        vec![
+            "KV cache scales (k_scale, v_scale per layer) recognised, not used: FP8 KV computes \
+             its own scales; input_scale is for FP4 activations (--gemm-a fp4)"
+                .to_string(),
+        ]
+    } else if ships {
         vec![
             "KV cache scales (k_scale, v_scale per layer) and input_scale recognised, not used: \
              FP8 KV and FP8 activations compute their own scales"
@@ -320,6 +385,64 @@ pub fn weight_notes(ckpt: &Checkpoint) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+/// Refuses an NVFP4 checkpoint whose fused partners (q, k and v; gate and up) do not share one
+/// `weight_scale_2` and one `input_scale`, or whose scalar is not a positive finite number
+/// (`o_proj` and `down_proj` included), naming the fused region: the engine keeps one global
+/// scale per fused region, so a file where they differ cannot be served right. `read(name)`
+/// gives an FP32 scalar tensor's value. Nothing to check (`Ok`) for another format. Run before
+/// the load, so a refusal comes before any allocation.
+pub fn check_nvfp4_scalars(
+    c: &Qwen3Config,
+    mut read: impl FnMut(&str) -> Result<f32, ModelError>,
+) -> Result<(), ModelError> {
+    if !c.weight_format.is_nvfp4() {
+        return Ok(());
+    }
+    for layer in 0..c.num_hidden_layers {
+        let n = LayerTensors::names(layer);
+        let (qkv, gate_up) = fused_names(layer);
+        let regions = [
+            (qkv, vec![n.q_proj, n.k_proj, n.v_proj]),
+            (n.o_proj.clone(), vec![n.o_proj]),
+            (gate_up, vec![n.gate_proj, n.up_proj]),
+            (n.down_proj.clone(), vec![n.down_proj]),
+        ];
+        for (region, members) in regions {
+            for what in ["weight_scale_2", "input_scale"] {
+                let values = members
+                    .iter()
+                    .map(|m| {
+                        let name = beside(m, what);
+                        read(&name).map(|v| (name, v))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                torclm_model::nvfp4::one_scale(&region, what, &values)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses an NVFP4 checkpoint with a NaN or negative E4M3 block scale in any projection's
+/// `weight_scale` (`torclm_model::nvfp4::check_block_scales`), naming the tensor; `read(name)`
+/// gives a tensor's bytes. Nothing to check for another format. 434 MB on the 8B checkpoint, read
+/// once before the load.
+pub fn check_nvfp4_block_scales(
+    c: &Qwen3Config,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, ModelError>,
+) -> Result<(), ModelError> {
+    if !c.weight_format.is_nvfp4() {
+        return Ok(());
+    }
+    for layer in 0..c.num_hidden_layers {
+        for weight in projection_names(layer) {
+            let name = beside(&weight, "weight_scale");
+            torclm_model::nvfp4::check_block_scales(&name, &read(&name)?)?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a checkpoint that is not exactly the expected tensors: the first missing one (in

@@ -5,8 +5,10 @@
 //!   projections and of the head once, and the keys and values of every position each row
 //!   attends to. `bytes read = weight bytes + KV bytes`. The weights are counted as stored:
 //!   `weight bytes = b · layer projection parameters + 4 · scale cells + 2 · head parameters`,
-//!   with `b` 2 for BF16 projections and 1 for FP8 ones, whose FP32 scale grids (one cell per
-//!   128 × 128 block, none for BF16) are read alongside them; the head stays BF16; the norms'
+//!   with `b` 2 for BF16 projections, 1 for FP8 ones, whose FP32 scale grids (one cell per
+//!   128 × 128 block, none for BF16) are read alongside them, and 0.5625 for NVFP4 ones (half a
+//!   byte a value and one E4M3 block scale per 16 values; its FP32 global scales, a few hundred
+//!   bytes, left out); the head stays BF16; the norms'
 //!   few thousand values and the `batch` embedding rows are left out, under 0.01 %. `KV bytes =
 //!   batch · KV bytes per token · mean positions attended` over the window, from the tokens each
 //!   request held when the window started; a token's bytes are the pool's type's (147,456 for
@@ -49,7 +51,7 @@ pub struct Costs {
     /// How the projections are stored.
     pub format: WeightFormat,
     /// Cells of the FP32 scale grids of every projection (one per 128 × 128 block); counted
-    /// only for FP8 weights.
+    /// only for FP8 weights (NVFP4's block scales are in [`WeightFormat::stored_bytes`]).
     pub scale_cells: u64,
 }
 
@@ -81,14 +83,14 @@ impl Costs {
     }
 
     /// Weight bytes a step reads, whatever its rows, counted as stored: every projection (and
-    /// its scale grid, with FP8 weights) and the head, once.
+    /// its scales, with FP8 or NVFP4 weights) and the head, once.
     pub fn weight_bytes(&self) -> f64 {
         let scales = if self.format.is_fp8() {
             SCALE_BYTES * self.scale_cells
         } else {
             0
         };
-        (self.format.projection_bytes() * self.layer_projection_params
+        (self.format.stored_bytes(self.layer_projection_params)
             + scales
             + HEAD_BYTES * self.head_params) as f64
     }
@@ -202,6 +204,18 @@ mod tests {
         // The CSV names the format in its last column.
         assert!(super::super::report::CSV_HEADER.ends_with(",weights"));
         assert!(super::super::report::CSV_HEADER.contains(",precision,"));
+    }
+
+    #[test]
+    fn bench_bytes_per_step_nvfp4() {
+        // 3,472,883,712 packed bytes + 434,110,464 block scales + the BF16 head: the 5.152 GB of
+        // the 0.6.0 design (which also counts the norms' 616,448 bytes) within 0.1 %.
+        let nvfp4 = eight_b_in(WeightFormat::Nvfp4);
+        assert_eq!(
+            nvfp4.weight_bytes(),
+            (3_472_883_712u64 + 434_110_464 + 1_244_659_712) as f64
+        );
+        assert!((nvfp4.weight_bytes() / 5.152e9 - 1.0).abs() < 1e-3);
     }
 
     #[test]

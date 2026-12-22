@@ -67,7 +67,7 @@ pub struct RunInfo {
     /// places in older files.
     pub precision: String,
     /// How the checkpoint stores its projections (`WeightFormat::name`: `bf16`,
-    /// `fp8-e4m3-block128`, `fp8-e4m3-per-tensor`): the last column.
+    /// `fp8-e4m3-block128`, `fp8-e4m3-per-tensor`, `nvfp4`): the last column.
     pub weights: String,
     /// How the session launched its steps (`LaunchMode`'s text: `eager`, `graphs+pdl`, ...).
     pub launch: String,

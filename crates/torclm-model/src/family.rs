@@ -250,12 +250,20 @@ pub trait Family {
         loaded.device_bytes().saturating_add(self.bound_bytes())
     }
 
+    /// Checks of tensor values a family needs before anything is allocated, beyond the headers
+    /// [`Family::check_weights`] reads (NVFP4: fused partners' shared scalars, the block scales
+    /// scanned for NaN or negative values); run by [`Family::loadable`]. None by default.
+    fn check_values(&self, _ckpt: &Checkpoint) -> Result<(), ModelError> {
+        Ok(())
+    }
+
     /// The checkpoint as it is loaded: checked by [`Family::check_weights`], without the
     /// [`Family::skipped_tensors`], with the [`Family::fused_weights`] and the
     /// [`Family::host_tensors`]. Every caller that sizes or loads weights goes through this, and
     /// plans [`Family::planned_weight_bytes`] as the weights.
     fn loadable(&self, ckpt: &Checkpoint) -> Result<Checkpoint, ModelError> {
         self.check_weights(ckpt)?;
+        self.check_values(ckpt)?;
         Ok(ckpt
             .without(&self.skipped_tensors())
             .with_fused(self.fused_weights())?
