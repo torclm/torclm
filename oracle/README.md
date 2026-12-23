@@ -45,9 +45,15 @@ project and is released with it under Apache-2.0.
   mounted read-only and only the output folder writable.
 - The image is the pinned NVIDIA PyTorch base (by digest) plus the packages in `requirements.txt`,
   installed with `pip install --require-hashes --no-deps`. They are exactly what
-  `pip install transformers==5.23.0` adds or upgrades in that image (`huggingface-hub`, `hf-xet`,
-  `typer`, `shellingham`, `annotated-doc`); torch, numpy, tokenizers and safetensors come from
-  the image. Hashes pin the artifacts; `pip check` runs for them at build time.
+  `pip install transformers==5.25.1` adds or upgrades in that image (`huggingface-hub`, `hf-xet`,
+  `typer`, `shellingham`, `annotated-doc`, `tokenizers`, `kernels`, `httpx2`, `httpcore2`,
+  `tomlkit`, `truststore`); torch, numpy and safetensors come from the image. Hashes pin the
+  artifacts; `pip check` runs for them at build time.
+- **Which version made the committed files.** Every manifest under `oracles/` records
+  `"transformers": "5.23.0"`: that version made all of them. The pin moved to 5.25.1 afterwards
+  (a security alert on `transformers serve`, which the oracle never runs); the files are not
+  regenerated and stay valid as files pinned by hash. The next regeneration uses the new pin and
+  its manifest will say so.
 - Each result was produced twice; the two runs gave identical token ids and bit-identical
   log-probabilities. Another machine or library build may still differ in the last bits, so
   compare token ids exactly and log-probabilities with a tolerance.
@@ -184,7 +190,7 @@ engine's tests pin, both layouts on a tiny synthetic checkpoint, and each refusa
 
 **Against transformers.** `python fp8_dequantize.py --model <snapshot> --cross-check-transformers`
 compares every projection of the block checkpoint with transformers' `dequantize=True`, bit for
-bit. transformers 5.23.0 (the image's) has the option: `FineGrainedFP8Config(dequantize=True)`
+bit. transformers 5.25.1 (the image's; 5.23.0 had it too) has the option: `FineGrainedFP8Config(dequantize=True)`
 makes the loader apply `Fp8Dequantize`, whose `_dequantize_one` computes `(weight.to(float32) *
 scale.to(float32)).to(<the parameter's dtype>)`, the rule above. That loader requires
 `accelerate`, which the image does not have; there the script calls `Fp8Dequantize.convert` on
