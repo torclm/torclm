@@ -237,18 +237,39 @@ The batched targets counted parallel row sampling (0.25 to 0.95 ms a step at eig
 
 ### NVFP4 weights: receipts of 0.6.0's code
 
-`torclm bench` on `nvidia/Qwen3-8B-NVFP4` (revision `ccd10a89`), on a DGX Spark on 22 December 2026, CI idle and nothing else on the GPU, the engine's defaults (W4A16, FP8 KV cache, graphs and PDL), three runs of each line (32K: median of 3). The W4A16 lines are `main` at `6a0796c` (the merge of the NVFP4 end-to-end task), the W4A4 ones the code of `44741de` (W4A4 merged) with `--gemm-a fp4`, measured on the branch head before its merge; the A-B-B-A of the two modes ran in fresh processes in the order W4A16, W4A4, W4A4, W4A16.
+`torclm bench` on `main` at `18b2877` (every 0.6.0 task merged), on a DGX Spark on 23 December 2026, CI idle and nothing else on the GPU, every checkpoint at the engine's defaults (graphs and PDL). Each line below is an A-B-B-A: four fresh processes, A, B, B, A, after a discarded warm-up; a value is the mean of each mode's two process medians (five runs each, 32K lines three). A run that CI overlapped is thrown away and measured again.
 
-| Workload | W4A16 (`--gemm-a bf16`, the default) | W4A4 (`--gemm-a fp4`) | Target |
+**NVFP4 (`nvidia/Qwen3-8B-NVFP4`, revision `ccd10a89`): W4A16 (`--gemm-a bf16`, the default) against W4A4 (`--gemm-a fp4`).**
+
+| Workload | W4A16 | W4A4 | Target |
 | --- | --- | --- | --- |
-| First token, 4K prompt, cold | 1.113, 1.118, 1.117 s (A-B-B-A: 1.111, 1.113) | 0.852, 0.857 s (−23 %) | at most 1.1 s in W4A16: missed by 1.4 % |
-| First token, 32K prompt, cold | 14.600, 14.623 s | 12.618, 12.638 s (−14 %) | not set |
-| One request, short prompt | 38.99, 38.96, 38.96 tokens/s | 38.95, 39.02 tokens/s (decode rows stay W4A16) | at least 36: met |
-| One request, 32K context | 24.59, 24.60, 24.63 tokens/s | not measured | at least 25: missed by 1.6 % |
-| Four requests, short prompts | 119.6 tokens/s | not measured | not compared with FP8 yet |
-| Eight requests, short prompts | 191.4 tokens/s | not measured | not compared with FP8 yet |
+| First token, 4K prompt, cold | 1.141 s | 0.849 s (−26 %) | W4A16 at most 1.1 s: missed by 3.7 %; W4A4 at most 0.6 s: missed by 0.25 s |
+| First token, 32K prompt, cold | 14.85 s | 12.62 s (−15 %) | not set |
+| One request, short prompt | 38.87 tokens/s | 38.29 | at least 36: met |
+| One request, 1K / 4K context | 37.43 / 36.01 | 37.08 / 35.79 | |
+| One request, 32K context | 24.62 tokens/s | 24.58 | at least 25: missed by 1.5 % |
+| Four requests, short / 1K / 4K | 119.3 / 108.7 / 96.3 | 119.3 / 108.9 / 96.4 | at least 10 % above FP8: met (below) |
+| Eight requests, short / 1K / 4K | 190.8 / 174.9 / 144.6 | 190.7 / 175.3 / 144.6 | within 5 % of FP8: met (above it) |
 
-A batch-1 decode step reads 5.15 GB, which at the 39.0 tokens/s above is about 200 GB/s. W4A4's target for a 4K prompt was 0.6 s and it is missed (0.85 s): the FP4 product runs at 19 to 35 % of the tensor cores' FP4 peak (89 to 165 TFLOP/s against 465.5), weakest on the gate and up projections, and the activations are quantized by a separate kernel, about 42 ms of the 0.85 s. The two missed W4A16 targets and the W4A4 one are stated, not hidden: the prompt kernel `gemm_mma_nvfp4` runs 1.06 to 1.26 times the time of the BF16 one on the same shape, which bounds the first token. On Qwen's FP8 checkpoint, one request decodes at 26.9 tokens/s (measured on 22 December) before and after the NVFP4 work (the shared dispatch changed nothing).
+Decode is the same in both modes: W4A4 changes the prompt rows only. A batch-1 decode step reads 5.15 GB, about 200 GB/s at 38.9 tokens/s. The two W4A16 misses come from the prompt kernel: `gemm_mma_nvfp4` dequantizes each stage into a BF16 tile and takes 1.06 to 1.25 times the time of the BF16 kernel on the same shape ([kernels](kernels.md)). W4A4's FP4 product runs at 28 to 34 % of the FP4 tensor cores' measured peak (130 to 157 TFLOP/s against 465.5), and the activations are quantized by a separate kernel. The 4K first token in W4A4 (0.85 s) is still slower than FP8 checkpoints with FP8 activations (0.72 to 0.76 s, below).
+
+**NVFP4 against FP8, the same code** (W4A16 above against each FP8 checkpoint's default, below): four requests 119.3 / 108.7 / 96.3 tokens/s against 102.0 / 94.9 / 86.1 on Qwen's FP8 checkpoint (+17, +15, +12 %); eight requests 190.8 / 174.9 / 144.6 against 182.9 / 169.1 / 140.7 (+4, +3, +3 %); one request 38.9 against 26.8 (+45 %).
+
+**Nothing slower on BF16 and FP8: 0.6.0 against v0.5.0** (A = the v0.5.0 binary, B = `18b2877`, each checkpoint at its defaults). All 42 lines are within noise, taken as the larger of the two modes' spreads and at least 1 %:
+
+| Workload | `Qwen/Qwen3-8B` v0.5.0 → 0.6.0 | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` |
+| --- | --- | --- | --- |
+| First token, 4K cold (s) | 0.976 → 0.981 | 0.717 → 0.722 | 0.753 → 0.762 (recheck: 0.740 → 0.740) |
+| First token, 4K warm (s) | 0.0816 → 0.0821 | 0.0643 → 0.0659 (recheck: 0.0643 → 0.0642) | 0.0645 → 0.0647 |
+| First token, 32K cold (s) | 13.44 → 13.54 | 11.50 → 11.56 | 11.77 → 11.83 |
+| One request, short (tokens/s) | 14.65 → 14.63 | 26.81 → 26.81 | 26.81 → 26.79 |
+| One request, 32K | 10.87 → 10.87 | 19.22 → 19.22 | 19.23 → 19.22 |
+| Four requests, 1K | 55.63 → 55.63 | 95.11 → 94.86 | 95.13 → 95.10 |
+| Eight requests, 1K | 105.28 → 105.24 | 169.35 → 169.11 | 169.33 → 169.13 |
+
+Two lines first read just past their noise (Qwen FP8's warm 4K first token, +2.6 % with a 2.0 % spread; NVIDIA FP8's cold one, +1.2 % with 1.2 %). An A-B-B-A of those two workloads alone, the same day, read −0.2 % and 0.0 %. They were noise. The full tables, every workload and every spread, are in the measurement bench's report.
+
+**Checks on the same commit**, twice (the second pass with `CUDA_DISABLE_PTX_JIT=1`), lines identical between the passes: BF16, Qwen FP8 and NVIDIA FP8 at their defaults give v0.5.0's lines exactly, plus the new kernel checks (29 lines, all PASS), with Qwen FP8's two documented `03-three-turns` lines as before ([checks](checks.md)). NVFP4: 270 PASS in the default mode, 269 with `--gemm-a fp4`, and under `--exact` the oracle sets, E1 and the whole-model bit identity (`nvfp4_model_equals`), none failing. The long prompts on NVFP4 against the BF16 model's references, information only: the 30K prompt leaves the BF16 limits (its free run parts after 6 ids, corpus NLL 0.25 away), as a 4-bit checkpoint is expected to; the YaRN long set needs this checkpoint's own RoPE table and was not judged. Compute-sanitizer (`memcheck`, `racecheck`, `synccheck`) on the NVFP4 GEMV, the NVFP4 GEMM, the W4A4 quantizer and product and the FP4 MMA tile: 0 errors (one `racecheck` run stalled at its 30-minute cap and was clean when re-run alone, as in 0.3.0).
 
 ## vLLM on the same machine, for information
 
