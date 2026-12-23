@@ -263,8 +263,10 @@ Decode is the same in both modes: W4A4 changes the prompt rows only. A batch-1 d
 | First token, 4K warm (s) | 0.0816 → 0.0821 | 0.0643 → 0.0659 (recheck: 0.0643 → 0.0642) | 0.0645 → 0.0647 |
 | First token, 32K cold (s) | 13.44 → 13.54 | 11.50 → 11.56 | 11.77 → 11.83 |
 | One request, short (tokens/s) | 14.65 → 14.63 | 26.81 → 26.81 | 26.81 → 26.79 |
+| One request, 4K | 14.13 → 14.13 | 25.44 → 25.37 | 25.40 → 25.40 |
 | One request, 32K | 10.87 → 10.87 | 19.22 → 19.22 | 19.23 → 19.22 |
 | Four requests, 1K | 55.63 → 55.63 | 95.11 → 94.86 | 95.13 → 95.10 |
+| Four requests, 4K | 49.54 → 49.54 | 86.21 → 86.13 | 86.14 → 86.22 |
 | Eight requests, 1K | 105.28 → 105.24 | 169.35 → 169.11 | 169.33 → 169.13 |
 
 Two lines first read just past their noise (Qwen FP8's warm 4K first token, +2.6 % with a 2.0 % spread; NVIDIA FP8's cold one, +1.2 % with 1.2 %). An A-B-B-A of those two workloads alone, the same day, read −0.2 % and 0.0 %. They were noise. The full tables, every workload and every spread, are in the measurement bench's report.
@@ -327,3 +329,22 @@ Both FP8 checkpoints, right after the receipts above, with vLLM's FP8 KV cache a
 | Decode, 8 requests, short / 1K / 4K | 185.5 / 182.7 / 175.2 | 177.6 / 165.9 / 136.9 | 203.9 / 199.3 / 187.5 | 177.6 / 163.8 / 137.0 |
 
 Both engines now quantize the activations of prompts and store the KV cache in FP8 on these checkpoints, so the prompt figures compare closer computations than in M4b, though not the same ones (other scales, other kernels, other rounding points). vLLM reaches the first token of a 4K prompt 1.26 (Qwen's) and 1.55 (NVIDIA's) times sooner, of a 32K prompt 1.47 and 1.66 times; in M4b the gaps were 1.77 and 2.07 at 4K. One request decodes faster in TorcLM after a short prompt (by 14 % on Qwen's checkpoint, 4 % on NVIDIA's) and at 4K; at 32K TorcLM is 2 % ahead on Qwen's and vLLM 6 % ahead on NVIDIA's. With batches vLLM leads but for four requests after a short prompt and at 1K on Qwen's checkpoint, most at 4K: eight requests at 4K decode at 175 to 188 tokens/s in vLLM against 137 in TorcLM, where TorcLM's batched FP8 GEMV is the known weak spot. The methods differ as before (HTTP for vLLM, the engine core for TorcLM), so a few percent mean nothing.
+
+### NVFP4 weights (0.6.0, 23 December 2026)
+
+`nvidia/Qwen3-8B-NVFP4` at the pinned revision, on the day of the receipts above.
+
+- Version: vLLM 0.35.0, still the latest release that day, the same image as for M4b (digest above).
+- Settings: as in M4b, with `--gpu-memory-utilization 0.5` (another, idle server held part of the memory) and `--generation-config auto`; everything else at vLLM's defaults. vLLM chose FP4 weights **and** FP4 activations on every projection (`FlashInferCutlassNvFp4LinearKernel`, the computation of TorcLM's opt-in `--gemm-a fp4`, not of its W4A16 default), an FP8 KV cache taken from the checkpoint's KV scheme (scale 1.0), FlashInfer attention and CUDA graphs. TorcLM's figures are its own defaults on this checkpoint: `auto` chooses W4A16 and an FP8 KV cache here (as on the FP8 checkpoints; on BF16 checkpoints it keeps a BF16 KV cache, FP8 being opt-in), so both engines store the KV cache in FP8 in this run.
+- Method: as in M4a, plus one request at 32K. A first attempt was thrown away because CI started a job during it.
+
+| Workload | vLLM 0.35.0 | TorcLM W4A16 (default) | TorcLM W4A4 (`--gemm-a fp4`) |
+| --- | --- | --- | --- |
+| First token, 4K prompt, cold / warm | 0.363 / 0.034 s | 1.141 / 0.065 s | 0.849 / 0.065 s |
+| First token, 32K prompt, cold / warm | 6.19 / 0.055 s | 14.85 / 0.138 s | 12.62 / 0.138 s |
+| Decode, one request, short / 1K / 4K | 39.0 / 38.6 / 37.2 tokens/s | 38.9 / 37.4 / 36.0 | 38.3 / 37.1 / 35.8 |
+| Decode, one request, 32K | 27.5 | 24.6 | 24.6 |
+| Decode, 4 requests, short / 1K / 4K | 166.4 / 164.5 / 156.9 | 119.3 / 108.7 / 96.3 | 119.3 / 108.9 / 96.4 |
+| Decode, 8 requests, short / 1K / 4K | 329.7 / 321.5 / 298.0 | 190.8 / 174.9 / 144.6 | 190.7 / 175.3 / 144.6 |
+
+One request after a short prompt is level (39.0 against 38.9 tokens/s); vLLM leads by 3 % at 1K and 4K and by 12 % at 32K, with an FP8 KV cache in both engines. The prompt is where it leads most: the first token of a 4K prompt 3.1 times sooner than TorcLM's default and 2.3 times sooner than its W4A4, of a 32K prompt 2.4 and 2.0 times. Batched decode is its widest lead: 1.4 times for 4 requests after a short prompt and 1.6 at 4K, 1.7 times for 8 requests after a short prompt and 2.1 at 4K, where TorcLM's batched GEMV is again the weak spot. The computations differ (other quantizers, scales and kernels, and W4A4 against TorcLM's W4A16 default), so the table compares speed only, not quality, and this run does not separate the causes. The methods differ as before (HTTP for vLLM, the engine core for TorcLM).

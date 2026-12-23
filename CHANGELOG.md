@@ -28,7 +28,7 @@ Measured on a DGX Spark on 22 and 23 December 2026 on `18b2877` (every 0.6.0 tas
 - **Speed, W4A4 (`--gemm-a fp4`)**, A-B-B-A against W4A16: the first token of a 4K prompt 0.849 s (−26 %), of a 32K prompt 12.62 s (−15 %); decode the same.
 - **Missed, stated.** W4A16's 4K first token, 1.141 s against a target of 1.1 s; one request at 32K, 24.6 tokens/s against 25; W4A4's 4K first token, 0.85 s against 0.6 s. With either mode, NVFP4's first token is still slower than the FP8 checkpoints' with FP8 activations (0.72 to 0.76 s at 4K): the W4A16 prompt kernel dequantizes each stage into a BF16 tile, and W4A4's FP4 product runs at 28 to 34 % of the FP4 tensor cores' measured peak, with its activations quantized by a separate kernel.
 - **Nothing slower on BF16 and FP8**: `torclm bench` A-B-B-A against the v0.5.0 binary, 42 lines within noise. Two lines first read just past it (Qwen FP8's warm 4K first token, NVIDIA FP8's cold one); an A-B-B-A of those two alone the same day read −0.2 % and 0.0 %.
-- vLLM was not measured on NVFP4 (its image did not fit the machine's free disk that day).
+- vLLM 0.35.0 was measured on `nvidia/Qwen3-8B-NVFP4` on 23 December, for information: it computes W4A4 with an FP8 KV cache, as TorcLM's default does for the KV cache on this checkpoint ([measuring speed](docs/bench.md#nvfp4-weights-060-23-december-2026)).
 
 ### Not in this release
 
