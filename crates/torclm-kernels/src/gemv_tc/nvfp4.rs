@@ -368,7 +368,7 @@ mod kernels {
         (acc0, acc1)
     }
 
-    /// The body of the three entries: waits first ([PDL contract](crate::pdl)), lets the kernel
+    /// The body of the seven entries: waits first ([PDL contract](crate::pdl)), lets the kernel
     /// after it start once its warps' MMAs are done, before the reduction and the stores.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
@@ -404,8 +404,8 @@ mod kernels {
         // SAFETY: the host launcher refuses a shape `accepts` does not take (n a multiple of 16,
         // k of 128 and at least 1,024), a `packed` or `x` off a 16-byte boundary and `scales`
         // off a 2-byte one, and launches n / 16 · splits blocks, block b on tile b / splits;
-        // so rows n0 + g and n0 + g + 8 are below n, each row of `packed` (k / 2 bytes, a multiple of 64) starts on a 16-byte boundary
-        // and each row of `scales` (k / 16 bytes, a multiple of 8) on a 2-byte one. Lane t's
+        // so rows n0 + g and n0 + g + 8 are below n, each row of `packed` (k / 2 bytes, a
+        // multiple of 64) starts on a 16-byte boundary and each row of `scales` (k / 16 bytes, a multiple of 8) on a 2-byte one. Lane t's
         // bytes of super-chunk i are 64 i + 16 t .. + 16 of the row, its scales 8 i + 2 t .. + 2,
         // inside the row for i < k / 128 (launch contract: packed holds n k / 2 bytes, scales
         // n k / 16).

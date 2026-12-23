@@ -11,7 +11,7 @@ use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 use torclm_kernels::gemv::MAX_ROWS;
-use torclm_kernels::gemv_tc::{SUPER_VALUES, WARPS};
+use torclm_kernels::gemv_tc::{SUPER_VALUES, WARPS, splits};
 
 use super::super::kernels_gemv_nvfp4::Nvfp4Matrix;
 use crate::kit::upload;
@@ -131,10 +131,91 @@ impl WarpOrderCase {
     }
 }
 
+/// The split order cases: `16 × 2,048` (2 blocks a tile) and `16 × 4,096` (4), weights as in
+/// [`WarpOrderCase`]. Row `r` of `x` holds `s 2^24` at super-chunk 0 (rank 0, warp 0) and `s`,
+/// `s`, `s 2^16` at the first three super-chunks of the last rank (`8 (S - 1)` to `8 (S - 1) +
+/// 2`, its warps 0 to 2), zero elsewhere. In the kernel's order the last rank's sum is
+/// `2^16 + 2`, exact, and the total `2^24 + 2^16 + 2` rounds up to `2^24 + 2^17` in BF16. A
+/// mapping of super-chunks to ranks other than "warp `v = c mod 8 S` of rank `v / 8`" (for
+/// example `c = S · warp + rank`) puts a `1` beside `2^24` in one rank's sum, where it is lost
+/// to a tie, and the result rounds to `2^24`: only bits tell the two apart.
+pub(crate) struct SplitOrderCase {
+    /// `k` of the case.
+    pub(crate) k: usize,
+    /// `MAX_ROWS` rows of `x` on the device.
+    pub(crate) x: DeviceBuffer<Bf16>,
+    /// The weights.
+    pub(crate) w: Nvfp4Matrix,
+    x_host: Vec<f64>,
+    w_host: Vec<f64>,
+}
+
+/// The `k` of the split order cases.
+pub(crate) const SPLIT_CASES: [usize; 2] = [2048, 4096];
+
+/// The case's `x` at `k` with `splits` blocks a tile.
+pub(crate) fn split_case_x(k: usize, splits: usize) -> Vec<f64> {
+    let last = WARPS * (splits - 1);
+    let mut x = vec![0.0f64; MAX_ROWS * k];
+    for r in 0..MAX_ROWS {
+        let s = if r % 2 == 0 { 1.0 } else { -1.0 } * f64::from(1u32 << (r % 3));
+        for (chunk, v) in [
+            (0, 16_777_216.0),
+            (last, 1.0),
+            (last + 1, 1.0),
+            (last + 2, 65_536.0),
+        ] {
+            x[r * k + chunk * SUPER_VALUES] = s * v;
+        }
+    }
+    x
+}
+
+/// Packed weights of `k` columns: row `i` every nibble `ROW_CODES[i % 4]`.
+fn packed_k(k: usize) -> Vec<u8> {
+    (0..N)
+        .flat_map(|i| {
+            let c = ROW_CODES[i % ROW_CODES.len()];
+            std::iter::repeat_n(c | (c << 4), k / 2)
+        })
+        .collect()
+}
+
+impl SplitOrderCase {
+    pub(crate) fn new(gpu: &Gpu, k: usize) -> Result<Self, String> {
+        let w = Nvfp4Matrix::new(gpu, (N, k), packed_k(k), vec![0x38; N * k / 16], 1.0)?;
+        let w_host = w
+            .dequantized()?
+            .iter()
+            .map(|v| f64::from(v.to_f32()))
+            .collect();
+        let x_host = split_case_x(k, splits(N, k));
+        Ok(Self {
+            k,
+            x: upload(gpu, &x_host)?,
+            w,
+            x_host,
+            w_host,
+        })
+    }
+
+    /// The outputs of all 16 rows in the kernel's order at the shape's split count.
+    pub(crate) fn want(&self) -> Vec<f64> {
+        let k = self.k;
+        gemv_tc_order_reference(
+            &self.x_host,
+            &self.w_host,
+            (MAX_ROWS, N, k),
+            WARP_ORDER,
+            splits(N, k),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use torclm_kernels::gemv_tc::{accumulation_depth, splits};
+    use torclm_kernels::gemv_tc::accumulation_depth;
     use torclm_reference::compare::bounds;
     use torclm_reference::ops::matmul_t;
 
@@ -264,5 +345,52 @@ mod tests {
         let p = case_packed();
         assert_eq!(p[0], 0x22);
         assert_eq!(p[3 * K / 2], 0xaa);
+    }
+
+    /// The split cases: the kernel's mapping rounds up, a transposed mapping (`c = S · warp +
+    /// rank`) rounds down, on every output; and both splits are what `splits` gives.
+    #[test]
+    fn the_split_order_cases_see_the_mapping() {
+        for (k, want_splits) in SPLIT_CASES.into_iter().zip([2, 4]) {
+            let sp = splits(N, k);
+            assert_eq!(sp, want_splits);
+            let x = split_case_x(k, sp);
+            let w: Vec<f64> = (0..N)
+                .flat_map(|i| std::iter::repeat_n([1.0, 2.0, 4.0, -1.0][i % 4], k))
+                .collect();
+            let right = gemv_tc_order_reference(&x, &w, (MAX_ROWS, N, k), WARP_ORDER, sp);
+            // The transposed mapping: super-chunk c to warp (c mod 8S) / S of rank (c mod S).
+            let wrong: Vec<f64> = x
+                .chunks(k)
+                .flat_map(|row| {
+                    w.chunks(k).map(move |col| {
+                        let mut part = vec![0.0f64; WARPS * sp];
+                        for (c, (xs, ws)) in row
+                            .chunks(SUPER_VALUES)
+                            .zip(col.chunks(SUPER_VALUES))
+                            .enumerate()
+                        {
+                            let v = c % (WARPS * sp);
+                            let (rank, warp) = (v % sp, v / sp);
+                            part[rank * WARPS + warp] +=
+                                xs.iter().zip(ws).map(|(a, b)| a * b).sum::<f64>();
+                        }
+                        let mut total = 0.0f32;
+                        for r in part.chunks(WARPS) {
+                            let mut sum = 0.0f32;
+                            for v in r {
+                                sum += *v as f32;
+                            }
+                            total += sum;
+                        }
+                        f64::from(Bf16::from_f32(total).to_f32())
+                    })
+                })
+                .collect();
+            for i in 0..MAX_ROWS * N {
+                assert_ne!(right[i], wrong[i], "k {k} output {i}");
+            }
+            assert_eq!(right[0], 16_777_216.0 + 131_072.0);
+        }
     }
 }

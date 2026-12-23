@@ -129,13 +129,20 @@ fn gemv_tc_nvfp4_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 /// multiples of 1/8 up to 6, products up to 96: counted in eighths, `k · 96 · 8 < 2^24` keeps
 /// every partial an FP32 value, the MMAs' included (their alignment drops nothing from a
 /// multiple of 1/8 below `2^21`), so each output is the BF16 rounding of the exact sum. Then
-/// the warp-order case ([`order`]) against the tc order reference, bound zero.
+/// the warp-order case ([`order`]) and the split order cases (2 and 4 blocks a tile) against the
+/// tc order reference, bound zero. The shapes run 4 (12,288 and 4,224), 1 (1,024) and 2 (4,112 ×
+/// 2,176: 17 super-chunks, the last iteration half used) blocks a tile.
 fn gemv_tc_nvfp4_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     const MAX: u32 = 16;
     let tc = load(gpu)?;
-    for (case, (n, k)) in [(256usize, 12_288usize), (48, 4224), (16, 1024)]
-        .into_iter()
-        .enumerate()
+    for (case, (n, k)) in [
+        (256usize, 12_288usize),
+        (48, 4224),
+        (16, 1024),
+        (4112, 2176),
+    ]
+    .into_iter()
+    .enumerate()
     {
         if !exact_in_fp32(48 * k, 4) {
             return Err(format!("k {k} is not exact in FP32 for these inputs"));
@@ -167,6 +174,22 @@ fn gemv_tc_nvfp4_exact_inputs(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
         &want,
         &|_| bounds::exact(),
     )?;
+    for k in order::SPLIT_CASES {
+        let case = order::SplitOrderCase::new(gpu, k)?;
+        expect_pass(
+            &format!(
+                "gemv_tc_nvfp4 split order case 16 x {k} ({} blocks a tile) against the tc order \
+                 reference",
+                torclm_kernels::gemv_tc::splits(16, k)
+            ),
+            &download(
+                gpu,
+                &run(gpu, &tc, &case.x, &case.w, MAX_ROWS, Plant::None)?,
+            )?,
+            &case.want(),
+            &|_| bounds::exact(),
+        )?;
+    }
     Ok(())
 }
 

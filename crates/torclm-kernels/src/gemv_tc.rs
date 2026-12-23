@@ -19,6 +19,8 @@
 //!   `h` takes values `32 t + 16 h + 4 s .. + 4` from each lane, at the A fragment's columns `2 t,
 //!   2 t + 1, 2 t + 8, 2 t + 9` and the B fragment's matching rows. `k` is permuted the same way
 //!   in A and B, so no shuffle is needed and the product is the dot product.
+//! - Both MMA accumulators start at `+0`; a B column past `m` is fed exact zeros (it still goes
+//!   through every MMA, never skipped) and its outputs are never stored.
 //! - [`WARPS`] (8) warps split `k`: warp `w` takes super-chunks `w, w + 8, w + 16, ...` in
 //!   ascending order, eight MMAs each (two halves of four steps), chained through one FP32
 //!   accumulator per tile. A warp loads the weights of its next two super-chunks while it

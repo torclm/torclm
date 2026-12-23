@@ -6,10 +6,9 @@ use std::sync::Arc;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
-use super::super::{INFO, PLANT_NONE};
 use super::kernels;
 
-use super::super::{MIN_K, SUPER_VALUES, TILE_ROWS, accepts};
+use super::super::{INFO, MIN_K, PLANT_NONE, SUPER_VALUES, TILE_ROWS, accepts};
 use crate::Bf16;
 use crate::gemv::{BLOCK_THREADS, MAX_ROWS, misaligned};
 use crate::gemv_nvfp4::{Nvfp4Weight, check_matrix};
