@@ -36,6 +36,7 @@ kernel_modules!(
     crate::gemv::GemvKernels,
     crate::gemv_fp8::GemvFp8Kernels,
     crate::gemv_nvfp4::GemvNvfp4Kernels,
+    crate::gemv_tc::GemvTc,
     crate::kv_fp8::KvFp8Kernels,
     crate::mma_probe::MmaProbeKernels,
     crate::mma_probe::accumulation::AccumulationKernels,

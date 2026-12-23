@@ -28,8 +28,8 @@
 //! kernel's inputs late, the PDL entry gives the plain entry's bits).
 
 /// The kernels launched with PDL when it is on: the decode path's own kernels (the embedding and
-/// the logit gather, the norms, the GEMV of up to 16 rows, the fused norm, RoPE and KV store,
-/// the decode attention, SwiGLU and the residual add). The tensor-core GEMM route (prompt rows,
+/// the logit gather, the norms, the GEMV of up to 16 rows and its tensor-core kernel, the fused
+/// norm, RoPE and KV store, the decode attention, SwiGLU and the residual add). The tensor-core GEMM route (prompt rows,
 /// more than 16 rows, the reproducible mode) stays plain.
 pub const PDL_KERNELS: &[&str] = &[
     "embed_gather_rows",
@@ -42,6 +42,9 @@ pub const PDL_KERNELS: &[&str] = &[
     "gemv_fp8_rows",
     "gemv_nvfp4_reference",
     "gemv_nvfp4_rows",
+    "gemv_tc_nvfp4",
+    "gemv_tc_nvfp4_split2",
+    "gemv_tc_nvfp4_split4",
     "qk_norm_rope_store",
     "qk_norm_rope_store_fp8",
     "attention_decode_split",
@@ -161,6 +164,6 @@ mod tests {
     #[test]
     fn the_twin_is_named_after_its_kernel() {
         assert_eq!(twin("gemv_rows"), "gemv_rows_pdl");
-        assert_eq!(PDL_KERNELS.len(), 18);
+        assert_eq!(PDL_KERNELS.len(), 21);
     }
 }
