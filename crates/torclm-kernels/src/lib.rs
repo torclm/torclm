@@ -31,6 +31,7 @@ pub mod gemm_w8a8;
 pub mod gemv;
 pub mod gemv_fp8;
 pub mod gemv_nvfp4;
+pub mod gemv_tc;
 mod graph_modules;
 pub mod kv_fp8;
 pub mod launches;

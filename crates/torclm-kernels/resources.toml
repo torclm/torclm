@@ -297,6 +297,21 @@ registers = 72
 local_bytes = 0
 shared_bytes = 16384
 
+[gemv_tc_nvfp4]
+registers = 95
+local_bytes = 0
+shared_bytes = 8192
+
+[gemv_tc_nvfp4_pdl]
+registers = 95
+local_bytes = 0
+shared_bytes = 8192
+
+[gemv_tc_nvfp4_planted]
+registers = 98
+local_bytes = 0
+shared_bytes = 8192
+
 [gemm_w4a4_quantize]
 registers = 34
 local_bytes = 0

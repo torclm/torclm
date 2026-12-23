@@ -524,6 +524,27 @@ Speed (the kit's run, both passes, the shipped variant; bytes as stored: packed 
 
 One row reads at 84 to 91 % of the ceiling, 0.61 to 0.64 of the FP8 GEMV's time. Batched rows are bound by the per-row work (the `x` stage and the products, unchanged from FP8), not by the bytes: at 8 and 16 rows the NVFP4 kernel takes the FP8 kernel's time within about 2 % (24,576 × 4,096 at 16 rows: 660-679 µs against 646 µs), so a 4-bit weight buys nothing there; at 2 and 4 rows it is 15 to 27 % faster than FP8.
 
+### The tensor-core decode kernel: `gemv_tc_nvfp4`
+
+What it computes (0.7.0 V2, `crates/torclm-kernels/src/gemv_tc.rs` for the order every format shares, `gemv_tc/nvfp4.rs` for the NVFP4 kernel): `y = x . w^T` for 1 to 16 rows of `x` on NVFP4 weights (W4A16), on the BF16 `m16n8k16` MMA. The decode GEMVs do every row's products on CUDA cores, so 8 rows cost two to three times one; the MMA makes the products of 16 rows cost what one row's do, and the kernel stays bound by the weight's bytes. Not yet on the serving path (0.7.0 V3 routes decode rows to it, with new NVFP4 references).
+
+**The order** ("swap-AB"): a block takes 16 weight rows as the MMA's M and the batch rows as its N (one tile up to 8 rows, two sharing the A fragment up to 16); a column past `m` is zero and never stored, so every row has the bits it gets alone, by construction. `k` is cut into super-chunks of 128 values; lane `(g, t)` reads 16 bytes of weight rows `g` and `g + 8` per super-chunk (32 values, two block scales as one `u16`), dequantizes them by ModelOpt's rule (the `gemv_nvfp4` helpers) straight into the A fragment, and reads the same 32 values of batch rows `g` and `g + 8` as the B fragment: `k` is permuted the same way in A and B, so no shuffle is needed. Eight warps split `k` (warp `w` takes super-chunks `w, w + 8, ...` in ascending order, a register double buffer of two super-chunks ahead); their partial tiles are added in shared memory in warp order 0 to 7, from `+0`, and rounded once to BF16. FP8 and BF16 will take the same order (V9, V12), so a quantized run still equals its dequantized BF16 copy on this route. Pattern credited to SGLang's sm120 small-M MMA GEMV (`CREDITS.md`), read and not copied.
+
+Contract: `1 <= m <= 16`; `n` a non-zero multiple of 16, `k` a multiple of 128 of at least 1,024 (`gemv_tc::accepts`; other shapes stay on the GEMV); the matrix as `gemv_nvfp4::check_matrix` takes it; `packed` and `x` on 16-byte boundaries, `scales` on 2 bytes; `x` at least `m · k` values, `y` at least `m · n`. Anything else is refused before a launch. On the decode path: `_pdl` twin in `PDL_KERNELS`. A third entry, `gemv_tc_nvfp4_planted`, takes a planted fault (`gemv_tc::Plant`) for the checks; the serving entries pass "none" as a constant.
+
+Bound: `dot_mma_output(want, gemv_tc::accumulation_depth(k), sum_abs)`, depth `k / 8 + 8`: a warp's chain of truncating MMAs over `k / 8` products, then the FP32 sum over warps. Its bits are not the GEMV's (another order): NVFP4 gets new default-mode references when the route moves (V3); `--exact` keeps the GEMV.
+
+Checks (`crates/torclm-gpu-checks/src/kernels_gemv_tc.rs` and `kernels_gemv_tc/`):
+- CPU: `gemv_tc_order_reference` (each warp's partial in float64, the FP32 warp sum in a given order, BF16) within the bound of float64; the bound holds for a model of truncating MMAs in the kernel's order and catches a dropped super-chunk (which a serial depth of `k` would hide at 12,288); the warp-order case depends on the order.
+- `gemv_tc_nvfp4_matches_cpu`: the four served projections and edges (16 × 1,024; 1,040 × 1,152, a warp with an iteration half used; 32 × 4,224), at 1, 2, 3, 4, 8, 9 and 16 rows, against float64.
+- `gemv_tc_nvfp4_exact_inputs`: E2M1 codes, block scales 1, 2, 4 by block, global 1/4, integer `x`: bound zero. And the warp-order case: partials `2^24`, `2^16`, 1, 1 on warps 0 to 3, whose FP32 sum in order 0 to 7 rounds to `2^24` in BF16 and in order 7 to 0 to `2^24 + 2^17`: against the CPU order reference, bound zero.
+- `gemv_tc_nvfp4_rows_invariant`: every row of launches of 1 to 16 rows against a one-row launch of that row, bit for bit, on the served projections and the edges.
+- `gemv_tc_planted_warp_order_swapped` (caught by the warp-order case, bit for bit), `gemv_tc_planted_next_block_scale` (half the blocks read the next block's scale), `gemv_tc_planted_neighbour_b_fragment` (batch row `g` reads row `g ^ 1`; at one row there is no neighbour and it passes): each fails, the unplanted launch passes.
+- `gemv_tc_nvfp4_refuses_bad_shapes`: `m` 0 and 17, `n` 0, 8, 24, `k` 0, 1,088, 896, short `packed`, scales one short, a NaN global, short `x` and `y`, `x` at offset 8, `packed` at offset 4, `scales` at offset 1; nothing launched, the output kept, aligned views accepted.
+- `pdl_order_gemv_tc_nvfp4`, the SASS gate on the `_pdl` twin, compute-sanitizer on `gemv_tc_nvfp4_exact_inputs` and `gemv_tc_nvfp4_refuses_bad_shapes`.
+
+RESULTS_PLACEHOLDER
+
 ### FP8 KV cache: store and decode
 
 What it is (0.4.0, `crates/torclm-kernels/src/kv_fp8.rs`, `qk_norm_rope/fp8.rs`, `attention_decode/fp8.rs`): a KV pool whose rows are e4m3 codes with an FP32 scale, at 132 bytes a row (one position, one key/value head, 128 values) against 256 in BF16. An 18 GiB pool holds about twice the tokens. The pool's layout is K1's: codes `[slot][kv_head][128]`, scales `[slot][kv_head]`, one pair of buffers for the keys and one for the values (`KvFp8`, `KvFp8Mut`).

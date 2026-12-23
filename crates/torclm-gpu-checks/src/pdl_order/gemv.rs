@@ -1,5 +1,5 @@
 //! The order checks of the GEMV kernels, BF16, FP8 and NVFP4 weights: one row (`*_reference`) and five
-//! (`*_rows`), the served model's hidden width, 1,024 outputs (the weights outside the carving).
+//! (`*_rows`, and the tensor-core `gemv_tc_nvfp4`), the served model's hidden width, 1,024 outputs (the weights outside the carving).
 
 use cuda_core::{CudaStream, DeviceBuffer};
 use torclm_gpu::{Gpu, GpuError};
@@ -27,6 +27,7 @@ pub(super) fn all() -> Vec<Check> {
             check::<GemvNvfp4Reference>,
         ),
         ("pdl_order_gemv_nvfp4_rows", check::<GemvNvfp4Rows>),
+        ("pdl_order_gemv_tc_nvfp4", check::<GemvTcNvfp4>),
     ]
 }
 
@@ -230,5 +231,28 @@ impl Order for GemvNvfp4Rows {
     ) -> Result<(), GpuError> {
         let (x, y) = p.0.0.split_at_mut(1);
         k.gemv_nvfp4.rows(s, &x[0], nvfp4(f), M, N, K, &mut y[0])
+    }
+}
+
+struct GemvTcNvfp4;
+impl Order for GemvTcNvfp4 {
+    const KERNEL: &'static str = "gemv_tc_nvfp4";
+    const GRAPH: bool = true;
+    fn build(gpu: &Gpu) -> Result<Setup, String> {
+        Ok(Setup {
+            parts: parts(M),
+            fixed: nvfp4_weights(gpu)?,
+            extra: Extra::default(),
+        })
+    }
+    fn launch(
+        k: &Kernels,
+        s: &CudaStream,
+        p: &mut Parts,
+        f: &Fixed,
+        _: &Extra,
+    ) -> Result<(), GpuError> {
+        let (x, y) = p.0.0.split_at_mut(1);
+        k.gemv_tc.nvfp4(s, &x[0], nvfp4(f), M, N, K, &mut y[0])
     }
 }

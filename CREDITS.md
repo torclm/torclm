@@ -20,6 +20,7 @@ Format: `repo@sha:path`, the repository, the commit that was read, and the file.
 | Rolling back recurrent state after rejected drafts by choosing a state slot | `vllm-project/vllm@62d4bc3c7e33b1b6c906e233e6af2d3506c482ca:vllm/v1/attention/backends/gdn_attn.py` |
 | Aging beside longest-prefix-match scheduling, and staggering requests that share an uncached prefix | `sgl-project/sglang@297e54fd105e974cdf401e5b4d20253a22c16f90:python/sglang/srt/managers/schedule_policy.py` |
 | A pool of recurrent-state slots addressed by a per-batch slot table, with snapshots for prefix reuse | `EricLBuehler/mistral.rs@21da642fdd2210c30ca4028e1eabdd28e9c602fd:mistralrs-core/src/kv_cache/hybrid_cache/recurrent_pool.rs` |
+| A small-batch decode GEMV on the BF16 MMA with the batch as the MMA's N and a fixed warp order, so a row's bits do not depend on how many rows share the launch (0.7.0 `gemv_tc`) | `sgl-project/sglang@34a2721:python/sglang/kernels/jit/csrc/gemm/sm120_pdl_gemv.cuh` |
 | A float64-referenced kernel contract with planted controls that must fail | `ashhart/TensorFold@f38491ee6bc12b856d409917e5fc4a8b2ca1f3a0:docs/kernel-contract.md` |
 | Sampling noise keyed by (seed, position, token id), so a drafted reply equals a plain one | `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold@3c1c460cc9e0d1aeee97060f99c76ea45c8de92d:patches/0008-mini-lazy-head.patch` |
 | Oracle vectors per checkpoint: fixed prompts, greedy continuations, top logprobs | `antirez/ds4@b3f50180ec2c7324892be1f50bc83555ccb8d5e7:tests/test-vectors/README.md` |
