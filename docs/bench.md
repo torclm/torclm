@@ -348,3 +348,24 @@ Both engines now quantize the activations of prompts and store the KV cache in F
 | Decode, 8 requests, short / 1K / 4K | 329.7 / 321.5 / 298.0 | 190.8 / 174.9 / 144.6 | 190.7 / 175.3 / 144.6 |
 
 One request after a short prompt is level (39.0 against 38.9 tokens/s); vLLM leads by 3 % at 1K and 4K and by 12 % at 32K, with an FP8 KV cache in both engines. The prompt is where it leads most: the first token of a 4K prompt 3.1 times sooner than TorcLM's default and 2.3 times sooner than its W4A4, of a 32K prompt 2.4 and 2.0 times. Batched decode is its widest lead: 1.4 times for 4 requests after a short prompt and 1.6 at 4K, 1.7 times for 8 requests after a short prompt and 2.1 at 4K, where TorcLM's batched GEMV is again the weak spot. The computations differ (other quantizers, scales and kernels, and W4A4 against TorcLM's W4A16 default), so the table compares speed only, not quality, and this run does not separate the causes. The methods differ as before (HTTP for vLLM, the engine core for TorcLM).
+
+### Batched decode with a unique prompt per copy (23 December 2026)
+
+The vLLM figures above for 4 and 8 requests at 1K and 4K were measured with identical prompt copies, so vLLM's prefix cache let the copies share their KV blocks, while `torclm bench` runs decode with its prefix cache off and gives each copy its own KV. That favoured vLLM on those rows. This run repeats them with a different prompt for every copy, so no two requests share a block.
+
+- Versions and images: as before. NVFP4 and Qwen's FP8 checkpoint: vLLM 0.35.0, the image of M4b (digest above); BF16: vLLM 0.34.0, the image of M4a (digest above). Same checkpoints at the same revisions, `--max-model-len 40960`, `--generation-config auto`, and `--kv-cache-dtype fp8` for Qwen's FP8 checkpoint as on 17 December.
+- `--gpu-memory-utilization 0.5` on all three, because another server was holding part of the memory (M4a used 0.85, the FP8 runs 0.6). The setting only changes how large vLLM's KV pool is; the pool held far more tokens than any of these workloads uses, so no request was ever short of cache.
+- Method: as in M4a, except that every copy, in every run, starts with its own random nonce (`Request <hex>. `). A short prompt grows from 19 to about 50 tokens with it. Medians of 5 runs after 1 warm-up, over HTTP.
+- NVFP4 was run three times on one server, with unique prompts, then with identical ones (the old way), then with unique prompts again; the two unique passes agree within 0.3 % on every line.
+- Not measured here: `nvidia/Qwen3-8B-FP8` was not repeated, so its figures above stand as they were measured and carry the same caveat.
+- Not published: lines on which CI jobs were running on the machine for part of the run, which read a few percent low. These are Qwen's FP8 checkpoint at 8 requests at 4K, and BF16 at 4 requests at 4K and every 8-request line.
+
+| Workload | vLLM, shared copies | vLLM, unique prompts | Change |
+| --- | --- | --- | --- |
+| NVFP4, 4 requests, short / 1K / 4K (tokens/s) | 166.1 / 163.9 / 157.3 | 165.9 / 159.0 / 138.2 | 0 % / −3.0 % / −12.2 % |
+| NVFP4, 8 requests, short / 1K / 4K | 330.7 / 322.8 / 300.1 | 329.9 / 302.2 / 234.2 | 0 % / −6.4 % / −22.0 % |
+| Qwen FP8, 4 requests, short / 1K / 4K | 93.5 / 92.6 / 90.4 | 92.8 / 90.4 / 82.8 | −0.7 % / −2.4 % / −8.4 % |
+| Qwen FP8, 8 requests, short / 1K | 185.5 / 182.7 | 183.9 / 174.5 | −0.9 % / −4.5 % |
+| BF16, 4 requests, short / 1K | 57.9 / 57.0 | 58.2 / 56.5 | +0.5 % / −0.9 % |
+
+For NVFP4 the shared column is the same day's run with identical copies, and it differs slightly from the table above because it is a separate run; the Qwen FP8 and BF16 shared columns are the figures of 17 and 8 December. A short prompt does not move; the longer the context and the more requests, the more the copies had been sharing: 12 % at 4 requests and 22 % at 8 requests at 4K on NVFP4. Against TorcLM's figures above, vLLM's lead at 4K shrinks accordingly: on NVFP4 from 1.63 to 1.43 times for 4 requests and from 2.06 to 1.62 times for 8 (against the W4A16 default); Qwen's FP8 checkpoint at 4 requests at 4K is level (82.8 against 83.1 tokens/s for 0.4.0). The methods differ as before (HTTP for vLLM, the engine core for TorcLM).
