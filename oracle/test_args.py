@@ -265,6 +265,33 @@ class LossyOptions(unittest.TestCase):
         self.assertEqual(generate.NUDGE_ROUTE, "route: decode rows on the GEMV order")
         self.parse(["--attention", "torclm_gemm", "--teacher-forced-from", "r", "--nudge-route"])
 
+    def test_the_tc_decode_route(self):
+        here = Path(generate.__file__).parent
+        third = ["--dequantize-nvfp4", "--kv-cache-dtype", "fp8", "--attention",
+                 "torclm_gemm_bf16p", "--teacher-forced-from", "r", "--decode-route", "tc"]
+        tc = {"decode_route": "tc",
+              "gemv_tc_route_py_sha256": generate.sha256(here / "gemv_tc_route.py"),
+              "gemv_route_py_sha256": generate.sha256(here / "gemv_route.py")}
+        fields = generate.option_fields(self.parse(third), here)
+        self.assertEqual({k: fields[k] for k in tc}, tc)
+        self.assertNotIn("nudge", fields)
+        # Its route nudge keeps the route and adds the nudge.
+        fields = generate.option_fields(self.parse(third + ["--nudge-route"]), here)
+        self.assertEqual((fields["decode_route"], fields["nudge"]),
+                         ("tc", "route: decode rows on the GEMV order"))
+        # The default leaves a third reference's manifest as before.
+        a = self.parse(third[:-2])
+        self.assertEqual(a.decode_route, "gemm")
+        self.assertNotIn("decode_route", generate.option_fields(a, here))
+        for bad in (["--attention", "torclm_bf16p"], ["--attention", "sdpa"]):
+            self.rejected(third[:3] + bad + third[5:], "--decode-route tc")
+        self.rejected(third[:1] + third[3:5] + ["--attention", "torclm_gemm"] + third[5:],
+                      "--decode-route tc")  # --exact's third reference: no tc route
+        self.rejected(third[1:], "--decode-route tc")  # not NVFP4
+        self.rejected(third + ["--gemm-a", "fp4", "--fp4-mma-accumulation", "rz"],
+                      "--decode-route tc")
+        self.rejected(third[:-1] + ["gemv"], "invalid choice")
+
     def test_refusals(self):
         self.rejected(["--kv-cache-dtype", "fp16"], "invalid choice")
         for bad in ("fp4", "fp8:keep=gate", "fp8:down", "bf16:keep=down"):
