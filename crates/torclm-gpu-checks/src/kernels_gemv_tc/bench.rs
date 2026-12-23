@@ -9,6 +9,7 @@ use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::gemv::MAX_ROWS;
 use torclm_kernels::gemv_nvfp4::{GemvNvfp4Kernels, Nvfp4Weight};
+use torclm_kernels::gemv_tc::splits;
 
 use super::load;
 use crate::gemm_inputs::PROJECTIONS;
@@ -107,7 +108,7 @@ pub(super) fn gemv_tc_nvfp4_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), Stri
             println!(
                 "{} (weights from memory; runs {t1:.1}, {t2:.1})",
                 bench_line(
-                    &format!("gemv_tc_nvfp4 m {m} n {n} k {k}"),
+                    &format!("gemv_tc_nvfp4 m {m} n {n} k {k} (splits {})", splits(n, k)),
                     tc_us,
                     bytes,
                     0,

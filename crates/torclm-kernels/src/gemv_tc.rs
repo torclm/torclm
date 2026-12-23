@@ -25,11 +25,18 @@
 //!   computes the current two (a register double buffer: 128 bytes a lane in flight).
 //! - The eight warps' partial tiles go through shared memory and are added in warp order 0 to 7
 //!   into a sum that starts at `+0`, then rounded once to BF16.
+//! - Split-k ([`splits`], a property of the shape alone): with `S` blocks a tile (a thread-block
+//!   cluster of `S`), block rank `r` holds warps `8 r .. 8 r + 8` of `8 S`, warp `v` taking
+//!   super-chunks `v, v + 8 S, ...`; each rank adds its warps in order 0 to 7, then rank 0 adds
+//!   the ranks' sums in rank order from `+0` (distributed shared memory) before the rounding.
+//!   Too few tiles leave SMs idle: the weights of 4,096 rows or fewer take 4, larger ones 2.
 //!
 //! **The bound** of an output against float64 is `torclm_reference::compare::bounds::
-//! dot_mma_output` at [`accumulation_depth`]`(k)`: a warp's chain of MMAs adds `k / 8` exact products (tensor cores
-//! align and truncate, `dot_mma`), then 7 FP32 additions round to nearest (the first, to `+0`,
-//! is exact); `gamma'` covers both.
+//! dot_mma_output` at [`accumulation_depth`]`(k)`: a warp's chain of MMAs adds `k / (8 S)`
+//! exact products (tensor cores align and truncate, `dot_mma`), then 8 FP32 additions over warps
+//! and `S` over ranks round to nearest (the first of each, to `+0`, is exact); `gamma'` covers
+//! both, and `k / 8 + 8` is at least `k / (8 S) + 8 + S` for every `S` of [`splits`] at
+//! `k >= 1,024`.
 //!
 //! Credit: the pattern (small-M MMA GEMV, batch as N, a fixed warp order so the bits do not
 //! depend on M) is SGLang's sm120 kernel, `sgl@34a2721:python/sglang/kernels/jit/csrc/gemm/
@@ -64,6 +71,10 @@ pub const INFO: ModuleInfo = ModuleInfo {
     kernels: &[
         "gemv_tc_nvfp4",
         "gemv_tc_nvfp4_pdl",
+        "gemv_tc_nvfp4_split2",
+        "gemv_tc_nvfp4_split2_pdl",
+        "gemv_tc_nvfp4_split4",
+        "gemv_tc_nvfp4_split4_pdl",
         "gemv_tc_nvfp4_planted",
     ],
 };
@@ -74,6 +85,23 @@ pub const INFO: ModuleInfo = ModuleInfo {
 /// shapes stay on the GEMV kernels.
 pub fn accepts(n: usize, k: usize) -> bool {
     n > 0 && n.is_multiple_of(TILE_ROWS) && k.is_multiple_of(SUPER_VALUES) && k >= MIN_K
+}
+
+/// How many blocks share one tile's `k` (split-k over a thread-block cluster, summed through
+/// distributed shared memory in rank order): 4 when the weight has at most 4,096 rows (256
+/// tiles or fewer, too few to keep 48 SMs streaming) and `k` gives every warp of four blocks a
+/// super-chunk, 2 for more rows when `k` gives every warp of two blocks one, else 1. A property
+/// of the shape alone, never of `m`: a row's bits stay its own at every batch size. Picked by
+/// the V2 micro-bench (`docs/kernels.md`).
+pub fn splits(n: usize, k: usize) -> usize {
+    let chunks = k / SUPER_VALUES;
+    if n <= 4096 && chunks >= 4 * WARPS {
+        4
+    } else if chunks >= 2 * WARPS {
+        2
+    } else {
+        1
+    }
 }
 
 /// The depth of an output for the bound (`dot_mma_output` in
@@ -206,6 +234,16 @@ mod tests {
             assert!(!accepts(n, k), "{n} x {k}");
         }
         assert!(accepts(16, 1024));
+    }
+
+    #[test]
+    fn the_served_shapes_split_as_measured() {
+        assert_eq!(splits(6144, 4096), 2);
+        assert_eq!(splits(4096, 4096), 4);
+        assert_eq!(splits(24_576, 4096), 2);
+        assert_eq!(splits(4096, 12_288), 4);
+        assert_eq!(splits(16, 1024), 1);
+        assert_eq!(splits(4096, 2048), 2);
     }
 
     #[test]

@@ -27,7 +27,9 @@ pub(super) fn all() -> Vec<Check> {
             check::<GemvNvfp4Reference>,
         ),
         ("pdl_order_gemv_nvfp4_rows", check::<GemvNvfp4Rows>),
-        ("pdl_order_gemv_tc_nvfp4", check::<GemvTcNvfp4>),
+        ("pdl_order_gemv_tc_nvfp4", check::<GemvTcNvfp4<1024>>),
+        ("pdl_order_gemv_tc_nvfp4_split2", check::<GemvTcNvfp4<2048>>),
+        ("pdl_order_gemv_tc_nvfp4_split4", check::<GemvTcNvfp4<4096>>),
     ]
 }
 
@@ -234,14 +236,35 @@ impl Order for GemvNvfp4Rows {
     }
 }
 
-struct GemvTcNvfp4;
-impl Order for GemvTcNvfp4 {
-    const KERNEL: &'static str = "gemv_tc_nvfp4";
+/// The tensor-core kernel at `k` 1,024, 2,048 and 4,096 (`n` 1,024): one, two and four blocks a
+/// tile (`gemv_tc::splits`), so each of its three kernels (and their twins) runs.
+struct GemvTcNvfp4<const KK: usize>;
+impl<const KK: usize> Order for GemvTcNvfp4<KK> {
+    const KERNEL: &'static str = match KK {
+        1024 => "gemv_tc_nvfp4",
+        2048 => "gemv_tc_nvfp4_split2",
+        _ => "gemv_tc_nvfp4_split4",
+    };
     const GRAPH: bool = true;
     fn build(gpu: &Gpu) -> Result<Setup, String> {
+        let packed = crate::kernels_gemv_nvfp4::random_packed(25, N * KK / 2);
+        let scales = crate::kernels_gemv_nvfp4::random_scales(26, N * KK / 16);
+        let s = gpu.stream();
         Ok(Setup {
-            parts: parts(M),
-            fixed: nvfp4_weights(gpu)?,
+            parts: vec![
+                Part::Bf16(values(30 + KK as u64, M * KK)),
+                Part::Bf16(vec![Default::default(); M * N]),
+            ],
+            fixed: (
+                Vec::new(),
+                (
+                    vec![
+                        DeviceBuffer::from_host(s, &packed).map_err(text)?,
+                        DeviceBuffer::from_host(s, &scales).map_err(text)?,
+                    ],
+                    Vec::new(),
+                ),
+            ),
             extra: Extra::default(),
         })
     }
@@ -253,6 +276,6 @@ impl Order for GemvTcNvfp4 {
         _: &Extra,
     ) -> Result<(), GpuError> {
         let (x, y) = p.0.0.split_at_mut(1);
-        k.gemv_tc.nvfp4(s, &x[0], nvfp4(f), M, N, K, &mut y[0])
+        k.gemv_tc.nvfp4(s, &x[0], nvfp4(f), M, N, KK, &mut y[0])
     }
 }

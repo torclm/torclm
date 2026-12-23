@@ -7,26 +7,24 @@
 //! Per super-chunk of 128 values a lane reads 16 bytes of each of its two weight rows (32 values,
 //! two block scales read as one `u16`), so a warp reads 512 contiguous bytes of each of 16 rows.
 
-use std::sync::Arc;
-
-use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::vector::U32x4;
 use cuda_device::wmma::mma_m16n8k16_f32_bf16;
 use cuda_device::{
-    DisjointSlice, SharedArray, cuda_module, kernel, launch_contract,
+    DisjointSlice, SharedArray, cluster_launch, cuda_module, kernel, launch_contract,
     programmatic_dependent_launch, thread, warp,
 };
-use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use super::{
-    INFO, PLANT_NEIGHBOUR_B, PLANT_NEXT_SCALE, PLANT_NONE, PLANT_WARP_ORDER, SUPER_VALUES,
-    TILE_ROWS, WARPS, accepts,
+    PLANT_NEIGHBOUR_B, PLANT_NEXT_SCALE, PLANT_NONE, PLANT_WARP_ORDER, SUPER_VALUES, TILE_ROWS,
+    WARPS,
 };
 use crate::Bf16;
-use crate::gemv::{BLOCK_THREADS, MAX_ROWS, misaligned};
-use crate::gemv_nvfp4::{
-    BLOCK_VALUES, Nvfp4Weight, block_scale, check_matrix, dequant_byte_bf16x2,
-};
+use crate::gemv::MAX_ROWS;
+use crate::gemv_nvfp4::{BLOCK_VALUES, block_scale, dequant_byte_bf16x2};
+
+mod launch;
+
+pub(super) use launch::Nvfp4Tc;
 
 /// Floats of the shared partials: a tile of 16 × 8 outputs, two tiles, for every warp.
 const RED_FLOATS: usize = WARPS * 2 * TILE_ROWS * 8;
@@ -59,7 +57,7 @@ mod kernels {
         k: u64,
         mut y: DisjointSlice<Bf16>,
     ) {
-        body(x, packed, scales, global, (m, n, k), &mut y, PLANT_NONE);
+        body(x, packed, scales, global, (m, n, k), &mut y, PLANT_NONE, 1);
     }
 
     /// `gemv_tc_nvfp4` launched with programmatic dependent launch: the same body.
@@ -87,7 +85,7 @@ mod kernels {
         k: u64,
         mut y: DisjointSlice<Bf16>,
     ) {
-        body(x, packed, scales, global, (m, n, k), &mut y, PLANT_NONE);
+        body(x, packed, scales, global, (m, n, k), &mut y, PLANT_NONE, 1);
     }
 
     /// `gemv_tc_nvfp4` with a planted fault (`gemv_tc::Plant`), for the checks only.
@@ -115,7 +113,125 @@ mod kernels {
         mut y: DisjointSlice<Bf16>,
         plant: u32,
     ) {
-        body(x, packed, scales, global, (m, n, k), &mut y, plant);
+        body(x, packed, scales, global, (m, n, k), &mut y, plant, 1);
+    }
+
+    /// `gemv_tc_nvfp4` with `k` split over a cluster of 2 blocks ([`splits`](super::splits)):
+    /// block rank `r` takes the warps `8 r .. 8 r + 8` of the order, its partial sum goes through
+    /// distributed shared memory to rank 0, which adds the ranks' sums in rank order.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    #[cluster_launch(2, 1, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m <= 16,
+            x.len() >= m * k,
+            packed.len() * 2 >= n * k,
+            scales.len() * 16 >= n * k,
+            y.len() >= m * n
+        )
+    )]
+    pub fn gemv_tc_nvfp4_split2(
+        x: &[Bf16],
+        packed: &[u8],
+        scales: &[u8],
+        global: f32,
+        m: u64,
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16>,
+    ) {
+        body(x, packed, scales, global, (m, n, k), &mut y, PLANT_NONE, 2);
+    }
+
+    /// `gemv_tc_nvfp4_split2` launched with programmatic dependent launch: the same body.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    #[cluster_launch(2, 1, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m <= 16,
+            x.len() >= m * k,
+            packed.len() * 2 >= n * k,
+            scales.len() * 16 >= n * k,
+            y.len() >= m * n
+        )
+    )]
+    #[programmatic_dependent_launch]
+    pub fn gemv_tc_nvfp4_split2_pdl(
+        x: &[Bf16],
+        packed: &[u8],
+        scales: &[u8],
+        global: f32,
+        m: u64,
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16>,
+    ) {
+        body(x, packed, scales, global, (m, n, k), &mut y, PLANT_NONE, 2);
+    }
+
+    /// `gemv_tc_nvfp4` with `k` split over a cluster of 4 blocks ([`splits`](super::splits)):
+    /// block rank `r` takes the warps `8 r .. 8 r + 8` of the order, its partial sum goes through
+    /// distributed shared memory to rank 0, which adds the ranks' sums in rank order.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    #[cluster_launch(4, 1, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m <= 16,
+            x.len() >= m * k,
+            packed.len() * 2 >= n * k,
+            scales.len() * 16 >= n * k,
+            y.len() >= m * n
+        )
+    )]
+    pub fn gemv_tc_nvfp4_split4(
+        x: &[Bf16],
+        packed: &[u8],
+        scales: &[u8],
+        global: f32,
+        m: u64,
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16>,
+    ) {
+        body(x, packed, scales, global, (m, n, k), &mut y, PLANT_NONE, 4);
+    }
+
+    /// `gemv_tc_nvfp4_split4` launched with programmatic dependent launch: the same body.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    #[cluster_launch(4, 1, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m <= 16,
+            x.len() >= m * k,
+            packed.len() * 2 >= n * k,
+            scales.len() * 16 >= n * k,
+            y.len() >= m * n
+        )
+    )]
+    #[programmatic_dependent_launch]
+    pub fn gemv_tc_nvfp4_split4_pdl(
+        x: &[Bf16],
+        packed: &[u8],
+        scales: &[u8],
+        global: f32,
+        m: u64,
+        n: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16>,
+    ) {
+        body(x, packed, scales, global, (m, n, k), &mut y, PLANT_NONE, 4);
     }
 
     /// Super-chunk `i`, or the last one when `i` is past it (`chunks >= 8`).
@@ -264,7 +380,9 @@ mod kernels {
         (m, n, k): (u64, u64, u64),
         y: &mut DisjointSlice<Bf16>,
         plant: u32,
+        splits: usize,
     ) {
+        static mut PART: SharedArray<f32, 256, 16> = SharedArray::UNINIT;
         static mut RED: SharedArray<f32, RED_FLOATS, 16> = SharedArray::UNINIT;
 
         crate::pdl::wait();
@@ -276,13 +394,17 @@ mod kernels {
         if m == 0 || m > MAX_ROWS {
             return;
         }
-        let n0 = thread::blockIdx_x() as usize * TILE_ROWS;
+        let (n0, rank) = (
+            thread::blockIdx_x() as usize / splits * TILE_ROWS,
+            thread::blockIdx_x() as usize % splits,
+        );
+        let stride = WARPS * splits;
         let chunks = k / SUPER_VALUES;
         let two = m > 8;
         // SAFETY: the host launcher refuses a shape `accepts` does not take (n a multiple of 16,
         // k of 128 and at least 1,024), a `packed` or `x` off a 16-byte boundary and `scales`
-        // off a 2-byte one, and launches n / 16 blocks; so rows n0 + g and n0 + g + 8 are below
-        // n, each row of `packed` (k / 2 bytes, a multiple of 64) starts on a 16-byte boundary
+        // off a 2-byte one, and launches n / 16 · splits blocks, block b on tile b / splits;
+        // so rows n0 + g and n0 + g + 8 are below n, each row of `packed` (k / 2 bytes, a multiple of 64) starts on a 16-byte boundary
         // and each row of `scales` (k / 16 bytes, a multiple of 8) on a 2-byte one. Lane t's
         // bytes of super-chunk i are 64 i + 16 t .. + 16 of the row, its scales 8 i + 2 t .. + 2,
         // inside the row for i < k / 128 (launch contract: packed holds n k / 2 bytes, scales
@@ -308,16 +430,16 @@ mod kernels {
         // super-chunk reads the last one again (k >= 1,024 gives every warp at least one) and
         // is never added: a load on every path keeps the buffer in registers.
         let mut acc = ([0.0f32; 4], [0.0f32; 4]);
-        let mut c = wid;
+        let mut c = rank * WARPS + wid;
         let mut w0 = load_chunk(pa, pb, sa, sb, clamp(c, chunks));
-        let mut w1 = load_chunk(pa, pb, sa, sb, clamp(c + WARPS, chunks));
+        let mut w1 = load_chunk(pa, pb, sa, sb, clamp(c + stride, chunks));
         while c < chunks {
-            let next = c + 2 * WARPS;
+            let next = c + 2 * stride;
             let n0w = load_chunk(pa, pb, sa, sb, clamp(next, chunks));
-            let n1w = load_chunk(pa, pb, sa, sb, clamp(next + WARPS, chunks));
+            let n1w = load_chunk(pa, pb, sa, sb, clamp(next + stride, chunks));
             acc = add_chunk(acc, w0, xp, (m, k), (g, t), c, two, global, plant);
-            if c + WARPS < chunks {
-                acc = add_chunk(acc, w1, xp, (m, k), (g, t), c + WARPS, two, global, plant);
+            if c + stride < chunks {
+                acc = add_chunk(acc, w1, xp, (m, k), (g, t), c + stride, two, global, plant);
             }
             w0 = n0w;
             w1 = n1w;
@@ -347,148 +469,49 @@ mod kernels {
         thread::sync_threads();
         // Thread (i, j) sums output row i of the block for batch row j, warps in order 0 to 7.
         let (i, j) = (tid % TILE_ROWS, tid / TILE_ROWS);
-        if j < m {
-            let at = (j / 8) * tile + i * 8 + j % 8;
-            let mut sum = 0.0f32;
-            let mut w = 0usize;
-            while w < WARPS {
-                crate::pdl::unroll!();
-                let from = if plant == PLANT_WARP_ORDER {
-                    WARPS - 1 - w
-                } else {
-                    w
-                };
-                // SAFETY: as above; read after the barrier.
-                sum += unsafe { *red.add(from * 2 * tile + at) };
-                w += 1;
+        let at = (j / 8) * tile + i * 8 + j % 8;
+        let mut sum = 0.0f32;
+        let mut w = 0usize;
+        while w < WARPS {
+            crate::pdl::unroll!();
+            let from = if plant == PLANT_WARP_ORDER {
+                WARPS - 1 - w
+            } else {
+                w
+            };
+            // SAFETY: as above; read after the barrier.
+            sum += unsafe { *red.add(from * 2 * tile + at) };
+            w += 1;
+        }
+        if splits == 1 {
+            if j < m {
+                // SAFETY: j < m and n0 + i < n, so j n + n0 + i < m n <= y.len() (launch
+                // contract); one thread writes each output.
+                unsafe { *y.get_unchecked_mut(j * n + n0 + i) = Bf16::from_f32(sum) };
             }
-            // SAFETY: j < m and n0 + i < n, so j n + n0 + i < m n <= y.len() (launch contract);
-            // one thread writes each output.
-            unsafe { *y.get_unchecked_mut(j * n + n0 + i) = Bf16::from_f32(sum) };
+        } else {
+            let part = core::ptr::addr_of_mut!(PART) as *mut f32;
+            // SAFETY: tid < 256 entries.
+            unsafe { *part.add(tid) = sum };
+            cuda_device::cluster::cluster_sync();
+            if rank == 0 && j < m {
+                let mut total = 0.0f32;
+                let mut r = 0usize;
+                while r < splits {
+                    // SAFETY: rank r of this live cluster wrote entry tid before the cluster
+                    // barrier; it waits at the second barrier until this read is done.
+                    total += unsafe {
+                        *cuda_device::cluster::map_shared_rank(
+                            part.add(tid) as *const f32,
+                            r as u32,
+                        )
+                    };
+                    r += 1;
+                }
+                // SAFETY: as in the unsplit case.
+                unsafe { *y.get_unchecked_mut(j * n + n0 + i) = Bf16::from_f32(total) };
+            }
+            cuda_device::cluster::cluster_sync();
         }
     }
-}
-
-/// The NVFP4 tensor-core kernels, loaded.
-pub(super) struct Nvfp4Tc {
-    module: kernels::LoadedModule,
-}
-
-impl Nvfp4Tc {
-    /// Loads the kernels compiled into this program.
-    pub(super) fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
-        // SAFETY: the module is this crate's own `#[cuda_module]`, and the artifact that
-        // `cargo oxide build` embeds is compiled from exactly this source.
-        let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
-            detail: e.to_string(),
-        })?;
-        Ok(Self { module })
-    }
-
-    /// Checks and launches: the plain or PDL entry when `plant` is [`PLANT_NONE`], else the
-    /// planted entry (plain).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch(
-        &self,
-        stream: &CudaStream,
-        pdl: bool,
-        x: &DeviceBuffer<Bf16>,
-        w: Nvfp4Weight<'_>,
-        (m, n, k): (usize, usize, usize),
-        y: &mut DeviceBuffer<Bf16>,
-        plant: u32,
-    ) -> Result<(), GpuError> {
-        const KERNEL: &str = "gemv_tc_nvfp4";
-        let config = launch_config(KERNEL, (x, m), w, (n, k), y)?;
-        let launch_error = |detail: String| GpuError::KernelLaunch {
-            kernel: KERNEL,
-            detail,
-        };
-        let args = (m as u64, n as u64, k as u64);
-        if plant != PLANT_NONE {
-            let prepared = self
-                .module
-                .prepare_gemv_tc_nvfp4_planted(config)
-                .map_err(|e| launch_error(e.to_string()))?;
-            crate::launches::record();
-            return self
-                .module
-                .gemv_tc_nvfp4_planted(
-                    stream, &prepared, x, w.packed, w.scales, w.global, args.0, args.1, args.2, y,
-                    plant,
-                )
-                .map_err(|e| launch_error(e.to_string()));
-        }
-        crate::pdl::launch_entry!(
-            self.module,
-            pdl,
-            config,
-            launch_error,
-            [prepare_gemv_tc_nvfp4, gemv_tc_nvfp4],
-            [prepare_gemv_tc_nvfp4_pdl, gemv_tc_nvfp4_pdl],
-            stream,
-            (x, w.packed, w.scales, w.global, args.0, args.1, args.2, y,)
-        )
-    }
-
-    /// The registers, local memory and shared memory of each kernel, as [`INFO`].
-    pub(super) fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
-        INFO.kernels
-            .iter()
-            .copied()
-            .map(|name| Ok((name, kernel_resources(self.module.as_cuda_module(), name)?)))
-            .collect()
-    }
-}
-
-/// The host checks of a launch, in order: `m`, the shape ([`accepts`]), the matrix
-/// (`check_matrix`), the alignments of `packed`, `scales` and `x`, then the lengths of `x` and
-/// `y`. Returns `n / 16` blocks of 256 threads.
-fn launch_config(
-    kernel: &'static str,
-    (x, m): (&DeviceBuffer<Bf16>, usize),
-    w: Nvfp4Weight<'_>,
-    (n, k): (usize, usize),
-    y: &DeviceBuffer<Bf16>,
-) -> Result<LaunchConfig1D, GpuError> {
-    let launch_error = |detail: String| GpuError::KernelLaunch { kernel, detail };
-    if m == 0 || m > MAX_ROWS {
-        return Err(launch_error(format!(
-            "m is {m}; it must be between 1 and {MAX_ROWS}"
-        )));
-    }
-    if !accepts(n, k) {
-        return Err(launch_error(format!(
-            "{n} x {k} is not taken: n must be a non-zero multiple of {TILE_ROWS}, k a multiple \
-             of {SUPER_VALUES} of at least {}",
-            super::MIN_K
-        )));
-    }
-    check_matrix(kernel, w, n, k)?;
-    if misaligned(w.packed.cu_deviceptr()) {
-        return Err(launch_error(
-            "packed starts at an address that is not a multiple of 16".to_string(),
-        ));
-    }
-    if !w.scales.cu_deviceptr().is_multiple_of(2) {
-        return Err(launch_error(
-            "scales starts at an address that is not a multiple of 2".to_string(),
-        ));
-    }
-    if misaligned(x.cu_deviceptr()) {
-        return Err(launch_error(
-            "x starts at an address that is not a multiple of 16".to_string(),
-        ));
-    }
-    // m <= 16 and n · k fits (check_matrix), so m · k and m · n fit too.
-    for (name, have, need) in [("x", x.len(), m * k), ("y", y.len(), m * n)] {
-        if have < need {
-            return Err(launch_error(format!(
-                "{name} holds {have} values; it needs {need}"
-            )));
-        }
-    }
-    let blocks = u32::try_from(n / TILE_ROWS)
-        .map_err(|_| launch_error(format!("{n} rows do not fit one grid")))?;
-    Ok(LaunchConfig1D::new(blocks, BLOCK_THREADS, 0))
 }

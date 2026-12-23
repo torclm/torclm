@@ -23,32 +23,39 @@ pub(crate) const WARP_ORDER: [usize; WARPS] = [0, 1, 2, 3, 4, 5, 6, 7];
 pub(crate) const WARP_ORDER_SWAPPED: [usize; WARPS] = [7, 6, 5, 4, 3, 2, 1, 0];
 
 /// `y[r][j]` for `m` rows of `x` (`m x k`) and the `n x k` weights `w`, both float64 holding BF16
-/// values, in the tensor-core kernel's order with the warps added in `order`: the outputs as
-/// BF16 values (in float64).
+/// values, in the tensor-core kernel's order at `splits` blocks a tile (`gemv_tc::splits`):
+/// super-chunk `c` goes to warp `c % 8` of block rank `c / 8 % splits`; each rank adds its warps'
+/// partials in `order` from `+0` in FP32, then the ranks' sums are added in rank order from `+0`.
+/// The outputs as BF16 values (in float64).
 pub(crate) fn gemv_tc_order_reference(
     x: &[f64],
     w: &[f64],
     (m, n, k): (usize, usize, usize),
     order: [usize; WARPS],
+    splits: usize,
 ) -> Vec<f64> {
     assert_eq!(x.len(), m * k);
     assert_eq!(w.len(), n * k);
     let mut y = Vec::with_capacity(m * n);
     for row in x.chunks(k) {
         for col in w.chunks(k) {
-            let mut partial = [0.0f64; WARPS];
+            let mut partial = vec![0.0f64; WARPS * splits];
             for (c, (xs, ws)) in row
                 .chunks(SUPER_VALUES)
                 .zip(col.chunks(SUPER_VALUES))
                 .enumerate()
             {
-                partial[c % WARPS] += xs.iter().zip(ws).map(|(a, b)| a * b).sum::<f64>();
+                partial[c % (WARPS * splits)] += xs.iter().zip(ws).map(|(a, b)| a * b).sum::<f64>();
             }
-            let mut sum = 0.0f32;
-            for w in order {
-                sum += partial[w] as f32;
+            let mut total = 0.0f32;
+            for rank in partial.chunks(WARPS) {
+                let mut sum = 0.0f32;
+                for w in order {
+                    sum += rank[w] as f32;
+                }
+                total += sum;
             }
-            y.push(f64::from(Bf16::from_f32(sum).to_f32()));
+            y.push(f64::from(Bf16::from_f32(total).to_f32()));
         }
     }
     y
@@ -120,14 +127,14 @@ impl WarpOrderCase {
 
     /// The outputs of all 16 rows in warp order `order`.
     pub(crate) fn want(&self, order: [usize; WARPS]) -> Vec<f64> {
-        gemv_tc_order_reference(&self.x_host, &self.w_host, (MAX_ROWS, N, K), order)
+        gemv_tc_order_reference(&self.x_host, &self.w_host, (MAX_ROWS, N, K), order, 1)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use torclm_kernels::gemv_tc::accumulation_depth;
+    use torclm_kernels::gemv_tc::{accumulation_depth, splits};
     use torclm_reference::compare::bounds;
     use torclm_reference::ops::matmul_t;
 
@@ -153,37 +160,43 @@ mod tests {
         (sum / q).trunc() * q
     }
 
-    /// The kernel's order with truncating MMAs: per warp, its super-chunks in ascending order,
-    /// each as 8 MMAs of 16 products (the lanes' permutation of `k` inside a step does not
-    /// matter to this model: it adds a step's 16 products at once), then the FP32 warp sum.
-    fn truncating_order(x: &[f64], w: &[f64], k: usize) -> f64 {
-        let mut acc = [0.0f64; WARPS];
+    /// The kernel's order with truncating MMAs at `splits` blocks a tile: per warp, its
+    /// super-chunks in ascending order, each as 8 MMAs of 16 products (the lanes' permutation of
+    /// `k` inside a step does not matter to this model: it adds a step's 16 products at once),
+    /// then the FP32 sums over each rank's warps and over the ranks.
+    fn truncating_order(x: &[f64], w: &[f64], k: usize, splits: usize) -> f64 {
+        let mut acc = vec![0.0f64; WARPS * splits];
         for (c, (xs, ws)) in x
             .chunks(SUPER_VALUES)
             .zip(w.chunks(SUPER_VALUES))
             .enumerate()
         {
+            let v = c % (WARPS * splits);
             for (xa, wa) in xs.chunks(16).zip(ws.chunks(16)) {
                 let p: Vec<f64> = xa.iter().zip(wa).map(|(a, b)| a * b).collect();
-                acc[c % WARPS] = mma_truncating(acc[c % WARPS], &p);
+                acc[v] = mma_truncating(acc[v], &p);
             }
         }
         assert_eq!(x.len(), k);
-        let mut sum = 0.0f32;
-        for a in acc {
-            sum += a as f32;
+        let mut total = 0.0f32;
+        for rank in acc.chunks(WARPS) {
+            let mut sum = 0.0f32;
+            for a in rank {
+                sum += *a as f32;
+            }
+            total += sum;
         }
-        f64::from(sum)
+        f64::from(total)
     }
 
     #[test]
     fn the_order_reference_is_within_the_bound() {
-        for (seed, k) in [(1u64, 1024usize), (2, 4096), (3, 12_288)] {
-            let (m, n) = (2, 24);
+        for (seed, n, k) in [(1u64, 16usize, 1024usize), (2, 4112, 4096), (3, 32, 12_288)] {
+            let m = 2;
             let x = random_bf16(seed, m * k, 1.0);
             let w = random_bf16(seed + 100, n * k, 0.05);
             let (want, sum_abs) = matmul_t(&x, &w, m, k, n);
-            let got = gemv_tc_order_reference(&x, &w, (m, n, k), WARP_ORDER);
+            let got = gemv_tc_order_reference(&x, &w, (m, n, k), WARP_ORDER, splits(n, k));
             for i in 0..m * n {
                 let b = bounds::dot_mma_output(want[i], accumulation_depth(k), sum_abs[i]);
                 assert!((got[i] - want[i]).abs() <= b, "k {k} output {i}");
@@ -205,13 +218,13 @@ mod tests {
                 let w = random_bf16(seed * 1000 + o + 500, k, 1.0);
                 let exact: f64 = x.iter().zip(&w).map(|(a, b)| a * b).sum();
                 let sum_abs: f64 = x.iter().zip(&w).map(|(a, b)| (a * b).abs()).sum();
-                let got = truncating_order(&x, &w, k);
+                let got = truncating_order(&x, &w, k, splits(4096, k));
                 let d = bounds::dot_mma(accumulation_depth(k), sum_abs);
                 assert!((got - exact).abs() <= d, "k {k} output {o}");
                 // Super-chunk 3 (warp 3's first) dropped.
                 let mut dropped = x.clone();
                 dropped[3 * SUPER_VALUES..4 * SUPER_VALUES].fill(0.0);
-                let bad = truncating_order(&dropped, &w, k);
+                let bad = truncating_order(&dropped, &w, k, splits(4096, k));
                 let b = bounds::dot_mma_output(exact, accumulation_depth(k), sum_abs);
                 if (f64::from(Bf16::from_f32(bad as f32).to_f32()) - exact).abs() > b {
                     caught += 1;
@@ -233,8 +246,8 @@ mod tests {
             })
             .collect();
         let x = case_x();
-        let forward = gemv_tc_order_reference(&x, &w, (MAX_ROWS, N, K), WARP_ORDER);
-        let reversed = gemv_tc_order_reference(&x, &w, (MAX_ROWS, N, K), WARP_ORDER_SWAPPED);
+        let forward = gemv_tc_order_reference(&x, &w, (MAX_ROWS, N, K), WARP_ORDER, 1);
+        let reversed = gemv_tc_order_reference(&x, &w, (MAX_ROWS, N, K), WARP_ORDER_SWAPPED, 1);
         for i in 0..MAX_ROWS * N {
             assert_ne!(forward[i], reversed[i], "output {i}");
         }

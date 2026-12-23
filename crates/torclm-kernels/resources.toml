@@ -307,6 +307,26 @@ registers = 95
 local_bytes = 0
 shared_bytes = 8192
 
+[gemv_tc_nvfp4_split2]
+registers = 96
+local_bytes = 0
+shared_bytes = 9216
+
+[gemv_tc_nvfp4_split2_pdl]
+registers = 96
+local_bytes = 0
+shared_bytes = 9216
+
+[gemv_tc_nvfp4_split4]
+registers = 96
+local_bytes = 0
+shared_bytes = 9216
+
+[gemv_tc_nvfp4_split4_pdl]
+registers = 96
+local_bytes = 0
+shared_bytes = 9216
+
 [gemv_tc_nvfp4_planted]
 registers = 98
 local_bytes = 0
@@ -436,3 +456,4 @@ shared_bytes = 0
 registers = 8
 local_bytes = 0
 shared_bytes = 0
+
