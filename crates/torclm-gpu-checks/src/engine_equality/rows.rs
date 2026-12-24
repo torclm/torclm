@@ -101,7 +101,13 @@ fn decode(
         .filter(|&i| only.is_none_or(|o| o == i))
         .collect();
     let step = |b: &mut Bench<'_, '_>, rows: Vec<Row>, logit_rows: Vec<usize>| {
-        let batch = StepBatch::with_tables(rows, logit_rows, tables.to_vec()).map_err(text)?;
+        // A step carries the tables of its own requests only.
+        let own: Vec<SeqBlocks> = tables
+            .iter()
+            .filter(|t| rows.iter().any(|r: &Row| r.request == t.request))
+            .cloned()
+            .collect();
+        let batch = StepBatch::with_tables(rows, logit_rows, own).map_err(text)?;
         b.session.step(&batch).map_err(text)
     };
     let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); kept.len()];
