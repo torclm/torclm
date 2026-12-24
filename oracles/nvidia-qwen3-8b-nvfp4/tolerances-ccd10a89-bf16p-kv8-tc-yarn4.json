@@ -1,0 +1,149 @@
+{
+  "reference": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8-yarn4",
+  "second_reference": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8-yarn4-sdpa",
+  "multiplier": 2,
+  "spread": {
+    "gap_shift": 1.8750000596046448,
+    "top1": 0.6676926016807556,
+    "mean_abs": 0.29347549123311195,
+    "nll": 0.047489774876908086,
+    "nll_corpus": 0.005505965647061501,
+    "nll_corpus_standard_error": 0.0033817546095055487
+  },
+  "corpus_limit": "epsilon_nll_corpus is the larger of two terms over the references given (two, or three: first and second, first and third, second and third): twice the widest pairwise standard error of the corpus NLL difference (for each pair sqrt(sum over prompts of S_i^2) / N, S_i the prompt's summed NLL difference on the first reference's greedy ids, N the positions of all prompts), and twice the widest pairwise corpus NLL difference (|sum over prompts of S_i| / N), so the limit is never smaller than twice the gap two correct references show, as every other limit is twice a spread; epsilon_nll_corpus_terms records both terms, their pairs and which set the limit; the engine's numbers play no part (the owner's decisions of 10 and 11 December 2026)",
+  "delta": 4.0,
+  "epsilon": 2.1010194420814514,
+  "epsilon_mean": 0.7564079277457597,
+  "epsilon_nll": 0.12659732345568386,
+  "epsilon_nll_corpus": 0.014991408973680351,
+  "uncertain_gap": 1.0,
+  "plausible_logprob": -10.0,
+  "thresholds_reason": "fixed by the owner before any measurement: gap_shift counts only uncertain positions (reference gap < uncertain_gap) and the mean difference only plausible tokens (reference log-probability > plausible_logprob), because BF16 logits are coarse at large magnitude and move confident gaps and the tail of the top-20 by whole steps without meaning anything",
+  "free_run_consequences": [
+    {
+      "prompt": "01-one-line",
+      "positions": 8,
+      "compared_exactly": 5,
+      "stopped_at_near_tie": 5
+    },
+    {
+      "prompt": "02-long-text",
+      "positions": 64,
+      "compared_exactly": 7,
+      "stopped_at_near_tie": 7
+    },
+    {
+      "prompt": "03-three-turns",
+      "positions": 24,
+      "compared_exactly": 24,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "04-tools",
+      "positions": 62,
+      "compared_exactly": 62,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "05-thinking-on",
+      "positions": 64,
+      "compared_exactly": 26,
+      "stopped_at_near_tie": 26
+    },
+    {
+      "prompt": "06-thinking-off",
+      "positions": 64,
+      "compared_exactly": 64,
+      "stopped_at_near_tie": null
+    },
+    {
+      "prompt": "07-french-chinese",
+      "positions": 46,
+      "compared_exactly": 1,
+      "stopped_at_near_tie": 1
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "positions": 64,
+      "compared_exactly": 0,
+      "stopped_at_near_tie": 0
+    }
+  ],
+  "date": "2026-12-24",
+  "rule": "derived before TorcLM's first comparison; never loosened; a change is a new file saying why",
+  "third_reference": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8-yarn4-tc",
+  "spread_third": {
+    "gap_shift": 1.0,
+    "top1": 0.6079734563827515,
+    "mean_abs": 0.37820396387287986,
+    "nll": 0.06329866172784193,
+    "nll_corpus": 0.0074957044868401755,
+    "nll_corpus_standard_error": 0.004104452867501083
+  },
+  "corpus_standard_errors": [
+    {
+      "pair": [
+        "first",
+        "second"
+      ],
+      "nll_corpus_standard_error": 0.0033817546095055487
+    },
+    {
+      "pair": [
+        "first",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.004104452867501083
+    },
+    {
+      "pair": [
+        "second",
+        "third"
+      ],
+      "nll_corpus_standard_error": 0.003625999653306669
+    }
+  ],
+  "limits_method": "widest_pair",
+  "method": "every limit is twice the widest of the three pairs of references (first and second, first and third, second and third), measure by measure: delta from the largest gap shift, epsilon from the largest top-1 difference, epsilon_mean and epsilon_nll from the largest per-prompt mean and NLL differences, epsilon_nll_corpus from the largest pairwise standard error of the corpus NLL difference; the second and third pair is measured on the first reference's positions and ids (its uncertain positions, plausible ids and greedy ids), with the second's log-probabilities in place of the first's; the second and the third must each pass the rule against the first under these limits; the engine's numbers play no part (the owner's rule of 7 December 2026 for lossy modes); with --corpus-gap-floor, epsilon_nll_corpus is the larger of that and twice the widest pairwise corpus NLL difference (see corpus_limit)",
+  "spread_second_third": {
+    "gap_shift": 2.0,
+    "top1": 1.0505097210407257,
+    "mean_abs": 0.3328246913496253,
+    "nll": 0.03383028671445724,
+    "nll_corpus": 0.0019897388397786737,
+    "nll_corpus_standard_error": 0.003625999653306669
+  },
+  "spread_widest": {
+    "gap_shift": {
+      "value": 2.0,
+      "pair": "second and third"
+    },
+    "top1": {
+      "value": 1.0505097210407257,
+      "pair": "second and third"
+    },
+    "mean_abs": {
+      "value": 0.37820396387287986,
+      "pair": "first and third"
+    },
+    "nll": {
+      "value": 0.06329866172784193,
+      "pair": "first and third"
+    },
+    "nll_corpus_standard_error": {
+      "value": 0.004104452867501083,
+      "pair": "first and third"
+    }
+  },
+  "epsilon_nll_corpus_terms": {
+    "twice_standard_error": {
+      "value": 0.008208905735002166,
+      "pair": "first and third"
+    },
+    "twice_corpus_difference": {
+      "value": 0.014991408973680351,
+      "pair": "first and third"
+    },
+    "set_by": "twice_corpus_difference"
+  }
+}
