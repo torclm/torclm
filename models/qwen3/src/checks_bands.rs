@@ -77,8 +77,14 @@ pub fn fused_bands_match(gpu: &Gpu, model_dir: &Path) -> Result<Option<String>, 
         forward: &forward,
     };
     for rows in ROWS {
-        let route =
-            linear_launch(rows, kernels.linear_route, LinearFormat::Fp8, false).kernel_name();
+        let route = linear_launch(
+            rows,
+            (c.hidden_size, c.hidden_size),
+            kernels.linear_route,
+            LinearFormat::Fp8,
+            false,
+        )
+        .kernel_name();
         let qkv = fused.equals_members(&c, rows, FusedProduct::Qkv)?;
         let gate_up = fused.equals_members(&c, rows, FusedProduct::GateUp)?;
         lines.push(format!(

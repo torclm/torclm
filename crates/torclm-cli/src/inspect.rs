@@ -193,7 +193,7 @@ pub fn run(
     let available = mem_available_bytes()?;
     let sizing = match known_family(dir, overrides)? {
         Ok(family) => {
-            let precision = resolve_precision(precision, &*family)?;
+            let precision = resolve_precision(precision, &*family, false)?;
             let sizing = RunSizing::of(&*family, &ckpt, context, precision.config.kv)?;
             if let Some(note) = family.position_note() {
                 println!("{note}");

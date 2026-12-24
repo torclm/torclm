@@ -245,7 +245,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     let long_context = yarn.is_some() && context >= long_context_needed();
     let workloads =
         parse_workloads(options.workloads.as_deref(), long_context).map_err(CliError::Usage)?;
-    let precision = resolve_precision(options.precision, &*family)?;
+    let precision = resolve_precision(options.precision, &*family, options.reproducible)?;
     // The pool in its type, and the decode yardstick's KV bytes with it (prompt shares stay
     // against the BF16 peak).
     let spec = family.state_spec().with_kv(precision.config.kv);

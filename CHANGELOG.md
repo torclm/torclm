@@ -4,6 +4,10 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- **NVFP4 decode rows on the tensor-core decode kernel** (0.7.0 V4). In the default mode, every projection call of 1 to 16 rows on NVFP4 weights (decode batches, and prompts of 16 tokens or fewer) runs on `gemv_tc_nvfp4` instead of the NVFP4 GEMVs, where the kernel takes the shape (0.6.0's GEMV otherwise); `lm_head` stays on the BF16 GEMV. Each row still gets the bits it gets alone (`engine_batch_rows_equal_alone`). NVFP4 default-mode outputs change, within the bound, and are held to new references made for this route before its first forward pass (`tolerances-ccd10a89-bf16p-kv8-tc.json`, [checks](docs/checks.md)). `--exact` keeps 0.6.0's GEMV route and bits; BF16 and FP8 are unchanged. The start-up line names the route (`decode rows: tc (nvfp4)`), and the prefix cache's root names it too.
+
 ## [0.6.0] - 2026-12-23
 
 Qwen3 with NVFP4 weights. `nvidia/Qwen3-8B-NVFP4` is served and checked: by default its weights are read as 4-bit values and turned back into BF16 in the kernels (W4A16), so a run is, bit for bit, a run of its dequantized BF16 copy, and one request decodes at 38.9 tokens/s instead of 26.8 for the FP8 checkpoints. `--gemm-a fp4` also quantizes the prompts' activations to NVFP4 and multiplies on the FP4 tensor cores (W4A4), which brings a 4K prompt's first token from 1.14 to 0.85 s; it is opt-in. The 14B and 32B checkpoints, NVIDIA's and Red Hat's, run. BF16 and FP8 give 0.5.0's results and speed. Missed and stated below: two W4A16 targets by a few percent and W4A4's first-token target, and NVFP4's first token stays slower than the FP8 checkpoints' ([precision](docs/serving.md#precision), [measuring speed](docs/bench.md#nvfp4-weights-receipts-of-060s-code)).

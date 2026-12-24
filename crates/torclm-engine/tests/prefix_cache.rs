@@ -20,6 +20,7 @@ fn root() -> BlockHash {
         rope: "plain",
         dtype: "bf16",
         precision: "attention_p=bf16",
+        route: "tc (nvfp4)",
         reproducible: false,
     })
 }

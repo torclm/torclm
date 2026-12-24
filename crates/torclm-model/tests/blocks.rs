@@ -11,6 +11,9 @@ use torclm_model::blocks::{
 use torclm_model::rope::rope_table;
 use torclm_model::{ModelError, ModelShape};
 
+/// A served shape (`o_proj` of Qwen3-8B, `[4096][4096]`), which the tc kernel takes.
+const S: (usize, usize) = (4096, 4096);
+
 fn detail(result: Result<(), ModelError>, block: &str) -> String {
     match result {
         Err(ModelError::Shape { block: b, detail }) if b == block => detail,
@@ -52,12 +55,12 @@ fn linear_routes_fp8_weights_to_fp8_kernels() {
     for (rows, route, bf16, fp8) in want {
         let at = format!("{rows} rows, {route:?}");
         assert_eq!(
-            linear_launch(rows, route, LinearFormat::Bf16, false).kernel_name(),
+            linear_launch(rows, S, route, LinearFormat::Bf16, false).kernel_name(),
             bf16,
             "{at}"
         );
         assert_eq!(
-            linear_launch(rows, route, LinearFormat::Fp8, false).kernel_name(),
+            linear_launch(rows, S, route, LinearFormat::Fp8, false).kernel_name(),
             fp8,
             "{at}"
         );
@@ -79,11 +82,12 @@ fn linear_launch_nvfp4_follows_the_route() {
                 LinearKernel::Gemv => ("gemv_nvfp4_reference", "gemv_nvfp4_reference"),
                 LinearKernel::GemvRows => ("gemv_nvfp4_rows", "gemv_nvfp4_rows"),
                 LinearKernel::Mma => ("gemm_mma_nvfp4", "gemm_w4a4"),
+                LinearKernel::Tc => unreachable!("not on these routes"),
             };
             let at = format!("{rows} rows, {route:?}");
-            let got = linear_launch(rows, route, LinearFormat::Nvfp4, false).kernel_name();
+            let got = linear_launch(rows, S, route, LinearFormat::Nvfp4, false).kernel_name();
             assert_eq!(got, w4a16, "{at}, W4A16");
-            let got = linear_launch(rows, route, LinearFormat::Nvfp4, true).kernel_name();
+            let got = linear_launch(rows, S, route, LinearFormat::Nvfp4, true).kernel_name();
             assert_eq!(got, w4a4, "{at}, W4A4");
             if route == GemvForSmallBatches && (1..=16).contains(&rows) {
                 assert_eq!(got, w4a16, "{at}: a decode step is W4A16 in both modes");
@@ -91,7 +95,7 @@ fn linear_launch_nvfp4_follows_the_route() {
             // FP4 activations never reach BF16 or FP8 weights' kernels.
             for format in [LinearFormat::Bf16, LinearFormat::Fp8] {
                 assert_ne!(
-                    linear_launch(rows, route, format, true),
+                    linear_launch(rows, S, route, format, true),
                     LinearLaunch::GemmW4a4
                 );
             }
@@ -113,19 +117,19 @@ fn linear_launch_w8a8_follows_the_route() {
         for route in [GemvForSmallBatches, MmaAlways] {
             let at = format!("{rows} rows, {route:?}");
             let mma = linear_kernel(rows, route) == LinearKernel::Mma;
-            let launch = linear_launch(rows, route, LinearFormat::Fp8, true);
+            let launch = linear_launch(rows, S, route, LinearFormat::Fp8, true);
             assert_eq!(launch == GemmW8a8, mma, "{at}: {launch:?}");
             if !mma {
                 assert!(launch.kernel_name().starts_with("gemv"), "{at}: {launch:?}");
             }
             w8a8 += usize::from(launch == GemmW8a8);
             // Not asked for: W8A16 on the same route.
-            let w8a16 = linear_launch(rows, route, LinearFormat::Fp8, false);
+            let w8a16 = linear_launch(rows, S, route, LinearFormat::Fp8, false);
             assert_ne!(w8a16, GemmW8a8, "{at}");
             assert_eq!(w8a16 == GemmMmaFp8, mma, "{at}");
             // BF16 weights never take it, asked for or not.
             assert_ne!(
-                linear_launch(rows, route, LinearFormat::Bf16, true),
+                linear_launch(rows, S, route, LinearFormat::Bf16, true),
                 GemmW8a8,
                 "{at}"
             );
@@ -134,23 +138,23 @@ fn linear_launch_w8a8_follows_the_route() {
     // Every row count under the reproducible route, rows 0 and 17.. under the default one.
     assert_eq!(w8a8, 74 + 1 + (74 - 17), "W8A8 launches counted");
     assert_eq!(
-        linear_launch(1, MmaAlways, LinearFormat::Fp8, true),
+        linear_launch(1, S, MmaAlways, LinearFormat::Fp8, true),
         GemmW8a8
     );
     assert_eq!(
-        linear_launch(16, MmaAlways, LinearFormat::Fp8, true),
+        linear_launch(16, S, MmaAlways, LinearFormat::Fp8, true),
         GemmW8a8
     );
     assert_eq!(
-        linear_launch(17, GemvForSmallBatches, LinearFormat::Fp8, true),
+        linear_launch(17, S, GemvForSmallBatches, LinearFormat::Fp8, true),
         GemmW8a8
     );
     assert_eq!(
-        linear_launch(16, GemvForSmallBatches, LinearFormat::Fp8, true).kernel_name(),
+        linear_launch(16, S, GemvForSmallBatches, LinearFormat::Fp8, true).kernel_name(),
         "gemv_fp8_rows"
     );
     assert_eq!(
-        linear_launch(1, GemvForSmallBatches, LinearFormat::Fp8, true).kernel_name(),
+        linear_launch(1, S, GemvForSmallBatches, LinearFormat::Fp8, true).kernel_name(),
         "gemv_fp8_reference"
     );
 }
@@ -159,7 +163,7 @@ fn linear_launch_w8a8_follows_the_route() {
 fn linear_routes_decode_batches_to_the_gemv_unless_reproducible() {
     use LinearKernel::{Gemv, GemvRows, Mma};
     use LinearRoute::{GemvForSmallBatches, MmaAlways};
-    assert_eq!(LinearRoute::default(), GemvForSmallBatches);
+    assert_ne!(LinearRoute::default(), GemvForSmallBatches);
     assert_eq!(linear_kernel(1, GemvForSmallBatches), Gemv);
     for rows in [2, 3, 8, 16] {
         assert_eq!(
@@ -332,4 +336,97 @@ fn rope_table_equals_the_reference() {
             );
         }
     }
+}
+
+/// 0.7.0 V4: the launch table, route × rows × format × shape. The default route sends 1 to 16
+/// rows of an NVFP4 projection the tc kernel takes to `gemv_tc_nvfp4` (W4A16, with or without
+/// FP4 activations asked for), shapes it refuses and the formats without a tc kernel to 0.6.0's
+/// GEMV, more rows to the GEMM; `--exact`'s route (`GemvForSmallBatches`) and the reproducible
+/// one launch what 0.6.0 launched, for every format.
+#[test]
+fn linear_launch_table() {
+    use LinearFormat::{Bf16, Fp8, Nvfp4};
+    use LinearRoute::{GemvForSmallBatches, MmaAlways};
+    use torclm_kernels::registry::TcFormats;
+    let tc = LinearRoute::default();
+    assert_eq!(
+        tc,
+        LinearRoute::TcForDecodeRows {
+            formats: TcFormats::NVFP4
+        }
+    );
+    // The fused qkv (6,144 × 4,096), o (4,096 × 4,096), fused gate_up (24,576 × 4,096) and down
+    // (4,096 × 12,288) of Qwen3-8B, then shapes the tc kernel refuses: `k` under 1,024 or not a
+    // multiple of 128, `n` not a multiple of 16.
+    let served = [(6144, 4096), (4096, 4096), (24_576, 4096), (4096, 12_288)];
+    let refused = [(4096, 896), (4096, 4160), (4104, 4096)];
+    let name =
+        |rows, shape, route, format, q| linear_launch(rows, shape, route, format, q).kernel_name();
+    for q in [false, true] {
+        for rows in 1..=16 {
+            let gemv_nvfp4 = if rows == 1 {
+                "gemv_nvfp4_reference"
+            } else {
+                "gemv_nvfp4_rows"
+            };
+            let gemv_bf16 = if rows == 1 {
+                "gemv_reference"
+            } else {
+                "gemv_rows"
+            };
+            let gemv_fp8 = if rows == 1 {
+                "gemv_fp8_reference"
+            } else {
+                "gemv_fp8_rows"
+            };
+            for shape in served {
+                let at = format!("{rows} rows, {shape:?}, quantized {q}");
+                assert_eq!(name(rows, shape, tc, Nvfp4, q), "gemv_tc_nvfp4", "{at}");
+                // `--exact`: 0.6.0's GEMV.
+                assert_eq!(
+                    name(rows, shape, GemvForSmallBatches, Nvfp4, q),
+                    gemv_nvfp4,
+                    "{at}"
+                );
+                // No tc kernel for BF16 (`lm_head` included) and FP8 yet: their GEMV.
+                assert_eq!(name(rows, shape, tc, Bf16, q), gemv_bf16, "{at}");
+                assert_eq!(name(rows, shape, tc, Fp8, q), gemv_fp8, "{at}");
+                // A tc route naming no format is the GEMV route.
+                let none = LinearRoute::TcForDecodeRows {
+                    formats: TcFormats::NONE,
+                };
+                assert_eq!(name(rows, shape, none, Nvfp4, q), gemv_nvfp4, "{at}");
+                // Reproducible: the GEMM.
+                let gemm = if q { "gemm_w4a4" } else { "gemm_mma_nvfp4" };
+                assert_eq!(name(rows, shape, MmaAlways, Nvfp4, q), gemm, "{at}");
+            }
+            for shape in refused {
+                let at = format!("{rows} rows, {shape:?}");
+                assert_eq!(
+                    name(rows, shape, tc, Nvfp4, q),
+                    gemv_nvfp4,
+                    "{at}: falls back"
+                );
+            }
+            // `lm_head` (151,936 × 4,096, BF16) stays on the BF16 GEMV.
+            assert_eq!(name(rows, (151_936, 4096), tc, Bf16, false), gemv_bf16);
+        }
+        // Prompt rows: the GEMM, on every route.
+        for rows in [17, 64, 1143, 4096] {
+            for route in [tc, GemvForSmallBatches, MmaAlways] {
+                let gemm = if q { "gemm_w4a4" } else { "gemm_mma_nvfp4" };
+                assert_eq!(
+                    name(rows, S, route, Nvfp4, q),
+                    gemm,
+                    "{rows} rows, {route:?}"
+                );
+            }
+        }
+    }
+    // The route's kernel and the padding rule: 1 to 16 rows are one kernel class under tc.
+    for rows in 1..=16 {
+        assert_eq!(linear_kernel(rows, tc), LinearKernel::Tc);
+    }
+    assert_eq!(linear_kernel(17, tc), LinearKernel::Mma);
+    assert_eq!(linear_kernel(0, tc), LinearKernel::Mma);
 }

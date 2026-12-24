@@ -566,6 +566,7 @@ fn padding_blocks_are_outside_the_allocator() {
                 rope: "plain",
                 dtype: "bf16",
                 precision: "attention_p=bf16",
+                route: "tc (nvfp4)",
                 reproducible: false,
             });
             BlockAllocator::with_prefix_cache(total, root)

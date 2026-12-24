@@ -167,20 +167,93 @@ pub struct Kernels {
 
 /// How `blocks::linear` chooses a projection's kernel.
 ///
-/// By default ([`LinearRoute::GemvForSmallBatches`]) a step of up to [`gemv::MAX_ROWS`] rows
-/// (decode batches) runs on the GEMV kernels, which stream the weight at nearly the memory's
-/// ceiling: one row on `gemv_reference`, 2 to 16 on `gemv_rows`, which gives each row the bits
-/// `gemv_reference` gives it alone. More rows (prompts) go to the tensor-core GEMM (`gemm_mma`).
-/// The GEMV adds in another order than the GEMM, so a row's result then depends on whether its
-/// step had more than 16 rows. [`LinearRoute::MmaAlways`] sends every row to the GEMM, whose bits
-/// for a row do not depend on the rows beside it: the reproducible mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// By default ([`LinearRoute::TcForDecodeRows`], 0.7.0) a call of up to [`gemv::MAX_ROWS`] rows
+/// (decode batches, and prompts of 16 tokens or fewer) runs on the tensor-core decode kernel
+/// (`gemv_tc_<format>`) when the weight's format is one of the route's [`TcFormats`] and the
+/// kernel takes the shape (`gemv_tc::accepts`), else on 0.6.0's GEMV kernels. Either way each row
+/// gets the bits it gets alone. More rows (prompts) go to the tensor-core GEMM (`gemm_mma`).
+///
+/// [`LinearRoute::GemvForSmallBatches`] (`--exact`) keeps 0.6.0's GEMV kernels for every format:
+/// one row on `gemv_reference`, 2 to 16 on `gemv_rows`, which gives each row the bits
+/// `gemv_reference` gives it alone. The GEMV and the tc kernel add in another order than the
+/// GEMM, so on both routes a row's result depends on whether its step had more than 16 rows.
+/// [`LinearRoute::MmaAlways`] sends every row to the GEMM, whose bits for a row do not depend on
+/// the rows beside it: the reproducible mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinearRoute {
-    /// Up to 16 rows on the GEMV kernels, more on the tensor-core GEMM (the default).
-    #[default]
+    /// Up to 16 rows on the tensor-core decode kernel for the formats named, on the GEMV
+    /// kernels for the others, more on the tensor-core GEMM (the default).
+    TcForDecodeRows {
+        /// The weight formats whose calls of up to 16 rows take the tc kernel.
+        formats: TcFormats,
+    },
+    /// Up to 16 rows on the GEMV kernels, more on the tensor-core GEMM (`--exact`: 0.6.0's
+    /// route).
     GemvForSmallBatches,
     /// Every row on the tensor-core GEMM, so a row's result never depends on the batch.
     MmaAlways,
+}
+
+impl Default for LinearRoute {
+    /// [`LinearRoute::TcForDecodeRows`] over every format that has a tc kernel
+    /// ([`TcFormats::ALL`]).
+    fn default() -> Self {
+        LinearRoute::TcForDecodeRows {
+            formats: TcFormats::ALL,
+        }
+    }
+}
+
+impl LinearRoute {
+    /// The route's name, as the start-up line and the prefix cache's root spell it: `tc (nvfp4)`,
+    /// `gemv`, `gemm`.
+    pub fn as_str(self) -> String {
+        match self {
+            LinearRoute::TcForDecodeRows { formats } => format!("tc ({formats})"),
+            LinearRoute::GemvForSmallBatches => "gemv".to_string(),
+            LinearRoute::MmaAlways => "gemm".to_string(),
+        }
+    }
+}
+
+/// A set of weight formats with a tensor-core decode kernel (`gemv_tc`): which formats
+/// [`LinearRoute::TcForDecodeRows`] sends to it. NVFP4 only in 0.7.0 V4; FP8 and BF16 join with
+/// their kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TcFormats(u8);
+
+impl TcFormats {
+    /// No format.
+    pub const NONE: TcFormats = TcFormats(0);
+    /// NVFP4 weights (`gemv_tc_nvfp4`).
+    pub const NVFP4: TcFormats = TcFormats(1);
+    /// Every format with a tc kernel today.
+    pub const ALL: TcFormats = TcFormats::NVFP4;
+
+    /// True when every format of `other` is in `self`.
+    pub const fn contains(self, other: TcFormats) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// True when the set holds no format.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// The formats' names, comma separated (`nvfp4`), `none` for the empty set.
+impl std::fmt::Display for TcFormats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_empty() {
+            return f.write_str("none");
+        }
+        let names: Vec<&str> = [(TcFormats::NVFP4, "nvfp4")]
+            .into_iter()
+            .filter(|(bit, _)| self.contains(*bit))
+            .map(|(_, name)| name)
+            .collect();
+        f.write_str(&names.join(", "))
+    }
 }
 
 /// The precision of the attention weights `p` of prompt rows, which picks the prompt attention
@@ -287,7 +360,7 @@ impl GemmInput {
 
 impl Kernels {
     /// Loads every module from the artifact compiled into this program, with
-    /// [`LinearRoute::GemvForSmallBatches`], [`AttentionP::Bf16`], [`GemmInput::Bf16`] and plain
+    /// the default [`LinearRoute`], [`AttentionP::Bf16`], [`GemmInput::Bf16`] and plain
     /// launches (no PDL, [`set_pdl`](Self::set_pdl)).
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
         Ok(Self {
@@ -319,7 +392,7 @@ impl Kernels {
             kv_fp8: KvFp8Kernels::load(ctx)?,
             pdl_probe: PdlProbeKernels::load(ctx)?,
             fp4mma_probe: Fp4mmaProbeKernels::load(ctx)?,
-            linear_route: LinearRoute::GemvForSmallBatches,
+            linear_route: LinearRoute::default(),
             attention_p: AttentionP::Bf16,
             gemm_a: GemmInput::Bf16,
             pdl: false,

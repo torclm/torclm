@@ -47,6 +47,30 @@ pub enum WeightFormat {
 }
 
 impl WeightFormat {
+    /// The format `blocks::linear` picks a projection's kernel family by.
+    pub fn linear_format(self) -> crate::blocks::LinearFormat {
+        use crate::blocks::LinearFormat;
+        match self {
+            WeightFormat::Bf16 => LinearFormat::Bf16,
+            WeightFormat::Fp8Block128 | WeightFormat::Fp8PerTensor => LinearFormat::Fp8,
+            WeightFormat::Nvfp4 => LinearFormat::Nvfp4,
+        }
+    }
+
+    /// The start-up line naming the linear route's decode rows for weights of this format:
+    /// `decode rows: tc (nvfp4)` when `route` sends them to the tensor-core decode kernel,
+    /// `decode rows: gemv` on the GEMV kernels, `decode rows: gemm (reproducible)` under
+    /// the reproducible route.
+    pub fn decode_rows_line(self, route: torclm_kernels::registry::LinearRoute) -> String {
+        use torclm_kernels::registry::LinearRoute;
+        if crate::blocks::decode_rows_on_tc(route, self.linear_format()) {
+            format!("decode rows: {}", route.as_str())
+        } else if route == LinearRoute::MmaAlways {
+            "decode rows: gemm (reproducible)".to_string()
+        } else {
+            "decode rows: gemv".to_string()
+        }
+    }
     /// The start-up line naming the format (`weights bf16`, `weights fp8 e4m3, 128x128 block
     /// scales`, `weights fp8 e4m3, per-tensor scales`), printed beside the precision line.
     pub fn line(&self) -> String {

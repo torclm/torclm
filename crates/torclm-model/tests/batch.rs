@@ -440,7 +440,11 @@ fn decode(request: u64, position: u32) -> Row {
 fn route_is_kept_by_padding() {
     // Every limit the engine accepts (1 to 64 running requests) and every row count a bucket
     // holds under it.
-    for route in [LinearRoute::GemvForSmallBatches, LinearRoute::MmaAlways] {
+    for route in [
+        LinearRoute::default(),
+        LinearRoute::GemvForSmallBatches,
+        LinearRoute::MmaAlways,
+    ] {
         for max_running in 1..=MAX_LOGIT_ROWS {
             for r in 1..=max_running {
                 let Some(bucket) = row_bucket(r, max_running) else {

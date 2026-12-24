@@ -14,7 +14,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use torclm_kernels::registry::Kernels;
+use torclm_kernels::registry::{Kernels, LinearRoute};
 
 pub use torclm_kernels::registry::{AttentionP, GemmInput, Projection};
 
@@ -367,6 +367,22 @@ impl PrecisionConfig {
     pub fn apply(&self, kernels: &mut Kernels) {
         kernels.attention_p = self.attention_p;
         kernels.gemm_a = self.gemm_a;
+    }
+
+    /// The linear route this configuration serves with (0.7.0): the reproducible mode
+    /// (`reproducible`) sends every projection to the GEMM ([`LinearRoute::MmaAlways`]);
+    /// `--exact` ([`is_exact`](Self::is_exact)) keeps 0.6.0's GEMV kernels for decode rows
+    /// ([`LinearRoute::GemvForSmallBatches`], the owner's decision of 24 December 2026); every
+    /// other configuration takes the default route, decode rows on the tensor-core decode kernel
+    /// for the formats that have one ([`LinearRoute::TcForDecodeRows`]).
+    pub fn route(&self, reproducible: bool) -> LinearRoute {
+        if reproducible {
+            LinearRoute::MmaAlways
+        } else if self.is_exact() {
+            LinearRoute::GemvForSmallBatches
+        } else {
+            LinearRoute::default()
+        }
     }
 
     /// The configuration `kernels` runs over a KV pool of type `kv`.

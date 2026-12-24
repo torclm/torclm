@@ -286,16 +286,19 @@ impl PrecisionArgs {
 pub struct Precision {
     /// The configuration the model is served with.
     pub config: PrecisionConfig,
-    /// `precision …`, the line saying what `auto` chose and why (when it chose), and the KV
-    /// cache's type with its bytes a token.
+    /// `precision …`, the line saying what `auto` chose and why (when it chose), the KV
+    /// cache's type with its bytes a token, and the decode rows' route (`decode rows: tc
+    /// (nvfp4)`, 0.7.0).
     pub lines: Vec<String>,
 }
 
-/// Resolves `request` for the checkpoint `family` opened (its weight format decides `auto`); a
+/// Resolves `request` for the checkpoint `family` opened (its weight format decides `auto`),
+/// served in the reproducible mode or not (`reproducible`, which the route line names); a
 /// refusal exits 64.
 pub fn resolve_precision(
     request: PrecisionRequest,
     family: &dyn Family,
+    reproducible: bool,
 ) -> Result<Precision, CliError> {
     let weights = family.weight_format();
     let config = PrecisionConfig::resolve_for(request, weights, family.fp4_refusal().as_deref())?;
@@ -303,6 +306,7 @@ pub fn resolve_precision(
     lines.extend(PrecisionConfig::auto_line(request, weights));
     let bytes = family.state_spec().with_kv(config.kv).bytes_per_token();
     lines.push(config.kv.line(bytes));
+    lines.push(weights.decode_rows_line(config.route(reproducible)));
     Ok(Precision { config, lines })
 }
 

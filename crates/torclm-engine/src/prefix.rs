@@ -53,7 +53,8 @@ pub fn checkpoint_name(dir: &Path) -> Result<String, EngineError> {
 
 /// The chain root for `checkpoint` ([`checkpoint_name`]) served with the RoPE settings `rope`
 /// ([`rope_settings`]), under `precision` (spelled as its start-up line spells it; its KV cache
-/// type is also the root's element type), in the reproducible mode or not.
+/// type is also the root's element type), in the reproducible mode or not, and the linear route
+/// both give ([`PrecisionConfig::route`]).
 pub fn prefix_root(
     checkpoint: &str,
     rope: &str,
@@ -65,6 +66,7 @@ pub fn prefix_root(
         rope,
         dtype: precision.kv.as_str(),
         precision: &precision.to_string(),
+        route: &precision.route(reproducible).as_str(),
         reproducible,
     })
 }

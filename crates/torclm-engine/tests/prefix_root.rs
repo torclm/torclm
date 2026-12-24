@@ -218,3 +218,46 @@ fn prefix_root_names_the_gemm_a_mode() {
         assert_eq!(w4a4, at(GemmInput::Fp4, reproducible), "one mode, one root");
     }
 }
+
+#[test]
+fn prefix_root_names_route() {
+    // 0.7.0 V4: the linear route is a part of the root, spelled as the start-up line spells it,
+    // so blocks computed with decode rows on the tc kernel never meet blocks of 0.6.0's GEMV
+    // route, or of the reproducible GEMM route, of the same checkpoint.
+    use torclm_cache::{BlockHash, RootParts};
+    use torclm_kernels::registry::LinearRoute;
+    let checkpoint = "folder m; config.json sha256 nvfp4";
+    let parts = |precision: PrecisionConfig, route: &str, reproducible| {
+        BlockHash::root(&RootParts {
+            checkpoint,
+            rope: ROPE_AS_CONFIGURED,
+            dtype: precision.kv.as_str(),
+            precision: &precision.to_string(),
+            route,
+            reproducible,
+        })
+    };
+    assert_eq!(D.route(false), LinearRoute::default());
+    assert_eq!(D.route(false).as_str(), "tc (nvfp4)");
+    assert_eq!(PrecisionConfig::EXACT.route(false).as_str(), "gemv");
+    assert_eq!(D.route(true).as_str(), "gemm");
+    for (precision, reproducible) in [
+        (D, false),
+        (D, true),
+        (PrecisionConfig::EXACT, false),
+        (PrecisionConfig::EXACT, true),
+    ] {
+        let root = prefix_root(checkpoint, ROPE_AS_CONFIGURED, precision, reproducible);
+        let route = precision.route(reproducible).as_str();
+        assert_eq!(root, parts(precision, &route, reproducible), "{route}");
+        for other in ["tc (nvfp4)", "gemv", "gemm"] {
+            if other != route {
+                assert_ne!(
+                    root,
+                    parts(precision, other, reproducible),
+                    "{route} vs {other}"
+                );
+            }
+        }
+    }
+}

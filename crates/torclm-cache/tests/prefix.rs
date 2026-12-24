@@ -12,6 +12,7 @@ const PARTS: RootParts<'static> = RootParts {
     rope: "plain",
     dtype: "bf16",
     precision: "attention_p=bf16",
+    route: "tc (nvfp4)",
     reproducible: false,
 };
 
@@ -45,12 +46,12 @@ fn names_are_a_chain_from_the_root() {
     // of encoding (which a later on-disk cache would depend on) fails here.
     assert_eq!(
         hex(root().to_bytes()),
-        "a9c884f50580c913196fb0cb083ca65a5d2ad97d62ee573fdf09a4aea24872dc"
+        "22104a369c2688715e88f11b4f2fcc0544c7cefd449c89ad25b48b4cd9ddd2af"
     );
     let first: Vec<u32> = (0..16).collect();
     assert_eq!(
         hex(chain_hashes(root(), &first)[0].to_bytes()),
-        "0970db6300834df7999bdca29bf9ce3f6b5787efe3927648df59d78cd428812c"
+        "690e6cef437766e14f32439956baade0670ba5e7350c5fd7c755147fefdedc7f"
     );
 
     // Every part of the root counts, and the encoding is unambiguous.
@@ -78,6 +79,15 @@ fn names_are_a_chain_from_the_root() {
         },
         RootParts {
             reproducible: true,
+            ..PARTS
+        },
+        RootParts {
+            route: "gemv",
+            ..PARTS
+        },
+        RootParts {
+            precision: "attention_p=bf16tc (nvfp4)",
+            route: "",
             ..PARTS
         },
         RootParts {

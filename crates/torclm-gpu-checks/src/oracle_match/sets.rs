@@ -166,6 +166,20 @@ mod tests {
     }
 
     #[test]
+    fn the_nvfp4_tc_route_finds_its_tolerances() {
+        // 0.7.0 V4: the default mode's NVFP4 run keeps the first references' folder and takes the
+        // tc route's tolerances (V3: third reference `-bf16p-kv8-tc`, YaRN `-yarn4-tc`).
+        let dir = "o/r-bf16p-kv8";
+        let tol = "o/tolerances-r-bf16p-kv8-tc.json";
+        let (folder, tolerances) = SETS[0].paths(dir, tol, false, &|_: &Path| false);
+        assert_eq!(folder, PathBuf::from(format!("{dir}-yarn4")));
+        assert_eq!(
+            tolerances,
+            PathBuf::from("o/tolerances-r-bf16p-kv8-tc-yarn4.json")
+        );
+    }
+
+    #[test]
     fn a_later_standard_file_leaves_a_set_on_its_own_latest() {
         let have = |names: &'static [&'static str]| {
             move |p: &Path| names.iter().any(|n| p == Path::new(n))
