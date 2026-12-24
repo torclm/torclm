@@ -162,15 +162,12 @@ pub(super) fn toggles(session: &mut Session<'_>, blocks: &mut Blocks) -> Result<
     for (i, (label, reproducible, pdl_on)) in steps.into_iter().enumerate() {
         session.set_reproducible(reproducible);
         session.set_pdl(pdl_on);
-        let route = if reproducible {
-            LinearRoute::MmaAlways
-        } else {
-            LinearRoute::default()
-        };
+        // The precision's route (W4A4 keeps the GEMV for decode rows, 0.7.0 V4b).
+        let route = session.precision().route(reproducible);
         if mode(session)? != (route, pdl_on) {
             return Err(format!(
-                "{label}: the graphs are captured for {:?}, the session runs {route:?} with PDL \
-                 {pdl_on}",
+                "{label}: the graphs are captured for {:?}, the session should run {route:?} \
+                 with PDL {pdl_on}",
                 mode(session)?
             ));
         }
