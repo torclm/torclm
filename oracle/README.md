@@ -502,6 +502,52 @@ cargo xtask oracle-sensitivity --reference <rev>-bf16p-<cfg> --nudged <rev>-bf16
 cargo xtask oracle-quality --reference <fp32r> --candidate <rev>-[kv8a4-]quality --out quality-<rev8>[-kv8a4].json
 ```
 
+## The tensor-core decode route (0.7.0)
+
+From 0.7.0 the default mode runs an NVFP4 checkpoint's decode rows (a projection call of 1 to 16
+rows) on the tensor-core kernel `gemv_tc_nvfp4` (`crates/torclm-kernels/src/gemv_tc.rs`), whose
+order of additions is not the GEMV's; `--exact` keeps 0.6.0's GEMV and its references. The
+default-mode set of `nvidia/Qwen3-8B-NVFP4` therefore gets a new third reference, the one that
+computes as the GPU does, made and pushed before the engine's first forward pass on that route:
+
+- **`--decode-route tc`** (`gemv_tc_route.py`), with `--attention torclm_gemm_bf16p` on the
+  dequantized NVFP4 copy (W4A16): every projection call of 16 rows or fewer takes the kernel's
+  order: `k` in super-chunks of 128 values, warp `v` of `8 S` taking super-chunks `v, v + 8 S,
+  ...` as eight 16-deep MMA steps each (step `s` of half `h`: values `32 t + 16 h + 4 s + j`)
+  into one FP32 accumulator, the warps' partials added in FP32 in warp order, then the `S`
+  ranks' sums in rank order, one rounding to BF16. `S` is the fused launch's (`gemv_tc::splits`:
+  q, k, v as one 6,144 × 4,096 weight and gate, up as one 24,576 × 4,096 take 2; o and down
+  take 4). A Triton kernel issues one `tl.dot` of 16 values per MMA step, as `gemm_route.py`
+  does; `tc_order` is the plain model with float64 partials, exact when every step is.
+  `lm_head` keeps the BF16 GEMV order (`gemv_route.py`), as the engine does until BF16 has its
+  own tensor-core kernel; calls of 17 rows and more stay on the GEMM order. The manifest
+  records `decode_route` (`"tc"`), `gemv_tc_route_py_sha256` and `gemv_route_py_sha256`.
+- **Its route nudge**: the same with `--nudge-route` (decode rows on the GEMV order instead),
+  the route the engine takes under `--exact` and for a shape the tensor-core kernel does not
+  take.
+- The first reference, the sdpa reference and the RoPE nudge do not depend on the route: the
+  set reuses 0.6.0's (`<rev>-bf16p-kv8`, `-sdpa`, `-nudge`), and the two new runs are
+  teacher-forced from that first reference.
+
+Before any reference was made, `gemv_tc_route_linear` was compared with the engine's
+`gemv_tc_nvfp4` on the served shapes (1, 5 and 16 rows, two input distributions), bit for bit;
+the criterion, fixed before the measurement, was zero differing outputs (the figures are in the
+pull request that added this section). `test_gemv_tc_route.py` checks the split rule against the
+engine's, the hand-built cases of the engine's `order.rs` (where only the order of the warps and
+ranks decides the bits), the Triton kernel against the plain model where every step is exact,
+row invariance, and the routing by fused shape.
+
+Folders `<rev>-bf16p-kv8-tc`, `-tc-route` and their YaRN twins `<rev>-bf16p-kv8-yarn4-tc`,
+`-yarn4-tc-route`; tolerances `tolerances-<rev8>-bf16p-kv8-tc[-yarn4].json` and their
+`.sensitivity.json`:
+
+```
+python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 --attention torclm_gemm_bf16p --decode-route tc --teacher-forced-from <rev>-bf16p-kv8 --out <rev>-bf16p-kv8-tc
+python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 --attention torclm_gemm_bf16p --decode-route tc --nudge-route --teacher-forced-from <rev>-bf16p-kv8 --out <rev>-bf16p-kv8-tc-route
+cargo xtask oracle-tolerances --reference <rev>-bf16p-kv8 --second <rev>-bf16p-kv8-sdpa --third <rev>-bf16p-kv8-tc --widest-pair --corpus-gap-floor --out tolerances-<rev8>-bf16p-kv8-tc.json
+cargo xtask oracle-sensitivity --reference <rev>-bf16p-kv8 --nudged <rev>-bf16p-kv8-nudge --nudged <rev>-bf16p-kv8-tc-route --second <rev>-bf16p-kv8-sdpa --third <rev>-bf16p-kv8-tc --tolerances tolerances-<rev8>-bf16p-kv8-tc.json --out tolerances-<rev8>-bf16p-kv8-tc.sensitivity.json
+```
+
 ## Long contexts: YaRN
 
 Qwen3 reaches 131,072 positions only with YaRN, a change of the RoPE frequencies (Qwen's model
