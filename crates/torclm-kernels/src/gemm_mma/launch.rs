@@ -110,6 +110,53 @@ impl GemmMmaKernels {
         .map_err(text(kernel))
     }
 
+    /// `y = swiglu(x . w^T)` (`gemm_mma_large_swiglu`): `x` is `m x k`, `w` the stacked gate/up
+    /// weight (`2 inter x k`: the `inter` gate rows, then the `inter` up rows), `y` the activation
+    /// (`m x inter`), each value `round(round(silu(g)) * u)` of `g` and `u` as
+    /// [`matmul_t`](Self::matmul_t) rounds them: the bits of `matmul_t` then `swiglu_apply`, with
+    /// no `gate_up` product written. For prompts (more than 16 rows; any `m` computes the same
+    /// bits). Asynchronous: ordered on `stream`.
+    ///
+    /// Refused ([`GpuError::KernelLaunch`]), with nothing launched, when `k` is zero or not a
+    /// multiple of 32, `inter` zero or not a multiple of 64, `m` above [`MAX_ROWS`], a buffer is
+    /// shorter than it needs (`x`: `m * k`, `w`: `2 inter * k`, `y`: `m * inter`), `x` or `w` does
+    /// not start on a 16-byte boundary, or the grid does not fit 32 bits. With `m` zero nothing is
+    /// launched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_swiglu(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        w: &DeviceBuffer<Bf16>,
+        m: usize,
+        inter: usize,
+        k: usize,
+        y: &mut DeviceBuffer<Bf16>,
+    ) -> Result<(), GpuError> {
+        let kernel = "gemm_mma_large_swiglu";
+        let fail = |detail: String| GpuError::KernelLaunch { kernel, detail };
+        let Some(blocks) = swiglu_grid(m, inter, k, (x.len(), w.len(), y.len())).map_err(fail)?
+        else {
+            return Ok(());
+        };
+        for (name, address) in [("x", x.cu_deviceptr()), ("w", w.cu_deviceptr())] {
+            if misaligned(address) {
+                return Err(fail(format!(
+                    "{name} starts at an address that is not a multiple of {ALIGNMENT}"
+                )));
+            }
+        }
+        let launch = LaunchConfig1D::new(blocks, LARGE_THREADS, LARGE_SHARED_BYTES as u32);
+        let prepared = self
+            .module
+            .prepare_gemm_mma_large_swiglu(launch)
+            .map_err(text(kernel))?;
+        crate::launches::record();
+        self.module
+            .gemm_mma_large_swiglu(stream, &prepared, x, w, m as u64, inter as u64, k as u64, y)
+            .map_err(text(kernel))
+    }
+
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
         INFO.kernels

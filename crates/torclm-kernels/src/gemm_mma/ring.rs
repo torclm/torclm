@@ -5,7 +5,10 @@
 use cuda_device::async_copy::{cp_async_cg_zfill_16, cp_async_commit_group};
 use cuda_device::shared::cvta_generic_to_shared_u32;
 
-use super::tiling::{K_TILE, LARGE_THREADS, ROW_CHUNKS, ROW_WORDS, chunk_word};
+use super::tiling::{
+    K_TILE, LARGE_STAGES, LARGE_THREADS, LARGE_TILE_M, LARGE_TILE_N, ROW_CHUNKS, ROW_WORDS,
+    chunk_word, swiglu_weight_row,
+};
 use crate::Bf16;
 
 /// Starts the copy of chunk `q` of stage row `row` from row `src_row` of `src` (rows of `k`
@@ -117,6 +120,62 @@ pub(crate) unsafe fn issue_ring<const ROWS_A: usize, const ROWS_B: usize, const 
             let r = row + c * step;
             // SAFETY: r < ROWS_B, a row of the B stage, inside the ring; as above for w.
             unsafe { copy_chunk(b_stage, r, q, w, col0 + r, n, k, k0) };
+            c += 1;
+        }
+    }
+    // SAFETY: commits this thread's own copies only.
+    unsafe { cp_async_commit_group() };
+}
+
+/// [`issue_ring`] for `gemm_mma_large_swiglu` (`gemm_mma_large`'s rings): the same copies of `x`;
+/// stage row `r` of `w` is row [`swiglu_weight_row`] of the stacked gate/up weight (`ops.n` is
+/// `2 inter`), so the block's 128 stage rows are the gate and up rows of its 64 activation
+/// columns, from `col0`.
+///
+/// # Safety
+/// As [`issue_ring`] for `gemm_mma_large`'s instance, with `col0 + 64 <= inter` and `w` holding
+/// `2 inter` rows.
+#[inline(always)]
+pub(crate) unsafe fn issue_ring_swiglu(
+    t: usize,
+    tiles: usize,
+    tid: usize,
+    (row0, col0): (usize, usize),
+    (a_ring, b_ring): (*mut u32, *mut u32),
+    ops: &Operands,
+) {
+    if t < tiles {
+        let stage = t % LARGE_STAGES;
+        let (row, q, k0) = (tid / ROW_CHUNKS, tid % ROW_CHUNKS, t * K_TILE);
+        let step = LARGE_THREADS as usize / ROW_CHUNKS;
+        let a_stage = a_ring.wrapping_add(stage * LARGE_TILE_M * ROW_WORDS);
+        let b_stage = b_ring.wrapping_add(stage * LARGE_TILE_N * ROW_WORDS);
+        let (x, w, m, n, k) = (ops.x, ops.w, ops.m, ops.n, ops.k);
+        let inter = n / 2;
+        let mut c = 0usize;
+        while c < LARGE_TILE_M / 64 {
+            let r = row + c * step;
+            // SAFETY: as in `issue_ring`.
+            unsafe { copy_chunk(a_stage, r, q, x, row0 + r, m, k, k0) };
+            c += 1;
+        }
+        let mut c = 0usize;
+        while c < LARGE_TILE_N / 64 {
+            let r = row + c * step;
+            // SAFETY: r < 128, a row of the B stage; the weight row is below 2 inter = n (the
+            // caller's col0 + 64 <= inter), inside w (n * k values, launch contract).
+            unsafe {
+                copy_chunk(
+                    b_stage,
+                    r,
+                    q,
+                    w,
+                    swiglu_weight_row(r, col0, inter),
+                    n,
+                    k,
+                    k0,
+                )
+            };
             c += 1;
         }
     }

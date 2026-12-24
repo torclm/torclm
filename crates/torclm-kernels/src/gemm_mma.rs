@@ -24,6 +24,14 @@
 //!   multiprocessor. Each row of `w` loaded serves 256 rows of
 //!   `x`; on the deep product that measured faster at 2,048 rows and more.
 //!
+//! - `gemm_mma_large_swiglu` (0.7.0 V4b, BF16 weights, a prompt's `gate_up`): `gemm_mma_large`
+//!   on the stacked gate/up weight with SwiGLU in the epilogue: a block's `B` stages hold the gate
+//!   and the up rows of 64 activation columns ([`swiglu_weight_row`]), so a thread holds both
+//!   accumulators of each output and writes the activation (`inter` wide) instead of the
+//!   `gate_up` product (twice as wide), which the separate `swiglu_apply` pass would read back.
+//!   The bits of `gate_up` on any configuration then `swiglu_apply`
+//!   (`gemm_mma_swiglu_equals_unfused`).
+//!
 //! In both, a stage holds rows of 32 values (64 bytes, four 16-byte chunks); chunk `q` of row
 //! `r` is stored at chunk `q ^ ((r / 2) % 4)` of its row (an XOR swizzle), so the eight rows an
 //! `ldmatrix` phase reads fall in eight different groups of four banks: no bank conflict, and
@@ -53,21 +61,28 @@ use crate::registry::ModuleInfo;
 /// This module in the [registry](crate::registry).
 pub const INFO: ModuleInfo = ModuleInfo {
     name: "gemm_mma",
-    kernels: &["gemm_mma_small", "gemm_mma_large", "gemm_mma_deep"],
+    kernels: &[
+        "gemm_mma_small",
+        "gemm_mma_large",
+        "gemm_mma_deep",
+        "gemm_mma_large_swiglu",
+    ],
 };
 
+pub(crate) mod main_loop;
 pub(crate) mod ring;
 pub(crate) mod tiling;
 pub(crate) use tiling::tile_in_groups;
 
+use main_loop::large_main_loop;
 use ring::{Operands, copy_chunk, issue_ring, x4_address};
 
 use tiling::*;
 pub use tiling::{
     Config, DEEP_K_OVER_N_ABOVE, DEEP_MIN_ROWS, DEEP_SHARED_BYTES, DEEP_STAGES, DEEP_TILE_M,
     DEEP_TILE_N, GROUP_M, K_TILE, LARGE_SHARED_BYTES, LARGE_STAGES, LARGE_THREADS, LARGE_TILE_M,
-    LARGE_TILE_N, MAX_ROWS, SMALL_MAX_ROWS, SMALL_STAGES, SMALL_THREADS, SMALL_TILE_N, config,
-    deep_tile, large_tile,
+    LARGE_TILE_N, MAX_ROWS, SMALL_MAX_ROWS, SMALL_STAGES, SMALL_THREADS, SMALL_TILE_N,
+    SWIGLU_TILE_N, config, deep_tile, large_tile, swiglu_tile, swiglu_weight_row,
 };
 
 #[cuda_module]
@@ -234,110 +249,10 @@ mod kernels {
             (warp / LARGE_WARPS_N) * WARP_M,
             (warp % LARGE_WARPS_N) * WARP_N,
         );
-        // The rings, in the dynamic shared memory of the launch (LARGE_SHARED_BYTES, 16-byte
-        // aligned): A's LARGE_A_RING words, then B's.
-        let a_ring = DynamicSharedArray::<u32, 16>::get();
-        let b_ring = a_ring.wrapping_add(LARGE_A_RING);
         let tiles = k / K_TILE;
         let ops = Operands { x, w, m, n, k };
 
-        let mut acc = [[0.0f32; 4]; WARP_TILES_M * WARP_TILES_N];
-        let mut t = 0usize;
-        while t < LARGE_STAGES - 1 {
-            // SAFETY: tid < 256 (the block), the kernel's rings, the launch contract and host
-            // checks on ops; tiles 0..LARGE_STAGES - 1, before any read.
-            unsafe {
-                issue_ring::<LARGE_TILE_M, LARGE_TILE_N, LARGE_STAGES>(
-                    t,
-                    tiles,
-                    tid,
-                    (row0, col0),
-                    (a_ring, b_ring),
-                    &ops,
-                )
-            };
-            t += 1;
-        }
-        t = 0;
-        while t < tiles {
-            // SAFETY: waits for this thread's own groups; LARGE_PENDING is a constant. The barrier
-            // makes every thread's copies of tile t visible and ends the reads of tile t - 1's
-            // stage, which the issue below overwrites.
-            unsafe { cp_async_wait_group(LARGE_PENDING) };
-            thread::sync_threads();
-            let ring = (a_ring, b_ring);
-            // SAFETY: as above; the stage it fills is tile t - 1's, whose reads the barrier above
-            // ended.
-            unsafe {
-                issue_ring::<LARGE_TILE_M, LARGE_TILE_N, LARGE_STAGES>(
-                    t + LARGE_STAGES - 1,
-                    tiles,
-                    tid,
-                    (row0, col0),
-                    ring,
-                    &ops,
-                )
-            };
-
-            let stage = t % LARGE_STAGES;
-            let a_stage = a_ring.wrapping_add(stage * LARGE_A_STAGE) as *const u32;
-            let b_stage = b_ring.wrapping_add(stage * LARGE_B_STAGE) as *const u32;
-            let mut sub = 0usize;
-            #[unroll]
-            while sub < K_TILE / MMA_K {
-                // SAFETY: the whole warp, converged (tiles is one value for all
-                // threads); rows warp_row + 16 i + 15 < 128 and warp_col + 16 p + 15 < 128 are
-                // inside the stages, copied and waited for before the barrier above.
-                let (a, b) = unsafe {
-                    let mut a = [[0u32; 4]; WARP_TILES_M];
-                    let mut i = 0usize;
-                    #[unroll]
-                    while i < WARP_TILES_M {
-                        a[i] = ldmatrix_x4_shared_u32(x4_address(
-                            a_stage,
-                            warp_row + i * MMA_M,
-                            sub,
-                            lane,
-                        ));
-                        i += 1;
-                    }
-                    let mut b = [[0u32; 4]; WARP_TILES_N / 2];
-                    let mut p = 0usize;
-                    #[unroll]
-                    while p < WARP_TILES_N / 2 {
-                        b[p] = ldmatrix_x4_shared_u32(x4_address(
-                            b_stage,
-                            warp_col + p * 2 * MMA_N,
-                            sub,
-                            lane,
-                        ));
-                        p += 1;
-                    }
-                    (a, b)
-                };
-                let mut i = 0usize;
-                #[unroll]
-                while i < WARP_TILES_M {
-                    let mut j = 0usize;
-                    #[unroll]
-                    while j < WARP_TILES_N {
-                        let pair = b[j / 2];
-                        let frag = if j.is_multiple_of(2) {
-                            [pair[0], pair[2]]
-                        } else {
-                            [pair[1], pair[3]]
-                        };
-                        let at = i * WARP_TILES_N + j;
-                        // SAFETY: the whole warp, converged, fragments in ldmatrix's layout.
-                        acc[at] = unsafe { mma_tile::mma(acc[at], a[i], frag) };
-                        j += 1;
-                    }
-                    i += 1;
-                }
-                sub += 1;
-            }
-            t += 1;
-        }
+        let acc = large_main_loop::<false>(tid, (row0, col0), (warp_row, warp_col), tiles, &ops);
 
         let mut i = 0usize;
         #[unroll]
@@ -359,6 +274,89 @@ mod kernels {
                         unsafe {
                             *y.get_unchecked_mut(row * n + col) =
                                 Bf16::from_f32(acc[i * WARP_TILES_N + j][e]);
+                        }
+                    }
+                    e += 1;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    /// `gemm_mma_large_swiglu` (0.7.0 V4b): `gemm_mma_large` on the stacked gate/up weight `w`
+    /// (`2 inter x k`) with SwiGLU in its epilogue. Block `b` computes the 128 x 64 tile of the
+    /// activation `y` (`m x inter`) given by [`swiglu_tile`]; its `B` stages hold the gate and up
+    /// rows of those 64 columns ([`swiglu_weight_row`]), so warp `v`'s MMA tiles 0-1 and 2-3 hold
+    /// the gate and the up accumulators of the same 16 columns. Each accumulator is the one
+    /// `gemm_mma_large` makes for that output of the `gate_up` product (the same MMAs, `k`
+    /// ascending); the epilogue rounds both to BF16 (the product's rounding), then makes
+    /// `round(round(silu(g)) * u)` as `swiglu_apply` does. The same host checks as
+    /// `gemm_mma_large`, and `inter` a multiple of 64.
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 49152,
+        requires = (x.len() >= m * k, w.len() >= inter * 2 * k, y.len() >= m * inter)
+    )]
+    pub fn gemm_mma_large_swiglu(
+        x: &[Bf16],
+        w: &[Bf16],
+        m: u64,
+        inter: u64,
+        k: u64,
+        mut y: DisjointSlice<Bf16>,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let (lane, warp) = (tid % 32, tid / 32);
+        let (m, inter, k) = (m as usize, inter as usize, k as usize);
+        let (tile_m, tile_n) = swiglu_tile(thread::blockIdx_x() as usize, m, inter);
+        // `col0` is an activation column: the block's weight rows are 64 gate and 64 up rows.
+        let (row0, col0) = (tile_m * LARGE_TILE_M, tile_n * SWIGLU_TILE_N);
+        let (warp_row, warp_col) = (
+            (warp / LARGE_WARPS_N) * WARP_M,
+            (warp % LARGE_WARPS_N) * WARP_N,
+        );
+        let tiles = k / K_TILE;
+        let ops = Operands {
+            x,
+            w,
+            m,
+            n: 2 * inter,
+            k,
+        };
+
+        let acc = large_main_loop::<true>(tid, (row0, col0), (warp_row, warp_col), tiles, &ops);
+
+        // The epilogue: MMA tile j (0, 1) of a warp holds the gate values and tile j + 2 the up
+        // values of activation columns col0 + 16 wc + 8 j .. + 8 (wc the warp column).
+        let wc = warp % LARGE_WARPS_N;
+        let mut i = 0usize;
+        #[unroll]
+        while i < WARP_TILES_M {
+            let mut j = 0usize;
+            #[unroll]
+            while j < WARP_TILES_N / 2 {
+                let mut e = 0usize;
+                #[unroll]
+                while e < 4 {
+                    let (r, c) = mma_tile::acc_coords(lane, e);
+                    let row = row0 + warp_row + i * MMA_M + r;
+                    let col = col0 + 16 * wc + j * MMA_N + c;
+                    if row < m {
+                        // The gate_up product's rounding, then `swiglu_apply`'s two roundings,
+                        // the same operations in the same order.
+                        let g = Bf16::from_f32(acc[i * WARP_TILES_N + j][e]).to_f32();
+                        let u = Bf16::from_f32(acc[i * WARP_TILES_N + j + 2][e]).to_f32();
+                        let silu = Bf16::from_f32(g / (1.0 + (-g).exp())).to_f32();
+                        // SAFETY: row < m and col < col0 + 64 <= inter, so row * inter + col <
+                        // m * inter <= y.len() (launch contract); (lane, e) to (r, c) is a
+                        // bijection, warps own disjoint columns (16 a warp column) and rows, and
+                        // blocks disjoint tiles (swiglu_tile is one to one), so no two writes
+                        // share a slot.
+                        unsafe {
+                            *y.get_unchecked_mut(row * inter + col) = Bf16::from_f32(silu * u);
                         }
                     }
                     e += 1;

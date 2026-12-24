@@ -241,6 +241,13 @@ fn prefix_root_names_route() {
     assert_eq!(D.route(false).as_str(), "tc (nvfp4)");
     assert_eq!(PrecisionConfig::EXACT.route(false).as_str(), "gemv");
     assert_eq!(D.route(true).as_str(), "gemm");
+    // W4A4 (opt-in) keeps 0.6.0's GEMV for decode rows: its references were made there (V4b).
+    let a4 = PrecisionConfig {
+        gemm_a: torclm_model::GemmInput::Fp4,
+        ..D
+    };
+    assert_eq!(a4.route(false), LinearRoute::GemvForSmallBatches);
+    assert_eq!(a4.route(true), LinearRoute::MmaAlways);
     for (precision, reproducible) in [
         (D, false),
         (D, true),

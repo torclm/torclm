@@ -24,6 +24,9 @@ pub(super) struct A8Ready {
     pub(super) source: A8Source,
     pub(super) rows: usize,
     pub(super) k: usize,
+    /// The bits of the static `input_scale` the codes were made with (W4A4); 0 for W8A8, whose
+    /// scales are per block, dynamic.
+    pub(super) scale: u32,
 }
 
 /// Takes `mark` for a product that reads `want` (`rows x k`): `Ok(true)` when the scratch holds
@@ -36,10 +39,24 @@ pub(super) fn take_mark(
     rows: usize,
     k: usize,
 ) -> Result<bool, ModelError> {
+    take_mark_scaled(mark, want, rows, k, 0)
+}
+
+/// [`take_mark`] for codes made with a static input scale (W4A4, `scale` its bits): a mark made
+/// with another scale is not the product's input (a BF16 product quantizes again; a product from
+/// the codes is refused).
+pub(super) fn take_mark_scaled(
+    mark: Option<A8Ready>,
+    want: A8Source,
+    rows: usize,
+    k: usize,
+    scale: u32,
+) -> Result<bool, ModelError> {
     let want = A8Ready {
         source: want,
         rows,
         k,
+        scale,
     };
     match (mark, want.source) {
         (Some(mark), _) if mark == want => Ok(true),
@@ -191,6 +208,36 @@ impl A8Scratch {
             source: A8Source::Buffer(source.cu_deviceptr()),
             rows,
             k,
+            scale: 0,
+        });
+    }
+
+    /// [`mark_ready`](Self::mark_ready) for NVFP4 codes made with the static `input_scale` (W4A4):
+    /// only a W4A4 product with that input scale takes them.
+    pub fn mark_ready_a4(
+        &mut self,
+        source: &DeviceBuffer<Bf16>,
+        rows: usize,
+        k: usize,
+        input_scale: f32,
+    ) {
+        self.ready = Some(A8Ready {
+            source: A8Source::Buffer(source.cu_deviceptr()),
+            rows,
+            k,
+            scale: input_scale.to_bits(),
+        });
+    }
+
+    /// [`mark_codes_only`](Self::mark_codes_only) for NVFP4 codes made with the static
+    /// `input_scale` (W4A4): only [`linear_from_a4`](super::linear_from_a4) with that input scale
+    /// takes them.
+    pub fn mark_codes_only_a4(&mut self, rows: usize, k: usize, input_scale: f32) {
+        self.ready = Some(A8Ready {
+            source: A8Source::CodesOnly,
+            rows,
+            k,
+            scale: input_scale.to_bits(),
         });
     }
 
@@ -202,6 +249,7 @@ impl A8Scratch {
             source: A8Source::CodesOnly,
             rows,
             k,
+            scale: 0,
         });
     }
 
@@ -212,12 +260,14 @@ impl A8Scratch {
         x: &DeviceBuffer<Bf16>,
         rows: usize,
         k: usize,
+        scale: u32,
     ) -> Result<bool, ModelError> {
-        take_mark(
+        take_mark_scaled(
             self.ready.take(),
             A8Source::Buffer(x.cu_deviceptr()),
             rows,
             k,
+            scale,
         )
     }
 }

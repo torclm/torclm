@@ -45,7 +45,8 @@ pub use attention::{
 use linear::linear_with;
 pub use linear::{
     A8Scratch, LinearFormat, LinearKernel, LinearLaunch, LinearWeight, check_linear,
-    decode_rows_on_tc, linear, linear_from_a8, linear_kernel, linear_launch, takes_a8,
+    decode_rows_on_tc, linear, linear_from_a4, linear_from_a8, linear_kernel, linear_launch,
+    takes_a4, takes_a8,
 };
 
 fn shape_error(block: &'static str, detail: String) -> ModelError {
@@ -220,6 +221,105 @@ pub fn swiglu_a8(
     Ok(())
 }
 
+/// True when the `gate_up` product of `rows` rows on `w` (`[2 inter][k]`) and SwiGLU run as one
+/// kernel, [`gate_up_swiglu`] (0.7.0 V4b): BF16 weights on the tensor-core GEMM (prompt steps;
+/// every step in the reproducible mode, whose rows the GEMM computes alike), with `inter` a
+/// multiple of 64 and `k` of 32. Decode rows on the GEMV or the tc kernel keep the two launches.
+pub fn takes_gate_up_swiglu(
+    kernels: &Kernels,
+    rows: usize,
+    w: LinearWeight<'_>,
+    inter: usize,
+    k: usize,
+) -> bool {
+    matches!(w, LinearWeight::Bf16(_))
+        && inter.is_multiple_of(torclm_kernels::gemm_mma::SWIGLU_TILE_N)
+        && k.is_multiple_of(torclm_kernels::gemm_mma::K_TILE)
+        && linear_launch(
+            rows,
+            (2 * inter, k),
+            kernels.linear_route,
+            LinearFormat::Bf16,
+            false,
+        ) == LinearLaunch::GemmMma
+}
+
+/// `act = swiglu(x . w^T)` in one launch (`gemm_mma_large_swiglu`): the bits of [`linear`] for
+/// `gate_up` then [`swiglu`], with no `gate_up` product written. Only where
+/// [`takes_gate_up_swiglu`] holds (refused otherwise, with nothing launched).
+#[allow(clippy::too_many_arguments)]
+pub fn gate_up_swiglu(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    x: &DeviceBuffer<Bf16>,
+    w: LinearWeight<'_>,
+    rows: usize,
+    inter: usize,
+    k: usize,
+    act: &mut DeviceBuffer<Bf16>,
+) -> Result<(), ModelError> {
+    let refused = || {
+        shape_error(
+            "gate_up_swiglu",
+            format!("gate_up of {rows} rows does not take the fused kernel here"),
+        )
+    };
+    if !takes_gate_up_swiglu(kernels, rows, w, inter, k) {
+        return Err(refused());
+    }
+    let LinearWeight::Bf16(w) = w else {
+        return Err(refused());
+    };
+    check_linear(
+        rows,
+        2 * inter,
+        k,
+        x.len(),
+        w.len(),
+        product("swiglu", rows, 2 * inter)?,
+    )?;
+    holds(
+        "gate_up_swiglu",
+        "act",
+        act.len(),
+        product("swiglu", rows, inter)?,
+    )?;
+    Ok(kernels
+        .gemm_mma
+        .matmul_swiglu(gpu.stream(), x, w, rows, inter, k, act)?)
+}
+
+/// [`swiglu`] for a `down` projection that takes W4A4 ([`takes_a4`]): the values quantized to
+/// NVFP4 with `down`'s static `input_scale` as they are made, into the W4A4 scratch
+/// (`swiglu_apply_a4`: the codes and scales `gemm_w4a4_quantize` gives on [`swiglu`]'s output);
+/// no BF16 activation is written. The scratch is marked as holding codes with no BF16 copy, made
+/// with that input scale ([`A8Scratch::mark_codes_only_a4`]): [`linear_from_a4`] multiplies them.
+pub fn swiglu_a4(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    gate_up: &DeviceBuffer<Bf16>,
+    rows: usize,
+    inter: usize,
+    input_scale: f32,
+    a4: &mut A8Scratch,
+) -> Result<(), ModelError> {
+    let n = product("swiglu", rows, inter)?;
+    check_swiglu(rows, inter, gate_up.len(), n)?;
+    {
+        let (mut codes, mut scales) = a4.a4_views(rows, inter)?;
+        kernels.swiglu.swiglu_a4(
+            gpu.stream(),
+            gate_up,
+            (&mut codes, &mut scales),
+            input_scale,
+            rows,
+            inter,
+        )?;
+    }
+    a4.mark_codes_only_a4(rows, inter, input_scale);
+    Ok(())
+}
+
 /// The sizes `add` needs.
 pub fn check_add(n: usize, a_len: usize, b_len: usize, out_len: usize) -> Result<(), ModelError> {
     check_elementwise("add", n, ("a", a_len), ("b", b_len), out_len)
@@ -310,6 +410,47 @@ pub fn add_rms_norm(
         )?;
     }
     a8.mark_ready(out, rows, width);
+    Ok(())
+}
+
+/// [`add_rms_norm`] with `out` also quantized to NVFP4 for the W4A4 product that reads it, with
+/// that projection's static `input_scale` (`add_rmsnorm_rows_a4`: the codes and scales
+/// `gemm_w4a4_quantize` gives on `out`), into the W4A4 scratch, marked ready for `out` and that
+/// input scale ([`A8Scratch::mark_ready_a4`]): [`linear`] then multiplies them as they are.
+#[allow(clippy::too_many_arguments)]
+pub fn add_rms_norm_a4(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    (a, b): (&DeviceBuffer<Bf16>, &DeviceBuffer<Bf16>),
+    weight: &DeviceBuffer<Bf16>,
+    (rows, width, eps): (usize, usize, f32),
+    sum: &mut DeviceBuffer<Bf16>,
+    out: &mut DeviceBuffer<Bf16>,
+    input_scale: f32,
+    a4: &mut A8Scratch,
+) -> Result<(), ModelError> {
+    check_add_rms_norm(
+        rows,
+        width,
+        (a.len(), b.len()),
+        weight.len(),
+        (sum.len(), out.len()),
+    )?;
+    {
+        let (mut codes, mut scales) = a4.a4_views(rows, width)?;
+        kernels.add_rmsnorm.add_rmsnorm_a4(
+            gpu.stream(),
+            (a, b),
+            weight,
+            (sum, out),
+            (&mut codes, &mut scales),
+            input_scale,
+            rows,
+            width,
+            eps,
+        )?;
+    }
+    a4.mark_ready_a4(out, rows, width, input_scale);
     Ok(())
 }
 

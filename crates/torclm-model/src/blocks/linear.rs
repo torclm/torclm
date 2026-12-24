@@ -36,7 +36,7 @@ mod scratch;
 
 use crate::ModelError;
 pub use scratch::A8Scratch;
-use scratch::{A8Ready, A8Source, take_mark};
+use scratch::{A8Ready, A8Source, take_mark, take_mark_scaled};
 
 /// `y = x . w^T` for `rows` rows of `k` values and a `[n][k]` weight; `k` a multiple of 8 (the
 /// kernels read 16-byte words).
@@ -284,6 +284,25 @@ pub fn takes_a8(kernels: &Kernels, rows: usize, fp8: bool, projection: Projectio
         && linear_kernel(rows, kernels.linear_route) == LinearKernel::Mma
 }
 
+/// True when [`linear`] takes the W4A4 product for `projection` of `rows` rows of `[n][k]` NVFP4
+/// weights (`(n, k)`) under `kernels`' route and `gemm_a`: the producer of the projection's input
+/// then quantizes as it writes, with the projection's input scale (0.7.0 V4b).
+pub fn takes_a4(
+    kernels: &Kernels,
+    rows: usize,
+    (n, k): (usize, usize),
+    projection: Projection,
+) -> bool {
+    let applies = kernels.gemm_a.applies_to(projection);
+    linear_launch(
+        rows,
+        (n, k),
+        kernels.linear_route,
+        LinearFormat::Nvfp4,
+        applies,
+    ) == LinearLaunch::GemmW4a4
+}
+
 /// `y[r][j] = sum_i x[r][i] * w[j][i]`, rounded once to BF16, for each of `rows` rows of
 /// `projection`, on the kernel [`linear_launch`] picks for `kernels.linear_route`, the weight's
 /// format and `kernels.gemm_a` (the module documentation): this is where prefill and decode
@@ -331,15 +350,18 @@ pub(super) fn linear_with(
     let applies = a8
         .as_ref()
         .is_some_and(|(p, _)| kernels.gemm_a.applies_to(*p));
+    let launch = linear_launch(rows, (n, k), kernels.linear_route, w.format(), applies);
+    // W4A4 codes are made with the projection's static input scale: a mark names it.
+    let scale = match (launch, w) {
+        (L::GemmW4a4, LinearWeight::Nvfp4 { input_scale, .. }) => input_scale.to_bits(),
+        _ => 0,
+    };
     // The mark is taken whatever the route, so it never outlives the product it was made for.
     let ready = match a8.as_mut() {
-        Some((_, scratch)) => scratch.take_ready_for(x, rows, k)?,
+        Some((_, scratch)) => scratch.take_ready_for(x, rows, k, scale)?,
         None => false,
     };
-    match (
-        linear_launch(rows, (n, k), kernels.linear_route, w.format(), applies),
-        w,
-    ) {
+    match (launch, w) {
         (L::GemvReference, B(w)) => kernels.gemv.reference(s, x, w, n, k, y)?,
         (L::GemvRows, B(w)) => kernels.gemv.rows(s, x, w, rows, n, k, y)?,
         (L::GemmMma, B(w)) => kernels.gemm_mma.matmul_t(s, x, w, rows, n, k, y)?,
@@ -382,9 +404,11 @@ pub(super) fn linear_with(
                 return Ok(());
             }
             let (mut packed, mut scales) = a4.a4_views(rows, k)?;
-            kernels
-                .gemm_w4a4
-                .quantize(s, x, rows, k, input_scale, &mut packed, &mut scales)?;
+            if !ready {
+                kernels
+                    .gemm_w4a4
+                    .quantize(s, x, rows, k, input_scale, &mut packed, &mut scales)?;
+            }
             // ModelOpt's `alpha`: the two FP32 scalars' product, rounded once to FP32.
             let alpha = input_scale * w.global;
             kernels.gemm_w4a4.matmul_t(
@@ -466,6 +490,63 @@ pub fn linear_from_a8(
     Ok(kernels
         .gemm_w8a8
         .matmul_t(gpu.stream(), (&codes, &a_scales), (w, grid), rows, n, k, y)?)
+}
+
+/// [`linear_from_a8`] for W4A4: the product of NVFP4 codes a producer wrote with no BF16 copy
+/// ([`A8Scratch::mark_codes_only_a4`]: SwiGLU before `down`, [`swiglu_a4`](super::swiglu_a4)).
+/// Refused, with nothing launched, unless the scratch is marked for exactly `rows x k` codes made
+/// with this weight's input scale, the weight is NVFP4 and the product is a W4A4 one
+/// ([`takes_a4`]); the mark is taken either way.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_from_a4(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    w: LinearWeight<'_>,
+    projection: Projection,
+    a4: &mut A8Scratch,
+    rows: usize,
+    n: usize,
+    k: usize,
+    y: &mut DeviceBuffer<Bf16>,
+) -> Result<(), ModelError> {
+    let mark = a4.ready.take();
+    let LinearWeight::Nvfp4 {
+        w: weight,
+        input_scale,
+    } = w
+    else {
+        return Err(shape_error(
+            "linear",
+            "the codes of a W4A4 input need NVFP4 weights".to_string(),
+        ));
+    };
+    take_mark_scaled(mark, A8Source::CodesOnly, rows, k, input_scale.to_bits())?;
+    check_linear(rows, n, k, product("linear", rows, k)?, w.len(), y.len())?;
+    if !takes_a4(kernels, rows, (n, k), projection) {
+        return Err(shape_error(
+            "linear",
+            format!(
+                "{} of {rows} rows does not take W4A4 here; its input needs a BF16 copy",
+                projection.as_str()
+            ),
+        ));
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    let (packed, scales) = a4.a4_views(rows, k)?;
+    // ModelOpt's `alpha`, as in `linear`.
+    let alpha = input_scale * weight.global;
+    Ok(kernels.gemm_w4a4.matmul_t(
+        gpu.stream(),
+        (&packed, &scales),
+        (weight.packed, weight.scales),
+        alpha,
+        rows,
+        n,
+        k,
+        y,
+    )?)
 }
 
 /// [`linear_from_a8`]'s refusals, in its order, with nothing launched: the mark taken first (codes

@@ -372,13 +372,15 @@ impl PrecisionConfig {
     /// The linear route this configuration serves with (0.7.0): the reproducible mode
     /// (`reproducible`) sends every projection to the GEMM ([`LinearRoute::MmaAlways`]);
     /// `--exact` ([`is_exact`](Self::is_exact)) keeps 0.6.0's GEMV kernels for decode rows
-    /// ([`LinearRoute::GemvForSmallBatches`], the owner's decision of 24 December 2026); every
+    /// ([`LinearRoute::GemvForSmallBatches`], the owner's decision of 24 December 2026), and so
+    /// does W4A4 (`gemm_a=fp4`, opt-in): its references were made on 0.6.0's GEMV decode order,
+    /// so its decode rows stay there rather than take references of their own (0.7.0 V4b); every
     /// other configuration takes the default route, decode rows on the tensor-core decode kernel
     /// for the formats that have one ([`LinearRoute::TcForDecodeRows`]).
     pub fn route(&self, reproducible: bool) -> LinearRoute {
         if reproducible {
             LinearRoute::MmaAlways
-        } else if self.is_exact() {
+        } else if self.is_exact() || self.gemm_a == GemmInput::Fp4 {
             LinearRoute::GemvForSmallBatches
         } else {
             LinearRoute::default()

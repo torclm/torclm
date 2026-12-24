@@ -15,21 +15,24 @@
 //! `gemm_w8a8_quantize`'s rule ([`quantize_four`]), bit for bit the quantizer's on
 //! `swiglu_apply`'s output (`swiglu_a8_equals_standalone_quantize`). It writes the codes and the
 //! scales only: under W8A8 nothing else reads the activation.
+//!
+//! **`swiglu_apply_a4`** (0.7.0 V4b, W4A4): the same values quantized to NVFP4 for `down`, with
+//! its static `input_scale`. Thread `q` makes the 16 values of block `q` of the activation
+//! (flattened) by `swiglu_apply`'s two roundings and writes their packed codes and E4M3 scale by
+//! `gemm_w4a4_quantize`'s own body ([`quantize_block16`]): bit for bit the standalone quantizer on
+//! `swiglu_apply`'s output (`swiglu_a4_equals_standalone_quantize`). Codes and scales only. The
+//! GEMM route it serves stays plain: no PDL twin.
 
-use std::sync::Arc;
-
-use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::thread::ThreadIndex;
-use cuda_device::vector::U32x2;
+use cuda_device::vector::{U32x2, U32x4};
 use cuda_device::{
     DisjointSlice, cuda_module, kernel, launch_contract, programmatic_dependent_launch, thread,
 };
-use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use crate::Bf16;
 use crate::fp8::BLOCK;
+use crate::gemm_w4a4::{GROUP as A4_GROUP, quantize_block16};
 use crate::gemm_w8a8::{quantize_four, widen_four};
-use crate::gemv::{ALIGNMENT, misaligned};
 use crate::registry::ModuleInfo;
 
 /// Threads in a block: the kernel's `block = (256, 1, 1)`, kept equal by hand.
@@ -43,6 +46,7 @@ pub const INFO: ModuleInfo = ModuleInfo {
         "swiglu_apply_a8",
         "swiglu_apply_pdl",
         "swiglu_apply_a8_pdl",
+        "swiglu_apply_a4",
     ],
 };
 
@@ -216,206 +220,79 @@ mod kernels {
             }
         }
     }
-}
 
-/// The SwiGLU kernel, loaded on a device.
-pub struct SwigluKernels {
-    module: kernels::LoadedModule,
-    pdl: bool,
-}
-
-impl SwigluKernels {
-    /// Loads the kernels compiled into this program (`cargo oxide build`, never JIT).
-    pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
-        // SAFETY: the module is this crate's own `#[cuda_module]`, and the artifact that
-        // `cargo oxide build` embeds is compiled from exactly this source.
-        let module = unsafe { kernels::load(ctx) }.map_err(|e| GpuError::KernelModule {
-            detail: e.to_string(),
-        })?;
-        Ok(Self { module, pdl: false })
-    }
-
-    /// Launches the PDL entries (`swiglu_apply_pdl`, `swiglu_apply_a8_pdl`) from now on when `on`, the plain ones when off (the
-    /// default).
-    pub fn set_pdl(&mut self, on: bool) {
-        self.pdl = on;
-    }
-
-    /// `out[r][c] = round(round(silu(gate_up[r][c])) * gate_up[r][inter + c])` for `rows` rows
-    /// of `inter` values, `gate_up` holding rows of `2 inter` (the gate, then the up
-    /// projection). Asynchronous: ordered on `stream`. Refused ([`GpuError::KernelLaunch`]) when
-    /// `gate_up` holds fewer than `rows * 2 inter` values, `out` fewer than `rows * inter`, or a
-    /// size overflows.
-    pub fn swiglu(
-        &self,
-        stream: &CudaStream,
-        gate_up: &DeviceBuffer<Bf16>,
-        out: &mut DeviceBuffer<Bf16>,
-        rows: usize,
-        inter: usize,
-    ) -> Result<(), GpuError> {
-        let launch_error = |detail: String| GpuError::KernelLaunch {
-            kernel: "swiglu_apply",
-            detail,
-        };
-        let n = rows
-            .checked_mul(inter)
-            .filter(|n| n.checked_mul(2).is_some())
-            .ok_or_else(|| launch_error(format!("{rows} rows of {inter} values overflow")))?;
-        let blocks = u32::try_from(n.div_ceil(BLOCK_THREADS as usize))
-            .map_err(|_| launch_error(format!("{n} values do not fit one grid")))?;
-        if blocks == 0 {
-            return Ok(());
+    /// Thread `q` makes block `q` of 16 values of the activation, flattened (row
+    /// `q / (inter / 16)`, values `16 (q % (inter / 16)) ..` of it), each
+    /// `round(round(silu(g)) * u)` as `swiglu_apply` makes it, then writes their packed codes to
+    /// `codes[8 q ..]` and their E4M3 scale to `scales[q]`. `inter` is a multiple of 128, and
+    /// `gate_up` and `codes` start on a 16-byte boundary (host checks).
+    #[kernel]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            gate_up.len() >= rows * inter * 2,
+            codes.len() * 2 >= rows * inter,
+            scales.len() * 16 >= rows * inter
+        )
+    )]
+    pub fn swiglu_apply_a4(
+        gate_up: &[Bf16],
+        rows: u64,
+        inter: u64,
+        input_scale: f32,
+        mut codes: DisjointSlice<u8>,
+        mut scales: DisjointSlice<u8>,
+    ) {
+        let q = thread::index_1d().get();
+        let (rows, inter) = (rows as usize, inter as usize);
+        let per_row = inter / A4_GROUP;
+        if per_row == 0 || q >= rows * per_row {
+            return;
         }
-        let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
-        crate::pdl::launch_entry!(
-            self.module,
-            self.pdl,
-            config,
-            launch_error,
-            [prepare_swiglu_apply, swiglu_apply],
-            [prepare_swiglu_apply_pdl, swiglu_apply_pdl],
-            stream,
-            (gate_up, rows as u64, inter as u64, out,)
-        )
-    }
-
-    /// `swiglu`'s values quantized for the W8A8 product that reads them (`swiglu_apply_a8`):
-    /// each row's every block of 128 activations to e4m3 `codes` (`rows x inter`) with one FP32
-    /// scale in `scales` (`[rows][inter / 128]`), bit for bit `gemm_w8a8_quantize` on what
-    /// [`swiglu`](Self::swiglu) writes. No BF16 activation is written.
-    ///
-    /// Refused ([`GpuError::KernelLaunch`]), with nothing launched, when `inter` is zero or not a
-    /// multiple of 128, a size overflows or the grid does not fit 32 bits, `gate_up` holds fewer
-    /// than `rows · 2 inter` values, `codes` fewer than `rows · inter`, `scales` not exactly
-    /// `rows · inter / 128` (the W8A8 product's contract), or `gate_up` does not start on a
-    /// 16-byte boundary.
-    pub fn swiglu_a8(
-        &self,
-        stream: &CudaStream,
-        gate_up: &DeviceBuffer<Bf16>,
-        (codes, scales): (&mut DeviceBuffer<u8>, &mut DeviceBuffer<f32>),
-        rows: usize,
-        inter: usize,
-    ) -> Result<(), GpuError> {
-        let launch_error = |detail: String| GpuError::KernelLaunch {
-            kernel: "swiglu_apply_a8",
-            detail,
+        let (row, c) = (q / per_row, (q % per_row) * A4_GROUP);
+        let gate_at = row * 2 * inter + c;
+        // SAFETY: row < rows and c + 16 <= inter, so gate_at + inter + 16 <= rows * 2 * inter <=
+        // gate_up.len() (launch contract); `gate_up` starts on a 16-byte boundary (host check)
+        // and both indices are multiples of 16 values, so the 16-byte reads are aligned.
+        let (g, u) = unsafe {
+            let at = gate_up.as_ptr();
+            let read = |p: *const Bf16| {
+                let p = p.cast::<U32x4>();
+                let (lo, hi) = ((*p).to_array(), (*p.add(1)).to_array());
+                [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
+            };
+            (read(at.add(gate_at)), read(at.add(gate_at + inter)))
         };
-        let blocks = a8_grid(
-            (rows, inter),
-            (gate_up.len(), codes.len(), scales.len()),
-            gate_up.cu_deviceptr(),
-        )
-        .map_err(launch_error)?;
-        let Some(blocks) = blocks else {
-            return Ok(());
-        };
-        let config = LaunchConfig1D::new(blocks, BLOCK_THREADS, 0);
-        crate::pdl::launch_entry!(
-            self.module,
-            self.pdl,
-            config,
-            launch_error,
-            [prepare_swiglu_apply_a8, swiglu_apply_a8],
-            [prepare_swiglu_apply_a8_pdl, swiglu_apply_a8_pdl],
-            stream,
-            (gate_up, rows as u64, inter as u64, codes, scales,)
-        )
-    }
-
-    /// The registers, local memory and shared memory of each kernel, as [`INFO`].
-    pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
-        INFO.kernels
-            .iter()
-            .copied()
-            .map(|name| Ok((name, kernel_resources(self.module.as_cuda_module(), name)?)))
-            .collect()
-    }
-}
-
-/// The host checks of `swiglu_apply_a8`, in order: `inter`, the sizes, the lengths (`gate_up`,
-/// `codes`, `scales`), `gate_up`'s address, the grid. Returns the number of blocks, `None` when
-/// `rows` is zero.
-fn a8_grid(
-    (rows, inter): (usize, usize),
-    (gate_up, codes, scales): (usize, usize, usize),
-    gate_up_address: u64,
-) -> Result<Option<u32>, String> {
-    if inter == 0 || !inter.is_multiple_of(BLOCK) {
-        return Err(format!(
-            "rows of {inter} values; inter must be a non-zero multiple of {BLOCK}"
-        ));
-    }
-    let values = rows
-        .checked_mul(inter)
-        .filter(|n| n.checked_mul(2).is_some())
-        .ok_or_else(|| format!("{rows} rows of {inter} values overflow"))?;
-    for (what, have, need) in [("gate_up", gate_up, 2 * values), ("codes", codes, values)] {
-        if have < need {
-            return Err(format!("{what} holds {have} values, {need} are needed"));
-        }
-    }
-    if scales != values / BLOCK {
-        return Err(format!(
-            "scales holds {scales} values; [{rows}][{inter}] has exactly {}",
-            values / BLOCK
-        ));
-    }
-    if rows == 0 {
-        return Ok(None);
-    }
-    if misaligned(gate_up_address) {
-        return Err(format!(
-            "gate_up starts at an address that is not a multiple of {ALIGNMENT}"
-        ));
-    }
-    let blocks = (values / BLOCK).div_ceil(A8_BLOCKS_PER_BLOCK);
-    u32::try_from(blocks)
-        .map(Some)
-        .map_err(|_| format!("{blocks} blocks do not fit one grid"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a8_launches_are_refused_or_sized() {
-        let (rows, inter) = (3usize, 256usize);
-        let ok = (2 * rows * inter, rows * inter, rows * inter / 128);
-        let at = 1u64 << 20;
-        assert_eq!(a8_grid((rows, inter), ok, at), Ok(Some(1)));
-        assert_eq!(
-            a8_grid(
-                (4096, 12_288),
-                (2 * 4096 * 12_288, 4096 * 12_288, 4096 * 96),
-                at
-            ),
-            Ok(Some(4096 * 96 / 8))
-        );
-        assert_eq!(a8_grid((0, inter), (0, 0, 0), at), Ok(None));
-        let refused = |r: Result<Option<u32>, String>, why: &str| {
-            let err = r.unwrap_err();
-            assert!(err.contains(why), "{why}: {err}");
-        };
-        refused(a8_grid((rows, 192), ok, at), "multiple of 128");
-        refused(a8_grid((rows, 0), ok, at), "multiple of 128");
-        refused(a8_grid((usize::MAX, inter), ok, at), "overflow");
-        refused(
-            a8_grid((rows, inter), (ok.0 - 1, ok.1, ok.2), at),
-            "gate_up holds",
-        );
-        refused(
-            a8_grid((rows, inter), (ok.0, ok.1 - 1, ok.2), at),
-            "codes holds",
-        );
-        for scales in [ok.2 - 1, ok.2 + 1] {
-            refused(
-                a8_grid((rows, inter), (ok.0, ok.1, scales), at),
-                "exactly 6",
+        let mut words = [0u32; 8];
+        let mut j = 0usize;
+        while j < 8 {
+            // The word's two values, the first in the low half: `swiglu_apply`'s two roundings,
+            // the same operations in the same order.
+            let (g0, g1) = (
+                f32::from_bits(g[j] << 16),
+                f32::from_bits(g[j] & 0xffff_0000),
             );
+            let (u0, u1) = (
+                f32::from_bits(u[j] << 16),
+                f32::from_bits(u[j] & 0xffff_0000),
+            );
+            let s0 = Bf16::from_f32(g0 / (1.0 + (-g0).exp())).to_f32();
+            let s1 = Bf16::from_f32(g1 / (1.0 + (-g1).exp())).to_f32();
+            let (v0, v1) = (Bf16::from_f32(s0 * u0), Bf16::from_f32(s1 * u1));
+            words[j] = (v0.to_f32().to_bits() >> 16) | (v1.to_f32().to_bits() & 0xffff_0000);
+            j += 1;
         }
-        refused(a8_grid((rows, inter), ok, at + 8), "gate_up starts");
+        let (packed, scale) = quantize_block16(words, input_scale);
+        // SAFETY: q < rows * inter / 16, so 8 q + 8 <= rows * inter / 2 <= codes.len() and
+        // q < scales.len() (launch contract); `codes` starts on a 16-byte boundary (host check),
+        // so 8 q bytes in is 8-byte aligned; one thread a block, one writer a byte.
+        unsafe {
+            *codes.as_mut_ptr().add(8 * q).cast::<U32x2>() = U32x2::new(packed);
+            *scales.get_unchecked_mut(q) = scale;
+        }
     }
 }
+
+mod launch;
+pub use launch::SwigluKernels;
