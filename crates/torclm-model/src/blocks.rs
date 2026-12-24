@@ -14,7 +14,9 @@
 //! to the GEMV kernels, which stream the weight at about 95% of the ceiling (one row to the
 //! reference GEMV, 2 to 16 to `gemv_rows`, which gives each row the reference's bits), more rows
 //! to the tensor-core GEMM; under `LinearRoute::MmaAlways` (the reproducible mode) every row goes
-//! to the GEMM. The other blocks do not care how many rows they get. On FP8 weights under
+//! to the GEMM. From 0.7.0 the default route (`LinearRoute::TcForDecodeRows`) sends the 1 to 16
+//! rows of an NVFP4 projection to the tensor-core decode kernel (`gemv_tc_nvfp4`) instead of the
+//! GEMV, where its shape allows; `--exact` keeps 0.6.0's GEMV route. The other blocks do not care how many rows they get. On FP8 weights under
 //! `gemm_a=fp8`, the GEMM route multiplies FP8 activations (W8A8, the `linear` submodule's
 //! documentation); [`add_rms_norm`] and [`swiglu`] can quantize the input of the projection
 //! after them as they write it.
@@ -42,8 +44,8 @@ pub use attention::{
 };
 use linear::linear_with;
 pub use linear::{
-    A8Scratch, LinearFormat, LinearKernel, LinearLaunch, LinearWeight, check_linear, linear,
-    linear_from_a8, linear_kernel, linear_launch, takes_a8,
+    A8Scratch, LinearFormat, LinearKernel, LinearLaunch, LinearWeight, check_linear,
+    decode_rows_on_tc, linear, linear_from_a8, linear_kernel, linear_launch, takes_a8,
 };
 
 fn shape_error(block: &'static str, detail: String) -> ModelError {

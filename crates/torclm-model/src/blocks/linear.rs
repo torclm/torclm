@@ -27,7 +27,8 @@ use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 use torclm_kernels::gemv::MAX_ROWS as GEMV_MAX_ROWS;
 use torclm_kernels::gemv_nvfp4::Nvfp4Weight;
-use torclm_kernels::registry::{Kernels, LinearRoute, Projection};
+use torclm_kernels::gemv_tc;
+use torclm_kernels::registry::{Kernels, LinearRoute, Projection, TcFormats};
 
 use super::{holds, product, shape_error};
 
@@ -67,16 +68,42 @@ pub enum LinearKernel {
     GemvRows,
     /// The tensor-core GEMM (`gemm_mma`), which needs `k` a multiple of 32.
     Mma,
+    /// The tensor-core decode kernel (`gemv_tc_<format>`), for 1 to `gemv::MAX_ROWS` rows, when
+    /// the weight's format is one of the route's and the kernel takes the shape; otherwise the
+    /// GEMV of that row count ([`LinearKernel::Gemv`] or [`LinearKernel::GemvRows`]), 0.6.0's
+    /// kernels ([`linear_launch`] decides).
+    Tc,
 }
 
-/// Under [`LinearRoute::GemvForSmallBatches`], one row runs on the decode GEMV, 2 to
-/// `gemv::MAX_ROWS` (16) on `gemv_rows`, more on the tensor-core GEMM; under
-/// [`LinearRoute::MmaAlways`], every row count on the GEMM.
+/// Under [`LinearRoute::TcForDecodeRows`] (the default), 1 to `gemv::MAX_ROWS` (16) rows on the
+/// tensor-core decode kernel (where the format and shape have one, [`linear_launch`]), more on
+/// the tensor-core GEMM; under [`LinearRoute::GemvForSmallBatches`] (`--exact`), one row on the
+/// decode GEMV, 2 to 16 on `gemv_rows`, more on the GEMM; under [`LinearRoute::MmaAlways`], every
+/// row count on the GEMM.
 pub fn linear_kernel(rows: usize, route: LinearRoute) -> LinearKernel {
     match (rows, route) {
+        (1..=GEMV_MAX_ROWS, LinearRoute::TcForDecodeRows { .. }) => LinearKernel::Tc,
         (1, LinearRoute::GemvForSmallBatches) => LinearKernel::Gemv,
         (2..=GEMV_MAX_ROWS, LinearRoute::GemvForSmallBatches) => LinearKernel::GemvRows,
         _ => LinearKernel::Mma,
+    }
+}
+
+/// The tc formats' bit of a weight format: NVFP4's; BF16 and FP8 have no tc kernel yet (0.7.0
+/// V9, V12).
+fn tc_bit(format: LinearFormat) -> Option<TcFormats> {
+    match format {
+        LinearFormat::Nvfp4 => Some(TcFormats::NVFP4),
+        LinearFormat::Bf16 | LinearFormat::Fp8 => None,
+    }
+}
+
+/// True when `route` sends the decode rows of weights in `format` to the tensor-core decode
+/// kernel (for the shapes it takes): the start-up line's and the checks' question.
+pub fn decode_rows_on_tc(route: LinearRoute, format: LinearFormat) -> bool {
+    match (route, tc_bit(format)) {
+        (LinearRoute::TcForDecodeRows { formats }, Some(bit)) => formats.contains(bit),
+        _ => false,
     }
 }
 
@@ -178,6 +205,8 @@ pub enum LinearLaunch {
     GemmMmaNvfp4,
     /// `gemm_w4a4_mma`, after the activations' quantization (`gemm_w4a4_quantize`).
     GemmW4a4,
+    /// `gemv_tc_nvfp4` (its split-k entry for the shape, `gemv_tc::splits`).
+    GemvTcNvfp4,
 }
 
 impl LinearLaunch {
@@ -196,27 +225,40 @@ impl LinearLaunch {
             LinearLaunch::GemvNvfp4Rows => "gemv_nvfp4_rows",
             LinearLaunch::GemmMmaNvfp4 => "gemm_mma_nvfp4",
             LinearLaunch::GemmW4a4 => "gemm_w4a4",
+            LinearLaunch::GemvTcNvfp4 => "gemv_tc_nvfp4",
         }
     }
 }
 
-/// What [`linear`] launches for `rows` rows under `route` on a weight of `format`, with
+/// What [`linear`] launches for `rows` rows of an `[n][k]` weight (`(n, k)`) under `route` on a
+/// weight of `format`, with
 /// quantized activations asked for the projection (`quantized`, `gemm_a.applies_to`) or not: the
 /// one decision `linear` dispatches on. The format picks the kernel family, never the route
 /// ([`linear_kernel`] is the same for all). Quantized activations apply on the GEMM route only,
 /// whatever the row count: every [`LinearKernel::Mma`] step, the reproducible mode's single rows
 /// included, and no GEMV step; FP8 (W8A8) to FP8 weights, FP4 (W4A4) to NVFP4 weights, never to
 /// BF16 weights (`gemm_a` names one kind, which the precision configuration only allows on its
-/// weight format).
+/// weight format). On [`LinearKernel::Tc`], a format the route does not name, or a shape the tc
+/// kernel refuses (`gemv_tc::accepts`), takes 0.6.0's GEMV of that row count instead; the tc
+/// kernel keeps BF16 activations, as the GEMV does.
 pub fn linear_launch(
     rows: usize,
+    (n, k): (usize, usize),
     route: LinearRoute,
     format: LinearFormat,
     quantized: bool,
 ) -> LinearLaunch {
     use LinearFormat as F;
     use LinearKernel as K;
-    match (linear_kernel(rows, route), format) {
+    let kernel = match linear_kernel(rows, route) {
+        K::Tc if decode_rows_on_tc(route, format) && gemv_tc::accepts(n, k) => {
+            return LinearLaunch::GemvTcNvfp4;
+        }
+        K::Tc if rows == 1 => K::Gemv,
+        K::Tc => K::GemvRows,
+        other => other,
+    };
+    match (kernel, format) {
         (K::Gemv, F::Bf16) => LinearLaunch::GemvReference,
         (K::GemvRows, F::Bf16) => LinearLaunch::GemvRows,
         (K::Mma, F::Bf16) => LinearLaunch::GemmMma,
@@ -228,6 +270,8 @@ pub fn linear_launch(
         (K::GemvRows, F::Nvfp4) => LinearLaunch::GemvNvfp4Rows,
         (K::Mma, F::Nvfp4) if quantized => LinearLaunch::GemmW4a4,
         (K::Mma, F::Nvfp4) => LinearLaunch::GemmMmaNvfp4,
+        // Resolved to the tc kernel or a GEMV above.
+        (K::Tc, _) => unreachable!("the tc route resolves before the format"),
     }
 }
 
@@ -235,13 +279,9 @@ pub fn linear_launch(
 /// are FP8 (`fp8`) or not, under `kernels`' route and `gemm_a`: the producer of the projection's
 /// input then quantizes as it writes (the forward asks before it launches the producer).
 pub fn takes_a8(kernels: &Kernels, rows: usize, fp8: bool, projection: Projection) -> bool {
-    let a8 = kernels.gemm_a.applies_to(projection);
-    let format = if fp8 {
-        LinearFormat::Fp8
-    } else {
-        LinearFormat::Bf16
-    };
-    linear_launch(rows, kernels.linear_route, format, a8) == LinearLaunch::GemmW8a8
+    // W8A8 is the GEMM route's alone, whatever the shape (`linear_launch`).
+    fp8 && kernels.gemm_a.applies_to(projection)
+        && linear_kernel(rows, kernels.linear_route) == LinearKernel::Mma
 }
 
 /// `y[r][j] = sum_i x[r][i] * w[j][i]`, rounded once to BF16, for each of `rows` rows of
@@ -297,7 +337,7 @@ pub(super) fn linear_with(
         None => false,
     };
     match (
-        linear_launch(rows, kernels.linear_route, w.format(), applies),
+        linear_launch(rows, (n, k), kernels.linear_route, w.format(), applies),
         w,
     ) {
         (L::GemvReference, B(w)) => kernels.gemv.reference(s, x, w, n, k, y)?,
@@ -317,6 +357,9 @@ pub(super) fn linear_with(
         }
         (L::GemvNvfp4Rows, LinearWeight::Nvfp4 { w, .. }) => {
             kernels.gemv_nvfp4.rows(s, x, w, rows, n, k, y)?
+        }
+        (L::GemvTcNvfp4, LinearWeight::Nvfp4 { w, .. }) => {
+            kernels.gemv_tc.nvfp4(s, x, w, rows, n, k, y)?
         }
         (L::GemmMmaNvfp4, LinearWeight::Nvfp4 { w, .. }) => {
             kernels.gemm_mma_nvfp4.matmul_t(s, x, w, rows, n, k, y)?

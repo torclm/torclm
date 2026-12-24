@@ -112,7 +112,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     // Refused before the load, with the hint, when the context does not fit.
     let family = torclm_families::open_with(dir, &options.hf_overrides)?;
     let tied = family.tied_embeddings();
-    let precision = resolve_precision(options.precision, &*family)?;
+    let precision = resolve_precision(options.precision, &*family, false)?;
     RunSizing::of(
         &*family,
         &Checkpoint::open(dir)?,

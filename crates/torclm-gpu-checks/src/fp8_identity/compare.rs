@@ -100,11 +100,22 @@ pub(crate) fn model_equals_copy(
     let as_bf16 = || family.dequantized().map_err(text);
     let (bf16, bf16_planted) = (as_bf16()?, as_bf16()?);
     let mut fp8 = Session::from_weights(gpu, family, arena, &weights, &options).map_err(text)?;
+    // The default route of NVFP4 weights in the default mode (0.7.0 V4) sends their decode rows
+    // to the tensor-core decode kernel, which has no BF16 variant before 0.7.0 V12: the copy's
+    // decode rows run the GEMV, so the two compare on the reproducible route only until then.
+    // `--exact` keeps the GEMV route, and both routes compare.
+    let routes: &[bool] = if fp8.decode_rows_on_tc() {
+        &[true]
+    } else {
+        &[false, true]
+    };
+    fp8.set_reproducible(routes[0]);
 
     // Planted: two tensors of one shape swapped in the copy's map.
     let (swapped, planted_weights) = swap_first_pair(&copy_weights)?;
     let mut planted =
         Session::from_weights(gpu, bf16_planted, copy, &planted_weights, &options).map_err(text)?;
+    planted.set_reproducible(routes[0]);
     let caught = lockstep(&mut fp8, &mut planted, &prompts[..1], decode_steps);
     let planted_line = match caught {
         Err(Difference::Logits(at)) => format!("planted ({swapped}) differs at {at}"),
@@ -119,7 +130,7 @@ pub(crate) fn model_equals_copy(
     let mut copy = Session::from_weights(gpu, bf16, copy, &copy_weights, &options).map_err(text)?;
 
     let (mut runs, mut steps, mut rows) = (0, 0, 0);
-    for reproducible in [false, true] {
+    for &reproducible in routes {
         fp8.set_reproducible(reproducible);
         copy.set_reproducible(reproducible);
         let route = if reproducible {
@@ -144,10 +155,16 @@ pub(crate) fn model_equals_copy(
         }
     }
     let vocab = fp8.vocab();
+    let which = if routes.len() == 2 {
+        "default and reproducible routes"
+    } else {
+        "reproducible route only: the default route's decode rows are on the tensor-core decode \
+         kernel, whose BF16 variant comes in 0.7.0 V12"
+    };
     Ok(torclm_families::CheckOutcome::PassWith(format!(
-        "{} (default and reproducible routes, the prompts batched and each alone): {runs} runs, \
-         {steps} steps ({decode_steps} decode steps a run), {rows} logit rows of {vocab}, every \
-         bit equal; {planted_line}",
+        "{} ({which}, the prompts batched and each alone): {runs} runs, {steps} steps \
+         ({decode_steps} decode steps a run), {rows} logit rows of {vocab}, every bit equal; \
+         {planted_line}",
         crate::precision().line()
     )))
 }

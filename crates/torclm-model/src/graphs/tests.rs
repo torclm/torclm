@@ -127,6 +127,40 @@ fn graph_key_names_the_kernel_choice() {
 }
 
 #[test]
+fn graph_key_names_route() {
+    // 0.7.0 V4: graphs captured with decode rows on the tc kernel never replay under 0.6.0's GEMV
+    // route (`--exact`), the reproducible GEMM route, or a tc route over other formats.
+    use torclm_kernels::registry::TcFormats;
+    let tc = KernelChoice {
+        route: LinearRoute::default(),
+        precision: PrecisionConfig::default(),
+        pdl: true,
+    };
+    assert_eq!(
+        tc.route,
+        LinearRoute::TcForDecodeRows {
+            formats: TcFormats::NVFP4
+        }
+    );
+    let routes = [
+        LinearRoute::GemvForSmallBatches,
+        LinearRoute::MmaAlways,
+        LinearRoute::TcForDecodeRows {
+            formats: TcFormats::NONE,
+        },
+    ];
+    for route in routes {
+        assert_ne!(KernelChoice { route, ..tc }, tc, "{route:?}");
+    }
+    // The session's choice follows the precision: `--exact` is the GEMV route.
+    assert_eq!(
+        PrecisionConfig::EXACT.route(false),
+        LinearRoute::GemvForSmallBatches
+    );
+    assert_eq!(PrecisionConfig::default().route(false), tc.route);
+}
+
+#[test]
 fn replay_refuses_a_contract_breaking_batch() {
     let limits = ReplayLimits {
         max_model_len: 4096,

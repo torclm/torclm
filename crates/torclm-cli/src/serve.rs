@@ -298,7 +298,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         .unwrap_or(family.shape().max_positions);
     // The model's own limit first: the pool cannot help a length the model does not serve.
     check_model_len(&*family, max_model_len)?;
-    let precision = resolve_precision(options.precision, &*family)?;
+    let precision = resolve_precision(options.precision, &*family, options.reproducible)?;
     let yarn = family.yarn();
     let spec = family.state_spec().with_kv(precision.config.kv);
     let bytes_per_token = spec.bytes_per_token();

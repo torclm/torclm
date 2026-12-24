@@ -329,9 +329,7 @@ impl<'g> Session<'g> {
         let model = family.bind(gpu, weights)?;
         let loading = Instant::now();
         let mut kernels = Kernels::load(gpu.context())?;
-        if options.reproducible {
-            kernels.linear_route = LinearRoute::MmaAlways;
-        }
+        kernels.linear_route = options.precision.route(options.reproducible);
         options.precision.apply(&mut kernels);
         kernels.set_pdl(options.launch.pdl);
         observe(OpenEvent::Stage {
@@ -374,7 +372,9 @@ impl<'g> Session<'g> {
 
     /// Turns the reproducible mode on or off ([`SessionOptions::reproducible`]) between steps:
     /// on, every projection goes to the tensor-core GEMM (`LinearRoute::MmaAlways`); off, steps
-    /// of up to 16 rows go back to the decode GEMV kernels (the default route). Only the route changes, so one load
+    /// of up to 16 rows go back to the route of the session's precision
+    /// ([`PrecisionConfig::route`]: the tensor-core decode kernel where the format has one, the
+    /// GEMV kernels under `--exact`). Only the route changes, so one load
     /// serves both modes (the engine's equality checks run both on one session).
     ///
     /// The mode changes a prompt row's K and V bits, so it is part of the prefix cache's chain
@@ -384,11 +384,7 @@ impl<'g> Session<'g> {
     /// The route is part of the kernel choice the graphs were captured for: a change drops them
     /// and captures them again for the new route (when graphs are on).
     pub fn set_reproducible(&mut self, on: bool) {
-        let route = if on {
-            LinearRoute::MmaAlways
-        } else {
-            LinearRoute::default()
-        };
+        let route = self.precision().route(on);
         if route != self.kernels.linear_route {
             self.kernels.linear_route = route;
             self.recapture();
@@ -410,6 +406,20 @@ impl<'g> Session<'g> {
             self.kernels.set_pdl(on);
             self.recapture();
         }
+    }
+
+    /// The linear route the session runs ([`PrecisionConfig::route`], or the reproducible mode's).
+    pub fn linear_route(&self) -> LinearRoute {
+        self.kernels.linear_route
+    }
+
+    /// True when the session's decode rows take the tensor-core decode kernel: the route sends
+    /// the checkpoint's weight format there (`blocks::decode_rows_on_tc`).
+    pub fn decode_rows_on_tc(&self) -> bool {
+        torclm_model::blocks::decode_rows_on_tc(
+            self.kernels.linear_route,
+            self.family.weight_format().linear_format(),
+        )
     }
 
     /// Whether the reproducible mode is on ([`set_reproducible`](Session::set_reproducible)).
