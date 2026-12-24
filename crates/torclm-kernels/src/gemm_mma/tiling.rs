@@ -218,6 +218,76 @@ pub(crate) fn grid(
         .map_err(|_| format!("{blocks} blocks do not fit one grid"))
 }
 
+/// Activation columns of the tile of `gemm_mma_large_swiglu` (0.7.0 V4b): a block's 128 stage
+/// rows of `w` are 64 gate rows and the 64 matching up rows, so its 128 x 128 tile of the
+/// `gate_up` product is a 128 x 64 tile of the activation.
+pub const SWIGLU_TILE_N: usize = LARGE_TILE_N / 2;
+
+/// The row of the stacked gate/up weight (`2 inter` rows: the gate rows, then the up rows) that
+/// stage row `r` (`< 128`) of `gemm_mma_large_swiglu`'s block at activation column `col0` holds:
+/// warp column `wc = r / 32` owns activation columns `col0 + 16 wc .. + 16`; its first 16 stage
+/// rows are their gate rows, the next 16 their up rows. So warp column `wc`'s MMA tiles 0 and 1
+/// (columns `32 wc .. + 16` of the tile) accumulate the gate values and tiles 2 and 3 the up
+/// values of the same 16 activation columns, and a thread holds both accumulators of each
+/// output it writes.
+pub const fn swiglu_weight_row(r: usize, col0: usize, inter: usize) -> usize {
+    let (wc, within) = (r / WARP_N, r % WARP_N);
+    let col = col0 + 16 * wc + within % 16;
+    if within < 16 { col } else { inter + col }
+}
+
+/// Which tile of the activation block `block` of `gemm_mma_large_swiglu` computes, as `(row tile,
+/// column tile)` of 128 x 64 tiles: [`large_tile`]'s grouped order.
+pub const fn swiglu_tile(block: usize, m: usize, inter: usize) -> (usize, usize) {
+    tile_in_groups(block, m.div_ceil(LARGE_TILE_M), inter / SWIGLU_TILE_N)
+}
+
+/// The host checks of `gemm_mma_large_swiglu` (`lens`: `x`, the stacked weight `w`, `y`), in
+/// order: `k`, `inter`, `m`, the sizes, the lengths; its number of blocks, `None` when `m` is
+/// zero.
+pub(crate) fn swiglu_grid(
+    m: usize,
+    inter: usize,
+    k: usize,
+    (x_len, w_len, y_len): (usize, usize, usize),
+) -> Result<Option<u32>, String> {
+    if k == 0 || !k.is_multiple_of(K_TILE) {
+        return Err(format!(
+            "k is {k}; it must be a non-zero multiple of {K_TILE}"
+        ));
+    }
+    if inter == 0 || !inter.is_multiple_of(SWIGLU_TILE_N) {
+        return Err(format!(
+            "inter is {inter}; it must be a non-zero multiple of {SWIGLU_TILE_N}"
+        ));
+    }
+    if m > MAX_ROWS {
+        return Err(format!("{m} rows; a launch computes at most {MAX_ROWS}"));
+    }
+    let size = |a: usize, b: usize| {
+        a.checked_mul(b)
+            .ok_or_else(|| format!("{a} x {b} values overflow"))
+    };
+    for (name, have, need) in [
+        ("x", x_len, size(m, k)?),
+        ("w", w_len, size(size(2, inter)?, k)?),
+        ("y", y_len, size(m, inter)?),
+    ] {
+        if have < need {
+            return Err(format!("{name} holds {have} values; it needs {need}"));
+        }
+    }
+    if m == 0 {
+        return Ok(None);
+    }
+    let blocks = m
+        .div_ceil(LARGE_TILE_M)
+        .saturating_mul(inter / SWIGLU_TILE_N);
+    u32::try_from(blocks)
+        .map(Some)
+        .map_err(|_| format!("{blocks} blocks do not fit one grid"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +429,58 @@ mod tests {
                 let (i, j) = deep_tile(block, m, n);
                 assert!(!std::mem::replace(&mut seen[i * tiles_n + j], true));
             }
+        }
+    }
+
+    #[test]
+    fn swiglu_stage_rows_pair_gate_and_up() {
+        let inter = 12_288;
+        for col0 in [0, 64, inter - 64] {
+            let rows: Vec<usize> = (0..LARGE_TILE_N)
+                .map(|r| swiglu_weight_row(r, col0, inter))
+                .collect();
+            // Every gate row of the tile's 64 columns once, and every up row once.
+            let mut sorted = rows.clone();
+            sorted.sort_unstable();
+            let want: Vec<usize> = (col0..col0 + 64)
+                .chain(inter + col0..inter + col0 + 64)
+                .collect();
+            assert_eq!(sorted, want);
+            // MMA tiles 0-1 and 2-3 of a warp column: gate and up of the same columns.
+            for r in 0..LARGE_TILE_N {
+                let (wc, within) = (r / WARP_N, r % WARP_N);
+                if within < 16 {
+                    assert_eq!(rows[r] + inter, rows[wc * WARP_N + within + 16]);
+                    assert_eq!(rows[r], col0 + 16 * wc + within);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swiglu_grid_sizes_and_refusals() {
+        let (m, inter, k) = (4096, 12_288, 4096);
+        let ok = (m * k, 2 * inter * k, m * inter);
+        assert_eq!(swiglu_grid(m, inter, k, ok), Ok(Some((32 * 192) as u32)));
+        assert_eq!(swiglu_grid(0, inter, k, (0, ok.1, 0)), Ok(None));
+        let refused = |r: Result<Option<u32>, String>, why: &str| {
+            let err = r.unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+        };
+        refused(swiglu_grid(m, inter, 48, ok), "multiple of 32");
+        refused(swiglu_grid(m, 96, k, ok), "multiple of 64");
+        refused(swiglu_grid(MAX_ROWS + 1, inter, k, ok), "at most");
+        refused(swiglu_grid(m, inter, k, (ok.0 - 1, ok.1, ok.2)), "x holds");
+        refused(swiglu_grid(m, inter, k, (ok.0, ok.1 - 1, ok.2)), "w holds");
+        refused(swiglu_grid(m, inter, k, (ok.0, ok.1, ok.2 - 1)), "y holds");
+        // Every tile once, in the grouped order.
+        let (m, inter) = (1300usize, 384usize);
+        let (tm, tn) = (m.div_ceil(LARGE_TILE_M), inter / SWIGLU_TILE_N);
+        let mut seen = vec![false; tm * tn];
+        for b in 0..tm * tn {
+            let (r, c) = swiglu_tile(b, m, inter);
+            assert!(!seen[r * tn + c]);
+            seen[r * tn + c] = true;
         }
     }
 }

@@ -46,9 +46,18 @@
 //! ModelOpt's rule dequantizes, so the result is the checkpoint's dequantized BF16 copy's, bit for
 //! bit (the `nvfp4_model_equals_dequantized_copy` check). FP8 activations never apply. With FP4
 //! activations (W4A4, `gemm_a=fp4`) the products of the GEMM route quantize their input with the
-//! region's `input_scale` (one per fused region, read and checked as the global scale) inside
-//! `blocks::linear`: no producer is fused for it, the GEMV route (decode steps of up to 16 rows)
-//! stays W4A16, and the result is held to the W4A4 references.
+//! region's `input_scale` (one per fused region, read and checked as the global scale). As for
+//! W8A8 below, the producer of a projection's input quantizes it as it writes when that projection
+//! takes W4A4 (`blocks::takes_a4`, 0.7.0 V4b), with the consumer's input scale: the residual add
+//! and norm before `qkv` and `gate_up` (`add_rms_norm_a4`), and SwiGLU before `down`
+//! (`swiglu_a4`, codes only, multiplied by `linear_from_a4`); `o` and the first layer's `qkv` are
+//! quantized inside `blocks::linear`. The codes are `gemm_w4a4_quantize`'s bits either way. The
+//! GEMV route (decode steps of up to 16 rows) stays W4A16, and the result is held to the W4A4
+//! references.
+//!
+//! **SwiGLU fused into `gate_up`** (BF16 weights, 0.7.0 V4b): on the GEMM route the `gate_up`
+//! product and SwiGLU are one kernel (`blocks::gate_up_swiglu`, `gemm_mma_large_swiglu`), which
+//! writes the activation and never the `gate_up` product; the bits of the two launches.
 //!
 //! **FP8 activations** (W8A8, `gemm_a=fp8`, 0.4.0): each product names its projection
 //! (`Projection::Qkv`, `O`, `GateUp`, `Down`), and `blocks::linear` multiplies FP8 activations on
@@ -70,8 +79,9 @@ use torclm_kernels::gemv_nvfp4::Nvfp4Weight;
 use torclm_kernels::qk_norm_rope::QkvAt;
 use torclm_kernels::registry::Projection::{Down, GateUp, O, Qkv};
 use torclm_model::blocks::{
-    LinearWeight, add, add_rms_norm, attention, embed, gather_logit_rows, linear, linear_from_a8,
-    lm_head, qk_norm_rope_and_store, rms_norm, swiglu, swiglu_a8, takes_a8,
+    LinearWeight, add, add_rms_norm, add_rms_norm_a4, attention, embed, gate_up_swiglu,
+    gather_logit_rows, linear, linear_from_a4, linear_from_a8, lm_head, qk_norm_rope_and_store,
+    rms_norm, swiglu, swiglu_a4, swiglu_a8, takes_a4, takes_a8, takes_gate_up_swiglu,
 };
 use torclm_model::rope::{upload_rope_table, upload_rope_table_from_pos_freqs};
 use torclm_model::{Dtype, Forward, ModelError, ModelShape, Run, StepBatch, WeightMap};
@@ -303,6 +313,17 @@ impl Qwen3Forward {
         // Whether a projection takes W8A8, so its input's producer quantizes as it writes.
         let a8 = |projection| takes_a8(kern, rows, self.grids.is_some(), projection);
         let (a8_gate_up, a8_down, a8_next_qkv) = (a8(GateUp), a8(Down), a8(Qkv));
+        // Likewise W4A4 (NVFP4 weights): the producer quantizes with the consumer's input scale.
+        // `at` is the product's index in the layer (0 q/k/v, 2 gate/up, 3 down).
+        let a4 = |layer: usize, at: usize, projection, shape| {
+            let scale = self.nvfp4.as_ref()?.get(layer)?.inputs[at];
+            takes_a4(kern, rows, shape, projection).then_some(scale)
+        };
+        let a4_gate_up = a4(i, 2, GateUp, (gate_up_width, hidden));
+        let a4_down = a4(i, 3, Down, (hidden, inter));
+        let a4_next_qkv = next.and_then(|n| a4(n, 0, Qkv, (qkv_width, hidden)));
+        // BF16 weights on the GEMM: gate_up and SwiGLU in one launch.
+        let fused_swiglu = takes_gate_up_swiglu(kern, rows, p.get(2), inter, hidden);
 
         // Attention: x + o_proj(attention(rope(q_norm(q)), rope(k_norm(k)), v)).
         if !normed_in {
@@ -314,14 +335,31 @@ impl Qwen3Forward {
             &ws.batch, &self.rope_table, &mut ws.q, kv.layer_mut(i))?;
         attention(gpu, kern, s, rows, &ws.q, kv.layer(i), &ws.batch, &mut ws.attn)?;
         linear(gpu, kern, &ws.attn, p.get(1), O, &mut ws.a8, rows, hidden, q_width, &mut ws.proj)?;
-        add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &post_norm, rows, hidden, eps,
-            &mut ws.stream_b, &mut ws.normed, a8_gate_up.then_some(&mut ws.a8))?;
+        if let Some(scale) = a4_gate_up {
+            add_rms_norm_a4(gpu, kern, (&ws.stream_a, &ws.proj), &post_norm, (rows, hidden, eps),
+                &mut ws.stream_b, &mut ws.normed, scale, &mut ws.a8)?;
+        } else {
+            add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &post_norm, rows, hidden, eps,
+                &mut ws.stream_b, &mut ws.normed, a8_gate_up.then_some(&mut ws.a8))?;
+        }
         ws.swap_streams();
 
         // Feed-forward: x + down_proj(silu(gate_proj(n)) * up_proj(n)), n = post_norm(x).
-        linear(gpu, kern, &ws.normed, p.get(2), GateUp, &mut ws.a8, rows, gate_up_width, hidden,
-            &mut ws.gate_up)?;
-        if a8_down {
+        if fused_swiglu {
+            gate_up_swiglu(gpu, kern, &ws.normed, p.get(2), rows, inter, hidden, &mut ws.act)?;
+        } else {
+            linear(gpu, kern, &ws.normed, p.get(2), GateUp, &mut ws.a8, rows, gate_up_width,
+                hidden, &mut ws.gate_up)?;
+        }
+        if fused_swiglu {
+            linear(gpu, kern, &ws.act, p.get(3), Down, &mut ws.a8, rows, hidden, inter,
+                &mut ws.proj)?;
+        } else if let Some(scale) = a4_down {
+            // `down`'s input exists only as NVFP4 codes: no BF16 activation is written.
+            swiglu_a4(gpu, kern, &ws.gate_up, rows, inter, scale, &mut ws.a8)?;
+            linear_from_a4(gpu, kern, p.get(3), Down, &mut ws.a8, rows, hidden, inter,
+                &mut ws.proj)?;
+        } else if a8_down {
             // `down`'s input exists only as codes: no BF16 activation is written.
             swiglu_a8(gpu, kern, &ws.gate_up, rows, inter, &mut ws.a8)?;
             linear_from_a8(gpu, kern, p.get(3), Down, &mut ws.a8, rows, hidden, inter,
@@ -334,8 +372,13 @@ impl Qwen3Forward {
         match next {
             Some(n) => {
                 let next_norm = arena.view_as::<Bf16>(gpu, &self.layers[n].input_norm)?;
-                add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &next_norm, rows, hidden, eps,
-                    &mut ws.stream_b, &mut ws.normed, a8_next_qkv.then_some(&mut ws.a8))?;
+                if let Some(scale) = a4_next_qkv {
+                    add_rms_norm_a4(gpu, kern, (&ws.stream_a, &ws.proj), &next_norm,
+                        (rows, hidden, eps), &mut ws.stream_b, &mut ws.normed, scale, &mut ws.a8)?;
+                } else {
+                    add_rms_norm(gpu, kern, (&ws.stream_a, &ws.proj), &next_norm, rows, hidden,
+                        eps, &mut ws.stream_b, &mut ws.normed, a8_next_qkv.then_some(&mut ws.a8))?;
+                }
             }
             None => add(gpu, kern, &ws.stream_a, &ws.proj, rows * hidden, &mut ws.stream_b)?,
         }

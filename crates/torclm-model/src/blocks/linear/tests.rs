@@ -6,7 +6,12 @@ const ROWS: usize = 17;
 const K: usize = 256;
 
 fn mark(source: A8Source, rows: usize, k: usize) -> Option<A8Ready> {
-    Some(A8Ready { source, rows, k })
+    Some(A8Ready {
+        source,
+        rows,
+        k,
+        scale: 0,
+    })
 }
 
 #[test]
@@ -74,4 +79,29 @@ fn codes_with_no_bf16_copy_are_read_only_from_the_codes() {
             "{refused}"
         );
     }
+}
+
+#[test]
+fn a4_marks_name_their_input_scale() {
+    // W4A4 codes made with one input scale are never another product's input.
+    let x = A8Source::Buffer(0x1000);
+    let scale = 0.5f32.to_bits();
+    let a4 = Some(A8Ready {
+        source: x,
+        rows: ROWS,
+        k: K,
+        scale,
+    });
+    assert!(take_mark_scaled(a4, x, ROWS, K, scale).unwrap());
+    assert!(!take_mark_scaled(a4, x, ROWS, K, 0.25f32.to_bits()).unwrap());
+    assert!(!take_mark(a4, x, ROWS, K).unwrap());
+    let codes = Some(A8Ready {
+        source: A8Source::CodesOnly,
+        rows: ROWS,
+        k: K,
+        scale,
+    });
+    assert!(take_mark_scaled(codes, A8Source::CodesOnly, ROWS, K, scale).unwrap());
+    take_mark_scaled(codes, A8Source::CodesOnly, ROWS, K, 0.25f32.to_bits()).unwrap_err();
+    take_mark(codes, A8Source::CodesOnly, ROWS, K).unwrap_err();
 }

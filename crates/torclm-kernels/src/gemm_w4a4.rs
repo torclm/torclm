@@ -26,6 +26,8 @@
 //! to shared memory. A row of a stage is 16 words; word `w` of row `r` is stored at word
 //! `w ^ (4 · ((r / 2) % 4))` of it, so the fragment reads of a warp (rows `g`, `g + 8`, words `t`
 //! and `4 + t`, `fp4mma`'s layout) touch 32 different banks, and a 16-byte chunk stays whole.
+//! Blocks take their tiles in the grouped order of the other prompt GEMMs ([`tile_of`]: groups of
+//! eight row tiles, the row tile moving fastest), so the weight tiles are shared in the L2.
 //! A row of `y` gets the same bits whatever `m` and the tile it falls in: each output is its own
 //! chain of MMAs over `k`, and no split of `k` exists.
 
@@ -135,6 +137,51 @@ const fn swizzled(r: usize, w: usize) -> usize {
     r * ROW_WORDS + (w ^ (((r >> 1) & 3) << 2))
 }
 
+/// One block of 16 BF16 values (as 8 words, two values a word, the first in the low half) to
+/// NVFP4 by the module documentation's rule: the packed codes (8 bytes, as two words) and the E4M3
+/// scale byte. `gemm_w4a4_quantize`'s body, and the fused quantizers' (`add_rmsnorm_rows_a4`,
+/// `swiglu_apply_a4`): one function, so the same bits on the same values.
+#[inline(always)]
+pub fn quantize_block16(words: [u32; 8], input_scale: f32) -> ([u32; 2], u8) {
+    let mut v = [0.0f32; 16];
+    let mut amax = 0.0f32;
+    let mut j = 0usize;
+    while j < 8 {
+        v[2 * j] = f32::from_bits(words[j] << 16);
+        v[2 * j + 1] = f32::from_bits(words[j] & 0xffff_0000);
+        j += 1;
+    }
+    j = 0;
+    while j < 16 {
+        let a = f32::from_bits(v[j].to_bits() & 0x7fff_ffff);
+        if a > amax {
+            amax = a;
+        }
+        j += 1;
+    }
+    let s = block_scale(amax, input_scale);
+    let byte = cvt_rn_satfinite_e4m3x2_f32(s, s) as u8;
+    let inv = block_inverse(ue4m3_to_f32(byte), input_scale);
+    let mut out = [0u32; 2];
+    j = 0;
+    while j < 8 {
+        let pair = e2m1_pair(v[2 * j] * inv, v[2 * j + 1] * inv);
+        out[j / 4] |= pair << (8 * (j % 4));
+        j += 1;
+    }
+    (out, byte)
+}
+
+/// Which 128 x 128 tile of `y` block `block` of `gemm_w4a4_mma` computes, as `(row tile, column
+/// tile)`: blocks run in groups of `gemm_mma::GROUP_M` row tiles, the row tile moving fastest
+/// within a group (`gemm_mma::tile_in_groups`, the order of `gemm_mma` and `gemm_w8a8`), so the
+/// blocks in flight share their weight tiles in the L2 instead of streaming the weight again for
+/// every row tile (0.7.0 V4b). Only the order of the blocks changes: each output is the same chain
+/// of MMAs, so the same bits.
+pub const fn tile_of(block: usize, m: usize, n: usize) -> (usize, usize) {
+    crate::gemm_mma::tile_in_groups(block, m.div_ceil(TILE), n / TILE)
+}
+
 #[cuda_module]
 mod kernels {
     use super::*;
@@ -166,32 +213,7 @@ mod kernels {
             let (lo, hi) = ((*at).to_array(), (*at.add(1)).to_array());
             [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
         };
-        let mut v = [0.0f32; 16];
-        let mut amax = 0.0f32;
-        let mut j = 0usize;
-        while j < 8 {
-            v[2 * j] = f32::from_bits(words[j] << 16);
-            v[2 * j + 1] = f32::from_bits(words[j] & 0xffff_0000);
-            j += 1;
-        }
-        j = 0;
-        while j < 16 {
-            let a = f32::from_bits(v[j].to_bits() & 0x7fff_ffff);
-            if a > amax {
-                amax = a;
-            }
-            j += 1;
-        }
-        let s = block_scale(amax, input_scale);
-        let byte = cvt_rn_satfinite_e4m3x2_f32(s, s) as u8;
-        let inv = block_inverse(ue4m3_to_f32(byte), input_scale);
-        let mut out = [0u32; 2];
-        j = 0;
-        while j < 8 {
-            let pair = e2m1_pair(v[2 * j] * inv, v[2 * j + 1] * inv);
-            out[j / 4] |= pair << (8 * (j % 4));
-            j += 1;
-        }
+        let (out, byte) = quantize_block16(words, input_scale);
         // SAFETY: 8 q + 8 <= 8 blocks <= packed.len() and q < scales.len() (launch contract);
         // packed starts on a 16-byte boundary, so 8 q bytes in is 8-byte aligned; one thread a
         // block, so no two writes share a byte.
@@ -201,8 +223,8 @@ mod kernels {
         }
     }
 
-    /// Block `blk` computes the 128 x 128 tile of `y` at row tile `blk / (n / 128)`, column tile
-    /// `blk % (n / 128)` (the module documentation). The host checks that `n` and `k` are
+    /// Block `blk` computes the 128 x 128 tile of `y` that [`tile_of`] gives: the grouped tile
+    /// order of the other prompt GEMMs (the module documentation). The host checks that `n` and `k` are
     /// non-zero multiples of 128, that `a` and `b` start on a 16-byte boundary and the scales on a
     /// 4-byte one.
     #[kernel]
@@ -239,8 +261,8 @@ mod kernels {
         let (g, t) = (lane / 4, lane % 4);
         let (m, n, k) = (m as usize, n as usize, k as usize);
         let blk = thread::blockIdx_x() as usize;
-        let col_tiles = n / TILE;
-        let (row0, col0) = ((blk / col_tiles) * TILE, (blk % col_tiles) * TILE);
+        let (row_tile, col_tile) = tile_of(blk, m, n);
+        let (row0, col0) = (row_tile * TILE, col_tile * TILE);
         let (wm, wn) = (warp % WARPS_M, warp / WARPS_M);
         let (row_bytes, scale_bytes) = (k / 2, k / GROUP);
         let tiles = k / TILE;

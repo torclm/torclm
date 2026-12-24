@@ -125,3 +125,30 @@ fn matmul_launches_are_refused_or_sized() {
         refused(matmul_grid((m, n, k, 0.5), lens, off), what);
     }
 }
+
+#[test]
+fn the_grouped_order_covers_every_tile_once() {
+    // The served prompt shapes and a ragged last group (m not a multiple of 8 row tiles).
+    for (m, n) in [
+        (1024usize, 4096usize),
+        (4096, 24576),
+        (17, 128),
+        (1300, 6144),
+        (128 * 9 + 5, 384),
+    ] {
+        let (tiles_m, tiles_n) = (m.div_ceil(TILE), n / TILE);
+        let mut seen = vec![false; tiles_m * tiles_n];
+        for block in 0..tiles_m * tiles_n {
+            let (r, c) = tile_of(block, m, n);
+            assert!(r < tiles_m && c < tiles_n, "{m} {n} block {block}");
+            assert!(!seen[r * tiles_n + c], "{m} {n} tile ({r}, {c}) twice");
+            seen[r * tiles_n + c] = true;
+        }
+        // Within a full group the row tile moves fastest.
+        if tiles_m >= 8 {
+            assert_eq!(tile_of(0, m, n), (0, 0));
+            assert_eq!(tile_of(1, m, n), (1, 0));
+            assert_eq!(tile_of(8, m, n), (0, 1));
+        }
+    }
+}
