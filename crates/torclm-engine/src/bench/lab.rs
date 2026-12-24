@@ -11,8 +11,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use torclm_model::{RequestId, RowKind, StepBatch};
 
 use crate::{
-    EngineCore, EngineError, Event, PhaseTimes, RequestOptions, Session, Step, StepOut, StepPhases,
-    StepReport,
+    EngineCore, EngineError, Event, PhaseTimes, RequestOptions, Session, Step, StepChoices,
+    StepPhases, StepReport,
 };
 
 /// A run still busy after this many steps is a livelock.
@@ -56,9 +56,9 @@ impl Step for Borrowed<'_, '_> {
         self.session.step(batch)
     }
 
-    fn step_argmax(&mut self, batch: &StepBatch) -> Result<StepOut, EngineError> {
+    fn step_choices(&mut self, batch: &StepBatch) -> Result<StepChoices, EngineError> {
         self.check_mode()?;
-        self.session.step_argmax(batch)
+        self.session.step_choices(batch)
     }
 
     fn capacity(&self) -> usize {
@@ -362,15 +362,15 @@ impl Step for &mut Timed<'_, '_> {
         Ok(logits)
     }
 
-    fn step_argmax(&mut self, batch: &StepBatch) -> Result<StepOut, EngineError> {
+    fn step_choices(&mut self, batch: &StepBatch) -> Result<StepChoices, EngineError> {
         if !self.on || batch.rows().iter().any(|r| r.kind != RowKind::Decode) {
-            return self.session.step_argmax(batch);
+            return self.session.step_choices(batch);
         }
         let started = Instant::now();
         self.session.forward_layers(batch, 0..0)?;
         self.uploads_us.push(started.elapsed().as_secs_f64() * 1e6);
         let started = Instant::now();
-        let out = self.session.step_argmax(batch)?;
+        let out = self.session.step_choices(batch)?;
         self.steps_ms.push(started.elapsed().as_secs_f64() * 1e3);
         Ok(out)
     }

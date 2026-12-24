@@ -27,24 +27,48 @@ pub trait Step {
     /// `batch.logit_rows()`, each `vocab()` wide.
     fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError>;
 
-    /// Runs `batch` and returns the greedy id of each of its logit rows, in the order of
-    /// `batch.logit_rows()` (the largest logit, ties to the lowest id, as
-    /// [`argmax_lowest_id`]), and their logits too when the batch asks for them
-    /// ([`StepBatch::want_logits`]). A row holding a NaN or an infinity is an error naming the
-    /// first such index ([`EngineError::NonFinite`]), as on the host.
+    /// Runs `batch` and returns, for each of its logit rows in the order of
+    /// `batch.logit_rows()`, its greedy id (the largest logit, ties to the lowest id, as
+    /// [`argmax_lowest_id`]) or the index of its first non-finite logit, and the rows' logits
+    /// when the batch asks for them ([`StepBatch::want_logits`]). A non-finite row fails only
+    /// that row (the engine fails only the request that owns it).
     ///
     /// By default the host's choice over [`step`](Step::step)'s logits (a test's fake); a loaded
-    /// model ([`crate::Session`]) chooses on the device and copies one id a row (0.7.0: the
-    /// verify step of speculative decoding, and plain greedy decoding).
-    fn step_argmax(&mut self, batch: &StepBatch) -> Result<StepOut, EngineError> {
+    /// model ([`crate::Session`]) chooses on the device and copies one word a row (0.7.0).
+    fn step_choices(&mut self, batch: &StepBatch) -> Result<StepChoices, EngineError> {
         let logits = self.step(batch)?;
-        let ids = logits
+        let choices = logits
             .iter()
-            .map(|row| argmax_lowest_id(row))
+            .map(|row| match argmax_lowest_id(row) {
+                Ok(id) => Ok(Ok(id)),
+                Err(EngineError::NonFinite { index, .. }) => Ok(Err(index)),
+                Err(e) => Err(e),
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        Ok(StepChoices {
+            choices,
+            logits: batch.wants_logits().then_some(logits),
+        })
+    }
+
+    /// [`step_choices`](Step::step_choices) for a caller that has no use for a non-finite row:
+    /// the greedy ids, or an error naming the first such row's index
+    /// ([`EngineError::NonFinite`]), as on the host.
+    fn step_argmax(&mut self, batch: &StepBatch) -> Result<StepOut, EngineError> {
+        let out = self.step_choices(batch)?;
+        let ids = out
+            .choices
+            .into_iter()
+            .map(|c| {
+                c.map_err(|index| EngineError::NonFinite {
+                    position: None,
+                    index,
+                })
+            })
             .collect::<Result<Vec<u32>, EngineError>>()?;
         Ok(StepOut {
             ids,
-            logits: batch.wants_logits().then_some(logits),
+            logits: out.logits,
         })
     }
 
@@ -83,6 +107,16 @@ pub struct StepOut {
     /// The greedy ids, in the order of `batch.logit_rows()`.
     pub ids: Vec<u32>,
     /// The logits of the same rows (`vocab` wide), when `batch.wants_logits()`.
+    pub logits: Option<Vec<Vec<f32>>>,
+}
+
+/// What [`Step::step_choices`] returns: each logit row's greedy id, or the index of its first
+/// non-finite logit, and the rows' logits when the batch asked for them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepChoices {
+    /// Per logit row, in the order of `batch.logit_rows()`.
+    pub choices: Vec<Result<u32, usize>>,
+    /// The logits of the same rows, when `batch.wants_logits()`.
     pub logits: Option<Vec<Vec<f32>>>,
 }
 

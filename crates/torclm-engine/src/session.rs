@@ -16,7 +16,7 @@ use torclm_model::{
 };
 
 use crate::launch::{LaunchMode, LaunchOptions};
-use crate::{EngineError, Step, StepOut, StepPhases};
+use crate::{EngineError, Step, StepChoices, StepPhases};
 
 mod graphs;
 
@@ -515,7 +515,7 @@ impl Step for Session<'_> {
         Ok(logits)
     }
 
-    fn step_argmax(&mut self, batch: &StepBatch) -> Result<StepOut, EngineError> {
+    fn step_choices(&mut self, batch: &StepBatch) -> Result<StepChoices, EngineError> {
         // Every step ends with the greedy choice on the device (`torclm_model::greedy_choice`,
         // eager or in the replayed graph): only its words cross, and the logits when asked.
         let rows = batch.logit_rows().len();
@@ -542,16 +542,11 @@ impl Step for Session<'_> {
                 replayed,
             });
         }
-        let ids = words
+        let choices = words
             .into_iter()
-            .map(|word| {
-                torclm_kernels::argmax::decode(word).map_err(|index| EngineError::NonFinite {
-                    position: None,
-                    index: index as usize,
-                })
-            })
-            .collect::<Result<Vec<u32>, EngineError>>()?;
-        Ok(StepOut { ids, logits })
+            .map(|word| torclm_kernels::argmax::decode(word).map_err(|index| index as usize))
+            .collect();
+        Ok(StepChoices { choices, logits })
     }
 
     fn set_phase_timing(&mut self, on: bool) {

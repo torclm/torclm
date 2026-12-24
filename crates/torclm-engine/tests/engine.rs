@@ -487,3 +487,55 @@ fn greedy_steps_take_the_device_choice() {
     run(&mut c, &[(prompt(5, 1), sampled(Some(6), 3))]);
     assert_eq!(c.model_mut().argmax_steps(), 0);
 }
+
+/// A non-finite row on the device path fails only the request that owns it (as the host path).
+#[test]
+fn a_non_finite_row_fails_only_its_request() {
+    struct NanFor(PagedFake, u64);
+    impl torclm_engine::Step for NanFor {
+        fn step(&mut self, batch: &torclm_model::StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
+            let mut rows = self.0.step(batch)?;
+            for (i, &r) in batch.logit_rows().iter().enumerate() {
+                if batch.rows()[r].request == RequestId(self.1) {
+                    rows[i][3] = f32::NAN;
+                }
+            }
+            Ok(rows)
+        }
+        fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
+        fn max_rows(&self) -> usize {
+            self.0.max_rows()
+        }
+        fn pool_blocks(&self) -> usize {
+            self.0.pool_blocks()
+        }
+        fn vocab(&self) -> usize {
+            self.0.vocab()
+        }
+    }
+    let mut c =
+        EngineCore::new(NanFor(PagedFake::new(VOCAB, 64, 64, 8), 1), config(8, 8, 4)).unwrap();
+    let (tx0, mut rx0) = mpsc::unbounded_channel();
+    let (tx1, mut rx1) = mpsc::unbounded_channel();
+    c.submit(RequestId(0), prompt(5, 1), greedy(Some(4)), tx0)
+        .unwrap();
+    c.submit(RequestId(1), prompt(5, 2), greedy(Some(4)), tx1)
+        .unwrap();
+    for _ in 0..100 {
+        if c.is_idle() {
+            break;
+        }
+        c.step().expect("the engine keeps running");
+    }
+    let (mut ok, mut bad) = (Reply::default(), Reply::default());
+    drain(&mut rx0, &mut ok);
+    drain(&mut rx1, &mut bad);
+    assert_eq!(ok.ids.len(), 4, "{ok:?}");
+    assert!(bad.ids.is_empty(), "{bad:?}");
+    assert!(
+        format!("{:?}", bad.end).contains("index 3") || format!("{:?}", bad.end).contains("3"),
+        "{bad:?}"
+    );
+}

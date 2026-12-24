@@ -25,7 +25,7 @@ use torclm_cache::BLOCK_SIZE;
 use torclm_model::{RequestId, RowKind, StepBatch, Tables};
 
 pub use crate::thread::{Hooks, spawn_with_hooks};
-use crate::{EngineError, Step, StepOut, StepPhases};
+use crate::{EngineError, Step, StepChoices, StepPhases};
 
 /// The favoured id's logit; every other id has 0. At temperature 0.6 over 32 ids the favoured
 /// one has a probability of about 0.15, so sampled draws really depend on their keys.
@@ -107,7 +107,7 @@ impl PagedFake {
         self.steps
     }
 
-    /// Steps run through [`Step::step_argmax`] (the greedy ids, as a session's device choice),
+    /// Steps run through [`Step::step_choices`] (the greedy ids, as a session's device choice),
     /// counted in [`steps`](Self::steps) too.
     pub fn argmax_steps(&self) -> u64 {
         self.argmax_steps
@@ -147,15 +147,19 @@ impl PagedFake {
 }
 
 impl Step for PagedFake {
-    fn step_argmax(&mut self, batch: &StepBatch) -> Result<StepOut, EngineError> {
+    fn step_choices(&mut self, batch: &StepBatch) -> Result<StepChoices, EngineError> {
         self.argmax_steps += 1;
         let logits = self.step(batch)?;
-        let ids = logits
+        let choices = logits
             .iter()
-            .map(|row| crate::greedy::argmax_lowest_id(row))
-            .collect::<Result<Vec<u32>, EngineError>>()?;
-        Ok(StepOut {
-            ids,
+            .map(|row| match crate::greedy::argmax_lowest_id(row) {
+                Ok(id) => Ok(Ok(id)),
+                Err(EngineError::NonFinite { index, .. }) => Ok(Err(index)),
+                Err(e) => Err(e),
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        Ok(StepChoices {
+            choices,
             logits: batch.wants_logits().then_some(logits),
         })
     }

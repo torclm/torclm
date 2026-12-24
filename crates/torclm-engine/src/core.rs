@@ -312,13 +312,13 @@ impl<S: Step> EngineCore<S> {
                 .is_some_and(Request::greedy_on_device)
         });
         let rows = if on_device {
-            match self.model.step_argmax(&batch) {
-                Ok(out) => out.ids.into_iter().map(Choice::Id).collect(),
-                // A row that is not finite: no id of this step can be trusted to be the one the
-                // host would give, so its requests fail (the host path fails the row's alone).
-                Err(EngineError::NonFinite { index, .. }) => {
-                    vec![Choice::NotFinite(index); report.logit_rows]
-                }
+            match self.model.step_choices(&batch) {
+                // A non-finite row fails only the request that owns it, as on the host path.
+                Ok(out) => out
+                    .choices
+                    .into_iter()
+                    .map(|c| c.map_or_else(Choice::NotFinite, Choice::Id))
+                    .collect(),
                 Err(e) => return Err(self.fail(e)),
             }
         } else {
