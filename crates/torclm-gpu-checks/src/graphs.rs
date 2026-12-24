@@ -310,8 +310,9 @@ fn longest_with_yarn(gpu: &Gpu, model_dir: &Path) -> Result<(), String> {
     let pool = history + 1 + 64;
     let mut session = open(gpu, model_dir, &overrides, (YARN, 8, pool, history))?;
     let keys = session.decode_graphs().map_or(0, |g| g.len());
-    if keys != 36 {
-        return Err(format!("YaRN: {keys} graphs captured, 36 expected"));
+    // Row buckets 1, 2, 4, 8 and the verify bucket 16 (0.7.0), 9 split buckets each.
+    if keys != 45 {
+        return Err(format!("YaRN: {keys} graphs captured, 45 expected"));
     }
     longest(&mut session, &mut Blocks::new(history, pool, YARN), YARN)
 }
