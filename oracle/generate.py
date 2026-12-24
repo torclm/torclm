@@ -4,6 +4,7 @@
                        [--attention eager|sdpa|torclm_bf16p|torclm_gemm|torclm_gemm_bf16p]
                        [--teacher-forced-from <oracle folder>] [--reruns 2]
                        [--dequantize-fp8 | --dequantize-nvfp4] [--nudge-rope-freq | --nudge-route]
+                       [--decode-route gemm|tc]
                        [--kv-cache-dtype bf16|fp8] [--gemm-a bf16|fp8[:keep=<projection>]|fp4]
                        [--mma-accumulation wider|fp32-rn|narrower:<bits>|truncated:<bits>]
                        [--dump-hidden <prompt id> --dump-dir <folder>]
@@ -107,6 +108,15 @@ else changed, teacher-forced from the same reference as the third. The manifest 
 (`"route: decode rows on the GEMV order"`) and `gemv_route_py_sha256`; `cargo xtask
 oracle-sensitivity` measures it against the third reference.
 
+`--decode-route tc` (0.7.0) is the third reference of the tensor-core decode route: with
+`--attention torclm_gemm_bf16p` on an NVFP4 checkpoint (W4A16), every projection call of 16 rows
+or fewer takes the order of the engine's tensor-core decode kernel (`gemv_tc_route.py`) at its
+fused launch's split count, and `lm_head`'s the BF16 GEMV order (`gemv_route.py`); larger calls
+stay on the GEMM order. The manifest records `decode_route` (`"tc"`), `gemv_tc_route_py_sha256`
+and `gemv_route_py_sha256`. With `--nudge-route` too, the route nudge of that third reference:
+its calls of 16 rows or fewer on the GEMV order instead, `decode_route` kept. Without the option
+(`gemm`, the default) a third reference is as before and its manifest unchanged.
+
 `--dump-hidden <prompt id> --dump-dir <folder>` writes `hidden-<id>.safetensors` with the
 embeddings and the output of each decoder layer over the prompt's tokens (BF16,
 `[tokens, hidden size]`), for finding the layer where an implementation departs. The dump is a
@@ -132,6 +142,9 @@ WEIGHTS_BF16, WEIGHTS_FP8 = "bf16", "fp8 e4m3 dequantized to bf16"
 WEIGHTS_NVFP4 = "nvfp4 e2m1 dequantized to bf16"
 NUDGE = "rope inv_freq[0] + 1 FP32 ulp"
 NUDGE_ROUTE = "route: decode rows on the GEMV order"
+# `--decode-route`: the order of a third reference's calls of 16 rows or fewer (`gemm`: the GEMM's,
+# as before 0.7.0; `tc`: the tensor-core decode kernel's, gemv_tc_route.py).
+DECODE_ROUTES = ("gemm", "tc")
 KV_DTYPES = ("bf16", "fp8")
 # `--gemm-a fp8:keep=<p>`: the engine's projection names (`torclm_model::Projection`).
 KEEP_PROJECTIONS = ("qkv", "o", "gate_up", "down")
@@ -315,6 +328,10 @@ def option_fields(args, here):
                        "w8a8_py_sha256": sha256(here / "w8a8.py")})
     if args.mma_accumulation:
         fields["mma_accumulation"] = args.mma_accumulation
+    if args.decode_route == "tc":
+        fields.update({"decode_route": "tc",
+                       "gemv_tc_route_py_sha256": sha256(here / "gemv_tc_route.py"),
+                       "gemv_route_py_sha256": sha256(here / "gemv_route.py")})
     if args.nudge_route:
         fields.update({"nudge": NUDGE_ROUTE, "gemv_route_py_sha256": sha256(here / "gemv_route.py")})
     return fields
@@ -350,6 +367,9 @@ def parse_args(argv=None):
     ap.add_argument("--nudge-route", action="store_true",
                     help="the route nudge: a third reference's calls of 16 rows or fewer on the "
                          "GEMV order (gemv_route.py)")
+    ap.add_argument("--decode-route", choices=DECODE_ROUTES, default="gemm",
+                    help="tc: a third reference's calls of 16 rows or fewer on the tensor-core "
+                         "decode kernel's order (gemv_tc_route.py; NVFP4, W4A16, default mode)")
     ap.add_argument("--kv-cache-dtype", choices=KV_DTYPES, default="bf16",
                     help="fp8: keys and values rounded as the engine's FP8 pool stores them")
     ap.add_argument("--gemm-a", default="bf16", metavar="bf16|fp8[:keep=<projection>]|fp4",
@@ -399,6 +419,11 @@ def parse_args(argv=None):
     if args.nudge_route and args.attention not in THIRD_REFERENCES:
         ap.error("--nudge-route nudges a third reference: it needs --attention torclm_gemm or "
                  "torclm_gemm_bf16p")
+    if args.decode_route == "tc" and (args.attention != "torclm_gemm_bf16p"
+                                      or not args.dequantize_nvfp4 or args.gemm_a != "bf16"):
+        ap.error("--decode-route tc is the default-mode third reference of an NVFP4 checkpoint "
+                 "(W4A16): it needs --attention torclm_gemm_bf16p and --dequantize-nvfp4, "
+                 "without --gemm-a")
     if args.nudge_route and args.nudge_rope_freq:
         ap.error("one nudge a run: --nudge-route or --nudge-rope-freq")
     if args.reruns < 1:
@@ -703,7 +728,7 @@ def main():
     torch.set_float32_matmul_precision("highest")
     lossy = args.kv_cache_dtype != "bf16" or args.gemm_a != "bf16"
     if args.attention in ("torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p") or lossy \
-            or args.nudge_route:
+            or args.nudge_route or args.decode_route == "tc":
         sys.path.insert(0, str(here))
     if args.attention == "torclm_bf16p":
         import bf16p_attention
@@ -744,7 +769,12 @@ def main():
         routed = gemm_route.route_linears(model)
         if routed != expected:
             sys.exit(f"{args.attention} routed {routed} projections, expected {expected}")
-    if args.nudge_route:
+    if args.decode_route == "tc":
+        import gemv_tc_route
+        routed = gemv_tc_route.route_small_calls(model)
+        if routed != expected:
+            sys.exit(f"--decode-route tc routed {routed} projections, expected {expected}")
+    if args.nudge_route:  # outermost: the nudge takes the small calls from the tc order too
         import gemv_route
         routed = gemv_route.route_small_calls(model)
         if routed != expected:

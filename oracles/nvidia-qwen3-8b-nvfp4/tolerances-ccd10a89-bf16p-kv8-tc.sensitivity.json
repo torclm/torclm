@@ -1,0 +1,359 @@
+{
+  "reference": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8",
+  "tolerances": "tolerances-ccd10a89-bf16p-kv8-tc.json",
+  "tolerances_sha256": "9e5220aa07d09abb173c9de1d44aa4a7cb4e0e6df1fca77552c7ddbfe790ff45",
+  "date": "2026-12-24",
+  "share": 0.5,
+  "prompts": [
+    {
+      "prompt": "01-one-line",
+      "gap_shift": 0.0,
+      "top1": 0.033293887972831726,
+      "mean_abs": 0.037500013737007974,
+      "nll": 0.004154810274485499,
+      "over_half": [],
+      "sensitive": false,
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.0,
+          "mean_abs": 0.0,
+          "nll": 0.0,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.0,
+          "top1": 0.033293887972831726,
+          "mean_abs": 0.037500013737007974,
+          "nll": 0.004154810274485499,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [],
+        "min_margin": 1.2499999701976776,
+        "margin_below_at": []
+      }
+    },
+    {
+      "prompt": "02-long-text",
+      "gap_shift": 0.7499999701976776,
+      "top1": 0.3968663215637207,
+      "mean_abs": 0.21426735339706846,
+      "nll": 0.0077973280886498575,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.7499999701976776,
+          "top1": 0.3968663215637207,
+          "mean_abs": 0.21426735339706846,
+          "nll": 0.0077973280886498575,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.2500000298023224,
+          "top1": 0.18109363317489624,
+          "mean_abs": 0.13520245173464682,
+          "nll": 0.00654282390730454,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          14,
+          42,
+          59,
+          60
+        ],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          0,
+          7,
+          8,
+          14,
+          19,
+          36,
+          42,
+          45,
+          57,
+          59,
+          60,
+          61
+        ]
+      }
+    },
+    {
+      "prompt": "03-three-turns",
+      "gap_shift": 0.2500000596046448,
+      "top1": 0.08834224939346313,
+      "mean_abs": 0.0580563244644052,
+      "nll": 0.00045601879923964363,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.0,
+          "mean_abs": 0.0,
+          "nll": 0.0,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.2500000596046448,
+          "top1": 0.08834224939346313,
+          "mean_abs": 0.0580563244644052,
+          "nll": 0.00045601879923964363,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          0
+        ],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          0,
+          2,
+          3,
+          5
+        ]
+      }
+    },
+    {
+      "prompt": "04-tools",
+      "gap_shift": 0.0,
+      "top1": 0.00033583538606762886,
+      "mean_abs": 0.003968261899277848,
+      "nll": 5.410931584771289e-6,
+      "over_half": [],
+      "sensitive": false,
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.0002615076373331249,
+          "mean_abs": 0.003968253372317039,
+          "nll": 4.217865117817793e-6,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.0,
+          "top1": 0.00033583538606762886,
+          "mean_abs": 0.003968261899277848,
+          "nll": 5.410931584771289e-6,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [],
+        "min_margin": 6.249999862746336,
+        "margin_below_at": []
+      }
+    },
+    {
+      "prompt": "05-thinking-on",
+      "gap_shift": 0.25,
+      "top1": 0.11720770597457886,
+      "mean_abs": 0.10221329131068195,
+      "nll": 0.002037029190715689,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.0,
+          "mean_abs": 0.0,
+          "nll": 0.0,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.25,
+          "top1": 0.11720770597457886,
+          "mean_abs": 0.10221329131068195,
+          "nll": 0.002037029190715689,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          38
+        ],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          5,
+          38,
+          41
+        ]
+      }
+    },
+    {
+      "prompt": "06-thinking-off",
+      "gap_shift": 0.25,
+      "top1": 0.13347870111465454,
+      "mean_abs": 0.056802002362178555,
+      "nll": 0.0050106252887714975,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.0,
+          "mean_abs": 0.0,
+          "nll": 0.0,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.25,
+          "top1": 0.13347870111465454,
+          "mean_abs": 0.056802002362178555,
+          "nll": 0.0050106252887714975,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          5
+        ],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          5,
+          11,
+          49
+        ]
+      }
+    },
+    {
+      "prompt": "07-french-chinese",
+      "gap_shift": 0.8749999403953552,
+      "top1": 0.46918123960494995,
+      "mean_abs": 0.15507402569185408,
+      "nll": 0.0026609858370640893,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.0,
+          "mean_abs": 0.0,
+          "nll": 0.0,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.8749999403953552,
+          "top1": 0.46918123960494995,
+          "mean_abs": 0.15507402569185408,
+          "nll": 0.0026609858370640893,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          23
+        ],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          1,
+          17,
+          23,
+          26,
+          28,
+          29,
+          33,
+          45,
+          62
+        ]
+      }
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "gap_shift": 0.12500005960464478,
+      "top1": 0.07812538743019104,
+      "mean_abs": 0.060448935908796686,
+      "nll": 0.00369063439317463,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.0,
+          "mean_abs": 0.0,
+          "nll": 0.0,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.12500005960464478,
+          "top1": 0.07812538743019104,
+          "mean_abs": 0.060448935908796686,
+          "nll": 0.00369063439317463,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          3,
+          5
+        ]
+      }
+    }
+  ],
+  "nudges": [
+    {
+      "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+      "nudged": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8-nudge",
+      "against": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8"
+    },
+    {
+      "nudge": "route: decode rows on the GEMV order",
+      "nudged": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8-tc-route",
+      "against": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8-tc"
+    }
+  ],
+  "reference_criterion": {
+    "others": [
+      "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8-sdpa",
+      "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8-tc"
+    ],
+    "widest_gap": 0.5641982555389404
+  }
+}
