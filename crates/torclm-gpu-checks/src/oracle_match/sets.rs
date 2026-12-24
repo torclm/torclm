@@ -169,16 +169,13 @@ mod tests {
     fn the_nvfp4_tc_route_finds_its_tolerances() {
         // 0.7.0 V4: the default mode's NVFP4 run keeps the first references' folder and takes the
         // tc route's tolerances (V3: third reference `-bf16p-kv8-tc`, YaRN `-yarn4-tc`).
-        let dir =
-            "oracles/nvidia-qwen3-8b-nvfp4/ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8";
-        let tol = "oracles/nvidia-qwen3-8b-nvfp4/tolerances-ccd10a89-bf16p-kv8-tc.json";
+        let dir = "o/r-bf16p-kv8";
+        let tol = "o/tolerances-r-bf16p-kv8-tc.json";
         let (folder, tolerances) = SETS[0].paths(dir, tol, false, &|_: &Path| false);
         assert_eq!(folder, PathBuf::from(format!("{dir}-yarn4")));
         assert_eq!(
             tolerances,
-            PathBuf::from(
-                "oracles/nvidia-qwen3-8b-nvfp4/tolerances-ccd10a89-bf16p-kv8-tc-yarn4.json"
-            )
+            PathBuf::from("o/tolerances-r-bf16p-kv8-tc-yarn4.json")
         );
     }
 
