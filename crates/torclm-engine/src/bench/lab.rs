@@ -11,8 +11,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use torclm_model::{RequestId, RowKind, StepBatch};
 
 use crate::{
-    EngineCore, EngineError, Event, PhaseTimes, RequestOptions, Session, Step, StepPhases,
-    StepReport,
+    EngineCore, EngineError, Event, PhaseTimes, RequestOptions, Session, Step, StepChoices,
+    StepPhases, StepReport,
 };
 
 /// A run still busy after this many steps is a livelock.
@@ -36,8 +36,9 @@ impl<'s, 'g> Borrowed<'s, 'g> {
     }
 }
 
-impl Step for Borrowed<'_, '_> {
-    fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
+impl Borrowed<'_, '_> {
+    /// Refuses a step once the session's mode changed under the core.
+    fn check_mode(&self) -> Result<(), EngineError> {
         if self.session.reproducible() != self.reproducible {
             return Err(EngineError::Options(
                 "the session's mode changed under a live core (the prefix cache's root names \
@@ -45,7 +46,19 @@ impl Step for Borrowed<'_, '_> {
                     .to_string(),
             ));
         }
+        Ok(())
+    }
+}
+
+impl Step for Borrowed<'_, '_> {
+    fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.check_mode()?;
         self.session.step(batch)
+    }
+
+    fn step_choices(&mut self, batch: &StepBatch) -> Result<StepChoices, EngineError> {
+        self.check_mode()?;
+        self.session.step_choices(batch)
     }
 
     fn capacity(&self) -> usize {
@@ -347,6 +360,19 @@ impl Step for &mut Timed<'_, '_> {
         let logits = self.session.step(batch)?;
         self.steps_ms.push(started.elapsed().as_secs_f64() * 1e3);
         Ok(logits)
+    }
+
+    fn step_choices(&mut self, batch: &StepBatch) -> Result<StepChoices, EngineError> {
+        if !self.on || batch.rows().iter().any(|r| r.kind != RowKind::Decode) {
+            return self.session.step_choices(batch);
+        }
+        let started = Instant::now();
+        self.session.forward_layers(batch, 0..0)?;
+        self.uploads_us.push(started.elapsed().as_secs_f64() * 1e6);
+        let started = Instant::now();
+        let out = self.session.step_choices(batch)?;
+        self.steps_ms.push(started.elapsed().as_secs_f64() * 1e3);
+        Ok(out)
     }
 
     fn capacity(&self) -> usize {

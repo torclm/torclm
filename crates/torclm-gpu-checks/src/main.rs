@@ -10,6 +10,7 @@ mod gate;
 mod gemm_inputs;
 mod graphs;
 mod hidden;
+mod kernels_argmax;
 mod kernels_attention;
 mod kernels_attention_fast;
 mod kernels_fp4mma;

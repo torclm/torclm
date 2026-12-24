@@ -106,10 +106,11 @@ fn run_request_counts_kv_and_workspace() {
     // inputs, 4,096 rows x (9 + 2,560 table entries) + 64 = 10,522,688 words, on the device and
     // in two pinned staging areas: 3 x 4 x 10,522,688 = 126,272,256 bytes; the decode
     // attention's scratch, 16 rows x 32 heads x ceil(40,960 / 512) = 80 splits x 130 FP32 values
-    // x 4 bytes = 21,299,200 bytes) plus the RoPE table (40,960 positions x 128 x 2 bytes = 10 MiB).
+    // x 4 bytes = 21,299,200 bytes; the greedy ids of 0.7.0, 64 words on the device and 64
+    // pinned, 512 bytes) plus the RoPE table (40,960 positions x 128 x 2 bytes = 10 MiB).
     assert_eq!(
         request.workspace,
-        573_620_224 + 19_447_808 + 126_272_256 + 21_299_200 + 10_485_760
+        573_620_224 + 19_447_808 + 126_272_256 + 21_299_200 + 512 + 10_485_760
     );
     assert_eq!(
         request.workspace,
@@ -120,7 +121,14 @@ fn run_request_counts_kv_and_workspace() {
     let needed = request.total();
     assert_eq!(
         needed,
-        weights + 608_698_368 + 573_620_224 + 19_447_808 + 126_272_256 + 21_299_200 + 10_485_760
+        weights
+            + 608_698_368
+            + 573_620_224
+            + 19_447_808
+            + 126_272_256
+            + 21_299_200
+            + 512
+            + 10_485_760
     );
     // Exactly enough fits; one byte short is refused with the three numbers.
     assert!(plan(needed + reserve, reserve, request).is_ok());

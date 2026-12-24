@@ -81,6 +81,12 @@ pub struct Workspace {
     /// widens them. Invariant (design §3.1, for later work such as logprobs or a GPU sampler):
     /// nothing reads this buffer after the next step that writes it is launched.
     logits_host: PinnedBuffer<Bf16>,
+    /// The greedy choice of each logit row (`argmax::decode`'s words), `MAX_LOGIT_ROWS`, written
+    /// by every step after `lm_head` (0.7.0): what a verify step or a greedy step reads back
+    /// instead of the logits.
+    pub ids: DeviceBuffer<u32>,
+    /// The words on the host, `MAX_LOGIT_ROWS` of page-locked memory, as `logits_host`.
+    ids_host: PinnedBuffer<u32>,
     /// The batch on the device. Its own field, so a layer reads the positions and tables while
     /// it writes the activation buffers. Validated by [`upload_batch`](Workspace::upload_batch).
     pub batch: DeviceBatch,
@@ -116,6 +122,8 @@ impl Workspace {
             .checked_add(sizes.inter.checked_mul(3)?)?
             .checked_add(sizes.logit_in)?
             .checked_add(sizes.logits.checked_mul(2)?)?;
+        // The greedy words on the device and their pinned copy: two u32, the size of four BF16.
+        let bf16_values = bf16_values.checked_add(sizes.ids.checked_mul(4)?)?;
         let scratch = scratch_len(shape.heads, shape.head_dim, shape.max_positions)? as u64;
         let inputs = StepInputs::bytes(geometry);
         (inputs != u64::MAX).then_some(())?;
@@ -195,6 +203,14 @@ impl Workspace {
             logits_host: PinnedBuffer::new(
                 gpu.context(),
                 usize::try_from(sizes.logits).map_err(|_| overflow())?,
+            )?,
+            ids: torclm_gpu::alloc::zeroed::<u32>(
+                gpu.stream(),
+                usize::try_from(sizes.ids).map_err(|_| overflow())?,
+            )?,
+            ids_host: PinnedBuffer::new(
+                gpu.context(),
+                usize::try_from(sizes.ids).map_err(|_| overflow())?,
             )?,
             batch: DeviceBatch::new(gpu, scratch, geometry)?,
             a8: A8Scratch::empty(gpu)?,
@@ -324,8 +340,14 @@ impl Workspace {
         ] {
             fp.buffer(buffer);
         }
+        fp.buffer(&self.ids);
         self.batch.fingerprint(fp);
         fp.buffer(&self.a8.codes).buffer(&self.a8.scales);
+    }
+
+    /// The model's numbers the workspace was sized for.
+    pub fn shape(&self) -> &ModelShape {
+        &self.shape
     }
 
     /// The residual stream as it is now.
@@ -366,6 +388,17 @@ impl Workspace {
             .collect())
     }
 
+    /// The greedy words of the first `rows` logit rows (`argmax::decode`'s): one asynchronous
+    /// copy of `rows` words into the pinned `ids_host` and one synchronize, which waits for the
+    /// step's work queued before it.
+    pub fn ids_to_host(&mut self, gpu: &Gpu, rows: usize) -> Result<Vec<u32>, ModelError> {
+        let wanted = self.check_rows("ids_to_host", rows, MAX_LOGIT_ROWS)?;
+        let host = self
+            .ids_host
+            .copy_prefix_from_device(gpu.stream(), &self.ids, wanted)?;
+        Ok(host.to_vec())
+    }
+
     fn check_rows(
         &self,
         what: &'static str,
@@ -396,6 +429,8 @@ struct Sizes {
     logit_in: u64,
     /// `logit_rows x vocab`.
     logits: u64,
+    /// `logit_rows`: one greedy word a logit row.
+    ids: u64,
 }
 
 impl Sizes {
@@ -409,6 +444,7 @@ impl Sizes {
             inter: per_row(shape.intermediate, 1)?,
             logit_in: logit_rows.checked_mul(shape.hidden as u64)?,
             logits: logit_rows.checked_mul(shape.vocab as u64)?,
+            ids: logit_rows,
         })
     }
 }

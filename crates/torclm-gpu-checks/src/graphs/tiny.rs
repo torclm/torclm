@@ -39,9 +39,10 @@ fn replay_equals_eager(gpu: &Gpu, scratch: &Path) -> Result<(), String> {
     };
     let mut session = Session::open(gpu, dir.path(), family, &options).map_err(text)?;
     let keys = session.decode_graphs().map_or(0, |g| g.len());
-    if keys != 2 {
+    // Row buckets 1 and 2, and the verify buckets 4, 8 and 16 (0.7.0), one split bucket.
+    if keys != 5 {
         return Err(format!(
-            "{keys} graphs ({}); 2 expected",
+            "{keys} graphs ({}); 5 expected",
             session.launch_line()
         ));
     }

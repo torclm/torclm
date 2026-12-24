@@ -121,7 +121,7 @@ pub fn stage(
 }
 
 /// The second half of a step: the launches over the staged `batch` (embed, the first
-/// `layer_count` layers, the head). What a decode graph captures: it reads the batch only
+/// `layer_count` layers, the head, the greedy choice). What a decode graph captures: it reads the batch only
 /// through the fixed step inputs, so a replay over a newly staged batch of the same shape runs
 /// the same launches on the new values.
 pub fn launch(
@@ -132,7 +132,22 @@ pub fn launch(
 ) -> Result<(), ModelError> {
     model.embed(run, batch)?;
     model.layers(run, batch, 0..layer_count)?;
-    model.head(run, batch)
+    model.head(run, batch)?;
+    greedy_choice(run, batch.logit_rows().len())
+}
+
+/// The last launch of a step (0.7.0): the greedy choice of each of its `rows` logit rows into
+/// `ws.ids` (`argmax::decode`'s words), on the device, so a verify or greedy step reads back
+/// one word a row. Part of every step, eager or graphed, so a graph replays it too.
+pub fn greedy_choice(run: &mut Run<'_>, rows: usize) -> Result<(), ModelError> {
+    let vocab = run.ws.shape().vocab;
+    Ok(run.kernels.argmax.argmax_rows(
+        run.gpu.stream(),
+        &run.ws.logits,
+        rows,
+        vocab,
+        &mut run.ws.ids,
+    )?)
 }
 
 /// A model family.

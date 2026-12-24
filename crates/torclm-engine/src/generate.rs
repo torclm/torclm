@@ -27,6 +27,51 @@ pub trait Step {
     /// `batch.logit_rows()`, each `vocab()` wide.
     fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError>;
 
+    /// Runs `batch` and returns, for each of its logit rows in the order of
+    /// `batch.logit_rows()`, its greedy id (the largest logit, ties to the lowest id, as
+    /// [`argmax_lowest_id`]) or the index of its first non-finite logit, and the rows' logits
+    /// when the batch asks for them ([`StepBatch::want_logits`]). A non-finite row fails only
+    /// that row (the engine fails only the request that owns it).
+    ///
+    /// By default the host's choice over [`step`](Step::step)'s logits (a test's fake); a loaded
+    /// model ([`crate::Session`]) chooses on the device and copies one word a row (0.7.0).
+    fn step_choices(&mut self, batch: &StepBatch) -> Result<StepChoices, EngineError> {
+        let logits = self.step(batch)?;
+        let choices = logits
+            .iter()
+            .map(|row| match argmax_lowest_id(row) {
+                Ok(id) => Ok(Ok(id)),
+                Err(EngineError::NonFinite { index, .. }) => Ok(Err(index)),
+                Err(e) => Err(e),
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        Ok(StepChoices {
+            choices,
+            logits: batch.wants_logits().then_some(logits),
+        })
+    }
+
+    /// [`step_choices`](Step::step_choices) for a caller that has no use for a non-finite row:
+    /// the greedy ids, or an error naming the first such row's index
+    /// ([`EngineError::NonFinite`]), as on the host.
+    fn step_argmax(&mut self, batch: &StepBatch) -> Result<StepOut, EngineError> {
+        let out = self.step_choices(batch)?;
+        let ids = out
+            .choices
+            .into_iter()
+            .map(|c| {
+                c.map_err(|index| EngineError::NonFinite {
+                    position: None,
+                    index,
+                })
+            })
+            .collect::<Result<Vec<u32>, EngineError>>()?;
+        Ok(StepOut {
+            ids,
+            logits: out.logits,
+        })
+    }
+
     /// Positions one request may use (its context cap).
     fn capacity(&self) -> usize;
 
@@ -53,6 +98,26 @@ pub trait Step {
     fn last_phases(&self) -> Option<StepPhases> {
         None
     }
+}
+
+/// What [`Step::step_argmax`] returns: the greedy id of each logit row, and their logits when
+/// the batch asked for them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepOut {
+    /// The greedy ids, in the order of `batch.logit_rows()`.
+    pub ids: Vec<u32>,
+    /// The logits of the same rows (`vocab` wide), when `batch.wants_logits()`.
+    pub logits: Option<Vec<Vec<f32>>>,
+}
+
+/// What [`Step::step_choices`] returns: each logit row's greedy id, or the index of its first
+/// non-finite logit, and the rows' logits when the batch asked for them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepChoices {
+    /// Per logit row, in the order of `batch.logit_rows()`.
+    pub choices: Vec<Result<u32, usize>>,
+    /// The logits of the same rows, when `batch.wants_logits()`.
+    pub logits: Option<Vec<Vec<f32>>>,
 }
 
 /// Where one model step's host time went (the bench's phase times, [`crate::PhaseTimes`]).
@@ -146,9 +211,9 @@ fn one_row<S: Step>(model: &mut S, batch: &StepBatch) -> Result<Vec<f32>, Engine
     Ok(rows.remove(0))
 }
 
-/// Prefills `prompt` at positions `0..` in steps of at most `model.max_rows()` rows, and returns
-/// the logits of its last row (asked for only in the last step).
-fn prefill<S: Step>(model: &mut S, prompt: &[u32]) -> Result<Vec<f32>, EngineError> {
+/// Prefills every chunk of `prompt` but the last, in steps of at most `model.max_rows()` rows
+/// at positions `0..`, asking for no logits; returns the first position of the last chunk.
+fn prefill_head<S: Step>(model: &mut S, prompt: &[u32]) -> Result<usize, EngineError> {
     let chunk = model.max_rows();
     if chunk == 0 {
         return Err(EngineError::Shape(
@@ -171,11 +236,54 @@ fn prefill<S: Step>(model: &mut S, prompt: &[u32]) -> Result<Vec<f32>, EngineErr
         }
         first += chunk;
     }
+    Ok(first)
+}
+
+/// The last chunk of `prompt` from `first`, with the logits of its last row asked for.
+fn last_chunk(prompt: &[u32], first: usize) -> Result<StepBatch, EngineError> {
     let last = prompt.len() - first - 1;
-    one_row(
-        model,
-        &batch(&prompt[first..], first, RowKind::Prompt, vec![last])?,
-    )
+    batch(&prompt[first..], first, RowKind::Prompt, vec![last])
+}
+
+/// Prefills `prompt` at positions `0..` in steps of at most `model.max_rows()` rows, and returns
+/// the logits of its last row (asked for only in the last step).
+fn prefill<S: Step>(model: &mut S, prompt: &[u32]) -> Result<Vec<f32>, EngineError> {
+    let first = prefill_head(model, prompt)?;
+    one_row(model, &last_chunk(prompt, first)?)
+}
+
+/// Runs `batch` (one logit row) through [`Step::step_argmax`] and returns its greedy id, with
+/// its logits when the batch asks for them; refuses another count or width.
+fn one_choice<S: Step>(
+    model: &mut S,
+    batch: &StepBatch,
+) -> Result<(u32, Option<Vec<f32>>), EngineError> {
+    let out = model.step_argmax(batch)?;
+    let logits = match out.logits {
+        Some(mut rows) if batch.wants_logits() => {
+            if rows.len() != 1 || rows[0].len() != model.vocab() {
+                return Err(EngineError::Shape(format!(
+                    "a step asked for 1 row of {} logits returned {} rows",
+                    model.vocab(),
+                    rows.len()
+                )));
+            }
+            Some(rows.remove(0))
+        }
+        None if !batch.wants_logits() => None,
+        _ => {
+            return Err(EngineError::Shape(
+                "a step returned logits it was not asked for, or none it was".to_string(),
+            ));
+        }
+    };
+    match out.ids[..] {
+        [id] if (id as usize) < model.vocab() => Ok((id, logits)),
+        _ => Err(EngineError::Shape(format!(
+            "a step asked for 1 greedy id returned {:?}",
+            out.ids
+        ))),
+    }
 }
 
 /// Names the generated position in a non-finite error from the greedy functions.
@@ -230,16 +338,19 @@ pub fn generate<S: Step>(
     if options.max_tokens == Some(0) {
         return Ok(out);
     }
+    // The greedy id comes from the device (`Step::step_argmax`); the logits cross only when
+    // log-probabilities are asked for.
+    let want_logits = options.top_logprobs > 0;
     let start = Instant::now();
-    let mut logits = prefill(model, prompt)?;
+    let first = prefill_head(model, prompt)?;
+    let mut choice = one_choice(model, &last_chunk(prompt, first)?.want_logits(want_logits))
+        .map_err(at_position(0))?;
     out.prefill_seconds = start.elapsed().as_secs_f64();
     loop {
-        let position = out.ids.len();
-        let id = argmax_lowest_id(&logits).map_err(at_position(position))?;
-        let top = if options.top_logprobs > 0 {
-            top_k(&log_softmax(&logits), options.top_logprobs)
-        } else {
-            Vec::new()
+        let (id, logits) = choice;
+        let top = match &logits {
+            Some(logits) => top_k(&log_softmax(logits), options.top_logprobs),
+            None => Vec::new(),
         };
         out.ids.push(id);
         out.top_logprobs.push(top);
@@ -259,9 +370,9 @@ pub fn generate<S: Step>(
             out.stop = StopReason::ContextFull;
             return Ok(out);
         }
-        let step = batch(&[id], next, RowKind::Decode, vec![0])?;
+        let step = batch(&[id], next, RowKind::Decode, vec![0])?.want_logits(want_logits);
         let start = Instant::now();
-        logits = one_row(model, &step)?;
+        choice = one_choice(model, &step).map_err(at_position(out.ids.len()))?;
         out.decode_seconds += start.elapsed().as_secs_f64();
     }
 }

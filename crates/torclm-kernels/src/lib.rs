@@ -12,6 +12,7 @@
 
 pub mod add;
 pub mod add_rmsnorm;
+pub mod argmax;
 pub mod attention;
 pub mod attention_decode;
 pub mod attention_prefill;

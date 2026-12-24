@@ -107,6 +107,18 @@ fn defaults_are_the_approved_ones() {
     );
 }
 
+/// The verify step's 16 rows bound one request's logit rows, not the running requests: 64 run
+/// (a step of more than 16 logit rows takes the device's choice too, one block a row).
+#[test]
+fn max_running_64_is_still_accepted() {
+    let config = EngineConfig {
+        max_running: 64,
+        step_rows: 2048,
+        ..EngineConfig::default()
+    };
+    assert!(config.check().is_ok());
+}
+
 #[test]
 fn decoding_rows_come_first() {
     let mut alloc = BlockAllocator::new(64);

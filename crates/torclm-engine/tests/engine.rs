@@ -447,3 +447,95 @@ fn phase_times_count_every_step() {
     );
     assert_eq!(p.per_step().steps, 10);
 }
+
+/// Greedy requests without log-probabilities, penalties or captured logits take the device's
+/// greedy choice (`Step::step_argmax`, one id a row, 0.7.0); a step holding any other request
+/// copies the logits; the replies are the same either way.
+#[test]
+fn greedy_steps_take_the_device_choice() {
+    let greedy_only = vec![
+        (prompt(5, 1), greedy(Some(6))),
+        (prompt(9, 2), greedy(Some(6))),
+    ];
+    let mut c = core(config(8, 8, 4), 64, 64);
+    let (replies, _) = run(&mut c, &greedy_only);
+    let fake = c.model_mut();
+    assert!(fake.steps() > 0);
+    assert_eq!(fake.argmax_steps(), fake.steps());
+    assert_eq!(replies, solo(config(8, 8, 4), 64, 64, &greedy_only));
+
+    let with_logprobs = RequestOptions {
+        top_logprobs: 2,
+        ..greedy(Some(6))
+    };
+    let mixed = vec![
+        (prompt(5, 1), greedy(Some(6))),
+        (prompt(9, 2), with_logprobs),
+    ];
+    let mut c = core(config(8, 8, 4), 64, 64);
+    let (replies, _) = run(&mut c, &mixed);
+    // The steps holding the log-probabilities' rows copied the logits; once it ended, the
+    // greedy request's steps take the device's choice.
+    let fake = c.model_mut();
+    assert!(fake.argmax_steps() < fake.steps());
+    // The greedy request's ids are the device-path ones.
+    assert_eq!(
+        replies[0].ids,
+        solo(config(8, 8, 4), 64, 64, &greedy_only)[0].ids
+    );
+    let mut c = core(config(8, 8, 4), 64, 64);
+    run(&mut c, &[(prompt(5, 1), sampled(Some(6), 3))]);
+    assert_eq!(c.model_mut().argmax_steps(), 0);
+}
+
+/// A non-finite row on the device path fails only the request that owns it (as the host path).
+#[test]
+fn a_non_finite_row_fails_only_its_request() {
+    struct NanFor(PagedFake, u64);
+    impl torclm_engine::Step for NanFor {
+        fn step(&mut self, batch: &torclm_model::StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
+            let mut rows = self.0.step(batch)?;
+            for (i, &r) in batch.logit_rows().iter().enumerate() {
+                if batch.rows()[r].request == RequestId(self.1) {
+                    rows[i][3] = f32::NAN;
+                }
+            }
+            Ok(rows)
+        }
+        fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
+        fn max_rows(&self) -> usize {
+            self.0.max_rows()
+        }
+        fn pool_blocks(&self) -> usize {
+            self.0.pool_blocks()
+        }
+        fn vocab(&self) -> usize {
+            self.0.vocab()
+        }
+    }
+    let mut c =
+        EngineCore::new(NanFor(PagedFake::new(VOCAB, 64, 64, 8), 1), config(8, 8, 4)).unwrap();
+    let (tx0, mut rx0) = mpsc::unbounded_channel();
+    let (tx1, mut rx1) = mpsc::unbounded_channel();
+    c.submit(RequestId(0), prompt(5, 1), greedy(Some(4)), tx0)
+        .unwrap();
+    c.submit(RequestId(1), prompt(5, 2), greedy(Some(4)), tx1)
+        .unwrap();
+    for _ in 0..100 {
+        if c.is_idle() {
+            break;
+        }
+        c.step().expect("the engine keeps running");
+    }
+    let (mut ok, mut bad) = (Reply::default(), Reply::default());
+    drain(&mut rx0, &mut ok);
+    drain(&mut rx1, &mut bad);
+    assert_eq!(ok.ids.len(), 4, "{ok:?}");
+    assert!(bad.ids.is_empty(), "{bad:?}");
+    assert!(
+        format!("{:?}", bad.end).contains("index 3") || format!("{:?}", bad.end).contains("3"),
+        "{bad:?}"
+    );
+}

@@ -20,6 +20,7 @@ macro_rules! kernel_modules {
 kernel_modules!(
     crate::add::AddKernels,
     crate::add_rmsnorm::AddRmsnormKernels,
+    crate::argmax::ArgmaxKernels,
     crate::attention::AttentionKernels,
     crate::attention_decode::AttentionDecodeKernels,
     crate::attention_prefill::AttentionPrefillKernels,

@@ -2,8 +2,8 @@
 //! steps, captured again when the kernel choice changes.
 //!
 //! **When.** At open, after the load and the memory plan, one graph a key
-//! ([`DecodeGraphs::keys`]: each row bucket up to `max_running` with each split bucket of the
-//! decode scratch), each replayed once over its padding batch (which uploads it), then the
+//! ([`DecodeGraphs::keys`]: each row bucket up to `max_running`, and the verify steps' buckets up
+//! to 16 rows (0.7.0), with each split bucket of the decode scratch), each replayed once over its padding batch (which uploads it), then the
 //! memory they took is measured (`MemAvailable` before and after). A capture or instantiation
 //! error, or more memory than the plan reserved (`plan::GRAPH_BYTES_EACH` a graph), turns graphs off
 //! for the session: every step runs eager, with 0.4.0's bits, and the start-up line says why.
@@ -72,7 +72,7 @@ impl Graphs {
     ) -> Graphs {
         let scratch = scratch_len(shape.heads, shape.head_dim, shape.max_positions).unwrap_or(0);
         let max_splits = max_splits(shape.heads, scratch);
-        let keys = DecodeGraphs::keys(options.max_running, max_splits, weights);
+        let keys = DecodeGraphs::keys(options.max_running, options.step_rows, max_splits, weights);
         let wanted = options.launch.graphs;
         Graphs {
             set: None,
@@ -233,15 +233,19 @@ impl Session<'_> {
         };
         let graphs = &mut self.graphs;
         let key = graphs.set.as_ref().and_then(|set| {
-            DecodeGraphs::key_of(batch, self.max_running, graphs.max_splits, graphs.weights).filter(
-                |k| {
-                    // An identity table (one request over the whole pool) has no room for padding
-                    // rows; a key not captured (none is missing when the capture succeeded) runs eager.
-                    set.graph(*k).is_some()
-                        && (!matches!(batch.tables(), Tables::Identity)
-                            || batch.rows().len() == k.rows)
-                },
+            DecodeGraphs::key_of(
+                batch,
+                self.max_running,
+                self.step_rows,
+                graphs.max_splits,
+                graphs.weights,
             )
+            .filter(|k| {
+                // An identity table (one request over the whole pool) has no room for padding
+                // rows; a key not captured (none is missing when the capture succeeded) runs eager.
+                set.graph(*k).is_some()
+                    && (!matches!(batch.tables(), Tables::Identity) || batch.rows().len() == k.rows)
+            })
         });
         let (Some(set), Some(key)) = (&graphs.set, key) else {
             let layers = self.family.shape().layers;
@@ -282,7 +286,7 @@ impl Session<'_> {
     }
 
     /// The start-up line naming the launch mode, with the graphs' shapes and memory, or why they
-    /// are off: `launch: graphs (rows 1-8 x splits 1-80, 54.0 MiB), pdl`.
+    /// are off: `launch: graphs (rows 1-16 x splits 1-80, 320.0 MiB), pdl`.
     pub fn launch_line(&self) -> String {
         self.launch_mode().line_with(&self.graphs.note())
     }
@@ -331,7 +335,7 @@ mod tests {
 
     #[test]
     fn graph_memory_over_the_reserve_turns_graphs_off() {
-        // The 8B at 40,960 positions, 8 requests: 32 graphs reserved, none with --enforce-eager.
+        // The 8B at 40,960 positions, 8 requests: 40 graphs reserved, none with --enforce-eager.
         let shape = ModelShape {
             hidden: 4096,
             layers: 36,
@@ -345,9 +349,10 @@ mod tests {
         let mut options = SessionOptions::single_request(4096, 0);
         options.max_running = 8;
         let planned = Graphs::planned(&options, &shape, WeightFormat::Bf16);
-        assert_eq!(planned.keys.len(), 32);
+        // The row buckets 1-8 and the verify bucket 16 (0.7.0), 8 split buckets each.
+        assert_eq!(planned.keys.len(), 40);
         let reserved = planned.reserved();
-        assert_eq!(reserved, 32 * GRAPH_BYTES_EACH);
+        assert_eq!(reserved, 40 * GRAPH_BYTES_EACH);
         options.launch = LaunchOptions {
             graphs: false,
             ..options.launch

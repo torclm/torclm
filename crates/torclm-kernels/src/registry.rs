@@ -12,6 +12,7 @@ use torclm_gpu::{GpuError, KernelResources};
 
 use crate::add::{self, AddKernels};
 use crate::add_rmsnorm::{self, AddRmsnormKernels};
+use crate::argmax::{self, ArgmaxKernels};
 use crate::attention::{self, AttentionKernels};
 use crate::attention_decode::{self, AttentionDecodeKernels};
 use crate::attention_prefill::{self, AttentionPrefillKernels};
@@ -78,6 +79,7 @@ pub const MODULES: &[ModuleInfo] = &[
     kv_fp8::INFO,
     pdl_probe::INFO,
     fp4mma_probe::INFO,
+    argmax::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -150,6 +152,8 @@ pub struct Kernels {
     pub pdl_probe: PdlProbeKernels,
     /// The NVFP4 tensor-core probe (`fp4mma`'s instructions alone; never on a serving path).
     pub fp4mma_probe: Fp4mmaProbeKernels,
+    /// The greedy choice on the device: each logit row's argmax, ties to the lowest id (0.7.0).
+    pub argmax: ArgmaxKernels,
     /// Which kernel a projection of up to 16 rows runs on (`blocks::linear`).
     pub linear_route: LinearRoute,
     /// The precision of prompt attention's weights, which picks its kernel
@@ -392,6 +396,7 @@ impl Kernels {
             kv_fp8: KvFp8Kernels::load(ctx)?,
             pdl_probe: PdlProbeKernels::load(ctx)?,
             fp4mma_probe: Fp4mmaProbeKernels::load(ctx)?,
+            argmax: ArgmaxKernels::load(ctx)?,
             linear_route: LinearRoute::default(),
             attention_p: AttentionP::Bf16,
             gemm_a: GemmInput::Bf16,
@@ -416,6 +421,7 @@ impl Kernels {
         self.attention_decode.set_pdl(on);
         self.swiglu.set_pdl(on);
         self.add.set_pdl(on);
+        self.argmax.set_pdl(on);
     }
 
     /// Whether the kernels of [`PDL_KERNELS`](crate::pdl::PDL_KERNELS) launch with PDL.
@@ -453,6 +459,7 @@ impl Kernels {
         all.extend(self.kv_fp8.resources()?);
         all.extend(self.pdl_probe.resources()?);
         all.extend(self.fp4mma_probe.resources()?);
+        all.extend(self.argmax.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }

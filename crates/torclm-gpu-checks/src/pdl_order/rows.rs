@@ -1,5 +1,5 @@
 //! The order checks of the row kernels: the embedding and logit gather, the norms, SwiGLU (BF16
-//! and quantized for W8A8) and the residual add, at three decode rows of the served model's widths (the
+//! and quantized for W8A8), the residual add and the greedy choice, at three decode rows of the served model's widths (the
 //! intermediate width cut to 1,024 to keep the carving small).
 
 use cuda_core::CudaStream;
@@ -28,6 +28,8 @@ pub(super) fn all() -> Vec<Check> {
         ("pdl_order_swiglu_apply", check::<SwigluApply>),
         ("pdl_order_swiglu_apply_a8", check::<SwigluApplyA8>),
         ("pdl_order_add_apply", check::<AddApply>),
+        ("pdl_order_argmax_rows", check::<ArgmaxRows>),
+        ("pdl_order_argmax_rows_f32", check::<ArgmaxRowsF32>),
     ]
 }
 
@@ -250,5 +252,68 @@ impl Order for AddApply {
             unreachable!("three parts")
         };
         k.add.add(s, a, b, out, ROWS * WIDTH)
+    }
+}
+
+/// Rows of logits of the argmax cases: a vocabulary of the served model's order of size, cut to
+/// keep the carving small.
+const VOCAB: usize = 8192;
+
+/// The greedy choice over BF16 logit rows.
+struct ArgmaxRows;
+impl Order for ArgmaxRows {
+    const KERNEL: &'static str = "argmax_rows";
+    const GRAPH: bool = true;
+    fn build(_gpu: &Gpu) -> Result<Setup, String> {
+        Ok(Setup {
+            parts: vec![
+                Part::Bf16(values(11, ROWS * VOCAB)),
+                Part::U32(vec![0; ROWS]),
+            ],
+            fixed: no_fixed(),
+            extra: Extra::default(),
+        })
+    }
+    fn launch(
+        k: &Kernels,
+        s: &CudaStream,
+        p: &mut Parts,
+        _: &Fixed,
+        _: &Extra,
+    ) -> Result<(), GpuError> {
+        let ((x, _), (_, out)) = p;
+        k.argmax.argmax_rows(s, &x[0], ROWS, VOCAB, &mut out[0])
+    }
+}
+
+/// The greedy choice over FP32 rows.
+struct ArgmaxRowsF32;
+impl Order for ArgmaxRowsF32 {
+    const KERNEL: &'static str = "argmax_rows_f32";
+    const GRAPH: bool = true;
+    fn build(_gpu: &Gpu) -> Result<Setup, String> {
+        Ok(Setup {
+            parts: vec![
+                Part::F32(
+                    values(12, ROWS * VOCAB)
+                        .iter()
+                        .map(|v| v.to_f32())
+                        .collect(),
+                ),
+                Part::U32(vec![0; ROWS]),
+            ],
+            fixed: no_fixed(),
+            extra: Extra::default(),
+        })
+    }
+    fn launch(
+        k: &Kernels,
+        s: &CudaStream,
+        p: &mut Parts,
+        _: &Fixed,
+        _: &Extra,
+    ) -> Result<(), GpuError> {
+        let (_, (x, out)) = p;
+        k.argmax.argmax_rows_f32(s, &x[0], ROWS, VOCAB, &mut out[0])
     }
 }

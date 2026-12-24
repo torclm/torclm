@@ -4,7 +4,9 @@
 //! **The shapes.** A decode step's launches depend on two numbers only: its rows, filled to a
 //! row bucket by padding rows ([`row_bucket`], [`pad_decode_batch`](crate::pad_decode_batch)),
 //! and the decode attention's grid, the split bucket of its longest context
-//! ([`split_bucket`]). Everything else a launch takes is fixed for the session's life: the step
+//! ([`split_bucket`]). The verify steps of speculative decoding (0.7.0: rows of one request at
+//! consecutive positions, every row a logit row) are decode steps too: their rows up to 16 take
+//! the same buckets, captured even when `max_running` is below 16 ([`step_buckets`]). Everything else a launch takes is fixed for the session's life: the step
 //! inputs' addresses and table stride, the pool's bound, the weights. A [`GraphKey`] names one
 //! (rows, splits) pair and the weights' format (a graph of BF16 GEMVs is not one of NVFP4 GEMVs); [`DecodeGraphs::keys`] lists them all (32 at the default `max_running`
 //! of 8 and 40,960 positions, 36 with YaRN at 131,072).
@@ -34,7 +36,7 @@ use torclm_kernels::registry::{Kernels, LinearRoute};
 
 use crate::{
     Forward, KvDtype, ModelError, PADDING_REQUEST, PaddingBlocks, PrecisionConfig, Row, RowKind,
-    Run, SeqBlocks, StepBatch, WeightFormat, launch, row_bucket, row_buckets, stage,
+    Run, SeqBlocks, StepBatch, WeightFormat, launch, stage, step_bucket, step_buckets,
 };
 
 pub use replay_checks::{ReplayLimits, check_replay};
@@ -110,12 +112,18 @@ impl DecodeGraphs {
         buckets
     }
 
-    /// Every key a session of `max_running` requests and a decode scratch of `max_splits` splits
-    /// a row can need over weights stored as `weights`: each row bucket ([`row_buckets`]) with
-    /// each split bucket ([`split_buckets`](Self::split_buckets)).
-    pub fn keys(max_running: usize, max_splits: usize, weights: WeightFormat) -> Vec<GraphKey> {
+    /// Every key a session of `max_running` requests, steps of `step_rows` rows and a decode
+    /// scratch of `max_splits` splits a row can need over weights stored as `weights`: each step
+    /// bucket ([`step_buckets`]: the row buckets, and the verify steps' up to 16 rows, 0.7.0)
+    /// with each split bucket ([`split_buckets`](Self::split_buckets)).
+    pub fn keys(
+        max_running: usize,
+        step_rows: usize,
+        max_splits: usize,
+        weights: WeightFormat,
+    ) -> Vec<GraphKey> {
         let splits = Self::split_buckets(max_splits);
-        row_buckets(max_running)
+        step_buckets(max_running, step_rows)
             .into_iter()
             .flat_map(|rows| {
                 splits.iter().map(move |&splits| GraphKey {
@@ -127,19 +135,26 @@ impl DecodeGraphs {
             .collect()
     }
 
-    /// The key `batch` replays under over weights stored as `weights`, or `None` when it runs
-    /// eager: a row that is not a decode row, more rows than the top row bucket, or a context
-    /// longer than the scratch holds.
+    /// The key `batch` replays under in a session of `max_running` requests and steps of
+    /// `step_rows` rows over weights stored as `weights`, or `None` when it runs eager: a row that
+    /// is not a decode row, no step bucket for its rows and requests ([`step_bucket`]), or a
+    /// context longer than the scratch holds.
     pub fn key_of(
         batch: &StepBatch,
         max_running: usize,
+        step_rows: usize,
         max_splits: usize,
         weights: WeightFormat,
     ) -> Option<GraphKey> {
         if batch.rows().iter().any(|r| r.kind != RowKind::Decode) {
             return None;
         }
-        let rows = row_bucket(batch.rows().len(), max_running)?;
+        let requests = 1 + batch
+            .rows()
+            .windows(2)
+            .filter(|w| w[0].request != w[1].request)
+            .count();
+        let rows = step_bucket(batch.rows().len(), requests, max_running, step_rows)?;
         let end = batch.rows().iter().map(|r| r.position as usize + 1).max()?;
         let needed = end.div_ceil(SPLIT);
         (needed <= max_splits).then(|| GraphKey {

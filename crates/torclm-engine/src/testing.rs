@@ -25,7 +25,7 @@ use torclm_cache::BLOCK_SIZE;
 use torclm_model::{RequestId, RowKind, StepBatch, Tables};
 
 pub use crate::thread::{Hooks, spawn_with_hooks};
-use crate::{EngineError, Step, StepPhases};
+use crate::{EngineError, Step, StepChoices, StepPhases};
 
 /// The favoured id's logit; every other id has 0. At temperature 0.6 over 32 ids the favoured
 /// one has a probability of about 0.15, so sampled draws really depend on their keys.
@@ -67,6 +67,7 @@ pub struct PagedFake {
     fail_at: Option<u64>,
     delay: Duration,
     steps: u64,
+    argmax_steps: u64,
     misreads: u64,
     last: StepPhases,
 }
@@ -83,6 +84,7 @@ impl PagedFake {
             fail_at: None,
             delay: Duration::ZERO,
             steps: 0,
+            argmax_steps: 0,
             misreads: 0,
             last: StepPhases::default(),
         }
@@ -103,6 +105,12 @@ impl PagedFake {
     /// Steps run (failed ones included).
     pub fn steps(&self) -> u64 {
         self.steps
+    }
+
+    /// Steps run through [`Step::step_choices`] (the greedy ids, as a session's device choice),
+    /// counted in [`steps`](Self::steps) too.
+    pub fn argmax_steps(&self) -> u64 {
+        self.argmax_steps
     }
 
     /// Reads of a slot holding another position, or K and V computed after another prefix.
@@ -139,6 +147,23 @@ impl PagedFake {
 }
 
 impl Step for PagedFake {
+    fn step_choices(&mut self, batch: &StepBatch) -> Result<StepChoices, EngineError> {
+        self.argmax_steps += 1;
+        let logits = self.step(batch)?;
+        let choices = logits
+            .iter()
+            .map(|row| match crate::greedy::argmax_lowest_id(row) {
+                Ok(id) => Ok(Ok(id)),
+                Err(EngineError::NonFinite { index, .. }) => Ok(Err(index)),
+                Err(e) => Err(e),
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        Ok(StepChoices {
+            choices,
+            logits: batch.wants_logits().then_some(logits),
+        })
+    }
+
     fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
         self.steps += 1;
         if self.fail_at.is_some_and(|at| self.steps >= at) {

@@ -29,7 +29,7 @@
 
 /// The kernels launched with PDL when it is on: the decode path's own kernels (the embedding and
 /// the logit gather, the norms, the GEMV of up to 16 rows and its tensor-core kernel, the fused
-/// norm, RoPE and KV store, the decode attention, SwiGLU and the residual add). The tensor-core GEMM route (prompt rows,
+/// norm, RoPE and KV store, the decode attention, SwiGLU, the residual add and the greedy choice). The tensor-core GEMM route (prompt rows,
 /// more than 16 rows, the reproducible mode) stays plain.
 pub const PDL_KERNELS: &[&str] = &[
     "embed_gather_rows",
@@ -53,6 +53,8 @@ pub const PDL_KERNELS: &[&str] = &[
     "swiglu_apply",
     "swiglu_apply_a8",
     "add_apply",
+    "argmax_rows",
+    "argmax_rows_f32",
 ];
 
 /// The suffix of a PDL kernel's twin entry.
@@ -164,6 +166,6 @@ mod tests {
     #[test]
     fn the_twin_is_named_after_its_kernel() {
         assert_eq!(twin("gemv_rows"), "gemv_rows_pdl");
-        assert_eq!(PDL_KERNELS.len(), 21);
+        assert_eq!(PDL_KERNELS.len(), 23);
     }
 }
