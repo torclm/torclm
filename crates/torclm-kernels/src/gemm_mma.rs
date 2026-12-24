@@ -69,11 +69,13 @@ pub const INFO: ModuleInfo = ModuleInfo {
     ],
 };
 
+pub(crate) mod main_loop;
 pub(crate) mod ring;
 pub(crate) mod tiling;
 pub(crate) use tiling::tile_in_groups;
 
-use ring::{Operands, copy_chunk, issue_ring, issue_ring_swiglu, x4_address};
+use main_loop::large_main_loop;
+use ring::{Operands, copy_chunk, issue_ring, x4_address};
 
 use tiling::*;
 pub use tiling::{
@@ -247,110 +249,10 @@ mod kernels {
             (warp / LARGE_WARPS_N) * WARP_M,
             (warp % LARGE_WARPS_N) * WARP_N,
         );
-        // The rings, in the dynamic shared memory of the launch (LARGE_SHARED_BYTES, 16-byte
-        // aligned): A's LARGE_A_RING words, then B's.
-        let a_ring = DynamicSharedArray::<u32, 16>::get();
-        let b_ring = a_ring.wrapping_add(LARGE_A_RING);
         let tiles = k / K_TILE;
         let ops = Operands { x, w, m, n, k };
 
-        let mut acc = [[0.0f32; 4]; WARP_TILES_M * WARP_TILES_N];
-        let mut t = 0usize;
-        while t < LARGE_STAGES - 1 {
-            // SAFETY: tid < 256 (the block), the kernel's rings, the launch contract and host
-            // checks on ops; tiles 0..LARGE_STAGES - 1, before any read.
-            unsafe {
-                issue_ring::<LARGE_TILE_M, LARGE_TILE_N, LARGE_STAGES>(
-                    t,
-                    tiles,
-                    tid,
-                    (row0, col0),
-                    (a_ring, b_ring),
-                    &ops,
-                )
-            };
-            t += 1;
-        }
-        t = 0;
-        while t < tiles {
-            // SAFETY: waits for this thread's own groups; LARGE_PENDING is a constant. The barrier
-            // makes every thread's copies of tile t visible and ends the reads of tile t - 1's
-            // stage, which the issue below overwrites.
-            unsafe { cp_async_wait_group(LARGE_PENDING) };
-            thread::sync_threads();
-            let ring = (a_ring, b_ring);
-            // SAFETY: as above; the stage it fills is tile t - 1's, whose reads the barrier above
-            // ended.
-            unsafe {
-                issue_ring::<LARGE_TILE_M, LARGE_TILE_N, LARGE_STAGES>(
-                    t + LARGE_STAGES - 1,
-                    tiles,
-                    tid,
-                    (row0, col0),
-                    ring,
-                    &ops,
-                )
-            };
-
-            let stage = t % LARGE_STAGES;
-            let a_stage = a_ring.wrapping_add(stage * LARGE_A_STAGE) as *const u32;
-            let b_stage = b_ring.wrapping_add(stage * LARGE_B_STAGE) as *const u32;
-            let mut sub = 0usize;
-            #[unroll]
-            while sub < K_TILE / MMA_K {
-                // SAFETY: the whole warp, converged (tiles is one value for all
-                // threads); rows warp_row + 16 i + 15 < 128 and warp_col + 16 p + 15 < 128 are
-                // inside the stages, copied and waited for before the barrier above.
-                let (a, b) = unsafe {
-                    let mut a = [[0u32; 4]; WARP_TILES_M];
-                    let mut i = 0usize;
-                    #[unroll]
-                    while i < WARP_TILES_M {
-                        a[i] = ldmatrix_x4_shared_u32(x4_address(
-                            a_stage,
-                            warp_row + i * MMA_M,
-                            sub,
-                            lane,
-                        ));
-                        i += 1;
-                    }
-                    let mut b = [[0u32; 4]; WARP_TILES_N / 2];
-                    let mut p = 0usize;
-                    #[unroll]
-                    while p < WARP_TILES_N / 2 {
-                        b[p] = ldmatrix_x4_shared_u32(x4_address(
-                            b_stage,
-                            warp_col + p * 2 * MMA_N,
-                            sub,
-                            lane,
-                        ));
-                        p += 1;
-                    }
-                    (a, b)
-                };
-                let mut i = 0usize;
-                #[unroll]
-                while i < WARP_TILES_M {
-                    let mut j = 0usize;
-                    #[unroll]
-                    while j < WARP_TILES_N {
-                        let pair = b[j / 2];
-                        let frag = if j.is_multiple_of(2) {
-                            [pair[0], pair[2]]
-                        } else {
-                            [pair[1], pair[3]]
-                        };
-                        let at = i * WARP_TILES_N + j;
-                        // SAFETY: the whole warp, converged, fragments in ldmatrix's layout.
-                        acc[at] = unsafe { mma_tile::mma(acc[at], a[i], frag) };
-                        j += 1;
-                    }
-                    i += 1;
-                }
-                sub += 1;
-            }
-            t += 1;
-        }
+        let acc = large_main_loop::<false>(tid, (row0, col0), (warp_row, warp_col), tiles, &ops);
 
         let mut i = 0usize;
         #[unroll]
@@ -416,10 +318,6 @@ mod kernels {
             (warp / LARGE_WARPS_N) * WARP_M,
             (warp % LARGE_WARPS_N) * WARP_N,
         );
-        // The rings, in the dynamic shared memory of the launch (LARGE_SHARED_BYTES, 16-byte
-        // aligned): A's LARGE_A_RING words, then B's.
-        let a_ring = DynamicSharedArray::<u32, 16>::get();
-        let b_ring = a_ring.wrapping_add(LARGE_A_RING);
         let tiles = k / K_TILE;
         let ops = Operands {
             x,
@@ -429,87 +327,7 @@ mod kernels {
             k,
         };
 
-        let mut acc = [[0.0f32; 4]; WARP_TILES_M * WARP_TILES_N];
-        let mut t = 0usize;
-        while t < LARGE_STAGES - 1 {
-            // SAFETY: tid < 256 (the block), the kernel's rings, the launch contract and host
-            // checks on ops; tiles 0..LARGE_STAGES - 1, before any read.
-            unsafe { issue_ring_swiglu(t, tiles, tid, (row0, col0), (a_ring, b_ring), &ops) };
-            t += 1;
-        }
-        t = 0;
-        while t < tiles {
-            // SAFETY: waits for this thread's own groups; LARGE_PENDING is a constant. The barrier
-            // makes every thread's copies of tile t visible and ends the reads of tile t - 1's
-            // stage, which the issue below overwrites.
-            unsafe { cp_async_wait_group(LARGE_PENDING) };
-            thread::sync_threads();
-            let ring = (a_ring, b_ring);
-            // SAFETY: as above; the stage it fills is tile t - 1's, whose reads the barrier above
-            // ended.
-            unsafe {
-                issue_ring_swiglu(t + LARGE_STAGES - 1, tiles, tid, (row0, col0), ring, &ops)
-            };
-
-            let stage = t % LARGE_STAGES;
-            let a_stage = a_ring.wrapping_add(stage * LARGE_A_STAGE) as *const u32;
-            let b_stage = b_ring.wrapping_add(stage * LARGE_B_STAGE) as *const u32;
-            let mut sub = 0usize;
-            #[unroll]
-            while sub < K_TILE / MMA_K {
-                // SAFETY: the whole warp, converged (tiles is one value for all
-                // threads); rows warp_row + 16 i + 15 < 128 and warp_col + 16 p + 15 < 128 are
-                // inside the stages, copied and waited for before the barrier above.
-                let (a, b) = unsafe {
-                    let mut a = [[0u32; 4]; WARP_TILES_M];
-                    let mut i = 0usize;
-                    #[unroll]
-                    while i < WARP_TILES_M {
-                        a[i] = ldmatrix_x4_shared_u32(x4_address(
-                            a_stage,
-                            warp_row + i * MMA_M,
-                            sub,
-                            lane,
-                        ));
-                        i += 1;
-                    }
-                    let mut b = [[0u32; 4]; WARP_TILES_N / 2];
-                    let mut p = 0usize;
-                    #[unroll]
-                    while p < WARP_TILES_N / 2 {
-                        b[p] = ldmatrix_x4_shared_u32(x4_address(
-                            b_stage,
-                            warp_col + p * 2 * MMA_N,
-                            sub,
-                            lane,
-                        ));
-                        p += 1;
-                    }
-                    (a, b)
-                };
-                let mut i = 0usize;
-                #[unroll]
-                while i < WARP_TILES_M {
-                    let mut j = 0usize;
-                    #[unroll]
-                    while j < WARP_TILES_N {
-                        let pair = b[j / 2];
-                        let frag = if j.is_multiple_of(2) {
-                            [pair[0], pair[2]]
-                        } else {
-                            [pair[1], pair[3]]
-                        };
-                        let at = i * WARP_TILES_N + j;
-                        // SAFETY: the whole warp, converged, fragments in ldmatrix's layout.
-                        acc[at] = unsafe { mma_tile::mma(acc[at], a[i], frag) };
-                        j += 1;
-                    }
-                    i += 1;
-                }
-                sub += 1;
-            }
-            t += 1;
-        }
+        let acc = large_main_loop::<true>(tid, (row0, col0), (warp_row, warp_col), tiles, &ops);
 
         // The epilogue: MMA tile j (0, 1) of a warp holds the gate values and tile j + 2 the up
         // values of activation columns col0 + 16 wc + 8 j .. + 8 (wc the warp column).

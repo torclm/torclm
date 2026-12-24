@@ -61,6 +61,11 @@ registers = 27
 local_bytes = 0
 shared_bytes = 0
 
+[swiglu_apply_a4]
+registers = 35
+local_bytes = 0
+shared_bytes = 0
+
 [rmsnorm_rows]
 registers = 21
 local_bytes = 0
@@ -93,6 +98,11 @@ shared_bytes = 32
 
 [add_rmsnorm_rows_a8_pdl]
 registers = 36
+local_bytes = 0
+shared_bytes = 32
+
+[add_rmsnorm_rows_a4]
+registers = 37
 local_bytes = 0
 shared_bytes = 32
 
@@ -203,6 +213,11 @@ shared_bytes = 12288
 
 [gemm_mma_large]
 registers = 116
+local_bytes = 0
+shared_bytes = 0
+
+[gemm_mma_large_swiglu]
+registers = 118
 local_bytes = 0
 shared_bytes = 0
 
