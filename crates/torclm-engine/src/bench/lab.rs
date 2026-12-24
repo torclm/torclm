@@ -11,7 +11,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use torclm_model::{RequestId, RowKind, StepBatch};
 
 use crate::{
-    EngineCore, EngineError, Event, PhaseTimes, RequestOptions, Session, Step, StepPhases,
+    EngineCore, EngineError, Event, PhaseTimes, RequestOptions, Session, Step, StepOut, StepPhases,
     StepReport,
 };
 
@@ -36,8 +36,9 @@ impl<'s, 'g> Borrowed<'s, 'g> {
     }
 }
 
-impl Step for Borrowed<'_, '_> {
-    fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
+impl Borrowed<'_, '_> {
+    /// Refuses a step once the session's mode changed under the core.
+    fn check_mode(&self) -> Result<(), EngineError> {
         if self.session.reproducible() != self.reproducible {
             return Err(EngineError::Options(
                 "the session's mode changed under a live core (the prefix cache's root names \
@@ -45,7 +46,19 @@ impl Step for Borrowed<'_, '_> {
                     .to_string(),
             ));
         }
+        Ok(())
+    }
+}
+
+impl Step for Borrowed<'_, '_> {
+    fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.check_mode()?;
         self.session.step(batch)
+    }
+
+    fn step_argmax(&mut self, batch: &StepBatch) -> Result<StepOut, EngineError> {
+        self.check_mode()?;
+        self.session.step_argmax(batch)
     }
 
     fn capacity(&self) -> usize {
@@ -347,6 +360,19 @@ impl Step for &mut Timed<'_, '_> {
         let logits = self.session.step(batch)?;
         self.steps_ms.push(started.elapsed().as_secs_f64() * 1e3);
         Ok(logits)
+    }
+
+    fn step_argmax(&mut self, batch: &StepBatch) -> Result<StepOut, EngineError> {
+        if !self.on || batch.rows().iter().any(|r| r.kind != RowKind::Decode) {
+            return self.session.step_argmax(batch);
+        }
+        let started = Instant::now();
+        self.session.forward_layers(batch, 0..0)?;
+        self.uploads_us.push(started.elapsed().as_secs_f64() * 1e6);
+        let started = Instant::now();
+        let out = self.session.step_argmax(batch)?;
+        self.steps_ms.push(started.elapsed().as_secs_f64() * 1e3);
+        Ok(out)
     }
 
     fn capacity(&self) -> usize {

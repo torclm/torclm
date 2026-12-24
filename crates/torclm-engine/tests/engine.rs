@@ -447,3 +447,43 @@ fn phase_times_count_every_step() {
     );
     assert_eq!(p.per_step().steps, 10);
 }
+
+/// Greedy requests without log-probabilities, penalties or captured logits take the device's
+/// greedy choice (`Step::step_argmax`, one id a row, 0.7.0); a step holding any other request
+/// copies the logits; the replies are the same either way.
+#[test]
+fn greedy_steps_take_the_device_choice() {
+    let greedy_only = vec![
+        (prompt(5, 1), greedy(Some(6))),
+        (prompt(9, 2), greedy(Some(6))),
+    ];
+    let mut c = core(config(8, 8, 4), 64, 64);
+    let (replies, _) = run(&mut c, &greedy_only);
+    let fake = c.model_mut();
+    assert!(fake.steps() > 0);
+    assert_eq!(fake.argmax_steps(), fake.steps());
+    assert_eq!(replies, solo(config(8, 8, 4), 64, 64, &greedy_only));
+
+    let with_logprobs = RequestOptions {
+        top_logprobs: 2,
+        ..greedy(Some(6))
+    };
+    let mixed = vec![
+        (prompt(5, 1), greedy(Some(6))),
+        (prompt(9, 2), with_logprobs),
+    ];
+    let mut c = core(config(8, 8, 4), 64, 64);
+    let (replies, _) = run(&mut c, &mixed);
+    // The steps holding the log-probabilities' rows copied the logits; once it ended, the
+    // greedy request's steps take the device's choice.
+    let fake = c.model_mut();
+    assert!(fake.argmax_steps() < fake.steps());
+    // The greedy request's ids are the device-path ones.
+    assert_eq!(
+        replies[0].ids,
+        solo(config(8, 8, 4), 64, 64, &greedy_only)[0].ids
+    );
+    let mut c = core(config(8, 8, 4), 64, 64);
+    run(&mut c, &[(prompt(5, 1), sampled(Some(6), 3))]);
+    assert_eq!(c.model_mut().argmax_steps(), 0);
+}

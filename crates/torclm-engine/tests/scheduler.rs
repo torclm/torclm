@@ -97,14 +97,24 @@ fn defaults_are_the_approved_ones() {
         ..EngineConfig::default()
     };
     assert!(zero.check().is_err());
+    // Every running request's decode or verify rows go in one step of at most 16 logit rows
+    // (0.7.0), each on the row-invariant decode path.
     let too_many = EngineConfig {
-        max_running: 65,
+        max_running: 17,
         ..EngineConfig::default()
     };
     assert!(
-        too_many.check().is_err(),
-        "every running request may want logits"
+        matches!(
+            too_many.check(),
+            Err(torclm_engine::ConfigError::TooManyRunning { max: 16, .. })
+        ),
+        "a decode step holds at most 16 logit rows"
     );
+    let sixteen = EngineConfig {
+        max_running: 16,
+        ..EngineConfig::default()
+    };
+    assert!(sixteen.check().is_ok());
 }
 
 #[test]

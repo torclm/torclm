@@ -68,3 +68,30 @@ fn top_k_is_descending_with_ties_to_the_lower_id() {
     let first = top_k(&log_softmax(&logits), 2)[0].0;
     assert_eq!(first, argmax_lowest_id(&logits).unwrap());
 }
+
+/// The device's rule (`torclm_kernels::argmax`, its readable reference and the word it writes)
+/// is the host's: the largest logit, ties to the lowest id, a non-finite value refused at its
+/// first index. The GPU kit checks the kernel against that reference.
+#[test]
+fn host_and_device_argmax_tie_rule() {
+    use torclm_kernels::argmax::{decode, reference};
+    let rows: [&[f32]; 9] = [
+        &[1.0, 3.0, 3.0, 2.0],
+        &[-1.0],
+        &[0.5, 0.5],
+        &[0.0, -0.0],
+        &[-0.0, 0.0],
+        &[f32::MIN, f32::MIN],
+        &[-3.0, -2.0, -2.0, f32::MAX, f32::MAX],
+        &[0.0, f32::NAN, 5.0],
+        &[f32::NEG_INFINITY, 1.0, f32::INFINITY],
+    ];
+    for row in rows {
+        let host = match argmax_lowest_id(row) {
+            Ok(id) => Ok(id),
+            Err(EngineError::NonFinite { index, .. }) => Err(index as u32),
+            Err(other) => panic!("{row:?}: {other}"),
+        };
+        assert_eq!(decode(reference(row)), host, "{row:?}");
+    }
+}

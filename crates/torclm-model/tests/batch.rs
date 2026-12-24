@@ -662,3 +662,128 @@ fn padding_tables_stay_on_the_padding_blocks() {
     .unwrap();
     assert!(past.check_fits(160).is_err());
 }
+
+/// `n` decode rows of request 7 at positions `first..`, every one a logit row (a verify step:
+/// the last token and its drafts).
+fn verify_rows(first: u32, n: usize) -> (Vec<Row>, Vec<usize>) {
+    let rows = (0..n as u32).map(|i| decode(7, first + i)).collect();
+    (rows, (0..n).collect())
+}
+
+#[test]
+fn batch_accepts_consecutive_rows_of_one_request() {
+    for n in 1..=torclm_model::VERIFY_ROWS {
+        let (rows, logits) = verify_rows(30, n);
+        let blocks: Vec<u32> = (0..(30 + n as u32).div_ceil(16)).collect();
+        let batch =
+            StepBatch::with_tables(rows.clone(), logits.clone(), vec![table(7, &blocks)]).unwrap();
+        assert_eq!(batch.logit_rows().len(), n);
+        assert!(!batch.wants_logits());
+        assert!(batch.clone().want_logits(true).wants_logits());
+        // One request over the whole pool (the identity table) too.
+        assert!(StepBatch::new(rows, logits).is_ok());
+    }
+    // Beside another request's decode row, and padded to a graph bucket: the padding rows are
+    // not the request's.
+    let (mut rows, mut logits) = verify_rows(30, 12);
+    rows.push(decode(8, 5));
+    logits.push(12);
+    let batch = StepBatch::with_tables(rows, logits, vec![table(7, &[0, 1, 2]), table(8, &[3])])
+        .unwrap()
+        .want_logits(true);
+    let padded = pad_decode_batch(&batch, 16, PaddingBlocks { first_block: 100 }).unwrap();
+    assert_eq!(padded.logit_rows().len(), 16);
+    assert!(padded.wants_logits());
+}
+
+#[test]
+fn batch_refuses_gaps_and_over_16() {
+    // A gap between two drafts, or a draft at the position before.
+    let (mut rows, logits) = verify_rows(30, 4);
+    rows[2].position = 33;
+    assert!(matches!(
+        StepBatch::with_tables(rows, logits.clone(), vec![table(7, &[0, 1, 2])]),
+        Err(BatchError::PositionGap { row: 2, .. })
+    ));
+    let (mut rows, _) = verify_rows(30, 4);
+    rows[3].position = 31;
+    assert!(matches!(
+        StepBatch::new(rows, logits),
+        Err(BatchError::PositionGap { row: 3, .. })
+    ));
+    // 17 logit rows of one request: past a verify step, refused (16 pass, above).
+    let (rows, logits) = verify_rows(30, 17);
+    assert_eq!(
+        StepBatch::with_tables(rows.clone(), logits.clone(), vec![table(7, &[0, 1, 2])]),
+        Err(BatchError::TooManyRequestLogitRows {
+            request: RequestId(7),
+            found: 17,
+            max: 16
+        })
+    );
+    assert!(matches!(
+        StepBatch::new(rows.clone(), logits),
+        Err(BatchError::TooManyRequestLogitRows { found: 17, .. })
+    ));
+    // 17 rows with 16 logit rows is not a verify step past the cap (a resume step recomputes
+    // decode rows whose logits it does not want).
+    assert!(StepBatch::new(rows, (1..17).collect()).is_ok());
+    // Prompt rows' logits (a teacher-forced check) are not verify rows.
+    assert!(StepBatch::new(prompt(&[1; 20]), (0..20).collect()).is_ok());
+}
+
+#[test]
+fn verify_steps_take_a_bucket_that_keeps_the_route_and_fits() {
+    // A verify step of 1 to 16 rows of one request, in sessions of 2 to 16 running requests and
+    // steps of at least 16 rows: its bucket keeps the route and, padded, fits the step inputs
+    // (the request's table and the padding request's).
+    let max_model_len = 4096;
+    let stride = StepInputs::table_stride(max_model_len);
+    let padding = PaddingBlocks { first_block: 1000 };
+    for max_running in 2..=16 {
+        let geometry = StepGeometry {
+            rows: 16,
+            sequences: max_running,
+            max_model_len,
+        };
+        let buckets = torclm_model::step_buckets(max_running, 16);
+        assert_eq!(*buckets.last().unwrap(), 16, "max_running {max_running}");
+        for n in 1..=16 {
+            let (rows, logits) = verify_rows(40, n);
+            let batch =
+                StepBatch::with_tables(rows, logits, vec![table(7, &[0, 1, 2, 3])]).unwrap();
+            let bucket = torclm_model::step_bucket(n, 1, max_running, 16).unwrap();
+            assert!(buckets.contains(&bucket) && bucket >= n);
+            for route in [
+                LinearRoute::default(),
+                LinearRoute::GemvForSmallBatches,
+                LinearRoute::MmaAlways,
+            ] {
+                assert_eq!(linear_kernel(bucket, route), linear_kernel(n, route));
+            }
+            let padded = pad_decode_batch(&batch, bucket, padding).unwrap();
+            let layout = BatchLayout::of(&padded, 1000 * 16, stride).unwrap();
+            assert!(
+                StepInputs::check(geometry, &layout, padded.logit_rows().len()).is_ok(),
+                "{n} rows padded to {bucket} under max_running {max_running}"
+            );
+        }
+    }
+    // One running request: no room for a padding table, no verify bucket; a step of fewer
+    // rows than the smallest verify bucket past 16, or than its padding table allows: eager.
+    assert_eq!(torclm_model::step_buckets(1, 4096), vec![1]);
+    assert_eq!(torclm_model::step_bucket(4, 1, 1, 4096), None);
+    assert_eq!(torclm_model::step_bucket(17, 1, 8, 4096), None);
+    assert_eq!(torclm_model::step_bucket(12, 8, 8, 4096), None);
+    assert_eq!(torclm_model::step_bucket(16, 8, 8, 4096), Some(16));
+    assert_eq!(torclm_model::step_bucket(12, 7, 8, 4096), Some(16));
+    assert_eq!(torclm_model::step_bucket(12, 1, 8, 12), None);
+    // The plain decode buckets are unchanged.
+    assert_eq!(torclm_model::step_bucket(3, 3, 8, 4096), Some(4));
+    assert_eq!(torclm_model::step_buckets(8, 4096), vec![1, 2, 4, 8, 16]);
+    assert_eq!(torclm_model::step_buckets(6, 4096), vec![1, 2, 4, 6, 8, 16]);
+    assert_eq!(
+        torclm_model::step_buckets(32, 4096),
+        vec![1, 2, 4, 8, 16, 32]
+    );
+}

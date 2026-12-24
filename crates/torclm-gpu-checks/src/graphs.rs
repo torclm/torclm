@@ -10,9 +10,10 @@
 //! history prefilled from a real prompt, so a decode row at 40,000 positions reads 40,000 real
 //! keys.
 //!
-//! - `graphs_equal_eager_every_bucket`: each of the 32 keys (row buckets 1, 2, 4, 8 x split
-//!   buckets 1 to 80), 20 steps each, the rows changing within the bucket and every step new
-//!   tokens at new positions.
+//! - `graphs_equal_eager_every_bucket`: each of the 40 keys (row buckets 1, 2, 4, 8 and the
+//!   verify bucket 16 x split buckets 1 to 80), 20 steps each (5 verify steps of 9 to 16 rows
+//!   of one request for the bucket of 16), the rows changing within the bucket and every step
+//!   new tokens at new positions.
 //! - `graphs_equal_eager_at_the_longest_context`: rows reaching position 40,959, and with YaRN
 //!   131,071 (the widest table and the top split bucket, 80 and 256).
 //! - `graphs_equal_eager_at_bucket_edges`: contexts of 511, 512 and 513 positions and
@@ -25,11 +26,14 @@
 //!   after a padded replay: only the real rows' slots changed.
 //! - `reproducible_toggle_recaptures`, `capture_failure_runs_eager`,
 //!   `graph_replay_keeps_pdl_order`: [`modes`].
+//! - `verify_step_logits_equal_one_row_steps`, `verify_graphs_within_their_reserve`: the
+//!   verify step of speculative decoding (0.7.0), [`verify`].
 
 mod cases;
 mod edges;
 mod modes;
 mod tiny;
+mod verify;
 
 use std::path::Path;
 
@@ -44,7 +48,7 @@ use crate::oracle_match::open_session;
 use cases::{Blocks, Case, Conversation, fill_history, graphs_equal_eager, step};
 
 /// The checks that open the model, in the order they run.
-pub const NAMES: [&str; 8] = [
+pub const NAMES: [&str; 10] = [
     "graphs_equal_eager_every_bucket",
     "graphs_equal_eager_at_the_longest_context",
     "graphs_equal_eager_at_bucket_edges",
@@ -52,6 +56,8 @@ pub const NAMES: [&str; 8] = [
     "graph_pool_outside_padding_unchanged",
     "reproducible_toggle_recaptures",
     "graph_replay_keeps_pdl_order",
+    "verify_step_logits_equal_one_row_steps",
+    "verify_graphs_within_their_reserve",
     "capture_failure_runs_eager",
 ];
 
@@ -119,7 +125,8 @@ pub fn run(
         return;
     }
     let none = HfOverrides::default();
-    let main: Vec<&str> = wanted.iter().copied().filter(|n| *n != NAMES[7]).collect();
+    let last = NAMES[NAMES.len() - 1];
+    let main: Vec<&str> = wanted.iter().copied().filter(|n| *n != last).collect();
     if !main.is_empty() {
         match open(gpu, model_dir, &none, (CONTEXT, 8, POOL, HISTORY)) {
             Ok(mut session) => {
@@ -145,6 +152,12 @@ pub fn run(
                         "reproducible_toggle_recaptures" => {
                             modes::toggles(&mut session, &mut blocks)
                         }
+                        "verify_step_logits_equal_one_row_steps" => {
+                            verify::equal_one_row_steps(&mut session, &mut blocks)
+                        }
+                        "verify_graphs_within_their_reserve" => {
+                            verify::within_reserve(&mut session)
+                        }
                         _ => modes::pdl_edges(&mut session, &mut blocks),
                     };
                     report(name, result);
@@ -157,8 +170,8 @@ pub fn run(
             }
         }
     }
-    if wanted.contains(&NAMES[7]) {
-        report(NAMES[7], modes::capture_failure(gpu, model_dir));
+    if wanted.contains(&last) {
+        report(last, modes::capture_failure(gpu, model_dir));
     }
 }
 
@@ -170,6 +183,9 @@ fn bucket_case(
     seed: u64,
 ) -> Result<Case, String> {
     let end = splits as u32 * 512;
+    if bucket > 8 {
+        return verify_bucket_case(blocks, (bucket, splits, below), seed);
+    }
     let mut conversations: Vec<Conversation> = (0..bucket)
         .map(|r| blocks.conversation(end - STEPS as u32 - 2 * r as u32 - 1))
         .collect::<Result<_, _>>()?;
@@ -194,6 +210,37 @@ fn bucket_case(
     Ok(case)
 }
 
+/// Steps of the verify bucket above `max_running` (0.7.0: 16 rows): [`VERIFY_STEPS`] steps,
+/// each a new conversation's verify rows (9 to 16 rows of one request, all logit rows) ending in
+/// the split bucket `splits`.
+fn verify_bucket_case(
+    blocks: &mut Blocks,
+    (bucket, splits, below): (usize, usize, usize),
+    seed: u64,
+) -> Result<Case, String> {
+    let end = splits as u32 * 512;
+    let mut case = Case {
+        label: format!("verify rows {bucket} x splits {splits}"),
+        ..Case::default()
+    };
+    for s in 0..VERIFY_STEPS {
+        let rows = bucket / 2 + 1 + s % (bucket / 2);
+        let mut conversation = [blocks.conversation(end - bucket as u32 - 1)?];
+        let (batch, slots) = step(&mut conversation, &[(0, rows as u32)], seed + s as u64)?;
+        let longest = batch.rows().iter().map(|r| r.position as usize + 1).max();
+        if longest.is_none_or(|l| l <= below * 512 || l > splits * 512) {
+            return Err(format!("{}: a step out of its split bucket", case.label));
+        }
+        case.steps.push(batch);
+        case.slots.extend(slots);
+    }
+    case.replayed = VERIFY_STEPS as u64;
+    Ok(case)
+}
+
+/// Steps of each verify bucket's case: each takes a conversation of its own (three blocks).
+const VERIFY_STEPS: usize = 5;
+
 /// `graphs_equal_eager_every_bucket`.
 fn every_bucket(session: &mut Session<'_>, blocks: &mut Blocks) -> Result<(), String> {
     let graphs = session
@@ -201,8 +248,9 @@ fn every_bucket(session: &mut Session<'_>, blocks: &mut Blocks) -> Result<(), St
         .ok_or_else(|| format!("no graphs: {}", session.launch_line()))?;
     let keys: Vec<_> = graphs.captured().collect();
     let all = DecodeGraphs::split_buckets(80);
-    if keys.len() != 32 {
-        return Err(format!("{} graphs captured, 32 expected", keys.len()));
+    // Row buckets 1, 2, 4, 8 and the verify bucket 16 (0.7.0), 8 split buckets each.
+    if keys.len() != 40 {
+        return Err(format!("{} graphs captured, 40 expected", keys.len()));
     }
     let mut cases = Vec::new();
     for (i, key) in keys.iter().enumerate() {

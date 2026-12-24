@@ -17,13 +17,17 @@ use torclm_cache::BLOCK_SIZE;
 mod padding;
 
 pub use padding::{
-    PADDING_BLOCKS, PADDING_REQUEST, PaddingBlocks, ROW_BUCKETS, pad_decode_batch, row_bucket,
-    row_buckets,
+    PADDING_BLOCKS, PADDING_REQUEST, PaddingBlocks, ROW_BUCKETS, VERIFY_ROWS, pad_decode_batch,
+    row_bucket, row_buckets, step_bucket, step_buckets,
 };
 
 /// The most rows whose logits one step may ask for (logits are `vocab` wide: this bounds the
 /// workspace).
 pub const MAX_LOGIT_ROWS: usize = 64;
+
+/// The most decode logit rows one request may ask for in a step (0.7.0): a verify step's `[last token,
+/// d1..dk]`, `k + 1 <= 16`, every row on the row-invariant decode path (`gemv::MAX_ROWS`).
+pub const MAX_REQUEST_LOGIT_ROWS: usize = torclm_kernels::gemv::MAX_ROWS;
 
 /// A request, by the caller's number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,6 +76,16 @@ pub enum BatchError {
     DuplicateLogitRow {
         /// The index asked for twice.
         row: usize,
+    },
+    /// More decode logit rows for one request than a verify step holds.
+    #[error("request {} asks for {found} decode logit rows; a step holds at most {max} of one request", .request.0)]
+    TooManyRequestLogitRows {
+        /// The request.
+        request: RequestId,
+        /// Its logit rows.
+        found: usize,
+        /// The limit, [`MAX_REQUEST_LOGIT_ROWS`].
+        max: usize,
     },
     /// More logit rows than a step can hold.
     #[error("{found} logit rows asked for; a step holds at most {max}")]
@@ -198,6 +212,7 @@ pub struct StepBatch {
     rows: Vec<Row>,
     logit_rows: Vec<usize>,
     tables: Tables,
+    want_logits: bool,
 }
 
 impl StepBatch {
@@ -211,6 +226,7 @@ impl StepBatch {
             rows,
             logit_rows,
             tables: Tables::Identity,
+            want_logits: false,
         })
     }
 
@@ -240,7 +256,20 @@ impl StepBatch {
             rows,
             logit_rows,
             tables: Tables::Explicit(tables),
+            want_logits: false,
         })
+    }
+
+    /// This batch, asking (`on`) or not for its logit rows' logits on the host besides their
+    /// greedy ids (`Step::step_argmax`; off by default: only the ids cross).
+    pub fn want_logits(mut self, on: bool) -> StepBatch {
+        self.want_logits = on;
+        self
+    }
+
+    /// Whether `Step::step_argmax` copies the logits too ([`want_logits`](Self::want_logits)).
+    pub fn wants_logits(&self) -> bool {
+        self.want_logits
     }
 
     /// The block tables.
@@ -360,7 +389,28 @@ fn check_logit_rows(rows: &[Row], logit_rows: &[usize]) -> Result<(), BatchError
             rows: rows.len(),
         });
     }
-    check_distinct_logit_rows(logit_rows)
+    check_distinct_logit_rows(logit_rows)?;
+    // A request's decode logit rows: at most a verify step's (quadratic over at most 64 rows).
+    // Prompt rows (a teacher-forced check) and the padding rows of a graph are not verify rows.
+    let verify = |r: usize| rows[r].kind == RowKind::Decode && rows[r].request != PADDING_REQUEST;
+    for (i, &row) in logit_rows.iter().enumerate() {
+        let request = rows[row].request;
+        if !verify(row) || logit_rows[..i].iter().any(|&r| rows[r].request == request) {
+            continue;
+        }
+        let found = logit_rows
+            .iter()
+            .filter(|&&r| verify(r) && rows[r].request == request)
+            .count();
+        if found > MAX_REQUEST_LOGIT_ROWS {
+            return Err(BatchError::TooManyRequestLogitRows {
+                request,
+                found,
+                max: MAX_REQUEST_LOGIT_ROWS,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Several requests: each one's rows contiguous, its positions consecutive, no prompt row after

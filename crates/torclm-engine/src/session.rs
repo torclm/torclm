@@ -16,7 +16,7 @@ use torclm_model::{
 };
 
 use crate::launch::{LaunchMode, LaunchOptions};
-use crate::{EngineError, Step, StepPhases};
+use crate::{EngineError, Step, StepOut, StepPhases};
 
 mod graphs;
 
@@ -513,6 +513,45 @@ impl Step for Session<'_> {
             replayed,
         });
         Ok(logits)
+    }
+
+    fn step_argmax(&mut self, batch: &StepBatch) -> Result<StepOut, EngineError> {
+        // Every step ends with the greedy choice on the device (`torclm_model::greedy_choice`,
+        // eager or in the replayed graph): only its words cross, and the logits when asked.
+        let rows = batch.logit_rows().len();
+        let started = Instant::now();
+        let (mut staged, mut launched) = (started, started);
+        let replayed = if self.phase_timing {
+            self.launch_step(batch, &mut || staged = Instant::now(), &mut || {
+                launched = Instant::now()
+            })?
+        } else {
+            self.launch_step(batch, &mut || {}, &mut || {})?
+        };
+        let words = self.ws.ids_to_host(self.gpu, rows)?;
+        let logits = if batch.wants_logits() {
+            Some(self.ws.logits_to_host(self.gpu, rows)?)
+        } else {
+            None
+        };
+        if self.phase_timing {
+            self.last_phases = Some(StepPhases {
+                stage: staged - started,
+                launch: launched - staged,
+                wait: launched.elapsed(),
+                replayed,
+            });
+        }
+        let ids = words
+            .into_iter()
+            .map(|word| {
+                torclm_kernels::argmax::decode(word).map_err(|index| EngineError::NonFinite {
+                    position: None,
+                    index: index as usize,
+                })
+            })
+            .collect::<Result<Vec<u32>, EngineError>>()?;
+        Ok(StepOut { ids, logits })
     }
 
     fn set_phase_timing(&mut self, on: bool) {

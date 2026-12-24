@@ -471,3 +471,23 @@ shared_bytes = 0
 registers = 8
 local_bytes = 0
 shared_bytes = 0
+
+[argmax_rows]
+registers = 0
+local_bytes = 0
+shared_bytes = 384
+
+[argmax_rows_pdl]
+registers = 0
+local_bytes = 0
+shared_bytes = 384
+
+[argmax_rows_f32]
+registers = 0
+local_bytes = 0
+shared_bytes = 384
+
+[argmax_rows_f32_pdl]
+registers = 0
+local_bytes = 0
+shared_bytes = 384

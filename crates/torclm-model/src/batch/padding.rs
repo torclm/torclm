@@ -85,6 +85,59 @@ pub fn row_bucket(rows: usize, max_running: usize) -> Option<usize> {
     (rows > 0 && rows <= top).then(|| rows.next_power_of_two().min(top))
 }
 
+/// The most rows of a verify step (0.7.0): `[last token, d1..dk]` of a request, `k + 1 <= 16`,
+/// every row on the row-invariant decode path. The buckets up to it are captured too when the
+/// running limit is below it ([`step_buckets`]).
+pub const VERIFY_ROWS: usize = torclm_kernels::gemv::MAX_ROWS;
+
+const _: () = assert!(ROW_BUCKETS[4] == VERIFY_ROWS);
+
+/// The row counts a decode step's shape takes in a session of `max_running` requests and steps of
+/// `step_rows` rows: [`row_buckets`], then (0.7.0, when `max_running` is at least 2, so a step
+/// of one request has room for the padding request's table) the [`ROW_BUCKETS`] above its top
+/// up to [`VERIFY_ROWS`], for the verify steps of one or a few requests that hold more rows
+/// than requests; none past `step_rows`. With 8 running requests 1, 2, 4, 8, 16; with 1 (one
+/// request a step, no room for padding), 1 alone.
+///
+/// The route is kept: a verify bucket and its rows are both at most 16, and above 1 (the top of
+/// [`row_buckets`] is at least 2 when they are added).
+pub fn step_buckets(max_running: usize, step_rows: usize) -> Vec<usize> {
+    let mut buckets = row_buckets(max_running);
+    let top = buckets.last().copied().unwrap_or(0);
+    if max_running >= 2 {
+        buckets.extend(
+            ROW_BUCKETS
+                .into_iter()
+                .filter(|&b| b > top && b <= VERIFY_ROWS),
+        );
+    }
+    buckets.retain(|&b| b <= step_rows);
+    buckets
+}
+
+/// The bucket a decode step of `rows` rows of `requests` requests runs in a session of
+/// `max_running` requests and steps of `step_rows` rows, among [`step_buckets`]: the
+/// [`row_bucket`] when the rows fit [`row_buckets`]; else, for a step of at most
+/// [`VERIFY_ROWS`] rows, the next power of two, when its padding request's table still fits the
+/// step inputs (`requests + 1 <= max_running`, or no padding at all). `None` (the step runs
+/// eager) otherwise, or past `step_rows`.
+pub fn step_bucket(
+    rows: usize,
+    requests: usize,
+    max_running: usize,
+    step_rows: usize,
+) -> Option<usize> {
+    let bucket = match row_bucket(rows, max_running) {
+        Some(bucket) => bucket,
+        None if max_running >= 2 && rows > 0 && rows <= VERIFY_ROWS => {
+            let bucket = rows.next_power_of_two();
+            (bucket == rows || requests < max_running).then_some(bucket)?
+        }
+        None => return None,
+    };
+    (bucket <= step_rows).then_some(bucket)
+}
+
 /// `batch` filled to `bucket` rows with padding rows: `bucket - rows` decode rows of
 /// [`PADDING_REQUEST`] at positions `0, 1, ...` (token 0) on the table `padding` names, after the
 /// real rows; their logit rows after the real ones, so a step's logits keep their order and the
@@ -143,5 +196,5 @@ pub fn pad_decode_batch(
         request: PADDING_REQUEST,
         blocks: padding.table(),
     });
-    Ok(StepBatch::with_tables(all, logit_rows, tables)?)
+    Ok(StepBatch::with_tables(all, logit_rows, tables)?.want_logits(batch.wants_logits()))
 }

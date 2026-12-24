@@ -22,35 +22,62 @@ fn keys_cover_every_bucket() {
     );
     assert_eq!(DecodeGraphs::split_buckets(256).len(), 9);
     assert_eq!(DecodeGraphs::split_buckets(1), [1]);
-    let keys = DecodeGraphs::keys(8, 80, BF16);
-    assert_eq!(keys.len(), 32);
-    assert_eq!(DecodeGraphs::keys(8, 256, BF16).len(), 36);
-    assert_eq!(DecodeGraphs::keys(32, 80, BF16).len(), 48);
+    let keys = DecodeGraphs::keys(8, 2048, 80, BF16);
+    // The row buckets 1, 2, 4, 8 and the verify bucket 16 (0.7.0), each with 8 split buckets.
+    assert_eq!(keys.len(), 40);
+    assert_eq!(DecodeGraphs::keys(8, 2048, 256, BF16).len(), 45);
+    assert_eq!(DecodeGraphs::keys(32, 2048, 80, BF16).len(), 48);
     // Every decode step of up to 8 rows at any context up to 40,960 has its key in the set.
     for rows in 1..=8 {
         for end in [1, 511, 512, 513, 1024, 1025, 32_768, 32_769, 40_960] {
             let batch = decode_batch(rows, end - 1);
-            let key = DecodeGraphs::key_of(&batch, 8, 80, BF16).unwrap();
+            let key = DecodeGraphs::key_of(&batch, 8, 2048, 80, BF16).unwrap();
             assert!(keys.contains(&key), "{rows} rows to {end}: {key:?}");
             assert_eq!(key.rows, rows.next_power_of_two());
         }
     }
+    // A verify step (0.7.0): 1 to 16 rows of one request at consecutive positions, all logit
+    // rows, replays the next power of two, above `max_running` too.
+    for rows in 1..=16 {
+        let key = DecodeGraphs::key_of(&verify_batch(rows, 100), 8, 2048, 80, BF16).unwrap();
+        assert!(keys.contains(&key), "{rows} verify rows: {key:?}");
+        assert_eq!(key.rows, rows.next_power_of_two());
+    }
+    assert_eq!(crate::step_bucket(17, 1, 8, 2048), None);
+    // One running request: no room for the padding request's table, so only the exact powers of
+    // two of `max_running` replay (here 1), and no verify bucket is captured.
+    assert_eq!(DecodeGraphs::keys(1, 2048, 80, BF16).len(), 8);
+    assert_eq!(
+        DecodeGraphs::key_of(&verify_batch(3, 100), 1, 2048, 80, BF16),
+        None
+    );
+    // Steps of fewer rows than a bucket: the bucket is not captured, the step runs eager.
+    assert!(
+        DecodeGraphs::keys(8, 12, 80, BF16)
+            .iter()
+            .all(|k| k.rows <= 8)
+    );
+    assert_eq!(
+        DecodeGraphs::key_of(&verify_batch(12, 100), 8, 12, 80, BF16),
+        None
+    );
     // Past the top bucket, a prompt row, or a context the scratch cannot hold: eager.
     assert_eq!(
-        DecodeGraphs::key_of(&decode_batch(9, 10), 8, 80, BF16),
+        DecodeGraphs::key_of(&decode_batch(9, 10), 8, 2048, 80, BF16),
         None
     );
     assert_eq!(
-        DecodeGraphs::key_of(&decode_batch(2, 40_960), 8, 80, BF16),
+        DecodeGraphs::key_of(&decode_batch(2, 40_960), 8, 2048, 80, BF16),
         None
     );
     let mut prompt = decode_batch(2, 10).rows().to_vec();
     prompt[0].kind = RowKind::Prompt;
     let tables = tables_of(&prompt);
     let prompt = StepBatch::with_tables(prompt, vec![1], tables).unwrap();
-    assert_eq!(DecodeGraphs::key_of(&prompt, 8, 80, BF16), None);
+    assert_eq!(DecodeGraphs::key_of(&prompt, 8, 2048, 80, BF16), None);
     // The grid at the edges of a split: 512 positions take 1 split, 513 take 2.
-    let key = |end: usize| DecodeGraphs::key_of(&decode_batch(1, end - 1), 8, 80, BF16).unwrap();
+    let key =
+        |end: usize| DecodeGraphs::key_of(&decode_batch(1, end - 1), 8, 2048, 80, BF16).unwrap();
     assert_eq!(
         (key(511).splits, key(512).splits, key(513).splits),
         (1, 1, 2)
@@ -71,7 +98,7 @@ fn graph_key_names_weight_format() {
     let batch = decode_batch(3, 700);
     let keys: Vec<GraphKey> = formats
         .iter()
-        .map(|&f| DecodeGraphs::key_of(&batch, 8, 80, f).unwrap())
+        .map(|&f| DecodeGraphs::key_of(&batch, 8, 2048, 80, f).unwrap())
         .collect();
     for (i, (key, &format)) in keys.iter().zip(&formats).enumerate() {
         assert_eq!(key.weights, format);
@@ -79,10 +106,10 @@ fn graph_key_names_weight_format() {
         for other in &keys[i + 1..] {
             assert_ne!(key, other);
         }
-        let set = DecodeGraphs::keys(8, 80, format);
+        let set = DecodeGraphs::keys(8, 2048, 80, format);
         assert!(set.contains(key) && set.iter().all(|k| k.weights == format));
     }
-    assert!(!DecodeGraphs::keys(8, 80, WeightFormat::Nvfp4).contains(&keys[0]));
+    assert!(!DecodeGraphs::keys(8, 2048, 80, WeightFormat::Nvfp4).contains(&keys[0]));
 }
 
 #[test]
@@ -240,6 +267,24 @@ fn decode_batch(rows: usize, position: usize) -> StepBatch {
         .collect();
     let tables = tables_of(&all);
     StepBatch::with_tables(all, (0..rows).collect(), tables).unwrap()
+}
+
+/// `rows` decode rows of request 0 at positions `first..`, every one a logit row: a verify step.
+fn verify_batch(rows: usize, first: usize) -> StepBatch {
+    let all: Vec<Row> = (0..rows)
+        .map(|r| Row {
+            request: RequestId(0),
+            position: (first + r) as u32,
+            token: 7,
+            kind: RowKind::Decode,
+        })
+        .collect();
+    let blocks = ((first + rows).div_ceil(16)) as u32;
+    let table = SeqBlocks {
+        request: RequestId(0),
+        blocks: (0..blocks).collect(),
+    };
+    StepBatch::with_tables(all, (0..rows).collect(), vec![table]).unwrap()
 }
 
 /// A table for each row's request: blocks of its own, numbered after the earlier tables'.

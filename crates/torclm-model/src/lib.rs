@@ -34,14 +34,14 @@ mod verify;
 mod workspace;
 
 pub use batch::{
-    BatchError, MAX_LOGIT_ROWS, PADDING_BLOCKS, PADDING_REQUEST, PaddingBlocks, ROW_BUCKETS,
-    RequestId, Row, RowKind, SeqBlocks, StepBatch, Tables, pad_decode_batch, row_bucket,
-    row_buckets,
+    BatchError, MAX_LOGIT_ROWS, MAX_REQUEST_LOGIT_ROWS, PADDING_BLOCKS, PADDING_REQUEST,
+    PaddingBlocks, ROW_BUCKETS, RequestId, Row, RowKind, SeqBlocks, StepBatch, Tables, VERIFY_ROWS,
+    pad_decode_batch, row_bucket, row_buckets, step_bucket, step_buckets,
 };
 pub use device_batch::{BatchLayout, DeviceBatch, PromptRun, StepInputs};
 pub use family::{
-    Family, FamilyEntry, Forward, ModelShape, OpenFamily, Run, forward, forward_marked, launch,
-    read_config, stage,
+    Family, FamilyEntry, Forward, ModelShape, OpenFamily, Run, forward, forward_marked,
+    greedy_choice, launch, read_config, stage,
 };
 pub use precision::{
     AttentionP, AutoDefaults, GemmInput, GemmInputChoice, KvCacheChoice, NVFP4_AUTO_GEMM_A,

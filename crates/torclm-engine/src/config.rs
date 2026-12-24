@@ -2,7 +2,7 @@
 //! chunk may be while others run.
 
 use torclm_cache::BlockHash;
-use torclm_model::MAX_LOGIT_ROWS;
+use torclm_model::VERIFY_ROWS;
 
 /// The engine's limits. The defaults are the approved ones (design §3.3); they are printed at
 /// start-up and measured, not knobs to multiply.
@@ -55,13 +55,14 @@ pub enum ConfigError {
         /// The limit.
         name: &'static str,
     },
-    /// More running requests than a step can return logits for (each may want its row's logits
-    /// in the same step).
-    #[error("max_running is {max_running}; a step returns at most {max} logit rows")]
+    /// More running requests than a decode step's logit rows (0.7.0): every running request's
+    /// decode or verify rows go in one step of at most 16 rows, each a logit row on the
+    /// row-invariant decode path.
+    #[error("max_running is {max_running}; a decode step holds at most {max} logit rows")]
     TooManyRunning {
         /// The limit asked for.
         max_running: usize,
-        /// [`MAX_LOGIT_ROWS`].
+        /// [`VERIFY_ROWS`] (`gemv::MAX_ROWS`).
         max: usize,
     },
     /// A step budget smaller than the running requests: a decoding request could wait forever
@@ -104,7 +105,7 @@ pub enum ConfigError {
 
 impl EngineConfig {
     /// Refuses limits the scheduler cannot make progress with: a zero, more running requests than
-    /// [`MAX_LOGIT_ROWS`], a prefill cap above the step budget, or a step budget below the running
+    /// a decode step's [`VERIFY_ROWS`] logit rows (16), a prefill cap above the step budget, or a step budget below the running
     /// limit (so the first admitted
     /// request always gets a row, which is what keeps the queue moving).
     ///
@@ -124,10 +125,10 @@ impl EngineConfig {
         if let Some(&(name, _)) = zero.iter().find(|(_, value)| *value == 0) {
             return Err(ConfigError::Zero { name });
         }
-        if self.max_running > MAX_LOGIT_ROWS {
+        if self.max_running > VERIFY_ROWS {
             return Err(ConfigError::TooManyRunning {
                 max_running: self.max_running,
-                max: MAX_LOGIT_ROWS,
+                max: VERIFY_ROWS,
             });
         }
         if self.prefill_cap > self.step_rows {

@@ -525,6 +525,18 @@ Speed (the kit's run, both passes, the shipped variant; bytes as stored: packed 
 
 One row reads at 84 to 91 % of the ceiling, 0.61 to 0.64 of the FP8 GEMV's time. Batched rows are bound by the per-row work (the `x` stage and the products, unchanged from FP8), not by the bytes: at 8 and 16 rows the NVFP4 kernel takes the FP8 kernel's time within about 2 % (24,576 × 4,096 at 16 rows: 660-679 µs against 646 µs), so a 4-bit weight buys nothing there; at 2 and 4 rows it is 15 to 27 % faster than FP8.
 
+### `argmax_rows`: the greedy choice on the device
+
+What it computes (0.7.0 V5, `crates/torclm-kernels/src/argmax.rs`): for each row of logits, the index of its largest value, ties to the lowest index, the host's rule (`greedy::argmax_lowest_id`, `torch.argmax`); `argmax_rows` reads BF16 rows (`lm_head`'s logits), `argmax_rows_f32` FP32 rows. One block of 1,024 threads a row: each thread walks its values in order and keeps the first largest; a butterfly per warp, then the 32 warps in order, keep the larger value and, on equal values, the lower index. Selection does no arithmetic, so the result is the reference's whatever the combination order: bound zero. A row holding a NaN or an infinity writes `NOT_FINITE | first such index` (`argmax::decode`), which the engine turns into the host's refusal (`EngineError::NonFinite`).
+
+Every step ends with it (`torclm_model::greedy_choice`, after the head, inside the decode graphs too), so a verify step of speculative decoding, and a plain greedy step, copy one `u32` a row instead of 151,936 logits (`Step::step_argmax`; the logits cross only when asked for). On the decode path: both entries have a `_pdl` twin in `PDL_KERNELS`.
+
+Contract: rows of 1 to `2^31 - 1` values; `x` at least `rows · vocab`, `out` at least `rows`; anything else refused with nothing launched; no rows launches nothing.
+
+Checks (`crates/torclm-gpu-checks/src/kernels_argmax.rs`): `argmax_matches_reference` (1, 5, 16 and 64 rows of 151,936, the block's edges 1,023 to 1,025, 32,000, rows of 1 and 2, ties planted before and after the largest value and at the row's end, rows of one value, signed zeros and the extremes; BF16 and FP32, bit for bit), `argmax_flags_non_finite`, `argmax_exact_input` (small integers, rows full of ties), `argmax_planted_row_off_by_one` (rows read one row off: caught), `argmax_refusals`, `pdl_order_argmax_rows` and `_f32`, the SASS gate on the twins, `argmax_bench`. CPU: `argmax::tests`, and `host_and_device_argmax_tie_rule` (the reference is the host's rule).
+
+Resources: see `resources.toml`; 384 bytes of shared memory (32 partial choices of three words); no local memory.
+
 ### The tensor-core decode kernel: `gemv_tc_nvfp4`
 
 What it computes (0.7.0 V2, `crates/torclm-kernels/src/gemv_tc.rs` for the order every format shares, `gemv_tc/nvfp4.rs` for the NVFP4 kernel): `y = x . w^T` for 1 to 16 rows of `x` on NVFP4 weights (W4A16), on the BF16 `m16n8k16` MMA. The decode GEMVs do every row's products on CUDA cores, so 8 rows cost two to three times one; the MMA makes the products of 16 rows cost what one row's do, and the kernel stays bound by the weight's bytes. Not yet on the serving path (0.7.0 V3 routes decode rows to it, with new NVFP4 references).
