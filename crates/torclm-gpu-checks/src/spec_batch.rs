@@ -151,11 +151,14 @@ pub fn check(
 ) -> Result<(), String> {
     let (manifest, references) = read_dir(oracle_dir).map_err(|e| e.to_string())?;
     let overrides = overrides_of(&manifest)?;
-    let prompts: Vec<&[u32]> = references
+    // Shortest first: the checks take the first three or four, so a chunk cap and a pool sized
+    // from them still leave several chunks and real pressure.
+    let mut prompts: Vec<&[u32]> = references
         .iter()
         .map(|r| r.input_ids.as_slice())
         .filter(|p| p.len() > torclm_model::MAX_REQUEST_LOGIT_ROWS)
         .collect();
+    prompts.sort_by_key(|p| p.len());
     if prompts.len() < 4 {
         return Err(format!(
             "{} prompts of more than 16 tokens; the checks need 4",
@@ -271,15 +274,16 @@ pub fn check(
                 .iter()
                 .map(|p| alone(&mut session, p))
                 .collect::<Result<_, _>>()?;
-            // Room for the longest of the four alone and one block more: two together at their
-            // longest do not fit, so they preempt each other.
-            let longest = four
+            // Half the blocks the four need together, and at least the longest alone and one
+            // block more: they do not all fit, so they preempt each other.
+            let needs: Vec<usize> = four
                 .iter()
                 .zip(&wants)
-                .map(|(p, w)| p.len() + w.len())
-                .max()
-                .unwrap_or(0);
-            let blocks = u32::try_from(longest.div_ceil(16) + 1).unwrap_or(u32::MAX);
+                .map(|(p, w)| (p.len() + w.len()).div_ceil(16))
+                .collect();
+            let longest = needs.iter().copied().max().unwrap_or(0);
+            let total: usize = needs.iter().sum();
+            let blocks = u32::try_from((total / 2).max(longest + 1)).unwrap_or(u32::MAX);
             let mut failures = Vec::new();
             let mut lines = Vec::new();
             for k in [1, 3, 8] {
