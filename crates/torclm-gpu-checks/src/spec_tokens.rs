@@ -4,7 +4,9 @@
 //! once without speculation and once with `{"method": "ngram", "num_speculative_tokens": k}`
 //! for k in 1, 3 and 8: the ids and their count must be the same (bound zero). The session is
 //! `serve`'s shape (8 running, so the verify steps replay their graph bucket unless
-//! `--enforce-eager`). A set where no draft was kept fails: the check cannot pass by comparing
+//! `--enforce-eager`). Then the set's prompts of more than 16 tokens run as 4 and as 8
+//! concurrent requests for each k (0.7.0 V7), each reply against its plain reply alone. A set
+//! where no draft was kept fails: the check cannot pass by comparing
 //! plain decoding with itself.
 
 use std::path::Path;
@@ -15,7 +17,9 @@ use torclm_engine::{
     EngineConfig, EngineCore, RequestOptions, Session, SessionOptions, SpecConfig, SpecStats, Step,
 };
 use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu};
-use torclm_oracle::read_dir;
+use torclm_oracle::{OracleFile, read_dir};
+
+use crate::spec_batch::{Arrival, Shape, differ, together};
 
 use crate::oracle_match::{Geometry, SETS, open_session, overrides_of};
 
@@ -24,6 +28,9 @@ pub const NAME: &str = "spec_greedy_identical";
 
 /// The drafts a step checked.
 const KS: [usize; 3] = [1, 3, 8];
+
+/// The concurrent requests of the batched runs (0.7.0 V7).
+const BATCHES: [usize; 2] = [4, 8];
 
 /// `max_running` of the session and the engine: `serve`'s default.
 const MAX_RUNNING: usize = 8;
@@ -45,6 +52,65 @@ fn one(
     let mut core = EngineCore::new(Borrowed::new(session), config).map_err(|e| e.to_string())?;
     let run = reply(&mut core, options.clone(), prompt)?;
     Ok((run.ids, run.spec))
+}
+
+/// The prompts of more than 16 tokens (see [`crate::spec_batch`]) as 4 and 8 concurrent
+/// requests, for each k: every reply must be its plain reply alone (`plains`, by reference).
+fn batches(
+    session: &mut Session<'_>,
+    label: &str,
+    references: &[OracleFile],
+    plains: &[Vec<u32>],
+    request: &RequestOptions,
+) -> Result<Vec<String>, String> {
+    let long: Vec<usize> = (0..references.len())
+        .filter(|&i| references[i].input_ids.len() > torclm_model::MAX_REQUEST_LOGIT_ROWS)
+        .collect();
+    let mut failures = Vec::new();
+    for n in BATCHES {
+        if long.len() < n {
+            failures.push(format!(
+                "{label}: {} prompts of more than 16 tokens, {n} needed",
+                long.len()
+            ));
+            continue;
+        }
+        let mut lines = Vec::new();
+        for k in KS {
+            let arrivals: Vec<Arrival<'_>> = long[..n]
+                .iter()
+                .map(|&i| Arrival {
+                    prompt: &references[i].input_ids,
+                    at_step: 0,
+                })
+                .collect();
+            let spec = Some(SpecConfig::Ngram { k, min: 2, max: 4 });
+            let shape = Shape {
+                prefill_cap: None,
+                block_limit: None,
+            };
+            let run = together(session, spec, &arrivals, request, shape)?;
+            let mut accepted = 0;
+            for (&i, (ids, stats)) in long[..n].iter().zip(&run.replies) {
+                if let Some(d) = differ(ids, &plains[i]) {
+                    failures.push(format!(
+                        "{label} {n} requests k {k} {}: {d}",
+                        references[i].id
+                    ));
+                }
+                accepted += stats.map_or(0, |s| s.accepted);
+            }
+            if accepted == 0 {
+                failures.push(format!("{label} {n} requests k {k}: no draft kept"));
+            }
+            lines.push(format!("k {k}: {accepted} drafts kept"));
+        }
+        println!(
+            "INFO {NAME} {label}: {n} requests together: {}",
+            lines.join("; ")
+        );
+    }
+    Ok(failures)
 }
 
 /// The set in `folder`: its failures, its prompts, and per k the counts summed over its prompts.
@@ -84,9 +150,11 @@ fn set(
     };
     let mut failures = Vec::new();
     let mut totals = vec![SpecStats::default(); KS.len()];
+    let mut plains = Vec::new();
     for reference in &references {
         let prompt = &reference.input_ids;
         let (plain, none) = one(&mut session, None, prompt, &request)?;
+        plains.push(plain.clone());
         if none.is_some() {
             failures.push(format!(
                 "{label} {}: counts with speculation off",
@@ -118,6 +186,13 @@ fn set(
             totals[i].steps += s.steps;
         }
     }
+    failures.extend(batches(
+        &mut session,
+        label,
+        &references,
+        &plains,
+        &request,
+    )?);
     for (k, t) in KS.iter().zip(&totals) {
         if t.accepted == 0 {
             failures.push(format!("{label} k {k}: no draft kept over the set"));

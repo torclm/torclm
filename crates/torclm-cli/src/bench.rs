@@ -230,7 +230,8 @@ fn method_lines() -> [String; 4] {
         format!(
             "replies (code-edit, json-extract, free-text, chat): one greedy request alone, to its \
              end-of-sequence id or {REPLY_TOKENS} ids, median of 3 after 1 warm-up; tokens/s = \
-             (ids - 1) / (last id - first id); --speculative-config applies to them only"
+             (ids - 1) / (last id - first id); code-edit-b4: four such requests together, \
+             (ids - 4) / (last id - first id); --speculative-config applies to them only"
         ),
     ]
 }

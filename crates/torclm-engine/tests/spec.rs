@@ -1,5 +1,5 @@
-//! Speculative decoding on the engine core over the paged fake (0.7.0 V6): a greedy request with
-//! n-gram drafts gives the plain decoder's reply, id for id, and stops where it stops; its verify
+//! Speculative decoding on the engine core over the paged fake (0.7.0 V6, batches V7): greedy
+//! requests with n-gram drafts, alone or together, give the plain decoder's reply, id for id, and stops where it stops; its verify
 //! rows never pass the context, the pool or a step; rejected drafts are never published.
 //!
 //! The fake favours `(1 + Σ tokens) mod 32`, so a greedy reply settles on 0 within five ids: the
@@ -13,6 +13,7 @@ use torclm_engine::testing::PagedFake;
 use torclm_engine::{
     EngineConfig, EngineCore, Event, FinishReason, RequestOptions, SpecConfig, SpecStats,
 };
+use torclm_model::RequestId;
 
 fn ngram(k: usize) -> Option<SpecConfig> {
     Some(SpecConfig::Ngram { k, min: 2, max: 4 })
@@ -231,23 +232,87 @@ fn rejected_drafts_never_published() {
 }
 
 #[test]
-fn only_a_greedy_request_alone_speculates() {
-    let cfg = with_spec(&config(8, 16, 16), 8);
-    // A sampled request takes no drafts.
-    let (reply, _) = one(cfg.clone(), 256, 64, trap(9, 1), sampled(Some(30), 4));
-    assert_eq!(split(&reply).1, None);
-    // Two greedy requests together: each reply is its plain reply.
-    let requests = vec![
-        (trap(9, 1), greedy(Some(40))),
-        (trap(13, 2), greedy(Some(25))),
-    ];
-    let mut c = engine(cfg, 256, 64);
-    let (together, _) = run(&mut c, &requests);
-    let alone = solo(config(8, 16, 16), 256, 64, &requests);
-    for (t, a) in together.iter().zip(&alone) {
-        assert_eq!(&split(t).0, a);
+fn greedy_requests_speculate_together() {
+    // 2, 4 and 8 greedy requests together (one sampled beside them, which takes no drafts):
+    // each greedy reply is its plain reply alone, and the batch keeps drafts.
+    for n in [2, 4, 8] {
+        for k in [1, 3, 8] {
+            let mut requests: Vec<(Vec<u32>, RequestOptions)> = (0..n)
+                .map(|i| (trap(9 + 2 * i, i as u32 + 1), greedy(Some(30 + 3 * i))))
+                .collect();
+            requests.push((trap(11, 9), sampled(Some(20), 4)));
+            let cfg = config(16, 64, 16);
+            let mut c = engine(with_spec(&cfg, k), 256, 128);
+            let (together, _) = run(&mut c, &requests);
+            let alone = solo(cfg, 256, 128, &requests);
+            let mut accepted = 0;
+            for (t, a) in together.iter().zip(&alone).take(n) {
+                let (got, stats) = split(t);
+                assert_eq!(&got, a, "{n} requests, k {k}");
+                accepted += stats.expect("a greedy request speculates").accepted;
+            }
+            assert_eq!(split(&together[n]).1, None, "the sampled request");
+            assert!(accepted > 0, "{n} requests, k {k}: no draft kept");
+            assert_eq!(c.model_mut().misreads(), 0);
+            assert_eq!(c.free_blocks(), c.total_blocks());
+        }
+    }
+}
+
+#[test]
+fn speculation_with_a_concurrent_prefill() {
+    // Three greedy requests decode with drafts; a long prompt arrives mid-way and prefills in
+    // chunks of 16: every reply is its plain reply alone.
+    let cfg = config(8, 64, 16);
+    let early: Vec<(Vec<u32>, RequestOptions)> = (0..3)
+        .map(|i| (trap(9 + i, i as u32 + 1), greedy(Some(50))))
+        .collect();
+    let late = (prompt(120, 6), greedy(Some(20)));
+    let mut c = engine(with_spec(&cfg, 8), 512, 128);
+    let mut rxs = Vec::new();
+    for (i, (p, o)) in early.iter().enumerate() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        c.submit(RequestId(i as u64), p.clone(), o.clone(), tx)
+            .unwrap();
+        rxs.push(rx);
+    }
+    for _ in 0..6 {
+        c.step().unwrap();
+    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    c.submit(RequestId(9), late.0.clone(), late.1.clone(), tx)
+        .unwrap();
+    rxs.push(rx);
+    common::run_to_idle(&mut c);
+    let mut all = early.clone();
+    all.push(late);
+    let alone = solo(cfg, 512, 128, &all);
+    for (rx, a) in rxs.iter_mut().zip(&alone) {
+        let mut reply = Reply::default();
+        common::drain(rx, &mut reply);
+        assert_eq!(&split(&reply).0, a);
     }
     assert_eq!(c.model_mut().misreads(), 0);
+}
+
+#[test]
+fn preempted_speculating_requests_resume_identically() {
+    // A pool of 9 blocks for 4 requests of up to 60 positions: they preempt each other.
+    let cfg = config(8, 64, 64);
+    let requests: Vec<(Vec<u32>, RequestOptions)> = (0..4)
+        .map(|i| (trap(9 + i, i as u32 + 1), greedy(Some(45))))
+        .collect();
+    for k in [1, 3, 8] {
+        let mut c = engine(with_spec(&cfg, k), 256, 9);
+        let (together, reports) = run(&mut c, &requests);
+        let preempted: usize = reports.iter().map(|r| r.preempted.len()).sum();
+        assert!(preempted > 0, "k {k}: nothing preempted");
+        let alone = solo(cfg.clone(), 256, 64, &requests);
+        for (t, a) in together.iter().zip(&alone) {
+            assert_eq!(&split(t).0, a, "k {k}");
+        }
+        assert_eq!(c.model_mut().misreads(), 0);
+    }
 }
 
 #[test]

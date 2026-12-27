@@ -38,6 +38,9 @@ pub struct Seq {
     /// them as decode rows after the last token, and the engine keeps those the model agrees
     /// with; a rejected draft's K and V are overwritten by a later step and never published.
     pub drafts: Vec<u32>,
+    /// Whether the request speculates (speculation on and its settings allow it): the scheduler
+    /// never puts it in a step with a prompt chunk while it decodes.
+    pub speculates: bool,
 }
 
 impl Seq {
@@ -55,6 +58,7 @@ impl Seq {
             cached_tokens: None,
             cache_salt: None,
             drafts: Vec::new(),
+            speculates: false,
         }
     }
 
@@ -128,6 +132,9 @@ pub struct Queue {
     pub waiting: VecDeque<Seq>,
     /// Admitted requests, in admission order (the last one is the first preempted).
     pub running: Vec<Seq>,
+    /// With a speculating request decoding, whether the next step is the chunks' turn (the
+    /// scheduler alternates decode steps and chunk steps; see [`crate::scheduler`]).
+    pub chunk_turn: bool,
 }
 
 impl Queue {

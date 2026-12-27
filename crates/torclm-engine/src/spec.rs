@@ -17,5 +17,5 @@ pub mod driver;
 pub mod ngram;
 
 pub use config::{SpecConfig, SpecConfigError};
-pub use driver::{SpecStats, accept_greedy};
+pub use driver::{SpecStats, accept_greedy, spec_budget};
 pub use ngram::{Drafter, NgramDrafter};

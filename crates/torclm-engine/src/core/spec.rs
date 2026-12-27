@@ -1,13 +1,15 @@
-//! Speculative decoding in the engine core (0.7.0 V6): which request takes drafts, the drafts
+//! Speculative decoding in the engine core (0.7.0 V6, batched in V7): which requests take drafts, the drafts
 //! clamped before the plan, and what a verify entry's rows give.
 
 use torclm_cache::BlockAllocator;
+use torclm_model::MAX_REQUEST_LOGIT_ROWS;
 
 use super::next::{Choice, next_id};
 use super::{Ending, EngineCore, Request, publish};
 use crate::greedy::argmax_lowest_id;
 use crate::request::Seq;
 use crate::spec::driver::verify_rows;
+use crate::spec::spec_budget;
 use crate::spec::{Drafter, NgramDrafter, SpecConfig, SpecStats};
 use crate::{EngineError, Step};
 
@@ -15,6 +17,9 @@ use crate::{EngineError, Step};
 pub(super) struct Speculation {
     drafter: Box<dyn Drafter + Send>,
     k: usize,
+    /// The share of the drafts its last verify step kept (1 before any): the budget shrinks k
+    /// first for the lowest.
+    last_acceptance: f32,
     pub(super) stats: SpecStats,
 }
 
@@ -29,6 +34,7 @@ impl Speculation {
                 Some(Speculation {
                     drafter: Box::new(NgramDrafter::new(min, max)),
                     k,
+                    last_acceptance: 1.0,
                     stats: SpecStats::default(),
                 })
             }
@@ -38,36 +44,52 @@ impl Speculation {
 }
 
 impl<S: Step> EngineCore<S> {
-    /// Drafts for the request that speculates this step: with speculation on, a decoding
-    /// request running alone with nobody waiting (one request at a time in 0.7.0 V6), whose
-    /// next id is the device's greedy choice. Up to k drafts, fewer so that the rows stay below
-    /// `bound - 1` (plain decoding never writes the position of the bound's last id), no id is
-    /// emitted past `max_tokens`, and the rows fit a step.
+    /// Drafts for every speculating request that decodes this step (its next id is the device's
+    /// greedy choice): up to the k [`spec_budget`] gives it, so that the step's decode rows stay
+    /// within 16 (the row-invariant decode route; the decoding requests that do not speculate
+    /// take one row each), and fewer so that the rows stay below `bound - 1` (plain decoding never
+    /// writes the position of the bound's last id), no id is emitted past `max_tokens`, and the
+    /// rows fit a step. A request's drafts do not depend on whether another drafted. The
+    /// scheduler verifies them in a step without prompt chunks, or ignores them in a chunk step
+    /// (where the speculating decoders do not run).
     pub(super) fn draft(&mut self) {
-        if self.config.spec.is_none() {
+        let Some(config) = &self.config.spec else {
             return;
-        }
-        let alone = self.queue.running.len() == 1 && self.queue.waiting.is_empty();
+        };
+        let asked = config.k();
         let bound = self.limits.bound();
         let step_rows = self.config.step_rows;
+        let mut plain = 0;
+        let mut speculating = Vec::new();
         for seq in &mut self.queue.running {
             seq.drafts.clear();
-            let Some(request) = self.requests.get_mut(&seq.id) else {
+            if !(seq.computed >= seq.prompt_len && seq.remaining() == 1) {
+                continue;
+            }
+            match self.requests.get(&seq.id).and_then(|r| r.spec.as_ref()) {
+                Some(spec) => speculating.push((seq.id, spec.last_acceptance)),
+                None => plain += 1,
+            }
+        }
+        let cap = MAX_REQUEST_LOGIT_ROWS.saturating_sub(plain);
+        let budget = spec_budget(&speculating, asked, cap);
+        for ((id, _), k) in speculating.into_iter().zip(budget) {
+            let Some(seq) = self.queue.running.iter_mut().find(|s| s.id == id) else {
+                continue;
+            };
+            let Some(request) = self.requests.get_mut(&id) else {
                 continue;
             };
             let Some(spec) = &mut request.spec else {
                 continue;
             };
-            if !alone || seq.computed < seq.prompt_len || seq.remaining() != 1 {
-                continue;
-            }
             let by_bound = bound.saturating_sub(seq.tokens.len() + 1);
             let by_max = request
                 .options
                 .max_tokens
                 .map_or(usize::MAX, |m| m.saturating_sub(request.generated + 1));
-            let k = spec
-                .k
+            let k = k
+                .min(spec.k)
                 .min(by_bound)
                 .min(by_max)
                 .min(step_rows.saturating_sub(1));
@@ -118,12 +140,20 @@ pub(super) fn verify(
         None => ids.len().saturating_sub(1),
     };
     seq.computed = start + 1 + accepted;
+    // `computed` now runs past `tokens` until the ids below are pushed: safe only because
+    // `Seq::publish` names whole prompt blocks alone (`computed.min(prompt_len)`), never a decode
+    // row. Keep it so, or push the ids first.
     publish(seq, alloc);
     let request = request?;
     if let Some(spec) = &mut request.spec {
         spec.stats.drafted += drafts.len();
         spec.stats.accepted += accepted;
         spec.stats.steps += 1;
+        spec.last_acceptance = if drafts.is_empty() {
+            1.0
+        } else {
+            accepted as f32 / drafts.len() as f32
+        };
         spec.drafter.accepted(drafts.len(), accepted);
     }
     for id in ids {

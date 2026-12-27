@@ -34,6 +34,15 @@
 //! finds them again at readmission, unless they were evicted). With the cache off, the lookup is
 //! empty and every step is M3's.
 //!
+//! With speculation on (0.7.0), a request that speculates ([`Seq::speculates`]) never shares a
+//! step with a prompt chunk (V1's ruling (b)): over 16 rows a step leaves the row-invariant
+//! decode route, so its rows would not reproduce plain decoding. While such a request decodes,
+//! steps take turns: a decode step (every decoding request, verify entries included, no chunk
+//! and no admission), then, when chunk work waits, a chunk step (the chunks, the admissions and
+//! the requests that do not speculate; the speculating decoders sit it out), and so on. A
+//! speculating request's drafts never wait on another's: every one is verified in the decode
+//! step it was drafted for. With no speculating request decoding, every step is 0.6.0's.
+//!
 //! The scheduler is a pure function of the queue and the allocator: the same state gives the
 //! same plan. It does not advance `computed` or append tokens; the engine does once the step ran.
 
@@ -95,11 +104,59 @@ pub struct Plan {
 /// does not count as allocated is a bug, not a state to recover from.
 pub fn schedule(queue: &mut Queue, alloc: &mut BlockAllocator, config: &EngineConfig) -> Plan {
     debug_assert!(config.check().is_ok(), "{:?}", config.check());
+    if !queue.running.iter().any(|s| s.speculates && is_decoding(s)) {
+        return plan_step(queue, alloc, config, Mix::All);
+    }
+    let chunks = chunk_work(queue, config);
+    if chunks && queue.chunk_turn {
+        queue.chunk_turn = false;
+        let plan = plan_step(queue, alloc, config, Mix::Chunks);
+        if !plan.entries.is_empty() || !plan.preempted.is_empty() || !plan.never_fits.is_empty() {
+            return plan;
+        }
+        // Nothing but the speculating decoders could run (the first waiting request waits for
+        // blocks): they take the step.
+    }
+    queue.chunk_turn = chunks;
+    plan_step(queue, alloc, config, Mix::Decode)
+}
+
+/// Which rows a step may hold (see the module documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mix {
+    /// Every request, as in 0.6.0: no speculating request decodes.
+    All,
+    /// Decoding requests only, verify entries included: no chunk, no admission.
+    Decode,
+    /// Chunks, admissions and the decoding requests that do not speculate.
+    Chunks,
+}
+
+/// Whether a chunk could run: a running request prefills (or recomputes), or a request waits
+/// below the running limit.
+fn chunk_work(queue: &Queue, config: &EngineConfig) -> bool {
+    queue
+        .running
+        .iter()
+        .any(|s| s.remaining() > 0 && !is_decoding(s))
+        || (!queue.waiting.is_empty() && queue.running.len() < config.max_running)
+}
+
+/// The plan of a step holding the rows `mix` allows.
+fn plan_step(
+    queue: &mut Queue,
+    alloc: &mut BlockAllocator,
+    config: &EngineConfig,
+    mix: Mix,
+) -> Plan {
     let mut plan = Plan::default();
     let mut budget = config.step_rows;
     let order: Vec<RequestId> = queue.running.iter().map(|s| s.id).collect();
     // Decoding requests first, then the chunks, each pass in admission order.
     for decode_pass in [true, false] {
+        if !decode_pass && mix == Mix::Decode {
+            break;
+        }
         for &id in &order {
             if budget == 0 {
                 break;
@@ -111,12 +168,15 @@ pub fn schedule(queue: &mut Queue, alloc: &mut BlockAllocator, config: &EngineCo
             if seq.remaining() == 0 || is_decoding(seq) != decode_pass {
                 continue;
             }
+            if mix == Mix::Chunks && seq.speculates && decode_pass {
+                continue;
+            }
             let cap = if queue.running.len() > 1 {
                 config.prefill_cap
             } else {
                 usize::MAX
             };
-            let planned = match verify_entry(queue, seq, budget) {
+            let planned = match verify_entry(seq, budget) {
                 Some(verify) => verify,
                 None => entry(seq, seq.remaining().min(budget).min(cap)),
             };
@@ -129,7 +189,7 @@ pub fn schedule(queue: &mut Queue, alloc: &mut BlockAllocator, config: &EngineCo
             }
         }
     }
-    if plan.preempted.is_empty() {
+    if plan.preempted.is_empty() && mix != Mix::Decode {
         admit(queue, alloc, config, &mut plan, budget);
     }
     plan
@@ -142,13 +202,13 @@ fn is_decoding(seq: &Seq) -> bool {
 }
 
 /// The verify entry of a decoding `seq` holding drafts ([`Seq::drafts`]): its last token and its
-/// drafts, when they fit the budget and `seq` runs alone with nobody waiting (0.7.0 V6: one
-/// request speculates at a time, and no prompt chunk ever shares a step with verify rows, V1's
-/// ruling). Otherwise `None`: the drafts are ignored and the request decodes one row.
-fn verify_entry(queue: &Queue, seq: &Seq, budget: usize) -> Option<PlanEntry> {
+/// drafts, when they fit the budget. Otherwise `None`: the drafts are ignored and the request
+/// decodes one row. The engine drafts only for a speculating request, and [`schedule`] plans a
+/// speculating decoder only in a step without chunks, so no prompt chunk ever shares a step with
+/// verify rows (V1's ruling).
+fn verify_entry(seq: &Seq, budget: usize) -> Option<PlanEntry> {
     let drafts = seq.drafts.len();
-    let alone = queue.running.len() == 1 && queue.waiting.is_empty();
-    (drafts > 0 && alone && is_decoding(seq) && drafts < budget).then_some(PlanEntry {
+    (drafts > 0 && is_decoding(seq) && drafts < budget).then_some(PlanEntry {
         id: seq.id,
         start: seq.computed,
         rows: 1 + drafts,

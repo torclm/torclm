@@ -46,6 +46,7 @@ mod probe;
 mod proofs;
 mod route_probe;
 mod sass;
+mod spec_batch;
 mod spec_tokens;
 mod speed;
 mod staging;
@@ -401,6 +402,8 @@ fn main() -> ExitCode {
             ),
         }
     }
+    // Speculation in batches: a concurrent prefill, and preemption (0.7.0 V7).
+    failed |= spec_batch::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
     // Graph replays against eager steps on the checkpoint (0.5.0 T5).
     match &model_dir {
         Some(model) => graphs::run(&gpu, Path::new(model), &selected, &mut |name, result| {
@@ -518,7 +521,11 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
         .copied()
         .chain([LOAD_CHECK, ORACLE_MATCH, ENGINE_SMOKE, HIDDEN_REPORT])
         .chain(pdl_tokens::NAMES)
-        .chain([spec_tokens::NAME])
+        .chain([
+            spec_tokens::NAME,
+            spec_batch::PREFILL,
+            spec_batch::PREEMPTED,
+        ])
         .chain(graphs::NAMES)
         .chain(fp8_identity::NAMES)
         .chain(nvfp4_identity::NAMES)

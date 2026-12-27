@@ -92,11 +92,14 @@ pub enum Workload {
         /// Their prompt.
         prompt: PromptSize,
     },
-    /// One greedy request alone, from its first id to its end (an end-of-sequence id, or
-    /// [`REPLY_TOKENS`] ids): its ids after the first, per second. With
-    /// `--speculative-config`, it speculates; the reply is the same.
+    /// Greedy requests of the same prompt (one alone, or `batch` together: `code-edit-b4`),
+    /// from the first id to the last end (an end-of-sequence id, or [`REPLY_TOKENS`] ids): their
+    /// ids after each one's first, per second. With `--speculative-config`, they speculate; the
+    /// replies are the same.
     Reply {
-        /// Its prompt (a reply prompt).
+        /// Requests together.
+        batch: usize,
+        /// Their prompt (a reply prompt).
         prompt: PromptSize,
     },
     /// One request alone, submit to its first id.
@@ -113,7 +116,7 @@ pub enum Workload {
 /// Every workload, in the order they run (the 120K one only when the model is served with
 /// YaRN): the prompts first, so a long decode never warms the GPU before a compute-bound prompt
 /// (M4a S1 measured a 4K prompt 3 % slower right after `decode-b8-4k`).
-pub const ALL: [Workload; 19] = {
+pub const ALL: [Workload; 20] = {
     use PromptSize::{Chat, CodeEdit, FreeText, JsonExtract, K1, K4, K32, K120, Short};
     const fn d(batch: usize, prompt: PromptSize) -> Workload {
         Workload::Decode { batch, prompt }
@@ -122,7 +125,7 @@ pub const ALL: [Workload; 19] = {
         Workload::Ttft { prompt, warm }
     }
     const fn r(prompt: PromptSize) -> Workload {
-        Workload::Reply { prompt }
+        Workload::Reply { batch: 1, prompt }
     }
     [
         t(K4, false),
@@ -144,6 +147,10 @@ pub const ALL: [Workload; 19] = {
         r(JsonExtract),
         r(FreeText),
         r(Chat),
+        Workload::Reply {
+            batch: 4,
+            prompt: CodeEdit,
+        },
     ]
 };
 
@@ -157,7 +164,8 @@ impl Workload {
                 prompt.label(),
                 if warm { "warm" } else { "cold" }
             ),
-            Workload::Reply { prompt } => prompt.label().to_string(),
+            Workload::Reply { batch: 1, prompt } => prompt.label().to_string(),
+            Workload::Reply { batch, prompt } => format!("{}-b{batch}", prompt.label()),
         }
     }
 
@@ -166,15 +174,15 @@ impl Workload {
         match *self {
             Workload::Decode { prompt, .. }
             | Workload::Ttft { prompt, .. }
-            | Workload::Reply { prompt } => prompt,
+            | Workload::Reply { prompt, .. } => prompt,
         }
     }
 
     /// Requests at once.
     pub fn batch(&self) -> usize {
         match *self {
-            Workload::Decode { batch, .. } => batch,
-            Workload::Ttft { .. } | Workload::Reply { .. } => 1,
+            Workload::Decode { batch, .. } | Workload::Reply { batch, .. } => batch,
+            Workload::Ttft { .. } => 1,
         }
     }
 
@@ -214,7 +222,7 @@ pub fn parse_workloads(text: Option<&str>, long_context: bool) -> Result<Vec<Wor
                     "all" => !matches!(w, Workload::Reply { .. }),
                     "decode" => matches!(w, Workload::Decode { .. }),
                     "ttft" => matches!(w, Workload::Ttft { .. }),
-                    "replies" => matches!(w, Workload::Reply { .. }),
+                    "replies" => matches!(w, Workload::Reply { batch: 1, .. }),
                     _ => false,
                 }
         };
@@ -328,6 +336,11 @@ mod tests {
         let r = replies[0].repeats();
         assert_eq!((r.warmups, r.runs), (1, 3));
         assert_eq!(PromptSize::CodeEdit.tokens(), None);
+        // Four replies together: named only.
+        let b4 = parse_workloads(Some("code-edit-b4"), false).unwrap();
+        assert_eq!(names(&b4), ["code-edit-b4"]);
+        assert_eq!(b4[0].batch(), 4);
+        assert_eq!(b4[0].prompt(), PromptSize::CodeEdit);
     }
 
     #[test]
