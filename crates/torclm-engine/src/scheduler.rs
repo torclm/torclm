@@ -104,21 +104,49 @@ pub struct Plan {
 /// does not count as allocated is a bug, not a state to recover from.
 pub fn schedule(queue: &mut Queue, alloc: &mut BlockAllocator, config: &EngineConfig) -> Plan {
     debug_assert!(config.check().is_ok(), "{:?}", config.check());
-    if !queue.running.iter().any(|s| s.speculates && is_decoding(s)) {
-        return plan_step(queue, alloc, config, Mix::All);
-    }
-    let chunks = chunk_work(queue, config);
-    if chunks && queue.chunk_turn {
-        queue.chunk_turn = false;
-        let plan = plan_step(queue, alloc, config, Mix::Chunks);
-        if !plan.entries.is_empty() || !plan.preempted.is_empty() || !plan.never_fits.is_empty() {
+    let first = if !speculating_decoder(queue) {
+        Mix::All
+    } else {
+        let chunks = chunk_work(queue, config);
+        let turn = chunks && queue.chunk_turn;
+        queue.chunk_turn = chunks && !turn;
+        if turn { Mix::Chunks } else { Mix::Decode }
+    };
+    // A pass can plan nothing: every request it may hold was preempted (a request can preempt
+    // itself), or none of them can run (the chunks' turn while the first waiting request waits
+    // for blocks). Then the other kind of step is planned in the same call, its preemptions added,
+    // so a plan is empty only when nothing at all can run: the engine never sees an empty plan
+    // beside running requests. Each further pass either plans rows or takes a request out of
+    // `running`, so the loop ends.
+    let mut plan = Plan::default();
+    let mut mix = first;
+    let mut idle_passes = 0;
+    loop {
+        let admit_ok = plan.preempted.is_empty();
+        let pass = plan_step(queue, alloc, config, mix, admit_ok);
+        let progress = !pass.preempted.is_empty() || !pass.never_fits.is_empty();
+        plan.preempted.extend(pass.preempted);
+        plan.never_fits.extend(pass.never_fits);
+        plan.cached.extend(pass.cached);
+        plan.entries = pass.entries;
+        if !plan.entries.is_empty() {
             return plan;
         }
-        // Nothing but the speculating decoders could run (the first waiting request waits for
-        // blocks): they take the step.
+        idle_passes = if progress { 0 } else { idle_passes + 1 };
+        if idle_passes == 2 || (queue.running.is_empty() && queue.waiting.is_empty()) {
+            return plan;
+        }
+        mix = match mix {
+            _ if !speculating_decoder(queue) => Mix::All,
+            Mix::Decode => Mix::Chunks,
+            Mix::Chunks | Mix::All => Mix::Decode,
+        };
     }
-    queue.chunk_turn = chunks;
-    plan_step(queue, alloc, config, Mix::Decode)
+}
+
+/// Whether a request that speculates is decoding.
+fn speculating_decoder(queue: &Queue) -> bool {
+    queue.running.iter().any(|s| s.speculates && is_decoding(s))
 }
 
 /// Which rows a step may hold (see the module documentation).
@@ -148,6 +176,7 @@ fn plan_step(
     alloc: &mut BlockAllocator,
     config: &EngineConfig,
     mix: Mix,
+    admit_ok: bool,
 ) -> Plan {
     let mut plan = Plan::default();
     let mut budget = config.step_rows;
@@ -189,7 +218,7 @@ fn plan_step(
             }
         }
     }
-    if plan.preempted.is_empty() && mix != Mix::Decode {
+    if admit_ok && plan.preempted.is_empty() && mix != Mix::Decode {
         admit(queue, alloc, config, &mut plan, budget);
     }
     plan

@@ -328,3 +328,29 @@ fn eagle3_is_refused_until_its_task() {
     let err = EngineCore::new(fake, cfg).err().expect("refused");
     assert!(err.to_string().contains("eagle3"), "{err}");
 }
+
+#[test]
+fn speculation_beside_a_prefill_in_a_tiny_pool_never_stops_the_engine() {
+    // Both orders: speculating requests first then a long prompt, and the long prompt first.
+    let cfg = config(8, 64, 16);
+    let short = (trap(9, 1), greedy(Some(40)));
+    let long = (prompt(70, 6), greedy(Some(10)));
+    for requests in [
+        vec![short.clone(), long.clone()],
+        vec![long.clone(), short.clone()],
+    ] {
+        for k in [1, 3, 8] {
+            let mut c = engine(with_spec(&cfg, k), 256, 6);
+            let (replies, reports) = run(&mut c, &requests);
+            let alone = solo(cfg.clone(), 256, 64, &requests);
+            for (r, a) in replies.iter().zip(&alone) {
+                assert_eq!(&split(r).0, a, "k {k}");
+            }
+            assert!(
+                reports.iter().any(|r| !r.preempted.is_empty()),
+                "k {k}: no preemption"
+            );
+            assert_eq!(c.free_blocks(), c.total_blocks());
+        }
+    }
+}

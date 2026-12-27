@@ -774,3 +774,55 @@ fn a_speculating_prompt_mixes_as_before() {
     assert_eq!(planned(&plan), vec![(1, 1), (2, 100)]);
     assert!(!queue.chunk_turn);
 }
+
+/// A prefilling request with `computed` of its `len` prompt tokens in its blocks.
+fn prefilling(id: u64, len: usize, computed: usize, alloc: &mut BlockAllocator) -> Seq {
+    let mut seq = prompt(id, len);
+    seq.computed = computed;
+    seq.table
+        .extend(alloc.allocate(blocks_for(computed) as u32).unwrap());
+    seq
+}
+
+/// An exhausted pool, a speculating decoder needing a block and a multi-chunk prefill: whichever
+/// was admitted last is preempted, and the other still runs in the same step (never an empty plan
+/// beside a running request), for both admission orders and both turns.
+#[test]
+fn an_exhausted_pool_never_gives_an_empty_plan() {
+    let config = EngineConfig {
+        prefill_cap: 16,
+        ..EngineConfig::default()
+    };
+    for spec_first in [true, false] {
+        for chunk_turn in [false, true] {
+            let mut alloc = BlockAllocator::new(8);
+            let mut queue = Queue::new();
+            // The decoder: 32 tokens computed (2 blocks), its next row needs a third.
+            let mut d = speculating(1, &[5, 6], &mut alloc);
+            d.tokens.truncate(20);
+            d.tokens.extend(std::iter::repeat_n(NEXT, 13));
+            d.computed = 32;
+            // The prefill: 96 of 100 tokens computed, the rest of the pool.
+            let free = alloc.free_blocks() as usize;
+            let p = prefilling(2, 100, 16 * free, &mut alloc);
+            assert_eq!(alloc.free_blocks(), 0);
+            if spec_first {
+                queue.running.push(d);
+                queue.running.push(p);
+            } else {
+                queue.running.push(p);
+                queue.running.push(d);
+            }
+            queue.chunk_turn = chunk_turn;
+            let plan = schedule(&mut queue, &mut alloc, &config);
+            assert!(
+                !plan.entries.is_empty(),
+                "spec first {spec_first}, chunk turn {chunk_turn}: {plan:?}"
+            );
+            assert_eq!(plan.preempted.len(), 1, "{plan:?}");
+            let last = if spec_first { 2 } else { 1 };
+            assert_eq!(plan.preempted[0].0, last);
+            check_blocks(&queue, &alloc, &plan);
+        }
+    }
+}
