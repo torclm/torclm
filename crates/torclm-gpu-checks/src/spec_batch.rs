@@ -206,6 +206,14 @@ pub fn check(
                     late.extend_from_slice(p);
                 }
             }
+            // Within the context, with room for its reply.
+            late.truncate(context.saturating_sub(manifest.new_tokens + 16));
+            if late.len() <= 2 * longest {
+                return Err(format!(
+                    "a late prompt of {} tokens is not several chunks of {longest}",
+                    late.len()
+                ));
+            }
             let mut failures = Vec::new();
             let mut arrivals: Vec<Arrival<'_>> = prompts[..3]
                 .iter()
@@ -263,14 +271,15 @@ pub fn check(
                 .iter()
                 .map(|p| alone(&mut session, p))
                 .collect::<Result<_, _>>()?;
-            // Room for about two of the four requests at their longest.
+            // Room for the longest of the four alone and one block more: two together at their
+            // longest do not fit, so they preempt each other.
             let longest = four
                 .iter()
                 .zip(&wants)
                 .map(|(p, w)| p.len() + w.len())
                 .max()
                 .unwrap_or(0);
-            let blocks = u32::try_from(2 * longest.div_ceil(16) + 1).unwrap_or(u32::MAX);
+            let blocks = u32::try_from(longest.div_ceil(16) + 1).unwrap_or(u32::MAX);
             let mut failures = Vec::new();
             let mut lines = Vec::new();
             for k in [1, 3, 8] {
