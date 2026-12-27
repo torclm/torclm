@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use torclm_cache::{BLOCK_SIZE, BlockHash};
 use torclm_model::generation::SamplingDefaults;
 
-use super::lab::{Borrowed, Window, decode_window, first_token};
+use super::lab::{Borrowed, Window, decode_window, first_token, reply};
 use super::report::{Line, Measured};
 use super::stats::{Summary, repeat};
-use super::workloads::{DECODE_STEPS, PromptSize, Workload};
+use super::workloads::{DECODE_STEPS, PromptSize, REPLY_TOKENS, Workload};
 use super::yardstick::Costs;
 use crate::{
-    EngineConfig, EngineCore, PhaseTimes, RequestOptions, Sampling, SamplingRequest, Session, Step,
+    EngineConfig, EngineCore, PhaseTimes, RequestOptions, Sampling, SamplingRequest, Session,
+    SpecConfig, Step,
 };
 
 /// The prompts' token ids, by size; the caller renders them (the engine has no text side).
@@ -24,6 +25,7 @@ pub fn needs(workload: Workload, prompt: usize) -> (usize, usize) {
     let ids = match workload {
         Workload::Decode { .. } => DECODE_STEPS + 1,
         Workload::Ttft { .. } => 1,
+        Workload::Reply { .. } => REPLY_TOKENS,
     };
     (prompt + ids, workload.batch() * (prompt + ids + BLOCK_SIZE))
 }
@@ -54,6 +56,20 @@ pub struct Bench<'s, 'g> {
     /// The prefix cache's root for the warm runs (it names the checkpoint, the RoPE settings
     /// and the session's mode).
     pub prefix_root: BlockHash,
+    /// `--speculative-config`, for the reply workloads only (the decode and prompt workloads
+    /// run without it: their requests are sampled, or end at their first id).
+    pub spec: Option<SpecConfig>,
+    /// The checkpoint's end-of-sequence ids, where a reply workload ends.
+    pub eos: Vec<u32>,
+}
+
+/// A 64-bit FNV-1a digest of `ids`, so replies of separate runs can be compared from their lines.
+pub fn ids_digest(ids: &[u32]) -> u64 {
+    ids.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &id| {
+        id.to_le_bytes().iter().fold(h, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    })
 }
 
 /// A request with the checkpoint's sampling (`defaults`) and `seed`, no stop id, no limit but
@@ -155,6 +171,38 @@ impl Bench<'_, '_> {
                     flop: self.costs.prompt_flop(cached, prompt.len()),
                 }
             }
+            Workload::Reply { .. } => {
+                let config = EngineConfig {
+                    spec: self.spec.clone(),
+                    ..self.config(None)
+                };
+                let request = RequestOptions {
+                    max_tokens: Some(REPLY_TOKENS),
+                    stop_ids: self.eos.clone(),
+                    ..RequestOptions::default()
+                };
+                let runs = {
+                    let mut core = EngineCore::new(Borrowed::new(&mut *self.session), config)
+                        .map_err(|e| e.to_string())?;
+                    repeat(repeats, || reply(&mut core, request.clone(), prompt))?
+                };
+                let first = runs.first().ok_or("no run")?;
+                if runs
+                    .iter()
+                    .any(|r| r.ids != first.ids || r.spec != first.spec)
+                {
+                    return Err("a greedy reply differed between runs".to_string());
+                }
+                let rates: Vec<f64> = runs.iter().map(|r| r.tokens_per_s).collect();
+                Measured::Reply {
+                    tokens_per_s: Summary::of(&rates)?,
+                    ids: first.ids.len(),
+                    digest: ids_digest(&first.ids),
+                    spec: first.spec,
+                    method: self.spec.as_ref().map(SpecConfig::method),
+                    k: self.spec.as_ref().map_or(0, SpecConfig::k),
+                }
+            }
         };
         Ok(Outcome::Measured(Line {
             workload,
@@ -181,5 +229,16 @@ mod tests {
             prompt: PromptSize::K1,
         };
         assert_eq!(needs(decode, 1000), (1129, 4 * 1145));
+        let reply = Workload::Reply {
+            prompt: PromptSize::CodeEdit,
+        };
+        assert_eq!(needs(reply, 500), (1012, 1028));
+    }
+
+    #[test]
+    fn the_ids_digest_tells_replies_apart() {
+        assert_eq!(ids_digest(&[]), 0xcbf2_9ce4_8422_2325);
+        assert_ne!(ids_digest(&[1, 2]), ids_digest(&[2, 1]));
+        assert_eq!(ids_digest(&[7, 9]), ids_digest(&[7, 9]));
     }
 }

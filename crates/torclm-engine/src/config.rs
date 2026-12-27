@@ -4,9 +4,11 @@
 use torclm_cache::BlockHash;
 use torclm_model::MAX_LOGIT_ROWS;
 
+use crate::spec::SpecConfig;
+
 /// The engine's limits. The defaults are the approved ones (design §3.3); they are printed at
 /// start-up and measured, not knobs to multiply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     /// Requests running at once (admitted, holding blocks); the others wait.
     pub max_running: usize,
@@ -31,6 +33,10 @@ pub struct EngineConfig {
     /// runs with); `None` (the default) leaves it off, and the engine allocates exactly as
     /// without one.
     pub prefix_cache: Option<BlockHash>,
+    /// Speculative decoding (`--speculative-config`, 0.7.0): `None` (the default) decodes one
+    /// id a step. With n-gram drafts, a greedy request whose choice the device makes, running
+    /// alone, verifies its drafts in one step; its reply is the plain decoder's, id for id.
+    pub spec: Option<SpecConfig>,
 }
 
 impl Default for EngineConfig {
@@ -42,6 +48,7 @@ impl Default for EngineConfig {
             control_capacity: 64,
             block_limit: None,
             prefix_cache: None,
+            spec: None,
         }
     }
 }

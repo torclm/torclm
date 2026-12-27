@@ -201,8 +201,8 @@ mod tests {
                 (6_945_767_424u64 + 1_695_744 + 1_244_659_712) as f64
             );
         }
-        // The CSV names the format in its last column.
-        assert!(super::super::report::CSV_HEADER.ends_with(",weights"));
+        // The CSV names the format after the GPU's state, before the speculation columns.
+        assert!(super::super::report::CSV_HEADER.contains(",sm_clock_mhz,weights,spec,"));
         assert!(super::super::report::CSV_HEADER.contains(",precision,"));
     }
 

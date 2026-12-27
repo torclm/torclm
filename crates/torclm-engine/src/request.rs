@@ -33,6 +33,11 @@ pub struct Seq {
     /// The request's prefix-cache salt: its chain starts from the pool's root salted with it, so
     /// it shares blocks only with requests of the same salt.
     pub cache_salt: Option<CacheSalt>,
+    /// Ids drafted to follow `tokens` for the next step to verify (speculative decoding): not
+    /// part of the context; empty unless the engine drafted for this step. The step computes
+    /// them as decode rows after the last token, and the engine keeps those the model agrees
+    /// with; a rejected draft's K and V are overwritten by a later step and never published.
+    pub drafts: Vec<u32>,
 }
 
 impl Seq {
@@ -49,6 +54,7 @@ impl Seq {
             published: 0,
             cached_tokens: None,
             cache_salt: None,
+            drafts: Vec::new(),
         }
     }
 

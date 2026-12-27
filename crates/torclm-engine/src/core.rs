@@ -13,6 +13,13 @@
 //! to write only blocks their request alone holds and no name covers (else the engine fails
 //! rather than overwrite a shared prefix), and once the step ran each request publishes the
 //! blocks it completed as prompt rows.
+//!
+//! With speculation on ([`EngineConfig::spec`], 0.7.0), a greedy request running alone drafts up
+//! to k ids before the plan ([`crate::spec`]); the step computes its last token and the drafts
+//! as consecutive decode rows, each a logit row, and the request emits the drafts the model
+//! agrees with and the model's next id, stopping where the plain decoder stops. The drafts are
+//! clamped first so that no row reaches a position plain decoding would not write and no id is
+//! emitted past `max_tokens` or the bound.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,15 +32,18 @@ use crate::config::{ConfigError, EngineConfig};
 use crate::events::{Event, FinishReason, Health, Limits, RequestOptions, SubmitError};
 use crate::request::{Queue, Seq};
 use crate::scheduler::{Plan, build_batch, schedule};
+use crate::spec::SpecConfig;
 use crate::thread::HealthCell;
 use crate::{EngineError, Step};
 
 mod next;
 mod phases;
+mod spec;
 
 use next::{Choice, next_id};
 use phases::Lap;
 pub use phases::PhaseTimes;
+use spec::{Speculation, verify};
 
 /// What one step did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,6 +71,8 @@ struct Request {
     generated: usize,
     /// How many times each id was generated in this reply (kept only while a penalty is on).
     counts: HashMap<u32, u32>,
+    /// Its drafter and counts, when it speculates.
+    spec: Option<Speculation>,
 }
 
 /// How a request ends.
@@ -94,6 +106,11 @@ impl<S: Step> EngineCore<S> {
     /// ([`ConfigError::RunningAboveModel`]).
     pub fn new(model: S, config: EngineConfig) -> Result<EngineCore<S>, EngineError> {
         config.check()?;
+        if let Some(SpecConfig::Eagle3 { .. }) = config.spec {
+            return Err(EngineError::Options(
+                "speculative method eagle3 is not available in this version; use ngram".to_string(),
+            ));
+        }
         if config.step_rows != model.max_rows() {
             return Err(ConfigError::StepRowsDiffer {
                 step_rows: config.step_rows,
@@ -119,13 +136,14 @@ impl<S: Step> EngineCore<S> {
             max_running: config.max_running,
             step_rows: config.step_rows,
         };
+        let alloc = match config.prefix_cache {
+            Some(root) => BlockAllocator::with_prefix_cache(blocks, root),
+            None => BlockAllocator::new(blocks),
+        };
         Ok(EngineCore {
             model,
             config,
-            alloc: match config.prefix_cache {
-                Some(root) => BlockAllocator::with_prefix_cache(blocks, root),
-                None => BlockAllocator::new(blocks),
-            },
+            alloc,
             queue: Queue::new(),
             requests: HashMap::new(),
             limits,
@@ -213,22 +231,23 @@ impl<S: Step> EngineCore<S> {
                 prompt_tokens: prompt_len,
                 completion_tokens: 0,
                 cached_tokens: 0,
+                spec: None,
             });
             return Ok(());
         }
         let mut seq = Seq::new(id, prompt);
         seq.cache_salt = options.cache_salt.clone();
         self.queue.push_waiting(seq);
-        self.requests.insert(
-            id,
-            Request {
-                prompt_len,
-                options,
-                events,
-                generated: 0,
-                counts: HashMap::new(),
-            },
-        );
+        let mut request = Request {
+            prompt_len,
+            options,
+            events,
+            generated: 0,
+            counts: HashMap::new(),
+            spec: None,
+        };
+        request.spec = Speculation::for_request(self.config.spec.as_ref(), &request);
+        self.requests.insert(id, request);
         Ok(())
     }
 
@@ -264,6 +283,7 @@ impl<S: Step> EngineCore<S> {
             report.finished.push(id);
         }
 
+        self.draft();
         let plan = schedule(&mut self.queue, &mut self.alloc, &self.config);
         report.preempted.clone_from(&plan.preempted);
         report.cached.clone_from(&plan.cached);
@@ -347,23 +367,42 @@ impl<S: Step> EngineCore<S> {
         let mut rows = rows.into_iter();
         let mut endings = Vec::new();
         for entry in &plan.entries {
-            // The logit rows come in plan order, one per entry that wants logits.
-            let row = entry.wants_logits.then(|| rows.next()).flatten();
+            // The logit rows come in plan order: one per entry that wants logits, or a verify
+            // entry's last token and drafts.
+            let wanted = if entry.wants_logits {
+                1 + entry.drafts
+            } else {
+                0
+            };
+            let mut taken: Vec<Choice> = rows.by_ref().take(wanted).collect();
             // `build_batch` found every entry running, and nothing ran since.
             let Some(seq) = self.queue.running.iter_mut().find(|s| s.id == entry.id) else {
                 continue;
             };
-            seq.computed += entry.rows;
-            if let Err(err) = seq.publish(&mut self.alloc) {
-                // A table and the pool disagree: a bug, as for a refused release.
-                panic!("request {}'s blocks cannot be published: {err}", entry.id.0);
+            let request = self.requests.get_mut(&entry.id);
+            if entry.drafts > 0 {
+                let ending = verify(seq, request, entry.start, taken, bound, &mut self.alloc);
+                if let Some(ending) = ending {
+                    endings.push((entry.id, ending));
+                }
+                continue;
             }
-            let (Some(row), Some(request)) = (row, self.requests.get_mut(&entry.id)) else {
+            seq.computed += entry.rows;
+            publish(seq, &mut self.alloc);
+            let (Some(row), Some(request)) = (taken.pop(), request) else {
                 continue;
             };
+            if entry.start >= seq.prompt_len
+                && let Some(spec) = &mut request.spec
+            {
+                spec.stats.steps += 1;
+            }
             if let Some(ending) = next_id(seq, request, row, bound) {
                 endings.push((entry.id, ending));
             }
+        }
+        for seq in &mut self.queue.running {
+            seq.drafts.clear();
         }
         for (id, ending) in endings {
             self.end(id, ending);
@@ -480,6 +519,7 @@ impl<S: Step> EngineCore<S> {
                 prompt_tokens: request.prompt_len,
                 completion_tokens: request.generated,
                 cached_tokens,
+                spec: request.spec.as_ref().map(|s| s.stats),
             },
             Ending::Failed(message) => Event::Error(message),
             Ending::Gone => return,
@@ -504,6 +544,14 @@ impl<S: Step> EngineCore<S> {
         }
         self.end_all(&format!("the engine failed: {e}"));
         e
+    }
+}
+
+/// Publishes the blocks `seq` completed as prompt rows; a refusal is a bug.
+fn publish(seq: &mut Seq, alloc: &mut BlockAllocator) {
+    if let Err(err) = seq.publish(alloc) {
+        // A table and the pool disagree: a bug, as for a refused release.
+        panic!("request {}'s blocks cannot be published: {err}", seq.id.0);
     }
 }
 

@@ -23,7 +23,7 @@ fn options(max_tokens: usize, temperature: f32, presence: f32, frequency: f32) -
 
 fn ids(requests: &[(Vec<u32>, RequestOptions)]) -> Vec<Vec<u32>> {
     let cfg = config(4, 64, 64);
-    let mut c = core(cfg, 128, 64);
+    let mut c = core(cfg.clone(), 128, 64);
     run(&mut c, requests).0.into_iter().map(|r| r.ids).collect()
 }
 
@@ -90,8 +90,8 @@ fn a_penalized_reply_is_the_same_alone_and_among_companions() {
             )
         })
         .collect();
-    let alone = solo(cfg, 128, 64, &requests);
-    let mut c = core(cfg, 128, 64);
+    let alone = solo(cfg.clone(), 128, 64, &requests);
+    let mut c = core(cfg.clone(), 128, 64);
     let (together, _) = run(&mut c, &requests);
     assert_eq!(alone, together);
     let again = ids(&requests);

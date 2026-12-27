@@ -17,7 +17,7 @@ use crate::error::CliError;
 mod launch;
 mod vllm_only;
 
-pub use launch::LaunchArgs;
+pub use launch::{LaunchArgs, SpecArgs, spec_line};
 pub use vllm_only::VllmOnly;
 
 /// vLLM's human-readable integers (`vllm/utils/argparse_utils.py`, `human_readable_int`): a

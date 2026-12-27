@@ -47,6 +47,7 @@ pub fn config(step_rows: usize) -> EngineConfig {
             torclm_model::PrecisionConfig::default(),
             false,
         )),
+        spec: None,
     }
 }
 

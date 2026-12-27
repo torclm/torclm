@@ -237,7 +237,7 @@ fn warm_against_cold(b: &mut Bench<'_, '_>, reproducible: bool) -> Result<(), St
             block_limit: scenario.block_limit,
             ..b.config()
         };
-        let warm = b.warm(reproducible, config, &scenario.runs)?;
+        let warm = b.warm(reproducible, config.clone(), &scenario.runs)?;
         // Each distinct prompt's cold run, made once.
         let mut cold: Vec<(Vec<u32>, Reply)> = Vec::new();
         let (mut compared, mut agreed) = (0, 0);
@@ -255,7 +255,8 @@ fn warm_against_cold(b: &mut Bench<'_, '_>, reproducible: bool) -> Result<(), St
                             submission.options.clone(),
                             0,
                         )];
-                        let mut alone = b.run_engine(reproducible, config, &one, &mut no_cancel)?;
+                        let mut alone =
+                            b.run_engine(reproducible, config.clone(), &one, &mut no_cancel)?;
                         let solo = alone.replies.remove(0);
                         finished(&solo).map_err(|e| {
                             format!("{} run {r} request {i}, cold: {e}", scenario.name)

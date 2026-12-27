@@ -3,7 +3,7 @@
 
 use torclm_cache::CacheSalt;
 
-use crate::Sampling;
+use crate::{Sampling, SpecStats};
 
 /// What one request asks for, besides its prompt.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +100,9 @@ pub enum Event {
         /// again (0 for a miss, with the cache off, or a request never admitted). A request
         /// preempted and readmitted keeps its first admission's count.
         cached_tokens: usize,
+        /// The request's speculative decoding counts, when it speculated (`None` with
+        /// speculation off, or for a request that does not take drafts).
+        spec: Option<SpecStats>,
     },
     /// The request failed (a device failure, a shutdown, a non-finite logit); nothing follows.
     Error(String),
