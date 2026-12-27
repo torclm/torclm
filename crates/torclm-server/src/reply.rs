@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use torclm_api::{StopMatcher, StopOutcome, TextStream, Tokenizer};
-use torclm_engine::{Event, FinishReason};
+use torclm_engine::{Event, FinishReason, SpecStats};
 
 /// Why a reply ended, as the caller reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +91,7 @@ pub struct Reply {
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_tokens: Option<usize>,
+    spec: Option<SpecStats>,
     ended: bool,
 }
 
@@ -104,6 +105,7 @@ impl Reply {
             prompt_tokens,
             completion_tokens: 0,
             cached_tokens: None,
+            spec: None,
             ended: false,
         }
     }
@@ -121,6 +123,11 @@ impl Reply {
     /// Prompt tokens the prefix cache held, once the engine said (its first token, or the end).
     pub fn cached_tokens(&self) -> Option<usize> {
         self.cached_tokens
+    }
+
+    /// The request's speculative decoding counts, once it finished having speculated.
+    pub fn spec(&self) -> Option<SpecStats> {
+        self.spec
     }
 
     /// Folds the next event (`None`: the events ended) into the reply. After an outcome other
@@ -155,7 +162,9 @@ impl Reply {
                 prompt_tokens,
                 completion_tokens,
                 cached_tokens,
+                spec,
             }) => {
+                self.spec = spec;
                 self.prompt_tokens = prompt_tokens;
                 self.completion_tokens = completion_tokens;
                 self.cached_tokens = Some(cached_tokens);

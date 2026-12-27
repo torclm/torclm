@@ -283,6 +283,7 @@ async fn whole(
                 cached_tokens,
             } => {
                 log.cached(Some(cached_tokens));
+                log.spec(reply.spec());
                 guard.ended(ending);
                 message.add(parser.push(&text));
                 message.add(parser.finish());

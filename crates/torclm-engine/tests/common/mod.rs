@@ -23,6 +23,7 @@ pub fn config(max_running: usize, step_rows: usize, prefill_cap: usize) -> Engin
         control_capacity: 64,
         block_limit: None,
         prefix_cache: None,
+        spec: None,
     }
 }
 
@@ -122,7 +123,7 @@ pub fn solo(
     requests
         .iter()
         .map(|r| {
-            let mut c = core(cfg, capacity, pool);
+            let mut c = core(cfg.clone(), capacity, pool);
             run(&mut c, std::slice::from_ref(r)).0.remove(0)
         })
         .collect()
@@ -139,6 +140,7 @@ pub fn finished(
         prompt_tokens,
         completion_tokens,
         cached_tokens: 0,
+        spec: None,
     })
 }
 

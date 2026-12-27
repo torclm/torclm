@@ -50,6 +50,8 @@ pub(crate) struct RequestRecord {
     pub tool_calls: Option<usize>,
     /// The field a refusal names.
     pub param: Option<String>,
+    /// Speculative decoding's counts, for a request that speculated.
+    pub spec: Option<torclm_engine::SpecStats>,
 }
 
 impl RequestRecord {
@@ -101,6 +103,9 @@ impl RequestRecord {
         }
         if let Some(param) = &self.param {
             let _ = write!(line, " param={param}");
+        }
+        if let Some(spec) = &self.spec {
+            let _ = write!(line, " {}", spec.fields());
         }
         line
     }
@@ -261,6 +266,13 @@ impl RequestLog {
         }
     }
 
+    /// Speculative decoding's counts, when the request speculated (counts only).
+    pub fn spec(&mut self, spec: Option<torclm_engine::SpecStats>) {
+        if spec.is_some() {
+            self.record.spec = spec;
+        }
+    }
+
     /// The reply holds `n` function calls so far.
     pub fn tool_calls(&mut self, n: usize) {
         self.record.tool_calls = Some(n);
@@ -346,7 +358,23 @@ mod tests {
             finish: Some("stop"),
             tool_calls: None,
             param: None,
+            spec: None,
         }
+    }
+
+    #[test]
+    fn a_speculating_request_logs_its_counts_last() {
+        let mut record = done();
+        record.spec = Some(torclm_engine::SpecStats {
+            drafted: 30,
+            accepted: 21,
+            steps: 19,
+        });
+        assert!(
+            record
+                .line()
+                .ends_with("finish=stop spec_drafted=30 spec_accepted=21 spec_steps=19")
+        );
     }
 
     #[test]

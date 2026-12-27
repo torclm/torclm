@@ -46,6 +46,7 @@ mod probe;
 mod proofs;
 mod route_probe;
 mod sass;
+mod spec_tokens;
 mod speed;
 mod staging;
 
@@ -384,6 +385,22 @@ fn main() -> ExitCode {
             _ => println!("INFO {name} skipped: needs --model-dir, --oracle-dir and --tolerances"),
         }
     }
+    // Speculative decoding against plain greedy decoding, the standard and YaRN references.
+    if selected(spec_tokens::NAME) {
+        match (&model_dir, &oracle_dir, &tolerances) {
+            (Some(model), Some(oracles), Some(tol)) => {
+                let (model, oracles, tol) = (Path::new(model), Path::new(oracles), Path::new(tol));
+                let result = spec_tokens::check(&gpu, model, oracles, tol);
+                let (line, fails) = plain(spec_tokens::NAME, &result);
+                failed |= fails;
+                println!("{line}");
+            }
+            _ => println!(
+                "INFO {} skipped: needs --model-dir, --oracle-dir and --tolerances",
+                spec_tokens::NAME
+            ),
+        }
+    }
     // Graph replays against eager steps on the checkpoint (0.5.0 T5).
     match &model_dir {
         Some(model) => graphs::run(&gpu, Path::new(model), &selected, &mut |name, result| {
@@ -501,6 +518,7 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
         .copied()
         .chain([LOAD_CHECK, ORACLE_MATCH, ENGINE_SMOKE, HIDDEN_REPORT])
         .chain(pdl_tokens::NAMES)
+        .chain([spec_tokens::NAME])
         .chain(graphs::NAMES)
         .chain(fp8_identity::NAMES)
         .chain(nvfp4_identity::NAMES)

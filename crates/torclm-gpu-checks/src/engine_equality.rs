@@ -361,7 +361,8 @@ impl Bench<'_, '_> {
                 options.clone(),
                 0,
             )];
-            let mut outcome = self.run_engine(reproducible, config, &one, &mut no_cancel)?;
+            let mut outcome =
+                self.run_engine(reproducible, config.clone(), &one, &mut no_cancel)?;
             let reply = outcome.replies.remove(0);
             finished(&reply).map_err(|e| format!("{} solo: {e}", reference.id))?;
             replies.push(reply);

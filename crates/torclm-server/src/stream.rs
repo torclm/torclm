@@ -170,6 +170,7 @@ impl ReplyStream {
                 cached_tokens,
             } => {
                 self.log.cached(Some(cached_tokens));
+                self.log.spec(self.reply.spec());
                 self.guard.ended(ending);
                 let mut parts = self.parser.push(&text);
                 parts.extend(self.parser.finish());

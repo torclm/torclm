@@ -27,6 +27,7 @@ mod request;
 pub mod sample;
 mod scheduler;
 mod session;
+pub mod spec;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod testing;
@@ -45,4 +46,5 @@ pub use request::{Queue, Seq};
 pub use sample::{Sampling, SamplingRequest, apply_penalties, fallback_seed, sample};
 pub use scheduler::{Plan, PlanEntry, build_batch, schedule};
 pub use session::{OpenEvent, PROBE_CHUNK_BYTES, Session, SessionOptions};
+pub use spec::{SpecConfig, SpecConfigError, SpecStats};
 pub use thread::{EngineHandle, EngineInbox, spawn};

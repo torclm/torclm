@@ -53,8 +53,11 @@ pub struct PlanEntry {
     /// Rows computed, at positions `start .. start + rows`; at least 1.
     pub rows: usize,
     /// Whether the last row's logits are wanted: it is the request's last token
-    /// (`start + rows == tokens.len()`), so the step chooses the next one.
+    /// (`start + rows == tokens.len()`), so the step chooses the next one; or a verify entry.
     pub wants_logits: bool,
+    /// Drafts verified after the request's last token (speculative decoding): the entry's rows
+    /// are `[last token, d1..d_drafts]`, every one a logit row; 0 for any other entry.
+    pub drafts: usize,
 }
 
 /// What one step computes, and who was preempted to make room.
@@ -113,7 +116,10 @@ pub fn schedule(queue: &mut Queue, alloc: &mut BlockAllocator, config: &EngineCo
             } else {
                 usize::MAX
             };
-            let planned = entry(seq, seq.remaining().min(budget).min(cap));
+            let planned = match verify_entry(queue, seq, budget) {
+                Some(verify) => verify,
+                None => entry(seq, seq.remaining().min(budget).min(cap)),
+            };
             if planned.rows == 0 {
                 continue;
             }
@@ -135,6 +141,22 @@ fn is_decoding(seq: &Seq) -> bool {
     seq.computed >= seq.prompt_len && seq.remaining() == 1
 }
 
+/// The verify entry of a decoding `seq` holding drafts ([`Seq::drafts`]): its last token and its
+/// drafts, when they fit the budget and `seq` runs alone with nobody waiting (0.7.0 V6: one
+/// request speculates at a time, and no prompt chunk ever shares a step with verify rows, V1's
+/// ruling). Otherwise `None`: the drafts are ignored and the request decodes one row.
+fn verify_entry(queue: &Queue, seq: &Seq, budget: usize) -> Option<PlanEntry> {
+    let drafts = seq.drafts.len();
+    let alone = queue.running.len() == 1 && queue.waiting.is_empty();
+    (drafts > 0 && alone && is_decoding(seq) && drafts < budget).then_some(PlanEntry {
+        id: seq.id,
+        start: seq.computed,
+        rows: 1 + drafts,
+        wants_logits: true,
+        drafts,
+    })
+}
+
 /// The blocks `seq` lacks to compute `rows` more rows.
 fn blocks_lacking(seq: &Seq, rows: usize) -> u32 {
     let lacking = blocks_for(seq.computed + rows).saturating_sub(seq.table.blocks().len());
@@ -149,6 +171,7 @@ fn entry(seq: &Seq, rows: usize) -> PlanEntry {
         start: seq.computed,
         rows,
         wants_logits: seq.computed + rows == seq.tokens.len(),
+        drafts: 0,
     }
 }
 
@@ -201,6 +224,7 @@ fn preempt(
 ) {
     release(&mut victim, alloc);
     victim.computed = 0;
+    victim.drafts.clear();
     if let Some(at) = plan.entries.iter().position(|e| e.id == victim.id) {
         *budget += plan.entries.remove(at).rows;
     }
@@ -328,14 +352,19 @@ pub fn build_batch(queue: &Queue, plan: &Plan) -> Result<StepBatch, BatchError> 
             .find(|s| s.id == entry.id)
             .ok_or(BatchError::MissingTable { request: entry.id })?;
         let end = entry.start.saturating_add(entry.rows);
-        let tokens = seq
-            .tokens
-            .get(entry.start..end)
-            .ok_or(BatchError::PastContext {
-                position: u32::try_from(end.saturating_sub(1)).unwrap_or(u32::MAX),
-                capacity: seq.tokens.len(),
-            })?;
-        for (i, &token) in tokens.iter().enumerate() {
+        // A verify entry's last rows are its drafts, past the request's tokens.
+        let past = |end: usize| BatchError::PastContext {
+            position: u32::try_from(end.saturating_sub(1)).unwrap_or(u32::MAX),
+            capacity: seq.tokens.len(),
+        };
+        let real_end = end.saturating_sub(entry.drafts);
+        let tokens = seq.tokens.get(entry.start..real_end).ok_or(past(end))?;
+        let drafts = seq.drafts.get(..entry.drafts).ok_or(past(end))?;
+        if entry.drafts > 0 && real_end != seq.tokens.len() {
+            return Err(past(end));
+        }
+        let first_logit = rows.len() + tokens.len().saturating_sub(1);
+        for (i, &token) in tokens.iter().chain(drafts).enumerate() {
             let position = entry.start + i;
             rows.push(Row {
                 request: seq.id,
@@ -345,7 +374,9 @@ pub fn build_batch(queue: &Queue, plan: &Plan) -> Result<StepBatch, BatchError> 
                 kind: seq.kind(position),
             });
         }
-        if entry.wants_logits && entry.rows > 0 {
+        if entry.drafts > 0 {
+            logit_rows.extend(first_logit..rows.len());
+        } else if entry.wants_logits && entry.rows > 0 {
             logit_rows.push(rows.len() - 1);
         }
         tables.push(SeqBlocks {

@@ -69,6 +69,7 @@ pub struct PagedFake {
     steps: u64,
     argmax_steps: u64,
     misreads: u64,
+    highest: Option<u32>,
     last: StepPhases,
 }
 
@@ -86,6 +87,7 @@ impl PagedFake {
             steps: 0,
             argmax_steps: 0,
             misreads: 0,
+            highest: None,
             last: StepPhases::default(),
         }
     }
@@ -116,6 +118,12 @@ impl PagedFake {
     /// Reads of a slot holding another position, or K and V computed after another prefix.
     pub fn misreads(&self) -> u64 {
         self.misreads
+    }
+
+    /// The highest position any step wrote (`None` before the first step): a verify step's
+    /// rows must not write a position plain decoding never computes.
+    pub fn highest_position(&self) -> Option<u32> {
+        self.highest
     }
 
     /// The id the fake favours after `tokens` (a request's tokens up to the logits row): what a
@@ -215,6 +223,7 @@ impl Step for PagedFake {
                 .slots
                 .get_mut(slot)
                 .ok_or_else(|| EngineError::Shape(format!("slot {slot} is outside the pool")))?;
+            self.highest = self.highest.max(Some(row.position));
             *cell = Some(Written {
                 position: row.position,
                 token: row.token,

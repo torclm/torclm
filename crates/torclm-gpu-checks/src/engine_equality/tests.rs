@@ -111,6 +111,7 @@ fn reply(ids: &[u32], gap: f64) -> Reply {
             prompt_tokens: 3,
             completion_tokens: ids.len(),
             cached_tokens: 0,
+            spec: None,
         }),
         refused: None,
     }

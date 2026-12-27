@@ -15,13 +15,13 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use torclm_api::{ChatTemplate, Message, RenderOptions, Tokenizer, sized_prompt};
 use torclm_engine::bench::{
-    Bench, CSV_HEADER, Costs, DECODE_STEPS, GpuState, Outcome, PromptSize, Prompts, RunInfo,
-    Workload, Yardstick, needs, parse_workloads,
+    Bench, CSV_HEADER, Costs, DECODE_STEPS, GpuState, Outcome, PromptSize, Prompts, REPLY_TOKENS,
+    RunInfo, Workload, Yardstick, needs, parse_workloads,
 };
 use torclm_engine::launch::LaunchOptions;
 use torclm_engine::{EngineConfig, Session, SessionOptions};
 use torclm_gpu::{Gpu, cuda_version, mem_available_bytes};
-use torclm_model::generation::sampling_defaults;
+use torclm_model::generation::{eos_ids, sampling_defaults};
 use torclm_model::{HfOverrides, PrecisionRequest};
 use tracing::info;
 
@@ -31,13 +31,17 @@ use crate::fmt::{gib, size};
 use crate::hub::{self, cache_snapshot_id};
 use crate::inspect::check_model_len;
 use crate::logging::log_open;
-use crate::options::resolve_precision;
+use crate::options::{resolve_precision, spec_line};
 use crate::pool::{kv_pool_tokens, pool_bytes};
 use crate::serve::{NO_KERNELS, prefix_cache};
 
 /// The prompts the workloads are made of: the repository's oracle prompts, whose first two are
 /// the one-line question and the long text the speed receipts have always used.
 const PROMPTS: &str = include_str!("../../../oracle/prompts.json");
+
+/// The reply workloads' conversations (`code-edit`, `json-extract`, `free-text`, `chat`): the
+/// prompts 0.7.0's speculative-decoding spikes measured, thinking off.
+const REPLIES: &str = include_str!("bench_replies.json");
 
 /// The one-line question's id in [`PROMPTS`].
 const SHORT_ID: &str = "01-one-line";
@@ -60,6 +64,8 @@ pub struct Options {
     pub precision: PrecisionRequest,
     /// What the steps launch with (`--enforce-eager`, `--no-pdl`).
     pub launch: LaunchOptions,
+    /// `--speculative-config` (`None`: off).
+    pub spec: Option<torclm_engine::SpecConfig>,
     /// `--workloads` (`None`: all).
     pub workloads: Option<String>,
     /// Where to write the CSV, if anywhere.
@@ -77,7 +83,11 @@ struct Conversation {
 }
 
 fn conversation(id: &str) -> Result<Conversation, CliError> {
-    let all: Vec<Conversation> = serde_json::from_str(PROMPTS)
+    conversation_in(PROMPTS, id)
+}
+
+fn conversation_in(file: &str, id: &str) -> Result<Conversation, CliError> {
+    let all: Vec<Conversation> = serde_json::from_str(file)
         .map_err(|e| CliError::failed(format!("the built-in prompts: {e}")))?;
     all.into_iter()
         .find(|c| c.id == id)
@@ -100,8 +110,14 @@ fn prompts(dir: &Path, workloads: &[Workload]) -> Result<Prompts, CliError> {
             continue;
         }
         let ids = match size.tokens() {
-            None => {
+            None if size == PromptSize::Short => {
                 let text = template.render(&short.messages, &short.options)?;
+                tokenizer.encode(&text, false)?
+            }
+            None => {
+                // A reply prompt: its conversation, named by the workload.
+                let c = conversation_in(REPLIES, size.label())?;
+                let text = template.render(&c.messages, &c.options)?;
                 tokenizer.encode(&text, false)?
             }
             Some(range) => {
@@ -198,7 +214,7 @@ fn machine_lines(gpu: &Gpu, yardstick: &Yardstick, before_load: u64) -> Vec<Stri
 }
 
 /// The lines saying how each figure is made.
-fn method_lines() -> [String; 3] {
+fn method_lines() -> [String; 4] {
     [
         format!(
             "decode: {DECODE_STEPS} decode steps timed once every request has its first id, \
@@ -211,6 +227,11 @@ fn method_lines() -> [String; 3] {
          attention FLOP) / time / tensor-core peak"
             .to_string(),
         "sampling: the checkpoint's defaults, one seed a request, no stop id".to_string(),
+        format!(
+            "replies (code-edit, json-extract, free-text, chat): one greedy request alone, to its \
+             end-of-sequence id or {REPLY_TOKENS} ids, median of 3 after 1 warm-up; tokens/s = \
+             (ids - 1) / (last id - first id); --speculative-config applies to them only"
+        ),
     ]
 }
 
@@ -276,6 +297,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     )?
     .ok_or_else(|| CliError::failed("no prefix cache root"))?;
     let sampling = sampling_defaults(dir)?;
+    let eos = eos_ids(dir)?;
     let (checkpoint, revision) = checkpoint_line(model)?;
     let date = utc_now()?;
     let prompts = prompts(dir, &workloads)?;
@@ -347,12 +369,15 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     for line in method_lines() {
         println!("{line}");
     }
+    println!("{}", spec_line(options.spec.as_ref()));
 
     let mut bench = Bench {
         session: &mut session,
         costs,
         sampling,
         prefix_root,
+        spec: options.spec.clone(),
+        eos,
     };
     let mut rows = vec![CSV_HEADER.to_string()];
     let mut failed = None;
@@ -486,6 +511,20 @@ mod tests {
         assert_eq!(long.messages.len(), 1);
         assert!(long.messages[0].content.len() > 4000);
         assert!(conversation("no-such-prompt").is_err());
+    }
+
+    #[test]
+    fn the_reply_prompts_are_built_in_without_thinking() {
+        for size in [
+            PromptSize::CodeEdit,
+            PromptSize::JsonExtract,
+            PromptSize::FreeText,
+            PromptSize::Chat,
+        ] {
+            let c = conversation_in(REPLIES, size.label()).unwrap();
+            assert_eq!(c.messages.len(), 1, "{}", size.label());
+            assert_eq!(c.options.enable_thinking, Some(false));
+        }
     }
 
     #[test]

@@ -11,8 +11,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use torclm_model::{RequestId, RowKind, StepBatch};
 
 use crate::{
-    EngineCore, EngineError, Event, PhaseTimes, RequestOptions, Session, Step, StepChoices,
-    StepPhases, StepReport,
+    EngineCore, EngineError, Event, PhaseTimes, RequestOptions, Session, SpecStats, Step,
+    StepChoices, StepPhases, StepReport,
 };
 
 /// A run still busy after this many steps is a livelock.
@@ -273,6 +273,80 @@ pub fn first_token<S: Step>(
         .map_or(0.0, |t| t.duration_since(started).as_secs_f64());
     end(core, &live)?;
     Ok(FirstToken { seconds, cached })
+}
+
+/// One greedy reply, alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplyRun {
+    /// Its ids after the first, per second from the first id to the last.
+    pub tokens_per_s: f64,
+    /// Its ids.
+    pub ids: Vec<u32>,
+    /// Its speculation counts, when it speculated.
+    pub spec: Option<SpecStats>,
+}
+
+/// `prompt` alone on an idle core with `options`, to its end (an end-of-sequence id or its
+/// `max_tokens`): the ids after the first, per second from the first id on the host to the last.
+pub fn reply<S: Step>(
+    core: &mut EngineCore<S>,
+    options: RequestOptions,
+    prompt: &[u32],
+) -> Result<ReplyRun, String> {
+    let mut live = [submit(core, 0, prompt, options)?];
+    let mut ids = Vec::new();
+    let mut first = None;
+    let mut last = None;
+    let mut steps = 0;
+    let spec = 'run: loop {
+        if steps == MAX_STEPS {
+            return Err(format!("still busy after {MAX_STEPS} steps"));
+        }
+        core.step().map_err(|e| format!("a step failed: {e}"))?;
+        steps += 1;
+        let now = Instant::now();
+        loop {
+            match live[0].rx.try_recv() {
+                Ok(Event::Token { id, .. }) => {
+                    ids.push(id);
+                    first.get_or_insert(now);
+                    last = Some(now);
+                }
+                Ok(Event::Finished {
+                    reason: crate::FinishReason::Eos | crate::FinishReason::MaxTokens,
+                    spec: stats,
+                    ..
+                }) => {
+                    break 'run stats;
+                }
+                Ok(Event::Finished { reason, .. }) => {
+                    return Err(format!("the reply ended early: {reason:?}"));
+                }
+                Ok(Event::Error(e)) => return Err(format!("the reply failed: {e}")),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    return Err("the reply's events stopped".to_string());
+                }
+            }
+        }
+    };
+    live[0].tokens = ids.len();
+    end(core, &live)?;
+    let seconds = match (first, last) {
+        (Some(a), Some(b)) => b.duration_since(a).as_secs_f64(),
+        _ => 0.0,
+    };
+    if ids.len() < 2 || seconds <= 0.0 {
+        return Err(format!(
+            "a reply of {} id(s) gives no decode rate; it needs at least 2",
+            ids.len()
+        ));
+    }
+    Ok(ReplyRun {
+        tokens_per_s: (ids.len() - 1) as f64 / seconds,
+        ids,
+        spec,
+    })
 }
 
 /// One run of a decoding request's gaps while a long prompt prefills.

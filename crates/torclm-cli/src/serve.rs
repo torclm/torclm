@@ -32,7 +32,7 @@ use crate::error::CliError;
 use crate::fmt::size;
 use crate::inspect::check_model_len;
 use crate::logging::log_open;
-use crate::options::{output_cap_line, prefix_cache_line, resolve_precision};
+use crate::options::{output_cap_line, prefix_cache_line, resolve_precision, spec_line};
 use crate::pool::{kv_pool_tokens, pool_bytes};
 
 /// What the command line asked for.
@@ -72,6 +72,8 @@ pub struct Options {
     pub precision: PrecisionRequest,
     /// What the steps launch with (`--enforce-eager`, `--no-pdl`).
     pub launch: LaunchOptions,
+    /// `--speculative-config` (`None`: off).
+    pub spec: Option<torclm_engine::SpecConfig>,
     /// The prefix cache (`--enable-prefix-caching`, the default).
     pub prefix_caching: bool,
     /// The start-up line naming the vLLM-only options given, if any.
@@ -356,6 +358,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
             session.precision,
             session.reproducible,
         )?,
+        spec: options.spec.clone(),
         ..EngineConfig::default()
     };
     // The text side first: a folder without a tokenizer or template fails before the load.
@@ -390,6 +393,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         }
     );
     println!("{}", prefix_cache_line(options.prefix_caching));
+    println!("{}", spec_line(options.spec.as_ref()));
     if let Some(note) = &pool.note {
         println!("{note}");
     }

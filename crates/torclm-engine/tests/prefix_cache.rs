@@ -254,8 +254,8 @@ fn warm_equals_cold_on_fake() {
         .collect();
     // Nine blocks: each request needs five alone, four running share three and need two more
     // each.
-    let cold = solo(cfg, 128, 9, &requests);
-    let mut warm = core(cached_config(cfg), 128, 9);
+    let cold = solo(cfg.clone(), 128, 9, &requests);
+    let mut warm = core(cached_config(cfg.clone()), 128, 9);
     // The first request alone warms the cache, then all of them together, then all again.
     let (first, _) = run(&mut warm, &requests[..1]);
     assert_eq!(first[0], cold[0]);
@@ -315,7 +315,7 @@ fn run_ids(
 fn the_same_prompt_twice_hits_all_but_its_last_token() {
     let cfg = cached_config(config(4, 64, 64));
     let p = prompt(50, 3);
-    let mut c = core(cfg, 128, 16);
+    let mut c = core(cfg.clone(), 128, 16);
     let (once, reports) = run_ids(&mut c, &[(p.clone(), greedy(Some(5)))]);
     assert!(reports.iter().all(|r| r.cached.is_empty()), "a cold cache");
     let (twice, reports) = run_ids(&mut c, &[(p.clone(), greedy(Some(5)))]);
@@ -334,6 +334,7 @@ fn the_same_prompt_twice_hits_all_but_its_last_token() {
             prompt_tokens: 50,
             completion_tokens: 5,
             cached_tokens: 48,
+            spec: None,
         })
     );
     assert_eq!(c.model_mut().misreads(), 0);
@@ -343,7 +344,7 @@ fn the_same_prompt_twice_hits_all_but_its_last_token() {
 fn a_cancel_keeps_the_prompt_cached() {
     let cfg = cached_config(config(4, 64, 64));
     let p = prompt(40, 1);
-    let mut c = core(cfg, 128, 16);
+    let mut c = core(cfg.clone(), 128, 16);
     let (tx, mut rx) = mpsc::unbounded_channel();
     c.submit(RequestId(1), p.clone(), greedy(None), tx).unwrap();
     c.step().unwrap();
@@ -426,7 +427,7 @@ fn off_is_the_default() {
 fn the_first_token_and_the_end_say_what_the_cache_held() {
     let cfg = cached_config(config(4, 64, 64));
     let p = prompt(40, 2);
-    let mut c = core(cfg, 128, 16);
+    let mut c = core(cfg.clone(), 128, 16);
     let events = |c: &mut EngineCore<PagedFake>, id: u64| {
         let (tx, mut rx) = mpsc::unbounded_channel();
         c.submit(RequestId(id), p.clone(), greedy(Some(3)), tx)
@@ -475,7 +476,7 @@ fn a_salt_shares_only_with_the_same_salt() {
         cache_salt: salt.map(|s| CacheSalt::new(s.to_string()).unwrap()),
         ..greedy(Some(2))
     };
-    let mut c = core(cfg, 128, 32);
+    let mut c = core(cfg.clone(), 128, 32);
     let hit = |c: &mut EngineCore<PagedFake>, salt: Option<&str>| -> usize {
         let (replies, reports) = run_ids(c, &[(p.clone(), salted(salt))]);
         assert_eq!(replies[0].ids.len(), 2);

@@ -7,6 +7,9 @@ use super::stats::Repeats;
 /// Decode steps a decode window times.
 pub const DECODE_STEPS: usize = 128;
 
+/// The most ids a reply workload generates (it ends earlier at an end-of-sequence id).
+pub const REPLY_TOKENS: usize = 512;
+
 /// A prompt the workloads use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PromptSize {
@@ -21,16 +24,29 @@ pub enum PromptSize {
     /// 120,000 to 120,050 tokens: past the 40,960 positions the model is served at without
     /// YaRN.
     K120,
+    /// Rewrite a 30-line Python function with two small changes, the whole function out: the
+    /// reply copies its prompt (speculative decoding's best case).
+    CodeEdit,
+    /// Six supplier records to a JSON array, values copied.
+    JsonExtract,
+    /// A 350-word story: nothing to copy.
+    FreeText,
+    /// A trip-planning question, answered in prose.
+    Chat,
 }
 
 impl PromptSize {
-    /// Every size, shortest first.
-    pub const ALL: [PromptSize; 5] = [
+    /// Every prompt: the sizes, shortest first, then the reply prompts.
+    pub const ALL: [PromptSize; 9] = [
         PromptSize::Short,
         PromptSize::K1,
         PromptSize::K4,
         PromptSize::K32,
         PromptSize::K120,
+        PromptSize::CodeEdit,
+        PromptSize::JsonExtract,
+        PromptSize::FreeText,
+        PromptSize::Chat,
     ];
 
     /// The name in a workload's name.
@@ -41,14 +57,22 @@ impl PromptSize {
             PromptSize::K4 => "4k",
             PromptSize::K32 => "32k",
             PromptSize::K120 => "120k",
+            PromptSize::CodeEdit => "code-edit",
+            PromptSize::JsonExtract => "json-extract",
+            PromptSize::FreeText => "free-text",
+            PromptSize::Chat => "chat",
         }
     }
 
-    /// The token counts a sized prompt must fall in; `None` for [`PromptSize::Short`], which is
-    /// the one-line question as rendered, whatever its length.
+    /// The token counts a sized prompt must fall in; `None` for [`PromptSize::Short`] and the
+    /// reply prompts, each a conversation as rendered, whatever its length.
     pub fn tokens(self) -> Option<RangeInclusive<usize>> {
         match self {
-            PromptSize::Short => None,
+            PromptSize::Short
+            | PromptSize::CodeEdit
+            | PromptSize::JsonExtract
+            | PromptSize::FreeText
+            | PromptSize::Chat => None,
             PromptSize::K1 => Some(1000..=1050),
             PromptSize::K4 => Some(4000..=4050),
             PromptSize::K32 => Some(32_000..=32_050),
@@ -68,6 +92,13 @@ pub enum Workload {
         /// Their prompt.
         prompt: PromptSize,
     },
+    /// One greedy request alone, from its first id to its end (an end-of-sequence id, or
+    /// [`REPLY_TOKENS`] ids): its ids after the first, per second. With
+    /// `--speculative-config`, it speculates; the reply is the same.
+    Reply {
+        /// Its prompt (a reply prompt).
+        prompt: PromptSize,
+    },
     /// One request alone, submit to its first id.
     Ttft {
         /// Its prompt.
@@ -82,13 +113,16 @@ pub enum Workload {
 /// Every workload, in the order they run (the 120K one only when the model is served with
 /// YaRN): the prompts first, so a long decode never warms the GPU before a compute-bound prompt
 /// (M4a S1 measured a 4K prompt 3 % slower right after `decode-b8-4k`).
-pub const ALL: [Workload; 15] = {
-    use PromptSize::{K1, K4, K32, K120, Short};
+pub const ALL: [Workload; 19] = {
+    use PromptSize::{Chat, CodeEdit, FreeText, JsonExtract, K1, K4, K32, K120, Short};
     const fn d(batch: usize, prompt: PromptSize) -> Workload {
         Workload::Decode { batch, prompt }
     }
     const fn t(prompt: PromptSize, warm: bool) -> Workload {
         Workload::Ttft { prompt, warm }
+    }
+    const fn r(prompt: PromptSize) -> Workload {
+        Workload::Reply { prompt }
     }
     [
         t(K4, false),
@@ -106,6 +140,10 @@ pub const ALL: [Workload; 15] = {
         d(8, Short),
         d(8, K1),
         d(8, K4),
+        r(CodeEdit),
+        r(JsonExtract),
+        r(FreeText),
+        r(Chat),
     ]
 };
 
@@ -119,13 +157,16 @@ impl Workload {
                 prompt.label(),
                 if warm { "warm" } else { "cold" }
             ),
+            Workload::Reply { prompt } => prompt.label().to_string(),
         }
     }
 
     /// Its prompt.
     pub fn prompt(&self) -> PromptSize {
         match *self {
-            Workload::Decode { prompt, .. } | Workload::Ttft { prompt, .. } => prompt,
+            Workload::Decode { prompt, .. }
+            | Workload::Ttft { prompt, .. }
+            | Workload::Reply { prompt } => prompt,
         }
     }
 
@@ -133,7 +174,7 @@ impl Workload {
     pub fn batch(&self) -> usize {
         match *self {
             Workload::Decode { batch, .. } => batch,
-            Workload::Ttft { .. } => 1,
+            Workload::Ttft { .. } | Workload::Reply { .. } => 1,
         }
     }
 
@@ -142,6 +183,13 @@ impl Workload {
     /// (about 9 minutes). A warm
     /// prompt's warm-up is the run that fills the cache.
     pub fn repeats(&self) -> Repeats {
+        if let Workload::Reply { .. } = self {
+            // A reply of up to 512 ids: the median of 3 after 1 warm-up.
+            return Repeats {
+                warmups: 1,
+                runs: 3,
+            };
+        }
         let (warmups, runs) = match self.prompt() {
             PromptSize::K32 => (1, 3),
             PromptSize::K120 => (0, 1),
@@ -152,7 +200,8 @@ impl Workload {
 }
 
 /// The workloads a `--workloads` value selects, in the order of [`ALL`]: a comma-separated list
-/// of names ([`Workload::name`]) and groups (`all`, `decode`, `ttft`); `None` is `all`. The
+/// of names ([`Workload::name`]) and groups (`all`, `decode`, `ttft`, `replies`); `None` is
+/// `all`, which holds no reply workload (they measure speculative decoding: name them). The
 /// groups hold the 120K prompt only when `long_context` (the model is served with YaRN at a
 /// context that holds it); naming it without is refused, as is an unknown name.
 pub fn parse_workloads(text: Option<&str>, long_context: bool) -> Result<Vec<Workload>, String> {
@@ -162,9 +211,10 @@ pub fn parse_workloads(text: Option<&str>, long_context: bool) -> Result<Vec<Wor
         let in_group = |w: &Workload| {
             (long_context || !long(w))
                 && match item {
-                    "all" => true,
+                    "all" => !matches!(w, Workload::Reply { .. }),
                     "decode" => matches!(w, Workload::Decode { .. }),
                     "ttft" => matches!(w, Workload::Ttft { .. }),
+                    "replies" => matches!(w, Workload::Reply { .. }),
                     _ => false,
                 }
         };
@@ -185,12 +235,12 @@ pub fn parse_workloads(text: Option<&str>, long_context: bool) -> Result<Vec<Wor
                 matched = true;
             }
         }
-        let group = matches!(item, "all" | "decode" | "ttft");
+        let group = matches!(item, "all" | "decode" | "ttft" | "replies");
         if !matched && !group {
             let names: Vec<String> = ALL.iter().map(Workload::name).collect();
             return Err(format!(
-                "`{item}` is not a workload; give a comma-separated list of all, decode, ttft or \
-                 {}",
+                "`{item}` is not a workload; give a comma-separated list of all, decode, ttft, \
+                 replies or {}",
                 names.join(", ")
             ));
         }
@@ -261,6 +311,23 @@ mod tests {
             names(&parse_workloads(Some("ttft-120k-cold"), true).unwrap()),
             ["ttft-120k-cold"]
         );
+    }
+
+    #[test]
+    fn the_reply_workloads_are_named_or_grouped_never_in_all() {
+        let replies = parse_workloads(Some("replies"), false).unwrap();
+        assert_eq!(
+            names(&replies),
+            ["code-edit", "json-extract", "free-text", "chat"]
+        );
+        assert!(replies.iter().all(|w| w.batch() == 1));
+        assert_eq!(
+            names(&parse_workloads(Some("free-text,decode-b1-short"), false).unwrap()),
+            ["decode-b1-short", "free-text"]
+        );
+        let r = replies[0].repeats();
+        assert_eq!((r.warmups, r.runs), (1, 3));
+        assert_eq!(PromptSize::CodeEdit.tokens(), None);
     }
 
     #[test]

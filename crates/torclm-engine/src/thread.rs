@@ -384,7 +384,7 @@ impl EngineInbox {
     /// returned). Reports ready to [`spawn`] once [`EngineCore::new`] accepted the model.
     pub fn run<S: Step>(mut self, model: S) -> Result<(), EngineError> {
         let _guard = PanicGuard(&self.health);
-        let mut core = EngineCore::new(model, self.config)?;
+        let mut core = EngineCore::new(model, self.config.clone())?;
         core.health = Some(Arc::clone(&self.health));
         self.publish(&core, None);
         // `spawn` waits for this; if it is gone, nobody holds a handle and nothing will come.

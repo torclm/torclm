@@ -21,11 +21,11 @@ fn concurrent_equals_solo_on_fake() {
         (prompt(9, 2), greedy(Some(12))),
         (prompt(13, 3), greedy(Some(12))),
     ];
-    let mut c = core(cfg, 64, 64);
+    let mut c = core(cfg.clone(), 64, 64);
     let (together, _) = run(&mut c, &requests);
     assert_eq!(c.model_mut().misreads(), 0);
     assert_eq!(c.free_blocks(), c.total_blocks());
-    let alone = solo(cfg, 64, 64, &requests);
+    let alone = solo(cfg.clone(), 64, 64, &requests);
     assert_eq!(together, alone);
     for ((p, _), reply) in requests.iter().zip(&together) {
         assert_eq!(reply.end, finished(FinishReason::MaxTokens, p.len(), 12));
@@ -48,19 +48,19 @@ fn preemption_resumes_identically() {
         (prompt(20, 2), sampled(Some(20), 7)),
         (prompt(20, 3), greedy(Some(20))),
     ];
-    let mut c = core(cfg, 96, 6);
+    let mut c = core(cfg.clone(), 96, 6);
     let (together, reports) = run(&mut c, &requests);
     let preemptions: usize = reports.iter().map(|r| r.preempted.len()).sum();
     assert!(preemptions >= 1, "no preemption: {reports:?}");
     assert_eq!(c.model_mut().misreads(), 0);
     assert_eq!(c.free_blocks(), c.total_blocks());
-    assert_eq!(together, solo(cfg, 96, 6, &requests));
+    assert_eq!(together, solo(cfg.clone(), 96, 6, &requests));
 }
 
 #[test]
 fn cancel_while_waiting() {
     let cfg = config(1, 8, 8);
-    let mut c = core(cfg, 64, 64);
+    let mut c = core(cfg.clone(), 64, 64);
     let (tx_a, mut rx_a) = mpsc::unbounded_channel();
     let (tx_b, mut rx_b) = mpsc::unbounded_channel();
     let a = (prompt(5, 1), greedy(Some(10)));
@@ -78,14 +78,14 @@ fn cancel_while_waiting() {
     drain(&mut rx_b, &mut rb);
     assert_eq!(rb.ids, Vec::<u32>::new());
     assert_eq!(rb.end, finished(FinishReason::Cancelled, 5, 0));
-    assert_eq!(ra, solo(cfg, 64, 64, &[a])[0]);
+    assert_eq!(ra, solo(cfg.clone(), 64, 64, &[a])[0]);
     assert_eq!(c.free_blocks(), c.total_blocks());
 }
 
 #[test]
 fn cancel_mid_prefill_frees_blocks() {
     let cfg = config(2, 8, 4);
-    let mut c = core(cfg, 64, 64);
+    let mut c = core(cfg.clone(), 64, 64);
     let a = (prompt(3, 1), greedy(Some(10)));
     let (tx_a, mut rx_a) = mpsc::unbounded_channel();
     let (tx_b, mut rx_b) = mpsc::unbounded_channel();
@@ -112,7 +112,7 @@ fn cancel_mid_prefill_frees_blocks() {
     run_to_idle(&mut c);
     let mut ra = Reply::default();
     drain(&mut rx_a, &mut ra);
-    assert_eq!(ra, solo(cfg, 64, 64, &[a])[0]);
+    assert_eq!(ra, solo(cfg.clone(), 64, 64, &[a])[0]);
     assert_eq!(c.free_blocks(), c.total_blocks());
     assert_eq!(c.model_mut().misreads(), 0);
 }
@@ -120,7 +120,7 @@ fn cancel_mid_prefill_frees_blocks() {
 #[test]
 fn cancel_mid_decode_frees_blocks() {
     let cfg = config(2, 8, 4);
-    let mut c = core(cfg, 64, 64);
+    let mut c = core(cfg.clone(), 64, 64);
     let a = (prompt(6, 1), greedy(Some(20)));
     let (tx_a, mut rx_a) = mpsc::unbounded_channel();
     let (tx_b, mut rx_b) = mpsc::unbounded_channel();
@@ -141,14 +141,14 @@ fn cancel_mid_decode_frees_blocks() {
     run_to_idle(&mut c);
     let mut ra = Reply::default();
     drain(&mut rx_a, &mut ra);
-    assert_eq!(ra, solo(cfg, 64, 64, &[a])[0]);
+    assert_eq!(ra, solo(cfg.clone(), 64, 64, &[a])[0]);
     assert_eq!(c.free_blocks(), c.total_blocks());
 }
 
 #[test]
 fn dropped_receiver_counts_as_cancel() {
     let cfg = config(2, 8, 4);
-    let mut c = core(cfg, 64, 64);
+    let mut c = core(cfg.clone(), 64, 64);
     let a = (prompt(6, 1), greedy(Some(20)));
     let (tx_a, mut rx_a) = mpsc::unbounded_channel();
     let (tx_b, mut rx_b) = mpsc::unbounded_channel();
@@ -171,7 +171,7 @@ fn dropped_receiver_counts_as_cancel() {
     run_to_idle(&mut c);
     let mut ra = Reply::default();
     drain(&mut rx_a, &mut ra);
-    assert_eq!(ra, solo(cfg, 64, 64, &[a])[0]);
+    assert_eq!(ra, solo(cfg.clone(), 64, 64, &[a])[0]);
     assert_eq!(c.free_blocks(), c.total_blocks());
 }
 
@@ -203,7 +203,7 @@ fn submit_refuses_with_numbers() {
     // A pool of 2 blocks (32 tokens) under a context of 64.
     let mut cfg = config(8, 8, 4);
     cfg.block_limit = Some(2);
-    let mut small = core(cfg, 64, 64);
+    let mut small = core(cfg.clone(), 64, 64);
     assert_eq!(small.limits().pool_tokens, 32);
     assert_eq!(
         submit(&mut small, prompt(40, 1), greedy(None)),
@@ -333,7 +333,7 @@ fn stops_at_eos_max_tokens_and_context() {
         tokens.push(id);
     }
     let one = |capacity: usize, cfg: EngineConfig, p: Vec<u32>, o: RequestOptions| {
-        let mut c = core(cfg, capacity, 64);
+        let mut c = core(cfg.clone(), capacity, 64);
         let reply = run(&mut c, &[(p, o)]).0.remove(0);
         assert_eq!(c.free_blocks(), c.total_blocks());
         reply
@@ -344,24 +344,24 @@ fn stops_at_eos_max_tokens_and_context() {
         stop_ids: vec![expected[2]],
         ..greedy(None)
     };
-    let reply = one(64, cfg, p.clone(), eos);
+    let reply = one(64, cfg.clone(), p.clone(), eos);
     assert_eq!(reply.ids, expected, "the stop id is sent");
     assert_eq!(reply.end, finished(FinishReason::Eos, 1, 3));
 
-    let reply = one(64, cfg, p.clone(), greedy(Some(2)));
+    let reply = one(64, cfg.clone(), p.clone(), greedy(Some(2)));
     assert_eq!(reply.ids, expected[..2]);
     assert_eq!(reply.end, finished(FinishReason::MaxTokens, 1, 2));
 
     // Context 8, prompt 5: prompt + reply = 8, ids at positions 5, 6 and 7. Unlimited or more
     // than the context leaves: `ContextFull`; exactly what it leaves: `MaxTokens`.
-    let reply = one(8, cfg, prompt(5, 1), greedy(None));
+    let reply = one(8, cfg.clone(), prompt(5, 1), greedy(None));
     assert_eq!(reply.end, finished(FinishReason::ContextFull, 5, 3));
-    let reply = one(8, cfg, prompt(5, 1), greedy(Some(1000)));
+    let reply = one(8, cfg.clone(), prompt(5, 1), greedy(Some(1000)));
     assert_eq!(reply.end, finished(FinishReason::ContextFull, 5, 3));
-    let reply = one(8, cfg, prompt(5, 1), greedy(Some(3)));
+    let reply = one(8, cfg.clone(), prompt(5, 1), greedy(Some(3)));
     assert_eq!(reply.end, finished(FinishReason::MaxTokens, 5, 3));
     // A prompt of context − 1 tokens still gets one id.
-    let reply = one(8, cfg, prompt(7, 1), greedy(None));
+    let reply = one(8, cfg.clone(), prompt(7, 1), greedy(None));
     assert_eq!(reply.end, finished(FinishReason::ContextFull, 7, 1));
 
     // A pool of one block under a context of 64: the bound is 16.
@@ -375,7 +375,7 @@ fn stops_at_eos_max_tokens_and_context() {
 fn sampled_draws_ignore_companions() {
     let cfg = config(8, 8, 4);
     let target = (prompt(7, 1), sampled(Some(16), 1));
-    let mut c = core(cfg, 64, 64);
+    let mut c = core(cfg.clone(), 64, 64);
     let (together, _) = run(
         &mut c,
         &[
@@ -384,9 +384,9 @@ fn sampled_draws_ignore_companions() {
             (prompt(3, 3), greedy(Some(16))),
         ],
     );
-    let alone = solo(cfg, 64, 64, std::slice::from_ref(&target)).remove(0);
+    let alone = solo(cfg.clone(), 64, 64, std::slice::from_ref(&target)).remove(0);
     assert_eq!(together[1], alone);
-    let greedy_reply = solo(cfg, 64, 64, &[(target.0.clone(), greedy(Some(16)))]).remove(0);
+    let greedy_reply = solo(cfg.clone(), 64, 64, &[(target.0.clone(), greedy(Some(16)))]).remove(0);
     assert_ne!(alone.ids, greedy_reply.ids, "the draws are sampled");
 }
 

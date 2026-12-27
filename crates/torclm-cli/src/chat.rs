@@ -30,7 +30,7 @@ use torclm_server::{Ending, Outcome, PromptError, Reply, TextSide};
 use crate::config::Config;
 use crate::error::CliError;
 use crate::inspect::RunSizing;
-use crate::options::{prefix_cache_line, resolve_precision};
+use crate::options::{prefix_cache_line, resolve_precision, spec_line};
 use crate::serve::{NO_KERNELS, prefix_cache, print_started, start_engine};
 
 /// What the command line asked for.
@@ -104,8 +104,13 @@ pub fn bytes_per_token(weights: u64, shape: &ModelShape, tied: bool) -> u64 {
     weights.saturating_sub(table) + row
 }
 
-/// Runs the command.
-pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError> {
+/// Runs `torclm chat` on the model in `dir`; `spec` is `--speculative-config` (`None`: off).
+pub fn run(
+    dir: &Path,
+    options: Options,
+    spec: Option<torclm_engine::SpecConfig>,
+    config: &Config,
+) -> Result<(), CliError> {
     if !cfg!(feature = "kernels") {
         return Err(CliError::Unsupported(NO_KERNELS.to_string()));
     }
@@ -140,11 +145,13 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
             session.precision,
             session.reproducible,
         )?,
+        spec: spec.clone(),
         ..EngineConfig::default()
     };
     let started = start_engine(dir, &options.hf_overrides, session, engine, precision.lines)?;
     print_started(&started, options.context);
     println!("{}", prefix_cache_line(options.prefix_caching));
+    println!("{}", spec_line(spec.as_ref()));
     let stdin = std::io::stdin();
     let settings = Settings {
         options,

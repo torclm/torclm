@@ -1,0 +1,58 @@
+[
+  {
+    "id": "code-edit",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Here is a Python function:\n\n```python\ndef summarize_orders(orders, currency=\"EUR\", min_total=0.0):\n    \"\"\"Group orders by customer and return per-customer totals, counts and last order date.\"\"\"\n    result = {}\n    for order in orders:\n        if order.get(\"status\") == \"cancelled\":\n            continue\n        customer = order[\"customer_id\"]\n        total = 0.0\n        for line in order[\"lines\"]:\n            price = line[\"unit_price\"]\n            quantity = line[\"quantity\"]\n            discount = line.get(\"discount\", 0.0)\n            total += price * quantity * (1.0 - discount)\n        if order.get(\"currency\", currency) != currency:\n            rate = order.get(\"rate\", 1.0)\n            total = total * rate\n        entry = result.setdefault(customer, {\"total\": 0.0, \"count\": 0, \"last_date\": None})\n        entry[\"total\"] += total\n        entry[\"count\"] += 1\n        date = order[\"date\"]\n        if entry[\"last_date\"] is None or date > entry[\"last_date\"]:\n            entry[\"last_date\"] = date\n    filtered = {}\n    for customer, entry in result.items():\n        if entry[\"total\"] >= min_total:\n            entry[\"total\"] = round(entry[\"total\"], 2)\n            entry[\"average\"] = round(entry[\"total\"] / entry[\"count\"], 2)\n            filtered[customer] = entry\n    return dict(sorted(filtered.items(), key=lambda item: item[1][\"total\"], reverse=True))\n```\n\nRewrite the whole function so that cancelled orders are skipped only when the new parameter `skip_cancelled=True` (default True), and so that the per-customer entry also counts `refunded` orders separately in a `refunded` key. Keep everything else exactly as it is. Output only the complete updated function in one code block."
+      }
+    ],
+    "options": {
+      "enable_thinking": false,
+      "add_generation_prompt": true,
+      "tools": null
+    }
+  },
+  {
+    "id": "json-extract",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Supplier records exported from the procurement system (Q3):\n\nRecord 1. Supplier: Nordwind Logistics GmbH. Contact: Petra Ahlers, procurement lead. Email: p.ahlers@nordwind-logistics.example. Phone: +49 40 5550 1234. City: Hamburg. Contract value: 184,500 EUR. Renewal date: 2027-03-31. Category: freight.\nRecord 2. Supplier: Atelier Sablon SARL. Contact: Julien Marchetti, account manager. Email: julien.marchetti@sablon.example. Phone: +33 4 55 50 67 89. City: Lyon. Contract value: 42,800 EUR. Renewal date: 2027-01-15. Category: packaging.\nRecord 3. Supplier: Brightwater Components Ltd. Contact: Hannah O'Connell, sales director. Email: hoconnell@brightwater-components.example. Phone: +44 161 555 0198. City: Manchester. Contract value: 296,150 GBP. Renewal date: 2026-12-31. Category: electronics.\nRecord 4. Supplier: Costa Verde Alimentos S.A. Contact: Rui Figueiredo, export manager. Email: rui.figueiredo@costaverde.example. Phone: +351 22 555 4410. City: Porto. Contract value: 77,300 EUR. Renewal date: 2027-06-30. Category: food ingredients.\nRecord 5. Supplier: Kestrel Software Oy. Contact: Aino Virtanen, customer success. Email: aino.virtanen@kestrel.example. Phone: +358 9 5550 2277. City: Helsinki. Contract value: 58,000 EUR. Renewal date: 2027-02-28. Category: software licences.\nRecord 6. Supplier: Vasquez & Hijos Metalurgia. Contact: Carmen Vasquez, owner. Email: carmen@vasquezhijos.example. Phone: +34 94 555 3300. City: Bilbao. Contract value: 131,900 EUR. Renewal date: 2027-04-30. Category: metal parts.\n\nExtract every record into a JSON array. Each element must have the keys supplier, contact_name, contact_role, email, phone, city, contract_value (a number), currency, renewal_date and category, with the values copied exactly from the text. Output only the JSON."
+      }
+    ],
+    "options": {
+      "enable_thinking": false,
+      "add_generation_prompt": true,
+      "tools": null
+    }
+  },
+  {
+    "id": "free-text",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Write a short original story (about 350 words) about a lighthouse keeper who finds a message in a bottle that seems to be addressed to her, written in her own handwriting."
+      }
+    ],
+    "options": {
+      "enable_thinking": false,
+      "add_generation_prompt": true,
+      "tools": null
+    }
+  },
+  {
+    "id": "chat",
+    "messages": [
+      {
+        "role": "user",
+        "content": "I am planning a weekend trip to Lisbon in early spring with two friends. We like food, walking and a bit of history, but we do not want a packed schedule. Can you suggest a relaxed two-day plan, with a few tips on getting around and what to eat?"
+      }
+    ],
+    "options": {
+      "enable_thinking": false,
+      "add_generation_prompt": true,
+      "tools": null
+    }
+  }
+]
