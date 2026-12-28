@@ -70,7 +70,7 @@ pub fn serve_request(
 
 /// The target's weights and state with an EAGLE-3 drafter beside them: `weights` plus the
 /// drafter's arena ([`Eagle3Checkpoint::device_bytes`], its embedding table only when it is not
-/// shared), and `spec` with the draft layer set appended in the pool's type
+/// shared), and `spec` with the draft layer set appended (BF16 whatever the pool's type)
 /// ([`StateSpec::with_draft_layer`]). [`serve_request`] over the result counts the drafter's
 /// weights as weights and its KV cache in the pool, at every token slot of it.
 pub fn count_drafter(

@@ -14,13 +14,10 @@
 //! rather than overwrite a shared prefix), and once the step ran each request publishes the
 //! blocks it completed as prompt rows.
 //!
-//! With speculation on ([`EngineConfig::spec`], 0.7.0), every decoding request whose settings
-//! the rejection sampler covers (greedy or sampled, 0.7.0 V8) drafts up to k ids before the plan (k shared under 16 decode rows a step, [`crate::spec::spec_budget`]),
-//! and no prompt chunk shares a step with a speculating request (the scheduler's turns). The
-//! step computes each request's last token and drafts as consecutive decode rows, each a logit row, and the request emits the drafts the model
-//! agrees with (its greedy ids, or the rejection sampler's test) and the model's next id, stopping where the plain decoder stops. The drafts are
-//! clamped first so that no row reaches a position plain decoding would not write and no id is
-//! emitted past `max_tokens` or the bound.
+//! With speculation on ([`EngineConfig::spec`]), covered decoding requests draft up to k ids
+//! ([`crate::spec::spec_budget`]; EAGLE-3 around the plan, [`crate::spec::eagle3`]), verified as
+//! consecutive logit rows; a request emits the drafts the model agrees with and its next id,
+//! stopping where the plain decoder stops ([`crate::spec`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,7 +30,6 @@ use crate::config::{ConfigError, EngineConfig};
 use crate::events::{Event, FinishReason, Health, Limits, RequestOptions, SubmitError};
 use crate::request::{Queue, Seq};
 use crate::scheduler::{Plan, build_batch, schedule};
-use crate::spec::SpecConfig;
 use crate::thread::HealthCell;
 use crate::{EngineError, Step};
 
@@ -44,7 +40,7 @@ mod spec;
 use next::{Choice, next_id};
 use phases::Lap;
 pub use phases::PhaseTimes;
-use spec::{Speculation, verify};
+use spec::{Eagle3State, Speculation, verify};
 
 /// What one step did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -97,6 +93,8 @@ pub struct EngineCore<S: Step> {
     pub(crate) health: Option<Arc<HealthCell>>,
     /// The host phase times, when the bench asked for them.
     phases: Option<PhaseTimes>,
+    /// The EAGLE-3 drafter's state, when the engine speculates with it.
+    eagle: Option<Eagle3State>,
 }
 
 impl<S: Step> EngineCore<S> {
@@ -107,11 +105,7 @@ impl<S: Step> EngineCore<S> {
     /// ([`ConfigError::RunningAboveModel`]).
     pub fn new(model: S, config: EngineConfig) -> Result<EngineCore<S>, EngineError> {
         config.check()?;
-        if let Some(SpecConfig::Eagle3 { .. }) = config.spec {
-            return Err(EngineError::Options(
-                "speculative method eagle3 is not available in this version; use ngram".to_string(),
-            ));
-        }
+        let eagle = Eagle3State::for_config(&config, model.draft_head())?;
         if config.step_rows != model.max_rows() {
             return Err(ConfigError::StepRowsDiffer {
                 step_rows: config.step_rows,
@@ -151,6 +145,7 @@ impl<S: Step> EngineCore<S> {
             failed: false,
             health: None,
             phases: None,
+            eagle,
         })
     }
 
@@ -285,9 +280,14 @@ impl<S: Step> EngineCore<S> {
             report.finished.push(id);
         }
 
+        // The EAGLE-3 catch-up over the last step's rows, before anything changes the tables.
+        if let Err(e) = self.catch_up() {
+            return Err(self.fail(e));
+        }
         self.draft();
         let plan = schedule(&mut self.queue, &mut self.alloc, &self.config);
         report.preempted.clone_from(&plan.preempted);
+        self.release_preempted(&plan.preempted);
         report.cached.clone_from(&plan.cached);
         for &id in &plan.never_fits {
             // The scheduler released its blocks and dropped its `Seq`; only the reply is left.
@@ -315,10 +315,14 @@ impl<S: Step> EngineCore<S> {
             return Err(self.fail(e));
         }
 
+        if let Err(e) = self.chain(&plan) {
+            return Err(self.fail(e));
+        }
         let batch = match build_batch(&self.queue, &plan) {
             Ok(batch) => batch,
             Err(e) => return Err(self.fail(e.into())),
         };
+        self.record_rows(&plan);
         if let Err(e) = check_writes(&self.queue, &plan, &self.alloc) {
             return Err(self.fail(e));
         }
@@ -515,6 +519,9 @@ impl<S: Step> EngineCore<S> {
         let Some(request) = self.requests.remove(&id) else {
             return;
         };
+        if let (Some(eagle), Some(slot)) = (&mut self.eagle, request.spec.as_ref()) {
+            eagle.free.extend(slot.slot());
+        }
         let event = match ending {
             Ending::Finished(reason) => Event::Finished {
                 reason,

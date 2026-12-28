@@ -53,25 +53,26 @@ impl<T: DeviceCopy> DerefMut for PrefixMut<'_, T> {
     }
 }
 
-/// The view of the first `len` values of `buffer`, or the refusal when it holds fewer.
+/// The view of the `len` values of `buffer` from `start`, or the refusal when it holds fewer.
 fn view<T: DeviceCopy + AnyBitPattern>(
     buffer: &DeviceBuffer<T>,
+    start: usize,
     len: usize,
 ) -> Result<DeviceBuffer<T>, GpuError> {
-    if len > buffer.len() {
+    if start.checked_add(len).is_none_or(|end| end > buffer.len()) {
         return Err(GpuError::KernelLaunch {
             kernel: "prefix",
             detail: format!(
-                "the first {len} values of a buffer of {} were asked for",
+                "{len} values from {start} of a buffer of {} were asked for",
                 buffer.len()
             ),
         });
     }
-    let driver = || GpuError::driver("viewing the start of a buffer");
-    // `len <= buffer.len()`, whose bytes fit `usize` (it was allocated).
+    let driver = || GpuError::driver("viewing part of a buffer");
+    // `start + len <= buffer.len()`, whose bytes fit `usize` (it was allocated).
     let storage = buffer
         .storage()
-        .slice_bytes(0, len * size_of::<T>())
+        .slice_bytes(start * size_of::<T>(), len * size_of::<T>())
         .map_err(driver())?;
     // SAFETY: the contract of `from_storage_copy` (that of `from_storage`, plus `T: DeviceCopy`
     // for no interior mutability), point by point.
@@ -79,9 +80,9 @@ fn view<T: DeviceCopy + AnyBitPattern>(
     //   allocation a valid `T`, written or not, so a read yields an arbitrary but valid value,
     //   never undefined behaviour.
     // - Validity across aliases: the only handles are `buffer` and its views, all typed `T`.
-    // - `storage` is the first `len · size_of::<T>()` bytes of `buffer`'s allocation
-    //   (`slice_bytes` checks the range), `len` values of `T`, starting where `buffer` starts, so
-    //   aligned for `T` (the constructor checks both again).
+    // - `storage` is `len · size_of::<T>()` bytes of `buffer`'s allocation from value `start`
+    //   (`slice_bytes` checks the range), `len` values of `T` at a whole number of values from
+    //   where `buffer` starts, so aligned for `T` (the constructor checks both again).
     // - Raw accesses obey the access-exclusion contract: the view shares the allocation's access
     //   tracker, so a launch through it is ordered with any other cuda-core access to the buffer.
     // Ownership: the view holds a reference-counted handle to the allocation, so dropping it frees
@@ -99,7 +100,7 @@ pub fn prefix<T: DeviceCopy + AnyBitPattern>(
     len: usize,
 ) -> Result<Prefix<'_, T>, GpuError> {
     Ok(Prefix {
-        buffer: view(buffer, len)?,
+        buffer: view(buffer, 0, len)?,
         _parent: PhantomData,
     })
 }
@@ -111,7 +112,35 @@ pub fn prefix_mut<T: DeviceCopy + AnyBitPattern>(
     len: usize,
 ) -> Result<PrefixMut<'_, T>, GpuError> {
     Ok(PrefixMut {
-        buffer: view(buffer, len)?,
+        buffer: view(buffer, 0, len)?,
+        _parent: PhantomData,
+    })
+}
+
+/// The `len` values of `buffer` from value `start`, as a buffer of exactly `len` values sharing
+/// its memory (as [`prefix`]): a launcher's input that is a later part of a buffer. Refused when
+/// `buffer` holds fewer than `start + len`. The kernels' vector loads need the view aligned as
+/// the buffer is: a caller keeps `start · size_of::<T>()` a multiple of 16.
+pub fn range<T: DeviceCopy + AnyBitPattern>(
+    buffer: &DeviceBuffer<T>,
+    start: usize,
+    len: usize,
+) -> Result<Prefix<'_, T>, GpuError> {
+    Ok(Prefix {
+        buffer: view(buffer, start, len)?,
+        _parent: PhantomData,
+    })
+}
+
+/// [`range`], to write through: a launcher's output that lands in `len` values of `buffer` from
+/// value `start` (one plane of a buffer of several, 0.7.0's EAGLE-3 rows).
+pub fn range_mut<T: DeviceCopy + AnyBitPattern>(
+    buffer: &mut DeviceBuffer<T>,
+    start: usize,
+    len: usize,
+) -> Result<PrefixMut<'_, T>, GpuError> {
+    Ok(PrefixMut {
+        buffer: view(buffer, start, len)?,
         _parent: PhantomData,
     })
 }

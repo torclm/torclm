@@ -527,6 +527,8 @@ impl Forward for Qwen3Forward {
         let rows = batch.rows().len();
         for i in layers.clone() {
             let next = (i + 1 < layers.end).then_some(i + 1);
+            // The stream entering layer `i`, for an EAGLE-3 drafter (a no-op unless it reads it).
+            run.ws.capture_aux(run.gpu, run.kernels, i, rows)?;
             self.layer(run, rows, i, i > layers.start, next)?;
         }
         Ok(())

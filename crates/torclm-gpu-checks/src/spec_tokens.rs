@@ -245,3 +245,30 @@ pub fn check(
         Err(failures.join("; "))
     }
 }
+
+/// The check when `selected` picks it; true when it failed.
+pub fn run(
+    gpu: &Gpu,
+    model_dir: Option<&str>,
+    oracle_dir: Option<&str>,
+    tolerances: Option<&str>,
+    selected: &dyn Fn(&str) -> bool,
+) -> bool {
+    if !selected(NAME) {
+        return false;
+    }
+    let (Some(model), Some(oracles), Some(tol)) = (model_dir, oracle_dir, tolerances) else {
+        println!("INFO {NAME} skipped: needs --model-dir, --oracle-dir and --tolerances");
+        return false;
+    };
+    match check(gpu, Path::new(model), Path::new(oracles), Path::new(tol)) {
+        Ok(()) => {
+            println!("PASS {NAME}");
+            false
+        }
+        Err(e) => {
+            println!("FAIL {NAME}: {e}");
+            true
+        }
+    }
+}

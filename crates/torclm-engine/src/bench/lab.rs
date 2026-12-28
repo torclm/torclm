@@ -61,6 +61,14 @@ impl Step for Borrowed<'_, '_> {
         self.session.step_choices(batch)
     }
 
+    fn draft_head(&self) -> Option<crate::spec::DraftLimits> {
+        self.session.draft_head()
+    }
+
+    fn draft(&mut self, pass: &crate::spec::DraftPass) -> Result<Vec<Option<u32>>, EngineError> {
+        self.session.draft(pass)
+    }
+
     fn capacity(&self) -> usize {
         self.session.capacity()
     }
@@ -480,6 +488,14 @@ impl Step for &mut Timed<'_, '_> {
         let out = self.session.step_choices(batch)?;
         self.steps_ms.push(started.elapsed().as_secs_f64() * 1e3);
         Ok(out)
+    }
+
+    fn draft_head(&self) -> Option<crate::spec::DraftLimits> {
+        self.session.draft_head()
+    }
+
+    fn draft(&mut self, pass: &crate::spec::DraftPass) -> Result<Vec<Option<u32>>, EngineError> {
+        self.session.draft(pass)
     }
 
     fn capacity(&self) -> usize {

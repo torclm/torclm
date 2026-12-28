@@ -14,10 +14,11 @@ pub struct SpecArgs {
     /// Speculative decoding as a JSON object, as in vLLM: `{"method": "ngram",
     /// "num_speculative_tokens": 8}` (1 to 15 drafts a step; `prompt_lookup_min` and
     /// `prompt_lookup_max`, default 2 and 4, are the n-gram sizes looked up in the prompt and the
-    /// reply). Greedy requests only; a reply is the same with it or without. Off when not given;
-    /// nothing is downloaded. Any other key is refused. `{"method": "eagle3", "model": "<folder
-    /// or hub id>", "num_speculative_tokens": 3}` is loaded and checked by `torclm load` only in
-    /// this version.
+    /// reply). A greedy reply is the same with it or without; a sampled one keeps its
+    /// distribution. Off when not given; nothing is downloaded. Any other key is refused.
+    /// `{"method": "eagle3", "model": "<folder or hub id>", "num_speculative_tokens": 3}` drafts
+    /// with an EAGLE-3 head beside the model (a folder, or the hub id the model's family pins,
+    /// fetched at its pinned revision).
     #[arg(long, value_name = "JSON", value_parser = spec_arg)]
     speculative_config: Option<SpecConfig>,
 }
@@ -27,17 +28,9 @@ fn spec_arg(text: &str) -> Result<SpecConfig, String> {
 }
 
 impl SpecArgs {
-    /// The configuration, refused before any load when this version cannot run it (`eagle3`
-    /// is loaded by `torclm load` only, and runs later).
+    /// The configuration (`None`: off).
     pub fn config(&self) -> Result<Option<SpecConfig>, CliError> {
-        match &self.speculative_config {
-            Some(SpecConfig::Eagle3 { .. }) => Err(CliError::Usage(
-                "--speculative-config: method `eagle3` does not run in this version (`torclm \
-                 load` loads and checks its drafter); use `ngram`"
-                    .to_string(),
-            )),
-            other => Ok(other.clone()),
-        }
+        Ok(self.speculative_config.clone())
     }
 
     /// For `torclm load`: the `model` of an `eagle3` configuration (`None` without one); an
@@ -138,7 +131,10 @@ mod tests {
         ])
         .unwrap()
         .spec;
-        assert!(matches!(eagle.config(), Err(CliError::Usage(m)) if m.contains("eagle3")));
+        assert!(matches!(
+            eagle.config(),
+            Ok(Some(SpecConfig::Eagle3 { k: 3, .. }))
+        ));
         // `torclm load` takes the drafter's model, and refuses n-gram (nothing to load).
         assert_eq!(eagle.drafter_model().unwrap(), Some("a/b"));
         assert_eq!(off.drafter_model().unwrap(), None);

@@ -109,6 +109,7 @@ pub fn run(
     dir: &Path,
     options: Options,
     spec: Option<torclm_engine::SpecConfig>,
+    drafter: Option<torclm_model::eagle3::Eagle3Checkpoint>,
     config: &Config,
 ) -> Result<(), CliError> {
     if !cfg!(feature = "kernels") {
@@ -148,7 +149,14 @@ pub fn run(
         spec: spec.clone(),
         ..EngineConfig::default()
     };
-    let started = start_engine(dir, &options.hf_overrides, session, engine, precision.lines)?;
+    let started = start_engine(
+        dir,
+        &options.hf_overrides,
+        session,
+        engine,
+        precision.lines,
+        drafter,
+    )?;
     print_started(&started, options.context);
     println!("{}", prefix_cache_line(options.prefix_caching));
     println!("{}", spec_line(spec.as_ref()));

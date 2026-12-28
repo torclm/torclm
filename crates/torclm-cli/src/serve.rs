@@ -36,7 +36,7 @@ use crate::options::{output_cap_line, prefix_cache_line, resolve_precision, spec
 use crate::pool::{kv_pool_tokens, pool_bytes};
 
 /// What the command line asked for.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Options {
     /// The address to listen on.
     pub host: IpAddr,
@@ -74,6 +74,8 @@ pub struct Options {
     pub launch: LaunchOptions,
     /// `--speculative-config` (`None`: off).
     pub spec: Option<torclm_engine::SpecConfig>,
+    /// The EAGLE-3 drafter `spec` names, checked against the model (`None` for any other).
+    pub drafter: Option<torclm_model::eagle3::Eagle3Checkpoint>,
     /// The prefix cache (`--enable-prefix-caching`, the default).
     pub prefix_caching: bool,
     /// The start-up line naming the vLLM-only options given, if any.
@@ -123,6 +125,7 @@ pub fn start_engine(
     session: SessionOptions,
     config: EngineConfig,
     precision_lines: Vec<String>,
+    drafter: Option<torclm_model::eagle3::Eagle3Checkpoint>,
 ) -> Result<Started, CliError> {
     let family = torclm_families::open_with(dir, overrides)?;
     let position_note = family.position_note();
@@ -147,7 +150,14 @@ pub fn start_engine(
         let gpu = Gpu::open(0)?;
         let family = torclm_families::open_with(&dir, &overrides)?;
         let shape = *family.shape();
-        let session = Session::open_with(&gpu, &dir, family, &session, &mut log_open())?;
+        let session = Session::open_with_drafter(
+            &gpu,
+            &dir,
+            family,
+            &session,
+            drafter.as_ref(),
+            &mut log_open(),
+        )?;
         let _ = facts_tx.send((
             *session.plan(),
             *session.load_stats(),
@@ -377,6 +387,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         session,
         engine_config,
         precision.lines,
+        options.drafter.clone(),
     )?;
     print_started(&started, max_model_len);
     println!(

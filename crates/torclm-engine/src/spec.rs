@@ -12,16 +12,20 @@
 //!   rejection sampler covers ([`covers`]), the drafts a step allows ([`spec_budget`]), and the
 //!   counts a request keeps ([`SpecStats`]).
 //! - [`reject`]: the rejection sampler ([`accept`]).
+//! - [`eagle3`]: the EAGLE-3 drafter's passes (0.7.0 V11): which rows catch up after a step, and
+//!   the chained drafts ([`DraftPass`], run by [`Step::draft`](crate::Step::draft)).
 //!
 //! The engine core runs the verify steps ([`crate::EngineCore`]): off unless configured, for
 //! every decoding request whose settings are covered, in batches (0.7.0 V7).
 
 pub mod config;
 pub mod driver;
+pub mod eagle3;
 pub mod ngram;
 pub mod reject;
 
 pub use config::{SpecConfig, SpecConfigError};
 pub use driver::{SpecStats, accept_greedy, covers, spec_budget};
+pub use eagle3::{DraftLimits, DraftPass, DraftSource};
 pub use ngram::{Drafter, NgramDrafter};
 pub use reject::{Draft, Draws, accept, accept_each};

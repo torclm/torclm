@@ -412,6 +412,7 @@ fn run(command: Command) -> Result<(), CliError> {
             let spec = spec.config()?;
             let config = Config::from_env()?;
             let model = model(value.value(), &hub, &config.hub)?;
+            let drafter = load::drafter_for(spec.as_ref(), &model.dir, hub.offline, &config)?;
             chat::run(
                 &model.dir,
                 chat::Options {
@@ -426,6 +427,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     launch: launch.options(),
                 },
                 spec,
+                drafter,
                 &config,
             )
         }
@@ -447,6 +449,7 @@ fn run(command: Command) -> Result<(), CliError> {
             let spec = spec.config()?;
             let config = Config::from_env()?;
             let model = model(value.value(), &hub, &config.hub)?;
+            let drafter = load::drafter_for(spec.as_ref(), &model.dir, hub.offline, &config)?;
             bench::run(
                 &model,
                 bench::Options {
@@ -457,6 +460,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     precision,
                     launch: launch.options(),
                     spec,
+                    drafter,
                     workloads,
                     csv,
                     note,
@@ -491,6 +495,7 @@ fn run(command: Command) -> Result<(), CliError> {
             let spec = spec.config()?;
             let config = Config::from_env()?;
             let model = model(value.value(), &hub, &config.hub)?;
+            let drafter = load::drafter_for(spec.as_ref(), &model.dir, hub.offline, &config)?;
             let served_model_name = served_model_name
                 .or(model.hub_id)
                 .or_else(|| hub::cache_snapshot_id(&model.dir));
@@ -514,6 +519,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     precision,
                     launch: launch.options(),
                     spec,
+                    drafter,
                     prefix_caching: prefix_caching.on(),
                     vllm_note: vllm.note(),
                 },
