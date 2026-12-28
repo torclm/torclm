@@ -233,8 +233,8 @@ fn rejected_drafts_never_published() {
 
 #[test]
 fn greedy_requests_speculate_together() {
-    // 2, 4 and 8 greedy requests together (one sampled beside them, which takes no drafts):
-    // each greedy reply is its plain reply alone, and the batch keeps drafts.
+    // 2, 4 and 8 greedy requests together, one sampled beside them (which speculates too since
+    // 0.7.0 V8): each reply is its plain reply alone, and the batch keeps drafts.
     for n in [2, 4, 8] {
         for k in [1, 3, 8] {
             let mut requests: Vec<(Vec<u32>, RequestOptions)> = (0..n)
@@ -246,12 +246,11 @@ fn greedy_requests_speculate_together() {
             let (together, _) = run(&mut c, &requests);
             let alone = solo(cfg, 256, 128, &requests);
             let mut accepted = 0;
-            for (t, a) in together.iter().zip(&alone).take(n) {
+            for (t, a) in together.iter().zip(&alone) {
                 let (got, stats) = split(t);
                 assert_eq!(&got, a, "{n} requests, k {k}");
-                accepted += stats.expect("a greedy request speculates").accepted;
+                accepted += stats.expect("every request speculates").accepted;
             }
-            assert_eq!(split(&together[n]).1, None, "the sampled request");
             assert!(accepted > 0, "{n} requests, k {k}: no draft kept");
             assert_eq!(c.model_mut().misreads(), 0);
             assert_eq!(c.free_blocks(), c.total_blocks());
@@ -351,6 +350,131 @@ fn speculation_beside_a_prefill_in_a_tiny_pool_never_stops_the_engine() {
                 "k {k}: no preemption"
             );
             assert_eq!(c.free_blocks(), c.total_blocks());
+        }
+    }
+}
+
+/// Sampling settings for the rejection sampler's engine tests: temperature, top-k, top-p,
+/// presence and frequency penalties, seed.
+fn sampling(t: f32, k: usize, p: f32, presence: f32, frequency: f32, seed: u64) -> RequestOptions {
+    RequestOptions {
+        max_tokens: Some(40),
+        sampling: torclm_engine::Sampling {
+            temperature: t,
+            top_k: k,
+            top_p: p,
+            presence_penalty: presence,
+            frequency_penalty: frequency,
+            seed,
+        },
+        ..RequestOptions::default()
+    }
+}
+
+/// The settings the sampled tests run: near-greedy (drafts kept), the checkpoint's (temperature
+/// 0.6, top-k 20, top-p 0.95), hot with a nucleus, penalties, and greedy with penalties (on the
+/// host: the penalties move the argmax).
+fn settings(seed: u64) -> Vec<RequestOptions> {
+    vec![
+        sampling(0.1, 0, 1.0, 0.0, 0.0, seed),
+        sampling(0.6, 20, 0.95, 0.0, 0.0, seed),
+        sampling(1.5, 0, 0.8, 0.0, 0.0, seed),
+        sampling(0.3, 5, 0.9, 0.4, 0.2, seed),
+        sampling(0.0, 0, 1.0, 0.0, 0.05, seed),
+    ]
+}
+
+/// A sampled request with a seed, alone or beside others, with speculation (k 1, 3, 8): the same
+/// reply every run, and the plain sampler's reply for that seed, id for id (n-gram drafts are
+/// point masses: the test keeps a draft exactly when the plain draw equals it). Drafts are kept
+/// over the set, so the rejection path runs both ways.
+#[test]
+fn seeded_request_reproduces() {
+    let cfg = config(16, 64, 16);
+    let mut accepted = 0;
+    let mut rejected = 0;
+    for seed in [1, 42, 9_999] {
+        for options in settings(seed) {
+            let requests = vec![(trap(9, seed as u32), options.clone())];
+            let plain = solo(cfg.clone(), 256, 128, &requests);
+            for k in [1, 3, 8] {
+                let mut first = None;
+                for _ in 0..2 {
+                    let mut c = engine(with_spec(&cfg, k), 256, 128);
+                    let (replies, _) = run(&mut c, &requests);
+                    let (got, stats) = split(&replies[0]);
+                    let stats = stats.expect("a covered request speculates");
+                    assert_eq!(got, plain[0], "seed {seed} k {k} {:?}", options.sampling);
+                    assert_eq!(
+                        *first.get_or_insert(stats),
+                        stats,
+                        "counts differ between runs"
+                    );
+                    assert_eq!(c.model_mut().misreads(), 0);
+                    assert_eq!(c.free_blocks(), c.total_blocks());
+                }
+                let stats = first.expect("a run");
+                accepted += stats.accepted;
+                rejected += stats.drafted - stats.accepted;
+            }
+        }
+        // Beside three others (greedy and sampled): the same reply.
+        let mut requests: Vec<(Vec<u32>, RequestOptions)> = settings(seed)
+            .into_iter()
+            .enumerate()
+            .map(|(i, o)| (trap(9 + i, seed as u32 + i as u32), o))
+            .collect();
+        requests.push((trap(12, 3), greedy(Some(25))));
+        let alone = solo(cfg.clone(), 256, 128, &requests);
+        let mut c = engine(with_spec(&cfg, 3), 256, 128);
+        let (together, _) = run(&mut c, &requests);
+        for (t, a) in together.iter().zip(&alone) {
+            assert_eq!(&split(t).0, a, "seed {seed} together");
+        }
+    }
+    assert!(accepted > 0, "no draft kept");
+    assert!(rejected > 0, "no draft rejected");
+}
+
+/// Request options that want a row's own view per id (forced ids, log-probabilities, captured
+/// logits) run without drafts beside speculating requests: no counts, the plain reply.
+#[test]
+fn uncovered_settings_run_without_drafts() {
+    let cfg = config(16, 64, 16);
+    let forced = RequestOptions {
+        max_tokens: Some(12),
+        forced: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ..RequestOptions::default()
+    };
+    let logprobs = RequestOptions {
+        top_logprobs: 3,
+        ..sampling(0.6, 20, 0.95, 0.0, 0.0, 5)
+    };
+    let captured = RequestOptions {
+        capture_logits: true,
+        ..greedy(Some(30))
+    };
+    let requests = vec![
+        (trap(9, 1), forced),
+        (trap(10, 2), logprobs),
+        (trap(11, 3), captured),
+        (trap(12, 4), sampling(0.1, 0, 1.0, 0.0, 0.0, 8)),
+    ];
+    let alone = solo(cfg.clone(), 256, 128, &requests);
+    for k in [1, 8] {
+        let mut c = engine(with_spec(&cfg, k), 256, 128);
+        let (together, _) = run(&mut c, &requests);
+        for (i, (t, a)) in together.iter().zip(&alone).enumerate() {
+            let (got, stats) = split(t);
+            assert_eq!(&got, a, "request {i} k {k}");
+            if i < 3 {
+                assert_eq!(stats, None, "request {i} took drafts");
+            } else {
+                assert!(
+                    stats.is_some_and(|s| s.drafted > 0),
+                    "the covered one drafts"
+                );
+            }
         }
     }
 }

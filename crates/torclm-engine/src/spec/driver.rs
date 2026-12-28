@@ -3,6 +3,26 @@
 
 use torclm_model::RequestId;
 
+use crate::sample::Sampling;
+
+/// Whether the rejection sampler ([`super::reject`]) covers sampling settings `s`, so a request
+/// with them may take drafts. It covers the settings the plain sampler takes once resolved
+/// ([`Sampling::resolve`]): temperature in `[0, 2]` (0 greedy), top-k, top-p in `(0, 1]`, both
+/// penalties in `[-2, 2]` and the seed, since each verify row's distribution is the plain
+/// sampler's ([`crate::sample::probabilities`]). Anything else (a value no request resolves
+/// to) runs without drafts. Request options outside the sampling settings that need a row per id
+/// (forced ids, log-probabilities, captured logits) also run without drafts (the engine's own
+/// test).
+pub fn covers(s: &Sampling) -> bool {
+    let penalty = |x: f32| (-2.0..=2.0).contains(&x);
+    s.temperature.is_finite()
+        && (0.0..=2.0).contains(&s.temperature)
+        && s.top_p > 0.0
+        && s.top_p <= 1.0
+        && penalty(s.presence_penalty)
+        && penalty(s.frequency_penalty)
+}
+
 /// A speculating request's counts, sent with its end ([`Event::Finished`](crate::Event)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpecStats {
@@ -135,6 +155,47 @@ pub(crate) fn verify_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covers_every_resolved_setting_and_nothing_else() {
+        let base = Sampling {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            presence_penalty: 1.5,
+            frequency_penalty: -0.5,
+            seed: 7,
+        };
+        assert!(covers(&base));
+        for t in [0.0, 2.0] {
+            assert!(covers(&Sampling {
+                temperature: t,
+                ..base
+            }));
+        }
+        let outside = [
+            Sampling {
+                temperature: f32::NAN,
+                ..base
+            },
+            Sampling {
+                temperature: 2.5,
+                ..base
+            },
+            Sampling { top_p: 0.0, ..base },
+            Sampling {
+                presence_penalty: 3.0,
+                ..base
+            },
+            Sampling {
+                frequency_penalty: f32::INFINITY,
+                ..base
+            },
+        ];
+        for s in outside {
+            assert!(!covers(&s), "{s:?}");
+        }
+    }
 
     #[test]
     fn accept_greedy_table() {

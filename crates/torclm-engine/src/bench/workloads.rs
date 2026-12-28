@@ -95,12 +95,15 @@ pub enum Workload {
     /// Greedy requests of the same prompt (one alone, or `batch` together: `code-edit-b4`),
     /// from the first id to the last end (an end-of-sequence id, or [`REPLY_TOKENS`] ids): their
     /// ids after each one's first, per second. With `--speculative-config`, they speculate; the
-    /// replies are the same.
+    /// replies are the same. `sampled` (`chat-sampled`, 0.7.0 V8): one request sampled with the
+    /// checkpoint's defaults and seed 0, so every run gives the same reply.
     Reply {
         /// Requests together.
         batch: usize,
         /// Their prompt (a reply prompt).
         prompt: PromptSize,
+        /// Sampled with the checkpoint's defaults (seed 0) instead of greedy.
+        sampled: bool,
     },
     /// One request alone, submit to its first id.
     Ttft {
@@ -116,7 +119,7 @@ pub enum Workload {
 /// Every workload, in the order they run (the 120K one only when the model is served with
 /// YaRN): the prompts first, so a long decode never warms the GPU before a compute-bound prompt
 /// (M4a S1 measured a 4K prompt 3 % slower right after `decode-b8-4k`).
-pub const ALL: [Workload; 20] = {
+pub const ALL: [Workload; 21] = {
     use PromptSize::{Chat, CodeEdit, FreeText, JsonExtract, K1, K4, K32, K120, Short};
     const fn d(batch: usize, prompt: PromptSize) -> Workload {
         Workload::Decode { batch, prompt }
@@ -125,7 +128,11 @@ pub const ALL: [Workload; 20] = {
         Workload::Ttft { prompt, warm }
     }
     const fn r(prompt: PromptSize) -> Workload {
-        Workload::Reply { batch: 1, prompt }
+        Workload::Reply {
+            batch: 1,
+            prompt,
+            sampled: false,
+        }
     }
     [
         t(K4, false),
@@ -150,6 +157,12 @@ pub const ALL: [Workload; 20] = {
         Workload::Reply {
             batch: 4,
             prompt: CodeEdit,
+            sampled: false,
+        },
+        Workload::Reply {
+            batch: 1,
+            prompt: Chat,
+            sampled: true,
         },
     ]
 };
@@ -164,8 +177,16 @@ impl Workload {
                 prompt.label(),
                 if warm { "warm" } else { "cold" }
             ),
-            Workload::Reply { batch: 1, prompt } => prompt.label().to_string(),
-            Workload::Reply { batch, prompt } => format!("{}-b{batch}", prompt.label()),
+            Workload::Reply {
+                batch: 1,
+                prompt,
+                sampled,
+            } => format!(
+                "{}{}",
+                prompt.label(),
+                if sampled { "-sampled" } else { "" }
+            ),
+            Workload::Reply { batch, prompt, .. } => format!("{}-b{batch}", prompt.label()),
         }
     }
 
@@ -222,7 +243,14 @@ pub fn parse_workloads(text: Option<&str>, long_context: bool) -> Result<Vec<Wor
                     "all" => !matches!(w, Workload::Reply { .. }),
                     "decode" => matches!(w, Workload::Decode { .. }),
                     "ttft" => matches!(w, Workload::Ttft { .. }),
-                    "replies" => matches!(w, Workload::Reply { batch: 1, .. }),
+                    "replies" => matches!(
+                        w,
+                        Workload::Reply {
+                            batch: 1,
+                            sampled: false,
+                            ..
+                        }
+                    ),
                     _ => false,
                 }
         };
@@ -341,6 +369,10 @@ mod tests {
         assert_eq!(names(&b4), ["code-edit-b4"]);
         assert_eq!(b4[0].batch(), 4);
         assert_eq!(b4[0].prompt(), PromptSize::CodeEdit);
+        // The sampled chat reply: named only.
+        let sampled = parse_workloads(Some("chat-sampled"), false).unwrap();
+        assert_eq!(names(&sampled), ["chat-sampled"]);
+        assert!(matches!(sampled[0], Workload::Reply { sampled: true, .. }));
     }
 
     #[test]

@@ -302,6 +302,7 @@ fn reply(spec: Option<SpecStats>, k: usize) -> Line {
         workload: Workload::Reply {
             batch: 1,
             prompt: PromptSize::CodeEdit,
+            sampled: false,
         },
         prompt_tokens: 512,
         measured: Measured::Reply {
@@ -311,6 +312,7 @@ fn reply(spec: Option<SpecStats>, k: usize) -> Line {
             spec,
             method: spec.map(|_| "ngram"),
             k,
+            sampled: false,
         },
     }
 }

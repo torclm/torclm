@@ -14,11 +14,11 @@
 //! rather than overwrite a shared prefix), and once the step ran each request publishes the
 //! blocks it completed as prompt rows.
 //!
-//! With speculation on ([`EngineConfig::spec`], 0.7.0), every greedy decoding request drafts up
-//! to k ids before the plan (k shared under 16 decode rows a step, [`crate::spec::spec_budget`]),
+//! With speculation on ([`EngineConfig::spec`], 0.7.0), every decoding request whose settings
+//! the rejection sampler covers (greedy or sampled, 0.7.0 V8) drafts up to k ids before the plan (k shared under 16 decode rows a step, [`crate::spec::spec_budget`]),
 //! and no prompt chunk shares a step with a speculating request (the scheduler's turns). The
 //! step computes each request's last token and drafts as consecutive decode rows, each a logit row, and the request emits the drafts the model
-//! agrees with and the model's next id, stopping where the plain decoder stops. The drafts are
+//! agrees with (its greedy ids, or the rejection sampler's test) and the model's next id, stopping where the plain decoder stops. The drafts are
 //! clamped first so that no row reaches a position plain decoding would not write and no id is
 //! emitted past `max_tokens` or the bound.
 
