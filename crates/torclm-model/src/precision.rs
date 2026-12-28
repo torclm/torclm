@@ -383,8 +383,8 @@ impl PrecisionConfig {
     ///   that route in 0.7.0 V9);
     /// - in every other configuration, for NVFP4 weights only ([`TcFormats::NVFP4`], as since
     ///   0.7.0 V4): FP8 decode rows keep 0.6.0's GEMV, the order their references were made on
-    ///   (FP8's `kv8`, `a8`, nothing on, and the other FP8 format's default: NVIDIA all-FP8 with
-    ///   an FP8 KV cache, Qwen with `qkv` kept; 0.7.0 V12).
+    ///   (FP8's `kv8`, `a8`, nothing on, and the other FP8 format's default: per-tensor FP8 with
+    ///   FP8 activations on every projection, block-scaled FP8 with `qkv` kept; 0.7.0 V12).
     ///
     /// BF16 projections and `lm_head` take the GEMV in every configuration (the owner's decision
     /// of 28 December 2026: no BF16 tc kernel in 0.7.0).
