@@ -1,8 +1,9 @@
-//! Speculative decoding in the engine core (0.7.0 V6, batched in V7): which requests take drafts, the drafts
-//! clamped before the plan, and what a verify entry's rows give.
+//! Speculative decoding in the engine core (0.7.0 V6, batched in V7, EAGLE-3 in V11): which
+//! requests take drafts, the drafts clamped before the plan, what a verify entry's rows give,
+//! and the EAGLE-3 drafter's passes ([`crate::spec::eagle3`]).
 
 use torclm_cache::BlockAllocator;
-use torclm_model::MAX_REQUEST_LOGIT_ROWS;
+use torclm_model::{MAX_REQUEST_LOGIT_ROWS, RequestId, Row};
 
 use super::next::{Choice, next_id};
 use super::{Ending, EngineCore, Request, publish};
@@ -10,13 +11,26 @@ use crate::greedy::argmax_lowest_id;
 use crate::request::Seq;
 use crate::sample::{Probs, probabilities};
 use crate::spec::driver::verify_rows;
+use crate::spec::eagle3::{CatchUp, StepRows, catch_up_passes, chain_pass, kept};
 use crate::spec::{Draft, Draws, accept_each, covers, spec_budget};
-use crate::spec::{Drafter, NgramDrafter, SpecConfig, SpecStats};
+use crate::spec::{DraftLimits, Drafter, NgramDrafter, SpecConfig, SpecStats};
 use crate::{EngineError, Step};
+
+/// How a request drafts.
+pub(super) enum Source {
+    /// On the host ([`NgramDrafter`]).
+    Host(Box<dyn Drafter + Send>),
+    /// With the model's EAGLE-3 head: its slot once it has one, and its frontier (the position
+    /// of the last row the head caught up, and that row's draft), when it has one.
+    Eagle3 {
+        slot: Option<usize>,
+        frontier: Option<(usize, u32)>,
+    },
+}
 
 /// A speculating request's drafter, its k and its counts.
 pub(super) struct Speculation {
-    drafter: Box<dyn Drafter + Send>,
+    source: Source,
     k: usize,
     /// The share of the drafts its last verify step kept (1 before any): the budget shrinks k
     /// first for the lowest.
@@ -32,15 +46,83 @@ impl Speculation {
         let o = &request.options;
         let covered =
             covers(&o.sampling) && o.forced.is_empty() && o.top_logprobs == 0 && !o.capture_logits;
-        match config {
-            Some(&SpecConfig::Ngram { k, min, max }) if covered => Some(Speculation {
-                drafter: Box::new(NgramDrafter::new(min, max)),
+        let (source, k) = match config {
+            Some(&SpecConfig::Ngram { k, min, max }) if covered => {
+                (Source::Host(Box::new(NgramDrafter::new(min, max))), k)
+            }
+            Some(&SpecConfig::Eagle3 { k, .. }) if covered => (
+                Source::Eagle3 {
+                    slot: None,
+                    frontier: None,
+                },
                 k,
-                last_acceptance: 1.0,
-                stats: SpecStats::default(),
-            }),
-            _ => None,
+            ),
+            _ => return None,
+        };
+        Some(Speculation {
+            source,
+            k,
+            last_acceptance: 1.0,
+            stats: SpecStats::default(),
+        })
+    }
+
+    /// The EAGLE-3 slot it holds, if any.
+    pub(super) fn slot(&self) -> Option<usize> {
+        match self.source {
+            Source::Eagle3 { slot, .. } => slot,
+            Source::Host(_) => None,
         }
+    }
+
+    /// Forgets the EAGLE-3 frontier and gives the slot back (a preempted request recomputes its
+    /// rows, the catch-up with them): the slot freed, if any.
+    pub(super) fn reset(&mut self) -> Option<usize> {
+        match &mut self.source {
+            Source::Eagle3 { slot, frontier } => {
+                *frontier = None;
+                slot.take()
+            }
+            Source::Host(_) => None,
+        }
+    }
+}
+
+/// The EAGLE-3 state of an engine: the head's limits, the free slots and the rows the last step
+/// computed for speculating requests.
+pub(super) struct Eagle3State {
+    pub(super) limits: DraftLimits,
+    pub(super) free: Vec<usize>,
+    pub(super) last: Vec<StepRows>,
+}
+
+impl Eagle3State {
+    /// The state an engine under `config` keeps over a model whose draft head is `head`:
+    /// none unless `config` speculates with EAGLE-3, which needs a head with a slot for each
+    /// running request.
+    pub(super) fn for_config(
+        config: &crate::EngineConfig,
+        head: Option<DraftLimits>,
+    ) -> Result<Option<Eagle3State>, EngineError> {
+        if !matches!(config.spec, Some(SpecConfig::Eagle3 { .. })) {
+            return Ok(None);
+        }
+        let limits = head.ok_or_else(|| {
+            EngineError::Options(
+                "speculative method eagle3 needs its drafter loaded with the model".to_string(),
+            )
+        })?;
+        if limits.slots < config.max_running || limits.rows == 0 {
+            return Err(EngineError::Options(format!(
+                "the draft head holds {} slots of {} rows; the engine runs {} requests",
+                limits.slots, limits.rows, config.max_running
+            )));
+        }
+        Ok(Some(Eagle3State {
+            limits,
+            free: (0..limits.slots).rev().collect(),
+            last: Vec::new(),
+        }))
     }
 }
 
@@ -96,9 +178,202 @@ impl<S: Step> EngineCore<S> {
             if k == 0 {
                 continue;
             }
-            let mut drafts = spec.drafter.draft(&seq.tokens, k);
-            drafts.truncate(k);
-            seq.drafts = drafts;
+            match &mut spec.source {
+                Source::Host(drafter) => {
+                    let mut drafts = drafter.draft(&seq.tokens, k);
+                    drafts.truncate(k);
+                    seq.drafts = drafts;
+                }
+                // The frontier's draft first; the others are placeholders the chain replaces
+                // once the step is planned ([`EngineCore::chain`]).
+                Source::Eagle3 {
+                    frontier: Some((at, first)),
+                    ..
+                } if *at + 2 == seq.tokens.len() => seq.drafts = vec![*first; k],
+                Source::Eagle3 { .. } => {}
+            }
+        }
+    }
+
+    /// The EAGLE-3 catch-up (at the start of a step, [`crate::spec::eagle3`]): the rows the last
+    /// step kept of each speculating request through the draft head, each request's last row's
+    /// output kept in its slot (one given first if it has none) as its frontier.
+    pub(super) fn catch_up(&mut self) -> Result<(), EngineError> {
+        let Some(eagle) = &mut self.eagle else {
+            return Ok(());
+        };
+        let mut rows = Vec::new();
+        for r in std::mem::take(&mut eagle.last) {
+            let Some(seq) = self.queue.running.iter().find(|s| s.id == r.id) else {
+                continue;
+            };
+            let Some(spec) = self.requests.get_mut(&r.id).and_then(|q| q.spec.as_mut()) else {
+                continue;
+            };
+            let Source::Eagle3 { slot, frontier } = &mut spec.source else {
+                continue;
+            };
+            let n = kept(&r, seq.computed, seq.tokens.len());
+            if n == 0 {
+                continue;
+            }
+            let slot = match *slot {
+                Some(s) => s,
+                None => {
+                    let Some(free) = eagle.free.pop() else {
+                        continue;
+                    };
+                    *slot = Some(free);
+                    free
+                }
+            };
+            *frontier = None;
+            for j in 0..n {
+                let position = r.start + j;
+                rows.push(CatchUp {
+                    row: Row {
+                        request: r.id,
+                        position: u32::try_from(position).unwrap_or(u32::MAX),
+                        token: seq.tokens[position + 1],
+                        kind: seq.kind(position),
+                    },
+                    aux_row: u32::try_from(r.first_row + j).unwrap_or(u32::MAX),
+                    slot,
+                });
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let queue = &self.queue;
+        let table = |id: RequestId| {
+            queue
+                .running
+                .iter()
+                .find(|s| s.id == id)
+                .map_or_else(Vec::new, |s| s.table.blocks().to_vec())
+        };
+        let passes = catch_up_passes(&rows, eagle.limits.rows, &table)?;
+        for pass in passes {
+            let drafts = self.model.draft(&pass)?;
+            for (&(row, _), draft) in pass.outs.iter().zip(drafts) {
+                let r = pass.batch.rows()[row];
+                if let Some(Source::Eagle3 { frontier, .. }) = self
+                    .requests
+                    .get_mut(&r.request)
+                    .and_then(|q| q.spec.as_mut())
+                    .map(|s| &mut s.source)
+                {
+                    *frontier = draft.map(|d| (r.position as usize, d));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The EAGLE-3 chain (once the step is planned, before its batch is built): drafts 2 to k of
+    /// each verify entry of the plan, one pass a draft for every request that still drafts, each
+    /// row at the position after the last and with its id. A draft that is not finite leaves
+    /// the placeholders after it (the frontier's draft), which verification rejects or keeps
+    /// as any draft: the reply is never at stake, only the acceptance.
+    pub(super) fn chain(&mut self, plan: &crate::scheduler::Plan) -> Result<(), EngineError> {
+        if self.eagle.is_none() {
+            return Ok(());
+        }
+        // (request, slot, start, drafts)
+        let mut chains: Vec<(RequestId, usize, usize, usize)> = Vec::new();
+        for e in plan.entries.iter().filter(|e| e.drafts > 1) {
+            if let Some(slot) = self
+                .requests
+                .get(&e.id)
+                .and_then(|q| q.spec.as_ref())
+                .and_then(|s| match s.source {
+                    Source::Eagle3 { slot, .. } => slot,
+                    Source::Host(_) => None,
+                })
+            {
+                chains.push((e.id, slot, e.start, e.drafts));
+            }
+        }
+        let longest = chains.iter().map(|c| c.3).max().unwrap_or(0);
+        let mut stopped: Vec<RequestId> = Vec::new();
+        for j in 1..longest {
+            let rows: Vec<(RequestId, usize, usize, u32)> = chains
+                .iter()
+                .filter(|c| c.3 > j && !stopped.contains(&c.0))
+                .filter_map(|&(id, slot, start, _)| {
+                    let seq = self.queue.running.iter().find(|s| s.id == id)?;
+                    Some((id, slot, start + j - 1, *seq.drafts.get(j - 1)?))
+                })
+                .collect();
+            if rows.is_empty() {
+                break;
+            }
+            let queue = &self.queue;
+            let table = |id: RequestId| {
+                queue
+                    .running
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map_or_else(Vec::new, |s| s.table.blocks().to_vec())
+            };
+            let pass = chain_pass(&rows, &table)?;
+            let drafts = self.model.draft(&pass)?;
+            for (&(id, ..), draft) in rows.iter().zip(drafts) {
+                let Some(seq) = self.queue.running.iter_mut().find(|s| s.id == id) else {
+                    continue;
+                };
+                match draft {
+                    Some(d) => {
+                        for later in &mut seq.drafts[j..] {
+                            *later = d;
+                        }
+                    }
+                    None => stopped.push(id),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A preempted request recomputes its rows: its frontier and slot go.
+    pub(super) fn release_preempted(&mut self, preempted: &[RequestId]) {
+        for id in preempted {
+            if let (Some(eagle), Some(slot)) = (
+                &mut self.eagle,
+                self.requests
+                    .get_mut(id)
+                    .and_then(|r| r.spec.as_mut())
+                    .and_then(Speculation::reset),
+            ) {
+                eagle.free.push(slot);
+            }
+        }
+    }
+
+    /// Records the rows `batch` gives each speculating EAGLE-3 request of `plan`, for the next
+    /// step's catch-up.
+    pub(super) fn record_rows(&mut self, plan: &crate::scheduler::Plan) {
+        let Some(eagle) = &mut self.eagle else {
+            return;
+        };
+        eagle.last.clear();
+        let mut first_row = 0;
+        for e in &plan.entries {
+            let eagle3 = self
+                .requests
+                .get(&e.id)
+                .and_then(|q| q.spec.as_ref())
+                .is_some_and(|s| matches!(s.source, Source::Eagle3 { .. }));
+            if eagle3 {
+                eagle.last.push(StepRows {
+                    id: e.id,
+                    first_row,
+                    start: e.start,
+                    rows: e.rows,
+                });
+            }
+            first_row += e.rows;
         }
     }
 }
@@ -148,7 +423,9 @@ pub(super) fn verify(
         } else {
             accepted as f32 / drafts.len() as f32
         };
-        spec.drafter.accepted(drafts.len(), accepted);
+        if let Source::Host(drafter) = &mut spec.source {
+            drafter.accepted(drafts.len(), accepted);
+        }
     }
     for id in ids {
         if let Some(ending) = next_id(seq, request, Choice::Id(id), bound) {

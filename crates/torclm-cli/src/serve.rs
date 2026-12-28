@@ -36,7 +36,7 @@ use crate::options::{output_cap_line, prefix_cache_line, resolve_precision, spec
 use crate::pool::{kv_pool_tokens, pool_bytes};
 
 /// What the command line asked for.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Options {
     /// The address to listen on.
     pub host: IpAddr,
@@ -74,6 +74,8 @@ pub struct Options {
     pub launch: LaunchOptions,
     /// `--speculative-config` (`None`: off).
     pub spec: Option<torclm_engine::SpecConfig>,
+    /// The EAGLE-3 drafter `spec` names, checked against the model (`None` for any other).
+    pub drafter: Option<torclm_model::eagle3::Eagle3Checkpoint>,
     /// The prefix cache (`--enable-prefix-caching`, the default).
     pub prefix_caching: bool,
     /// The start-up line naming the vLLM-only options given, if any.
@@ -123,6 +125,7 @@ pub fn start_engine(
     session: SessionOptions,
     config: EngineConfig,
     precision_lines: Vec<String>,
+    drafter: Option<torclm_model::eagle3::Eagle3Checkpoint>,
 ) -> Result<Started, CliError> {
     let family = torclm_families::open_with(dir, overrides)?;
     let position_note = family.position_note();
@@ -147,7 +150,14 @@ pub fn start_engine(
         let gpu = Gpu::open(0)?;
         let family = torclm_families::open_with(&dir, &overrides)?;
         let shape = *family.shape();
-        let session = Session::open_with(&gpu, &dir, family, &session, &mut log_open())?;
+        let session = Session::open_with_drafter(
+            &gpu,
+            &dir,
+            family,
+            &session,
+            drafter.as_ref(),
+            &mut log_open(),
+        )?;
         let _ = facts_tx.send((
             *session.plan(),
             *session.load_stats(),
@@ -303,7 +313,23 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     let precision = resolve_precision(options.precision, &*family, options.reproducible)?;
     let yarn = family.yarn();
     let spec = family.state_spec().with_kv(precision.config.kv);
-    let bytes_per_token = spec.bytes_per_token();
+    // With `--gpu-memory-utilization`, the drafter's weights, buffers and KV pool come out of the
+    // same share: its pool's layer is counted in a token's bytes (the two pools hold the same
+    // slots), the rest as fixed bytes. With `--kv-cache-memory-bytes`, that pool is the
+    // target's, and the drafter's comes on top (docs/serving.md).
+    let drafter_cost = options.drafter.as_ref().map(|d| {
+        crate::pool::drafter_cost(
+            d,
+            &spec,
+            family.shape(),
+            options.max_num_batched_tokens,
+            options.max_num_seqs,
+        )
+    });
+    let bytes_per_token = match (&drafter_cost, options.gpu_memory_utilization) {
+        (Some(c), Some(_)) if options.kv_cache_memory_bytes.is_none() => c.bytes_per_token,
+        _ => spec.bytes_per_token(),
+    };
     let pool = match (
         options.kv_cache_memory_bytes,
         options.gpu_memory_utilization,
@@ -325,7 +351,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
                 sequences: options.max_num_seqs,
                 max_model_len,
             };
-            let fixed = serve_request(weights, &spec, family.shape(), 0, steps, a8).total();
+            let fixed = serve_request(weights, &spec, family.shape(), 0, steps, a8)
+                .total()
+                .saturating_add(drafter_cost.map_or(0, |c| c.fixed));
             pool_bytes(None, Some(fraction), mem_total_bytes()?, fixed)?
         }
         (bytes, fraction) => pool_bytes(bytes, fraction, 0, 0)?,
@@ -377,6 +405,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         session,
         engine_config,
         precision.lines,
+        options.drafter.clone(),
     )?;
     print_started(&started, max_model_len);
     println!(
@@ -512,6 +541,7 @@ async fn signal() {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     fn with_key(key: Option<&str>) -> Config {

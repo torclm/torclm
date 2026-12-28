@@ -96,7 +96,20 @@ pub fn run(dir: &Path, drafter: Option<DrafterArg<'_>>, config: &Config) -> Resu
     }
 
     if let Some(d) = &drafter {
+        // The drafter alone: the target's staging and page cache are settled by now, so this
+        // fall is the drafter's arena against its own planned bytes (0.7.0 V11's diagnosis of
+        // V10's whole-load figure, which mixed in the target's staging).
+        let before_drafter = mem_available_bytes()?;
         let loaded = Eagle3Weights::load(&gpu, d)?;
+        let drafter_fell = before_drafter.saturating_sub(mem_available_bytes()?);
+        println!(
+            "MemAvailable fell by {} for the drafter's {} planned ({:+.2} %)",
+            size(drafter_fell),
+            size(d.device_bytes()),
+            (drafter_fell as f64 - d.device_bytes() as f64) / d.device_bytes() as f64 * 100.0
+        );
+        println!("drafter_fell_bytes: {drafter_fell}");
+        println!("drafter_planned_bytes: {}", d.device_bytes());
         println!(
             "drafter loaded: {} in {:.2} s",
             size(loaded.stats.bytes),
@@ -124,6 +137,26 @@ pub fn run(dir: &Path, drafter: Option<DrafterArg<'_>>, config: &Config) -> Resu
 /// Makes the drafter a folder (a hub id only when the target's family pins it), opens and checks
 /// it against the target in `dir` (its shape and embedding table's name from its family, the
 /// table from its checkpoint) and prints what it is.
+/// The EAGLE-3 drafter `spec` names for the model in `dir` (`None` for any other method or none),
+/// resolved and checked against the model ([`Eagle3Checkpoint::open`]) before anything loads:
+/// what `serve`, `chat` and `bench` open beside the model.
+pub fn drafter_for(
+    spec: Option<&torclm_engine::SpecConfig>,
+    dir: &Path,
+    offline: bool,
+    config: &Config,
+) -> Result<Option<Eagle3Checkpoint>, CliError> {
+    let Some(torclm_engine::SpecConfig::Eagle3 { model, .. }) = spec else {
+        return Ok(None);
+    };
+    let ckpt = Checkpoint::open(dir)?;
+    let arg = DrafterArg {
+        value: model,
+        offline,
+    };
+    Ok(Some(open_drafter(dir, &ckpt, arg, config)?))
+}
+
 fn open_drafter(
     dir: &Path,
     ckpt: &Checkpoint,

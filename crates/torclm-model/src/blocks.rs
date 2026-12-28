@@ -542,6 +542,25 @@ pub fn check_lm_head(
     })
 }
 
+/// `y = x . wᵀ` over a BF16 weight that is none of a target layer's projections (an EAGLE-3
+/// drafter's, 0.7.0 V11): the route [`linear`] takes, never W8A8 or W4A4.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_bf16(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    x: &DeviceBuffer<Bf16>,
+    w: &DeviceBuffer<Bf16>,
+    rows: usize,
+    n: usize,
+    k: usize,
+    y: &mut DeviceBuffer<Bf16>,
+) -> Result<(), ModelError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    linear_with(gpu, kernels, x, LinearWeight::Bf16(w), None, rows, n, k, y)
+}
+
 /// The logits of `rows` gathered rows: [`linear`] over the `lm_head` weight, so a single row
 /// decodes with the GEMV.
 #[allow(clippy::too_many_arguments)]

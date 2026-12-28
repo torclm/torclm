@@ -66,6 +66,8 @@ pub struct Options {
     pub launch: LaunchOptions,
     /// `--speculative-config` (`None`: off).
     pub spec: Option<torclm_engine::SpecConfig>,
+    /// The EAGLE-3 drafter `spec` names, checked against the model (`None` for any other).
+    pub drafter: Option<torclm_model::eagle3::Eagle3Checkpoint>,
     /// `--workloads` (`None`: all).
     pub workloads: Option<String>,
     /// Where to write the CSV, if anywhere.
@@ -309,7 +311,14 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     let yardstick = Yardstick::measure(&gpu)?;
     let before_load = mem_available_bytes()?;
     let family = torclm_families::open_with(dir, &options.hf_overrides)?;
-    let mut session = Session::open_with(&gpu, dir, family, &session_options, &mut log_open())?;
+    let mut session = Session::open_with_drafter(
+        &gpu,
+        dir,
+        family,
+        &session_options,
+        options.drafter.as_ref(),
+        &mut log_open(),
+    )?;
     let run = RunInfo {
         date,
         commit: version().to_string(),

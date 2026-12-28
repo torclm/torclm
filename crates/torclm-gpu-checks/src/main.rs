@@ -3,6 +3,8 @@
 
 mod args;
 mod checks;
+mod eagle3;
+mod eagle3_reference;
 mod engine_equality;
 mod engine_smoke;
 mod fp8_identity;
@@ -388,25 +390,18 @@ fn main() -> ExitCode {
         }
     }
     // Speculative decoding against plain greedy decoding, the standard and YaRN references.
-    if selected(spec_tokens::NAME) {
-        match (&model_dir, &oracle_dir, &tolerances) {
-            (Some(model), Some(oracles), Some(tol)) => {
-                let (model, oracles, tol) = (Path::new(model), Path::new(oracles), Path::new(tol));
-                let result = spec_tokens::check(&gpu, model, oracles, tol);
-                let (line, fails) = plain(spec_tokens::NAME, &result);
-                failed |= fails;
-                println!("{line}");
-            }
-            _ => println!(
-                "INFO {} skipped: needs --model-dir, --oracle-dir and --tolerances",
-                spec_tokens::NAME
-            ),
-        }
-    }
+    let (model, oracles, tol) = (
+        model_dir.as_deref(),
+        oracle_dir.as_deref(),
+        tolerances.as_deref(),
+    );
+    failed |= spec_tokens::run(&gpu, model, oracles, tol, &selected);
     // Speculation in batches: a concurrent prefill, and preemption (0.7.0 V7).
     failed |= spec_batch::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
     // Sampled speculation against plain sampling, token frequencies over seeds (0.7.0 V8).
     failed |= spec_sampled::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
+    // EAGLE-3: aux capture, the draft head against a CPU reference, greedy speculation (V11).
+    failed |= eagle3::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
     // Graph replays against eager steps on the checkpoint (0.5.0 T5).
     match &model_dir {
         Some(model) => graphs::run(&gpu, Path::new(model), &selected, &mut |name, result| {
@@ -530,6 +525,7 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
             spec_batch::PREEMPTED,
             spec_sampled::NAME,
         ])
+        .chain(eagle3::NAMES)
         .chain(graphs::NAMES)
         .chain(fp8_identity::NAMES)
         .chain(nvfp4_identity::NAMES)

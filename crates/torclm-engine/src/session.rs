@@ -4,23 +4,28 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
-use torclm_cache::{BLOCK_SIZE, blocks_for};
 use torclm_gpu::{
     Arena, Gpu, MemoryPlan, mem_available_bytes, plan, plan_with_device, probe_allocatable,
 };
 use torclm_kernels::registry::{Kernels, LinearRoute};
-use torclm_model::plan::{check_context, serve_request};
+use torclm_model::draft::DraftHead;
+use torclm_model::eagle3::Eagle3Checkpoint;
+use torclm_model::plan::{check_context, count_drafter, serve_request};
 use torclm_model::{
     Checkpoint, Family, Forward, GemmInput, KvCache, LoadStats, ModelShape, PrecisionConfig, Run,
-    StepBatch, StepGeometry, WeightMap, Workspace, load_with_progress,
+    StepBatch, WeightMap, Workspace, load_with_progress,
 };
 
-use crate::launch::{LaunchMode, LaunchOptions};
+use crate::launch::LaunchMode;
 use crate::{EngineError, Step, StepChoices, StepPhases};
 
+mod drafter;
 mod graphs;
+mod options;
 
+use drafter::Drafter;
 use graphs::Graphs;
+pub use options::SessionOptions;
 
 /// The chunk the memory probe allocates at a time: 1 GiB.
 pub const PROBE_CHUNK_BYTES: u64 = 1 << 30;
@@ -47,91 +52,6 @@ pub enum OpenEvent {
         /// Wall-clock seconds it took.
         seconds: f64,
     },
-}
-
-/// How a session is sized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionOptions {
-    /// The most positions one request may use (its context cap).
-    pub context: usize,
-    /// Token slots of the KV pool, shared by every request: a multiple of 16 (whole blocks), at
-    /// least `context`.
-    pub kv_tokens: usize,
-    /// The most rows one step may hold (the workspace's rows); a longer prompt is prefilled in
-    /// chunks of this many rows.
-    pub step_rows: usize,
-    /// The most requests one step may hold: the engine's `max_running`, which an engine over the
-    /// session may not exceed. The step inputs hold this many block tables.
-    pub max_running: usize,
-    /// Bytes of `MemAvailable` left to the system.
-    pub reserve: u64,
-    /// Every projection on the tensor-core GEMM (`LinearRoute::MmaAlways`), so a row's result
-    /// never depends on the rows beside it.
-    pub reproducible: bool,
-    /// The lossy choices the model is served with (design §5.8): the default, or
-    /// [`PrecisionConfig::EXACT`] for `--exact`.
-    pub precision: PrecisionConfig,
-    /// What the steps launch with ([`LaunchOptions`]: PDL on unless `--no-pdl`). It changes no
-    /// computed bit.
-    pub launch: LaunchOptions,
-}
-
-impl SessionOptions {
-    /// M2's geometry, for one request at a time: a context cap of `context`, a pool of the same
-    /// tokens rounded up to whole blocks, the whole prompt in one step, the default route.
-    pub fn single_request(context: usize, reserve: u64) -> SessionOptions {
-        SessionOptions {
-            context,
-            kv_tokens: blocks_for(context).saturating_mul(BLOCK_SIZE),
-            step_rows: context,
-            max_running: 1,
-            reserve,
-            reproducible: false,
-            precision: PrecisionConfig::default(),
-            launch: LaunchOptions::default(),
-        }
-    }
-
-    /// Refuses options that cannot describe a run: a pool that is not whole blocks or smaller
-    /// than one request's context, or a step of no rows or no requests. (The context itself is
-    /// judged against the model when the session opens, and FP8 activations against its
-    /// weights.)
-    pub fn check(&self) -> Result<(), EngineError> {
-        let SessionOptions {
-            context,
-            kv_tokens,
-            step_rows,
-            max_running,
-            ..
-        } = *self;
-        if !kv_tokens.is_multiple_of(BLOCK_SIZE) || kv_tokens < context {
-            return Err(EngineError::Options(format!(
-                "a KV pool of {kv_tokens} tokens; it must be a multiple of {BLOCK_SIZE} and at \
-                 least the context of {context}"
-            )));
-        }
-        if step_rows == 0 {
-            return Err(EngineError::Options(
-                "a step of 0 rows; it must hold at least 1".to_string(),
-            ));
-        }
-        if max_running == 0 {
-            return Err(EngineError::Options(
-                "a step of 0 requests; it must hold at least 1".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// What the session's step inputs are sized for: `step_rows` rows of up to `max_running`
-    /// requests, each below the context cap.
-    pub fn step_geometry(&self) -> StepGeometry {
-        StepGeometry {
-            rows: self.step_rows,
-            sequences: self.max_running,
-            max_model_len: self.context,
-        }
-    }
 }
 
 /// Refuses FP8 activations (`gemm_a=fp8`) for a family whose projections are not FP8, and FP4
@@ -189,6 +109,8 @@ pub struct Session<'g> {
     /// Whether each step records its phases (the bench asks).
     phase_timing: bool,
     last_phases: Option<StepPhases>,
+    /// The EAGLE-3 draft head, when one was opened with the model (0.7.0 V11).
+    drafter: Option<Drafter>,
 }
 
 impl<'g> Session<'g> {
@@ -218,6 +140,22 @@ impl<'g> Session<'g> {
         options: &SessionOptions,
         observe: &mut dyn FnMut(OpenEvent),
     ) -> Result<Session<'g>, EngineError> {
+        Session::open_with_drafter(gpu, dir, family, options, None, observe)
+    }
+
+    /// [`Session::open_with`] with an EAGLE-3 drafter beside the model (0.7.0 V11), checked
+    /// against it first ([`Eagle3Checkpoint::open`]): the memory plan counts its weights, its
+    /// KV pool (one BF16 layer set of the target pool's slots), the target's aux rows and its
+    /// pass buffers ([`DraftHead::workspace_bytes`]); the workspace captures the aux rows from
+    /// the first step, graphs included.
+    pub fn open_with_drafter(
+        gpu: &'g Gpu,
+        dir: &Path,
+        family: Box<dyn Family>,
+        options: &SessionOptions,
+        drafter: Option<&Eagle3Checkpoint>,
+        observe: &mut dyn FnMut(OpenEvent),
+    ) -> Result<Session<'g>, EngineError> {
         check_context(family.shape(), options.context)?;
         options.check()?;
         check_gemm_a(family.as_ref(), &options.precision)?;
@@ -225,14 +163,26 @@ impl<'g> Session<'g> {
         let ckpt = family.loadable(&ckpt)?;
         let spec = family.state_spec().with_kv(options.precision.kv);
         // The weights: the arena, and what the family allocates at bind (FP8 scale grids).
+        let (weights, spec) = match drafter {
+            Some(d) => count_drafter(family.planned_weight_bytes(&ckpt), &spec, d),
+            None => (family.planned_weight_bytes(&ckpt), spec),
+        };
         let mut request = serve_request(
-            family.planned_weight_bytes(&ckpt),
+            weights,
             &spec,
             family.shape(),
             options.kv_tokens,
             options.step_geometry(),
             a8_bytes(family.as_ref(), options),
         );
+        if let Some(d) = drafter {
+            request.workspace = request.workspace.saturating_add(DraftHead::workspace_bytes(
+                &d.layout,
+                family.shape(),
+                options.step_rows,
+                options.max_running,
+            ));
+        }
         request.graphs =
             Graphs::planned(options, family.shape(), family.weight_format()).reserved();
         let available = mem_available_bytes()?;
@@ -253,7 +203,9 @@ impl<'g> Session<'g> {
         })
         .map_err(torclm_model::ModelError::from)?;
         observe(OpenEvent::WeightsLoaded(load));
-        Session::bind(gpu, family, arena, &weights, load, plan, options, observe)
+        Session::bind(
+            gpu, family, arena, &weights, load, plan, options, drafter, observe,
+        )
     }
 
     /// For checks only, outside the serving interface: a session over weights already in
@@ -301,6 +253,7 @@ impl<'g> Session<'g> {
             load,
             plan,
             options,
+            None,
             &mut |_| {},
         )
     }
@@ -324,6 +277,7 @@ impl<'g> Session<'g> {
         load: LoadStats,
         plan: MemoryPlan,
         options: &SessionOptions,
+        drafter: Option<&Eagle3Checkpoint>,
         observe: &mut dyn FnMut(OpenEvent),
     ) -> Result<Session<'g>, EngineError> {
         let model = family.bind(gpu, weights)?;
@@ -349,6 +303,18 @@ impl<'g> Session<'g> {
             name: "KV pool and workspace allocated",
             seconds: allocating.elapsed().as_secs_f64(),
         });
+        let drafter = match drafter {
+            Some(d) => Some(Drafter::bind(
+                gpu,
+                family.as_ref(),
+                weights,
+                &mut ws,
+                d,
+                options,
+                observe,
+            )?),
+            None => None,
+        };
         let mut session = Session {
             graphs: Graphs::planned(options, family.shape(), family.weight_format()),
             gpu,
@@ -365,6 +331,7 @@ impl<'g> Session<'g> {
             load,
             phase_timing: false,
             last_phases: None,
+            drafter,
         };
         session.capture_graphs(observe);
         Ok(session)
@@ -556,6 +523,17 @@ impl Step for Session<'_> {
 
     fn last_phases(&self) -> Option<StepPhases> {
         self.last_phases
+    }
+
+    fn draft_head(&self) -> Option<crate::spec::DraftLimits> {
+        self.drafter.as_ref().map(|d| crate::spec::DraftLimits {
+            rows: d.head.rows(),
+            slots: d.head.slots(),
+        })
+    }
+
+    fn draft(&mut self, pass: &crate::spec::DraftPass) -> Result<Vec<Option<u32>>, EngineError> {
+        self.draft_pass(pass)
     }
 
     fn capacity(&self) -> usize {

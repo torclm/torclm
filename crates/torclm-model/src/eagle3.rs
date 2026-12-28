@@ -116,7 +116,16 @@ struct DrafterConfig {
     draft_vocab_size: u64,
     norm_before_residual: Option<bool>,
     target_hidden_size: Option<u64>,
+    /// vLLM's name for the target layers an EAGLE-3 head reads, when the file says (vLLM reads
+    /// it in `eagle_config`; the top level and the layer's config are accepted too).
+    eagle_aux_hidden_state_layer_ids: Option<Vec<u64>>,
+    eagle_config: Option<EagleConfig>,
     transformer_layer_config: LayerConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct EagleConfig {
+    eagle_aux_hidden_state_layer_ids: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +143,7 @@ struct LayerConfig {
     attention_bias: Option<bool>,
     mlp_bias: Option<bool>,
     hidden_act: Option<String>,
+    eagle_aux_hidden_state_layer_ids: Option<Vec<u64>>,
 }
 
 fn refused(detail: impl Into<String>) -> ModelError {
@@ -226,6 +236,28 @@ impl Eagle3Layout {
             product(heads, "num_attention_heads")?,
             product(kv_heads, "num_key_value_heads")?,
         );
+        let aux = aux_layers(target.layers);
+        // A head trained on other layers would load and draft badly: the file's own list, when
+        // it has one (top level or in the layer's config, vLLM's key), must be the target's.
+        let in_eagle = config
+            .eagle_config
+            .as_ref()
+            .and_then(|e| e.eagle_aux_hidden_state_layer_ids.as_ref());
+        for given in [
+            config.eagle_aux_hidden_state_layer_ids.as_ref(),
+            layer.eagle_aux_hidden_state_layer_ids.as_ref(),
+            in_eagle,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if given.iter().map(|&l| l as usize).ne(aux) {
+                return Err(refused(format!(
+                    "config.json: `eagle_aux_hidden_state_layer_ids` is {given:?}; TorcLM reads \
+                     the target's layers {aux:?} (2, L/2, L-3)"
+                )));
+            }
+        }
         let inter = layer.intermediate_size;
         Ok(Eagle3Layout {
             fc: [hidden, 3 * hidden],
@@ -239,7 +271,7 @@ impl Eagle3Layout {
             head: [draft_vocab, hidden],
             d2t: draft_vocab,
             embed: [target.vocab as u64, hidden],
-            aux_layers: aux_layers(target.layers),
+            aux_layers: aux,
             heads: size(heads)?,
             kv_heads: size(kv_heads)?,
             head_dim: size(head_dim)?,
@@ -315,12 +347,14 @@ impl Eagle3Layout {
         target_embed.is_some_and(|t| t.dtype == Dtype::BF16 && t.shape == self.embed)
     }
 
-    /// The draft layer's KV state in a pool of `kv` (one more layer set beside the target's).
-    pub fn draft_layer(&self, kv: KvDtype) -> LayerState {
+    /// The draft layer's KV state: BF16 whatever the target's pool (0.7.0 V11). The drafter's
+    /// keys are not normalized per head, so the FP8 store of the fused norm-RoPE kernel does not
+    /// apply; BF16 keeps the drafter's attention as trained (acceptance checked on FP8 pools).
+    pub fn draft_layer(&self) -> LayerState {
         LayerState::FullAttentionKv {
             kv_heads: self.kv_heads,
             head_dim: self.head_dim,
-            dtype: kv,
+            dtype: KvDtype::Bf16,
         }
     }
 }
@@ -521,15 +555,11 @@ impl Eagle3Weights {
 }
 
 impl StateSpec {
-    /// The same state with the drafter's layer set appended, in the pool's type (the first
-    /// layer's; BF16 for an empty spec): the draft KV cache lives in the target's pool, sharing
-    /// its block tables.
+    /// The same state with the drafter's layer set appended (BF16, [`Eagle3Layout::draft_layer`]):
+    /// what the memory plan counts. The draft KV cache is a pool of its own with the target
+    /// pool's slots, so it shares the target's block tables.
     pub fn with_draft_layer(mut self, layout: &Eagle3Layout) -> StateSpec {
-        let kv = self.layers.first().map_or(KvDtype::Bf16, |l| {
-            let LayerState::FullAttentionKv { dtype, .. } = *l;
-            dtype
-        });
-        self.layers.push(layout.draft_layer(kv));
+        self.layers.push(layout.draft_layer());
         self
     }
 }

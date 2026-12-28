@@ -16,6 +16,7 @@ mod batch;
 pub mod blocks;
 mod checkpoint;
 mod device_batch;
+pub mod draft;
 pub mod eagle3;
 mod error;
 mod family;
@@ -50,7 +51,7 @@ pub use precision::{
 };
 pub use quant::WeightFormat;
 pub use state::{KvCache, KvDtype, KvHost, LayerKv, LayerKvMut, LayerState, PoolSlots, StateSpec};
-pub use workspace::{StepGeometry, Workspace};
+pub use workspace::{AUX_PLANES, AuxRows, StepGeometry, Workspace};
 
 pub use checkpoint::{Checkpoint, Dtype, TensorInfo};
 pub use error::{LoadError, ModelError};

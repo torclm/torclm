@@ -15,9 +15,10 @@ use crate::{
     DeviceBatch, MAX_LOGIT_ROWS, ModelError, ModelShape, PoolSlots, StepBatch, StepInputs,
 };
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Fingerprint, Gpu, GpuError, PinnedBuffer};
+use torclm_gpu::{Fingerprint, Gpu, GpuError, PinnedBuffer, range_mut};
 use torclm_kernels::Bf16;
 use torclm_kernels::attention_decode::{check_decode_grid, max_splits, scratch_len};
+use torclm_kernels::registry::Kernels;
 
 /// What a workspace's step inputs are sized for: steps of up to `rows` rows, of up to
 /// `sequences` requests, each request's positions below `max_model_len`.
@@ -93,9 +94,28 @@ pub struct Workspace {
     /// The FP8 activations of the W8A8 product (`gemm_a=fp8`): empty until
     /// [`enable_a8`](Workspace::enable_a8), then `rows` rows of the widest projection input.
     pub a8: A8Scratch,
+    /// The residual rows an EAGLE-3 drafter reads (0.7.0 V11): `None` until
+    /// [`enable_aux`](Workspace::enable_aux), and then nothing else changes in a step but the
+    /// copies [`capture_aux`](Workspace::capture_aux) adds.
+    pub aux: Option<AuxRows>,
     shape: ModelShape,
     rows: usize,
 }
+
+/// The target's residual stream entering three layers, for every row of the last step: `[3][rows]
+/// [hidden]` BF16, plane `j` written as the step reaches layer `layers[j]` (copy kernels inside
+/// the step, so a graphed step captures them too; no host sync).
+pub struct AuxRows {
+    /// The layers, in the order of the planes.
+    pub layers: [usize; AUX_PLANES],
+    /// The planes, `AUX_PLANES · rows · hidden` values.
+    pub planes: DeviceBuffer<Bf16>,
+    /// One zero: the copy is a gather of one row as wide as the rows copied.
+    zero: DeviceBuffer<u32>,
+}
+
+/// The planes of [`AuxRows`]: EAGLE-3 reads three layers.
+pub const AUX_PLANES: usize = 3;
 
 impl Workspace {
     /// The bytes the workspace takes for steps of `geometry` and `logit_rows` rows of logits:
@@ -214,6 +234,7 @@ impl Workspace {
             )?,
             batch: DeviceBatch::new(gpu, scratch, geometry)?,
             a8: A8Scratch::empty(gpu)?,
+            aux: None,
             shape: *shape,
             rows,
         })
@@ -256,6 +277,108 @@ impl Workspace {
     pub fn enable_a8(&mut self, gpu: &Gpu, max_k: usize) -> Result<(), ModelError> {
         self.a8 = A8Scratch::new(gpu, self.rows, max_k)?;
         Ok(())
+    }
+
+    /// The bytes [`enable_aux`](Workspace::enable_aux) allocates for steps of `rows` rows.
+    pub fn aux_bytes(shape: &ModelShape, rows: usize) -> u64 {
+        (AUX_PLANES as u64)
+            .saturating_mul(rows as u64)
+            .saturating_mul(shape.hidden as u64)
+            .saturating_mul(2)
+            .saturating_add(4)
+    }
+
+    /// Captures the residual stream entering each of `layers` from now on
+    /// ([`capture_aux`](Workspace::capture_aux)), for an EAGLE-3 drafter. Refused for a layer
+    /// past the model's.
+    pub fn enable_aux(&mut self, gpu: &Gpu, layers: [usize; AUX_PLANES]) -> Result<(), ModelError> {
+        if let Some(l) = layers.iter().find(|&&l| l >= self.shape.layers) {
+            return Err(ModelError::Shape {
+                block: "workspace",
+                detail: format!("aux rows of layer {l} in a model of {}", self.shape.layers),
+            });
+        }
+        let len = AUX_PLANES
+            .checked_mul(self.rows)
+            .and_then(|n| n.checked_mul(self.shape.hidden))
+            .ok_or_else(|| ModelError::Shape {
+                block: "workspace",
+                detail: format!("aux rows of {} rows overflow", self.rows),
+            })?;
+        self.aux = Some(AuxRows {
+            layers,
+            planes: torclm_gpu::alloc::zeroed::<Bf16>(gpu.stream(), len)?,
+            zero: torclm_gpu::alloc::zeroed::<u32>(gpu.stream(), 1)?,
+        });
+        Ok(())
+    }
+
+    /// Copies the first `rows` rows of the residual stream (the stream entering `layer`) into
+    /// the aux plane of `layer`, when the workspace captures it; nothing otherwise (no launch). A
+    /// copy of the values, bit for bit: one launch of the gather kernel over a single row of
+    /// `rows · hidden` values.
+    pub fn capture_aux(
+        &mut self,
+        gpu: &Gpu,
+        kernels: &Kernels,
+        layer: usize,
+        rows: usize,
+    ) -> Result<(), ModelError> {
+        let Some(aux) = &mut self.aux else {
+            return Ok(());
+        };
+        let Some(plane) = aux.layers.iter().position(|&l| l == layer) else {
+            return Ok(());
+        };
+        let width = rows * self.shape.hidden;
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > self.rows {
+            return Err(ModelError::Shape {
+                block: "capture_aux",
+                detail: format!("{rows} rows; the workspace holds {}", self.rows),
+            });
+        }
+        let mut out = range_mut(
+            &mut aux.planes,
+            plane * self.rows * self.shape.hidden,
+            width,
+        )?;
+        Ok(kernels.embed.gather_rows(
+            gpu.stream(),
+            &self.stream_a,
+            width,
+            1,
+            &aux.zero,
+            &mut out,
+        )?)
+    }
+
+    /// Checks only (it copies the three whole planes): the first `rows` rows of each aux plane on
+    /// the host, as `f64` (`[plane][row][hidden]`),
+    /// for the checks; `None` when the workspace does not capture them.
+    pub fn aux_to_host(&self, gpu: &Gpu, rows: usize) -> Result<Option<Vec<f64>>, ModelError> {
+        let Some(aux) = &self.aux else {
+            return Ok(None);
+        };
+        let width = self.check_rows("aux_to_host", rows, self.rows)? * self.shape.hidden;
+        let host = aux
+            .planes
+            .to_host_vec(gpu.stream())
+            .map_err(GpuError::driver("reading the aux rows"))?;
+        let plane = self.rows * self.shape.hidden;
+        Ok(Some(
+            (0..AUX_PLANES)
+                .flat_map(|j| host[j * plane..j * plane + width].iter())
+                .map(|v| f64::from(v.to_f32()))
+                .collect(),
+        ))
+    }
+
+    /// Rows the activation buffers hold (the session's step rows).
+    pub fn rows(&self) -> usize {
+        self.rows
     }
 
     /// Checks `batch` (positions below `pool.planned`, the slots of the planned KV pool, and
@@ -343,6 +466,9 @@ impl Workspace {
         fp.buffer(&self.ids);
         self.batch.fingerprint(fp);
         fp.buffer(&self.a8.codes).buffer(&self.a8.scales);
+        if let Some(aux) = &self.aux {
+            fp.buffer(&aux.planes).buffer(&aux.zero);
+        }
     }
 
     /// The model's numbers the workspace was sized for.

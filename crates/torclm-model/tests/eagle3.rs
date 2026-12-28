@@ -305,6 +305,35 @@ fn eagle3_refuses_other_configurations() {
 }
 
 #[test]
+fn eagle3_reads_its_own_aux_layers() {
+    type At = fn(&mut Value) -> &mut Value;
+    fn top(c: &mut Value) -> &mut Value {
+        c
+    }
+    fn layer(c: &mut Value) -> &mut Value {
+        &mut c["transformer_layer_config"]
+    }
+    fn eagle(c: &mut Value) -> &mut Value {
+        c["eagle_config"] = serde_json::json!({});
+        &mut c["eagle_config"]
+    }
+    let with = |at: At, ids: Value| {
+        let mut c: Value = serde_json::from_str(CONFIG).unwrap();
+        at(&mut c)["eagle_aux_hidden_state_layer_ids"] = ids;
+        Eagle3Layout::from_config(&c.to_string(), &QWEN3_8B)
+    };
+    for at in [top as At, layer, eagle] {
+        // The target's own (2, 18, 33) is accepted; any other list refused, naming the key.
+        let ok = with(at, serde_json::json!([2, 18, 33])).unwrap();
+        assert_eq!(ok.aux_layers, [2, 18, 33]);
+        for other in [serde_json::json!([1, 17, 32]), serde_json::json!([2, 18])] {
+            let e = with(at, other).unwrap_err().to_string();
+            assert!(e.contains("eagle_aux_hidden_state_layer_ids"), "{e}");
+        }
+    }
+}
+
+#[test]
 fn eagle3_embedding_shared_when_bf16() {
     let dir = tempfile::tempdir().unwrap();
     write_drafter(dir.path(), HEADER, CONFIG);
@@ -349,21 +378,16 @@ fn memory_plan_counts_drafter() {
         let (weights, with_draft) = count_drafter(target_weights, &spec, &drafter);
         // The drafter's weights without the shared embedding table.
         assert_eq!(weights, target_weights + 799_303_680);
-        // One more layer set in the pool's type: 37 layers, the last the drafter's.
+        // One more layer set, BF16 whatever the pool's type: 37 layers, the last the drafter's.
+        let bf16 = 2 * 8 * KvDtype::Bf16.row_bytes(128);
         assert_eq!(with_draft.layers.len(), 37);
-        assert_eq!(with_draft.layers[36], drafter.layout.draft_layer(kv));
-        assert_eq!(
-            with_draft.bytes_per_token(),
-            spec.bytes_per_token() * 37 / 36
-        );
+        assert_eq!(with_draft.layers[36], drafter.layout.draft_layer());
+        assert_eq!(with_draft.bytes_per_token(), spec.bytes_per_token() + bf16);
         let plain = serve_request(target_weights, &spec, &QWEN3_8B, 32_768, steps, 0);
         let both = serve_request(weights, &with_draft, &QWEN3_8B, 32_768, steps, 0);
         assert_eq!(both.weights - plain.weights, 799_303_680);
         // Every slot of the pool (32,768 and the two padding blocks) holds the draft layer too.
-        assert_eq!(
-            both.state - plain.state,
-            (32_768 + 32) * 2 * 8 * kv.row_bytes(128)
-        );
+        assert_eq!(both.state - plain.state, (32_768 + 32) * bf16);
         assert_eq!(both.workspace, plain.workspace);
     }
 }

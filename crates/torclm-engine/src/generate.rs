@@ -98,6 +98,20 @@ pub trait Step {
     fn last_phases(&self) -> Option<StepPhases> {
         None
     }
+
+    /// The model's EAGLE-3 draft head, when it has one (0.7.0 V11): the rows a draft pass holds
+    /// and the slots that keep a request's last draft output. `None` by default.
+    fn draft_head(&self) -> Option<crate::spec::DraftLimits> {
+        None
+    }
+
+    /// Runs one draft pass ([`crate::spec::DraftPass`]) and returns the draft of each of its
+    /// outputs (`None`: not finite). Refused by a model without a draft head.
+    fn draft(&mut self, _pass: &crate::spec::DraftPass) -> Result<Vec<Option<u32>>, EngineError> {
+        Err(EngineError::Options(
+            "this model has no EAGLE-3 draft head".to_string(),
+        ))
+    }
 }
 
 /// What [`Step::step_argmax`] returns: the greedy id of each logit row, and their logits when
