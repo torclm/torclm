@@ -567,3 +567,24 @@ fn fp8_needs_whole_blocks() {
     // The same width is served in BF16.
     assert!(Qwen3Config::parse(&with("intermediate_size", json!(12_352))).is_ok());
 }
+
+#[test]
+fn the_8b_pins_its_eagle3_drafter() {
+    use torclm_model::Family;
+    use torclm_qwen3::{QWEN3_8B_EAGLE3, Qwen3};
+    let eight = Qwen3::new(Qwen3Config::parse(FIXTURE).unwrap());
+    assert_eq!(eight.eagle3_drafter(), Some(QWEN3_8B_EAGLE3));
+    assert_eq!(QWEN3_8B_EAGLE3.id, "RedHatAI/Qwen3-8B-speculator.eagle3");
+    assert_eq!(
+        QWEN3_8B_EAGLE3.revision,
+        "1bd6def50bb39f63760358017b4ce070929a5fb7"
+    );
+    assert_eq!(
+        QWEN3_8B_EAGLE3.sha256,
+        "ca1fa9bba3eaa6a42848d6f7aede55ec0cc3a72e23381ee58afb8d594917a69a"
+    );
+    assert_eq!(eight.embedding_tensor(), Some("model.embed_tokens.weight"));
+    // Another size pins none.
+    let other = Qwen3::new(Qwen3Config::parse(&with("num_hidden_layers", json!(40))).unwrap());
+    assert_eq!(other.eagle3_drafter(), None);
+}

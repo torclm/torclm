@@ -16,6 +16,7 @@ mod batch;
 pub mod blocks;
 mod checkpoint;
 mod device_batch;
+pub mod eagle3;
 mod error;
 mod family;
 pub mod fp8;

@@ -35,6 +35,7 @@ pub mod yarn_check;
 use std::path::Path;
 
 use torclm_gpu::Gpu;
+use torclm_model::eagle3::PinnedDrafter;
 use torclm_model::{
     Checkpoint, Family, FamilyEntry, Forward, FusedWeight, HfOverrides, KvDtype, LayerState,
     ModelError, ModelShape, StateSpec, WeightFormat, WeightMap, Yarn, read_config,
@@ -81,6 +82,14 @@ impl Qwen3 {
     }
 }
 
+/// The EAGLE-3 drafter of Qwen3-8B (0.7.0): RedHat's speculators head trained for `Qwen/Qwen3-8B`
+/// (Apache-2.0), at the revision 0.7.0 is built and checked with.
+pub const QWEN3_8B_EAGLE3: PinnedDrafter = PinnedDrafter {
+    id: "RedHatAI/Qwen3-8B-speculator.eagle3",
+    revision: "1bd6def50bb39f63760358017b4ce070929a5fb7",
+    sha256: "ca1fa9bba3eaa6a42848d6f7aede55ec0cc3a72e23381ee58afb8d594917a69a",
+};
+
 impl Family for Qwen3 {
     fn shape(&self) -> &ModelShape {
         &self.shape
@@ -117,6 +126,16 @@ impl Family for Qwen3 {
 
     fn rope_theta(&self) -> Option<f64> {
         Some(self.config.rope_theta)
+    }
+
+    /// Qwen3-8B's ([`QWEN3_8B_EAGLE3`]); no other size pins one.
+    fn eagle3_drafter(&self) -> Option<PinnedDrafter> {
+        let s = &self.shape;
+        (s.hidden == 4096 && s.layers == 36 && s.vocab == 151_936).then_some(QWEN3_8B_EAGLE3)
+    }
+
+    fn embedding_tensor(&self) -> Option<&'static str> {
+        Some(weights::EMBED)
     }
 
     fn with_rope_pos_freqs(&self, pos_freqs: &[f32]) -> Result<Box<dyn Family>, ModelError> {

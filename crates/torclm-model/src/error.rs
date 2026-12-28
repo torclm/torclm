@@ -268,6 +268,11 @@ pub enum ModelError {
         detail: String,
     },
 
+    /// An EAGLE-3 drafter refused before anything is allocated: its file, its configuration or
+    /// its layout, with the reason.
+    #[error("eagle3 drafter: {0}")]
+    Drafter(String),
+
     /// A generation setting could not be read (the stop tokens).
     #[error("{path}: {detail}")]
     Generation {

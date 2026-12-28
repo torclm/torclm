@@ -22,6 +22,7 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
+use torclm_model::eagle3::{Pin, PinnedDrafter};
 use tracing::info;
 
 use crate::config::HubConfig;
@@ -194,7 +195,7 @@ pub fn resolve(value: &str, fetch: &Fetch, config: &HubConfig) -> Result<Model, 
     match parse_model(value)? {
         ModelArg::Folder(dir) => Ok(Model { dir, hub_id: None }),
         ModelArg::Hub(id) => {
-            let dir = resolve_hub(&id, fetch, config)?;
+            let dir = resolve_hub(&id, fetch, config, cache::REQUIRED)?;
             Ok(Model {
                 dir,
                 hub_id: Some(id),
@@ -203,8 +204,63 @@ pub fn resolve(value: &str, fetch: &Fetch, config: &HubConfig) -> Result<Model, 
     }
 }
 
-/// The snapshot folder of `id` at `fetch.revision`.
-fn resolve_hub(id: &str, fetch: &Fetch, config: &HubConfig) -> Result<PathBuf, CliError> {
+/// An EAGLE-3 drafter made a folder, and how its file is trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drafter {
+    /// The folder.
+    pub dir: PathBuf,
+    /// [`Pin::Pinned`] from the hub (its revision and SHA-256 are the pinned ones), [`Pin::Logged`]
+    /// for a folder.
+    pub pin: Pin,
+}
+
+/// Makes the `model` of `--speculative-config`'s `eagle3` a folder. A folder is taken as it is
+/// (its SHA-256 logged when it is opened). A hub id must be the drafter the target's family pins
+/// (`pinned`): it is fetched at the pinned revision, whatever `--revision` says (that flag is the
+/// target's), from the cache or downloaded (the download checks each file against the SHA-256 the
+/// hub lists, and the weights are held to the pinned SHA-256 when opened). Any other hub id is
+/// refused: give its folder.
+pub fn resolve_drafter(
+    value: &str,
+    pinned: Option<PinnedDrafter>,
+    offline: bool,
+    config: &HubConfig,
+) -> Result<Drafter, CliError> {
+    match (parse_model(value)?, pinned) {
+        (ModelArg::Folder(dir), _) => Ok(Drafter {
+            dir,
+            pin: Pin::Logged,
+        }),
+        (ModelArg::Hub(id), Some(p)) if id == p.id => {
+            let fetch = Fetch {
+                revision: p.revision.to_string(),
+                offline,
+            };
+            let dir = resolve_hub(&id, &fetch, config, cache::DRAFTER_REQUIRED)?;
+            Ok(Drafter {
+                dir,
+                pin: Pin::Pinned(p),
+            })
+        }
+        (ModelArg::Hub(id), Some(p)) => Err(CliError::Usage(format!(
+            "--speculative-config: the eagle3 drafter `{id}` is not one TorcLM fetches; the hub \
+             drafter for this model is {} (revision {}), and any other is given as a folder",
+            p.id, p.revision
+        ))),
+        (ModelArg::Hub(id), None) => Err(CliError::Usage(format!(
+            "--speculative-config: no eagle3 drafter is fetched from the hub for this model; \
+             give `{id}` as a folder"
+        ))),
+    }
+}
+
+/// The snapshot folder of `id` at `fetch.revision`, holding `required` besides the weights.
+fn resolve_hub(
+    id: &str,
+    fetch: &Fetch,
+    config: &HubConfig,
+    required: &'static [&'static str],
+) -> Result<PathBuf, CliError> {
     let revision = fetch.revision.as_str();
     if !is_revision(revision) {
         return Err(CliError::Usage(format!(
@@ -216,7 +272,7 @@ fn resolve_hub(id: &str, fetch: &Fetch, config: &HubConfig) -> Result<PathBuf, C
             "no Hugging Face cache folder: set HF_HUB_CACHE or HF_HOME (HOME is not set)",
         )
     })?;
-    let repo = RepoCache::new(root, id);
+    let repo = RepoCache::new(root, id).requiring(required);
     if let Some((commit, dir)) = repo.complete_snapshot(revision)? {
         info!(folder = %dir.display(), "model {id} at {commit} (cache)");
         return Ok(dir);
@@ -310,10 +366,10 @@ fn download(
         })?;
     }
     let dir = repo.snapshot(&listing.commit);
-    if let Some(absent) = cache::first_missing(&dir)? {
+    if let Some(absent) = repo.first_missing(&dir)? {
         return Err(CliError::failed(format!(
             "{id} at {revision} was downloaded but `{absent}` is missing from it; TorcLM needs \
-             config.json, tokenizer.json, tokenizer_config.json and the weights"
+             config.json, the weights and (for a model) tokenizer.json and tokenizer_config.json"
         )));
     }
     if revision != listing.commit {

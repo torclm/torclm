@@ -51,13 +51,15 @@ pub enum Dtype {
     I32,
     /// 64-bit signed integer.
     I64,
+    /// Boolean, one byte (an EAGLE-3 drafter's `t2d` mask, never loaded).
+    Bool,
 }
 
 impl Dtype {
     /// Bytes per element.
     pub fn size_bytes(self) -> u64 {
         match self {
-            Dtype::U8 | Dtype::I8 | Dtype::F8E4M3 => 1,
+            Dtype::U8 | Dtype::I8 | Dtype::F8E4M3 | Dtype::Bool => 1,
             Dtype::BF16 | Dtype::F16 => 2,
             Dtype::F32 | Dtype::I32 => 4,
             Dtype::I64 => 8,
@@ -75,6 +77,7 @@ impl Dtype {
             S::I8 => Dtype::I8,
             S::I32 => Dtype::I32,
             S::I64 => Dtype::I64,
+            S::BOOL => Dtype::Bool,
             _ => return None,
         })
     }

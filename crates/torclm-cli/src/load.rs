@@ -1,19 +1,34 @@
 //! `torclm load <model-dir>`: plan, allocate, load the weights, and check three of them against
-//! the files.
+//! the files. With an EAGLE-3 drafter (`--speculative-config '{"method": "eagle3", ...}'`), the
+//! drafter is checked against the target, planned beside it (its embedding table shared when the
+//! target's is BF16 of the same shape) and loaded too; the command then reports how far
+//! `MemAvailable` fell against the bytes planned (0.7.0 loads the drafter only: a later task
+//! runs it).
 
 use std::path::Path;
 
 use torclm_gpu::{Arena, Gpu, gb_per_s, mem_available_bytes, plan};
+use torclm_model::eagle3::{Eagle3Checkpoint, Eagle3Weights, Embedding};
 use torclm_model::{Checkpoint, load_with_progress, verify_tensor};
 use tracing::info;
 
 use crate::config::Config;
 use crate::error::CliError;
 use crate::fmt::size;
+use crate::hub;
 use crate::logging::{Tenths, log_plan, progress_line};
 
+/// The `model` of an `eagle3` `--speculative-config`, and `--offline`.
+#[derive(Debug, Clone, Copy)]
+pub struct DrafterArg<'a> {
+    /// A folder or a hub id.
+    pub value: &'a str,
+    /// The cache only, never download.
+    pub offline: bool,
+}
+
 /// Runs the command.
-pub fn run(dir: &Path, config: &Config) -> Result<(), CliError> {
+pub fn run(dir: &Path, drafter: Option<DrafterArg<'_>>, config: &Config) -> Result<(), CliError> {
     info!(folder = %dir.display(), "opening model");
     let ckpt = Checkpoint::open(dir)?;
     println!(
@@ -21,8 +36,16 @@ pub fn run(dir: &Path, config: &Config) -> Result<(), CliError> {
         ckpt.tensors.len(),
         size(ckpt.total_bytes())
     );
+    let drafter = match drafter {
+        Some(d) => Some(open_drafter(dir, &ckpt, d, config)?),
+        None => None,
+    };
+    let mut request = ckpt.memory_request();
+    if let Some(d) = &drafter {
+        request.weights = request.weights.saturating_add(d.device_bytes());
+    }
     let available = mem_available_bytes()?;
-    let memory_plan = plan(available, config.host_reserve_bytes, ckpt.memory_request())?;
+    let memory_plan = plan(available, config.host_reserve_bytes, request)?;
     log_plan(&memory_plan);
     println!("MemAvailable: {}", size(memory_plan.available));
     println!("kept for the system: {}", size(memory_plan.reserve));
@@ -32,7 +55,9 @@ pub fn run(dir: &Path, config: &Config) -> Result<(), CliError> {
     );
 
     let gpu = Gpu::open(0)?;
-    let mut arena = Arena::new(&gpu, memory_plan.request.total())?;
+    // After the context exists: what the loads below take, and nothing else.
+    let before = mem_available_bytes()?;
+    let mut arena = Arena::new(&gpu, ckpt.device_bytes())?;
     let mut tenths = Tenths::default();
     let (weights, stats) = load_with_progress(&ckpt, &gpu, &mut arena, &mut |done, total| {
         if let Some(percent) = tenths.advance(done, total) {
@@ -69,5 +94,68 @@ pub fn run(dir: &Path, config: &Config) -> Result<(), CliError> {
         let bytes = verify_tensor(&gpu, &arena, &weights, name)?;
         println!("verified `{name}`: {bytes} bytes identical to the file");
     }
+
+    if let Some(d) = &drafter {
+        let loaded = Eagle3Weights::load(&gpu, d)?;
+        println!(
+            "drafter loaded: {} in {:.2} s",
+            size(loaded.stats.bytes),
+            loaded.stats.seconds
+        );
+        for name in ["fc.weight", "d2t", "lm_head.weight"] {
+            let bytes = verify_tensor(&gpu, &loaded.arena, &loaded.weights, name)?;
+            println!("verified drafter `{name}`: {bytes} bytes identical to the file");
+        }
+        let after = mem_available_bytes()?;
+        let fell = before.saturating_sub(after);
+        let planned = memory_plan.request.total();
+        println!(
+            "MemAvailable fell by {} for {} planned ({:+.2} %)",
+            size(fell),
+            size(planned),
+            (fell as f64 - planned as f64) / planned as f64 * 100.0
+        );
+        println!("memavailable_fell_bytes: {fell}");
+        println!("planned_bytes: {planned}");
+    }
     Ok(())
+}
+
+/// Makes the drafter a folder (a hub id only when the target's family pins it), opens and checks
+/// it against the target in `dir` (its shape and embedding table's name from its family, the
+/// table from its checkpoint) and prints what it is.
+fn open_drafter(
+    dir: &Path,
+    ckpt: &Checkpoint,
+    arg: DrafterArg<'_>,
+    config: &Config,
+) -> Result<Eagle3Checkpoint, CliError> {
+    let family = torclm_families::open(dir)?;
+    let drafter =
+        hub::resolve_drafter(arg.value, family.eagle3_drafter(), arg.offline, &config.hub)?;
+    info!(folder = %drafter.dir.display(), "opening the eagle3 drafter");
+    let d = Eagle3Checkpoint::open(
+        &drafter.dir,
+        family.shape(),
+        family
+            .embedding_tensor()
+            .and_then(|name| ckpt.tensors.get(name)),
+        drafter.pin,
+    )?;
+    info!(sha256 = %d.sha256, pin = ?drafter.pin, "eagle3 drafter model.safetensors");
+    println!("drafter: model.safetensors sha256 {}", d.sha256);
+    let l = &d.layout;
+    println!(
+        "drafter layout: fc {:?}, q/k/v {:?}, o {:?}, head {:?}, d2t [{}], aux layers {:?}",
+        l.fc, l.qkv, l.o, l.head, l.d2t, l.aux_layers
+    );
+    println!(
+        "drafter embedding: {}",
+        match d.embedding {
+            Embedding::Shared => "shared with the target (BF16, same shape)",
+            Embedding::Own => "its own copy",
+        }
+    );
+    println!("drafter device memory planned: {}", size(d.device_bytes()));
+    Ok(d)
 }

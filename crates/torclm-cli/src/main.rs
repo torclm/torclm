@@ -133,6 +133,8 @@ enum Command {
         model: String,
         #[command(flatten)]
         hub: HubArgs,
+        #[command(flatten)]
+        spec: SpecArgs,
     },
     /// Show the prompt a conversation becomes and its token ids.
     Tokenize {
@@ -361,10 +363,19 @@ fn run(command: Command) -> Result<(), CliError> {
                 &config,
             )
         }
-        Command::Load { model: value, hub } => {
+        Command::Load {
+            model: value,
+            hub,
+            spec,
+        } => {
+            let drafter = spec.drafter_model()?;
             let config = Config::from_env()?;
             let model = model(&value, &hub, &config.hub)?;
-            load::run(&model.dir, &config)
+            let drafter = drafter.map(|value| load::DrafterArg {
+                value,
+                offline: hub.offline,
+            });
+            load::run(&model.dir, drafter, &config)
         }
         Command::Tokenize {
             model: value,

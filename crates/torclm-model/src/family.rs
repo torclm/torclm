@@ -182,6 +182,18 @@ pub trait Family {
         None
     }
 
+    /// The EAGLE-3 drafter this family pins for its checkpoints, the only one fetched by hub id
+    /// (`None`: drafters are given as folders only).
+    fn eagle3_drafter(&self) -> Option<crate::eagle3::PinnedDrafter> {
+        None
+    }
+
+    /// The name of the embedding table in the family's checkpoints, which an EAGLE-3 drafter
+    /// may use instead of its own (`None`: the drafter keeps its own).
+    fn embedding_tensor(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The RoPE base (`rope_theta`), for a check that compares the RoPE table with another
     /// implementation's; `None` for a family that does not say.
     fn rope_theta(&self) -> Option<f64> {

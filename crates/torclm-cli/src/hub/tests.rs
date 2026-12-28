@@ -239,3 +239,60 @@ fn other_folders_keep_their_own_name() {
         assert_eq!(cache_snapshot_id(Path::new(&path)), None, "{path}");
     }
 }
+
+// --- An EAGLE-3 drafter ---
+
+const DRAFTER: PinnedDrafter = PinnedDrafter {
+    id: "org/head",
+    revision: COMMIT,
+    sha256: "00",
+};
+
+/// A cache holding the drafter `org/head` at [`COMMIT`]: `config.json` and the weights, no
+/// tokenizer (none was ever needed).
+fn fake_drafter_cache(root: &Path) -> PathBuf {
+    let repo = root.join("models--org--head");
+    let snapshot = repo.join("snapshots").join(COMMIT);
+    std::fs::create_dir_all(repo.join("blobs")).unwrap();
+    std::fs::create_dir_all(&snapshot).unwrap();
+    for (i, name) in ["config.json", "model.safetensors"].iter().enumerate() {
+        let blob = format!("{i:040x}");
+        std::fs::write(repo.join("blobs").join(&blob), name).unwrap();
+        std::os::unix::fs::symlink(format!("../../blobs/{blob}"), snapshot.join(name)).unwrap();
+    }
+    snapshot
+}
+
+#[test]
+fn a_drafter_is_its_folder_or_the_pinned_hub_id() {
+    let root = tempfile::tempdir().unwrap();
+    let snapshot = fake_drafter_cache(root.path());
+    let config = config(root.path(), UNROUTABLE, None);
+    // The pinned id, from the cache at the pinned revision, without a tokenizer.
+    let pinned = resolve_drafter("org/head", Some(DRAFTER), false, &config).unwrap();
+    assert_eq!(pinned.dir, snapshot);
+    assert_eq!(pinned.pin, Pin::Pinned(DRAFTER));
+    // A folder: its SHA-256 only logged.
+    let folder = resolve_drafter(snapshot.to_str().unwrap(), None, false, &config).unwrap();
+    assert_eq!(folder.pin, Pin::Logged);
+    // Another hub id, or any hub id when the family pins none: refused before any network call.
+    for (id, pinned, says) in [
+        (
+            "org/other",
+            Some(DRAFTER),
+            "the hub drafter for this model is org/head",
+        ),
+        ("org/head", None, "give `org/head` as a folder"),
+    ] {
+        let error = resolve_drafter(id, pinned, false, &config).unwrap_err();
+        assert!(
+            matches!(&error, CliError::Usage(m) if m.contains(says)),
+            "{}",
+            error.message()
+        );
+    }
+    // A target's snapshot still needs its tokenizer: the drafter's rule is its own.
+    let mut offline = config.clone();
+    offline.offline = true;
+    assert!(resolve("org/head", &fetch(COMMIT), &offline).is_err());
+}
