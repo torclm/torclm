@@ -91,6 +91,7 @@ Resources are the pins of `resources.toml`. Speeds are the `INFO bench` lines of
 | `gemv_nvfp4_reference`, `gemv_nvfp4_rows` | The decode GEMV on NVFP4 weights (W4A16, 0.6.0): `gemv_reference`'s and `gemv_rows`' walks, each weight dequantized to BF16 in registers by ModelOpt's rule | 38, 72 | 0, 16 KiB | `dot_output`, the GEMV's depth, on the dequantized weights; bit-identical to `gemv_reference` / `gemv_rows` on the dequantized matrix | one row: 84 to 91% of the ceiling (packed bytes and block scales counted); `m` 2: 65 to 75%; 4: 58 to 67%; 8: 45 to 50%; 16: 32 to 35% (0.6.0 N3) |
 | `argmax_rows`, `argmax_rows_f32` | The greedy choice of each logit row on the device (0.7.0 V5): ties to the lowest id, a non-finite row flagged; the last launch of every step | 34 | 384 B | exact (selection) | 1 row of 151,936: 16.4 us; 16 rows: 16.7 us |
 | `gemv_tc_nvfp4` (`_split2`, `_split4`) | The tensor-core decode kernel on NVFP4 weights (0.7.0): 1 to 16 rows on the BF16 MMA, batch as N, fixed warp and rank order, split-k by shape over a cluster | 95, 96 | 8, 9 KiB | `dot_mma_output`, depth `k / 8 + 8`; every row its one-row bits | one row: 81 to 95% of the ceiling; 16 rows: 74 to 95%; 0.36 to 0.80 of `gemv_nvfp4_rows`' time at 2 to 16 rows (0.7.0 V2) |
+| `gemv_tc_fp8` (`_split2`, `_split4`) | The tensor-core decode kernel on FP8 weights (0.7.0 V9): `gemv_tc_nvfp4`'s order, each weight dequantized by the FP8 rule into the A fragment | 76, 80 | 8, 9 KiB | `dot_mma_output`, depth `k / 8 + 8`; every row its one-row bits; the bits of `gemv_tc_nvfp4` on the same BF16 values | one row: 92 to 99% of the ceiling, 0.97 to 1.00 of `gemv_fp8_reference`; 16 rows 93 to 98%, 0.63 to 0.65 of `gemv_fp8_rows` (0.7.0 V9) |
 | `kv_fp8_quantize`, `kv_fp8_dequantize` | FP8 KV rows: 128 BF16 values to e4m3 codes and an FP32 scale (`amax / 448`), and back (the checks' way to build and read an FP8 pool; off the serving path) | 25, 18 | 0 | `exact()`: `torclm_reference::fp8_rows`' bits | 2^20 rows: 1.75 ms (93.4%) and 1.85 ms (88.6%) (0.4.0 K3) |
 | `qk_norm_rope_store_fp8` | `qk_norm_rope_store` into an FP8 pool: each key and value head stored as the codes and scale of the BF16 row the other writes | 39 | 0 | bit-identical to `kv_fp8_quantize` of `qk_norm_rope_store`'s rows | 4,096 rows: 420 us, 88.5% (the BF16 store: 458 us) |
 | `attention_decode_split_fp8` | `attention_decode_split` over an FP8 pool (then `attention_decode_merge`): each key and value read through `fp8::dequant` | 48 | 16,560 B | the BF16 kernel's, on the dequantized values; bit-identical to `attention_decode` on the dequantized pool | FP8 / BF16 time: 1 row at 4,096 1.00, 32,768 0.62, 131,072 0.75; 16 rows at 4,096 0.57 |
@@ -573,6 +574,27 @@ Resources: 95 registers (`gemv_tc_nvfp4`, `_pdl`), 96 (the split entries), 98 (`
 | 4,096 x 12,288 (4) | 126.3-126.7 us, 90% (0.97) | 89-91% (0.75-0.77) | 89-90% (0.68-0.69) | 89-90% (0.53-0.54) | 84% (0.41) |
 
 Flat in `m` (16 rows cost 3 to 13 % more than one), against the GEMV's 2.6 to 2.9 times. One row: q/k/v level with `gemv_nvfp4_reference`, gate/up and down 3 to 6 % faster, **o 2 to 3 % slower (missed and stated)**; over a layer's four projections one row takes 477-479 µs against the GEMV's 493-496 µs. Without split-k (V2's first kit run): one row 78-83 % of the ceiling on q/k/v, o, down (1.04 to 1.09 of the GEMV) and 93 % on gate/up (0.97-0.98).
+
+### The tensor-core decode kernel on FP8 weights: `gemv_tc_fp8`
+
+What it computes (0.7.0 V9, `crates/torclm-kernels/src/gemv_tc/fp8.rs`): `y = x . w^T` for 1 to 16 rows of `x` on FP8 weights (W8A16), in `gemv_tc_nvfp4`'s order (above: swap-AB, 128-value super-chunks, eight warps in warp order, split-k by `gemv_tc::splits` over a cluster, ranks summed in rank order). Lane `(g, t)` reads 32 bytes of weight rows `g` and `g + 8` per super-chunk; a super-chunk is one column of the 128 × 128 scale grid and a block's 16 rows lie in one row of it, so it takes one scale; each pair of e4m3 values is dequantized by `fp8::dequant_bf16x2` (the rule of `fp8_dequantize` and the FP8 GEMV and GEMM) into the A fragment. An FP8 matrix and an NVFP4 matrix that dequantize to the same BF16 values give the same bits, so a quantized run still equals its dequantized BF16 copy on this route once BF16 has its kernel (V12). In the default mode every FP8 decode row runs on it (`TcFormats::FP8`); `--exact` keeps 0.6.0's FP8 GEMV; W8A8 stays on the GEMM route.
+
+Contract: `gemv_tc_nvfp4`'s, with `n` a multiple of 128 (`gemv_tc::accepts_fp8`, the scale grid), the matrix and grid as `fp8::check_matrix` takes them, `w` and `x` on 16-byte boundaries. `_pdl` twins for the three serving entries; `gemv_tc_fp8_planted` (unsplit) and `gemv_tc_fp8_planted_split4` take planted faults.
+
+Checks (`kernels_gemv_tc/fp8.rs` and `fp8/`): `gemv_tc_fp8_matches_cpu` (served projections and edges 128 × 1,024, 1,152 × 1,152, 128 × 4,224; 1 to 16 rows, float64, `dot_mma_output`); `gemv_tc_fp8_exact_inputs` (integer weights with scales 1, 1/2, 1/4 by cell and integer `x`, splits 1, 2 and 4, bound zero; the warp-order, split order and **rank-order** cases bit for bit: `2^24, 2^16, 1, 1` on ranks 0 to 3, which rounds to `2^24` in rank order and to `2^24 + 2^17` reversed); `gemv_tc_fp8_rows_invariant`; `gemv_tc_fp8_equals_nvfp4_order` (served projections, 1, 5 and 16 rows, bit for bit against `gemv_tc_nvfp4`); planted faults `gemv_tc_fp8_planted_{warp_order_swapped, next_scale_cell, neighbour_b_fragment, rank_order_reversed}`, each caught; `gemv_tc_fp8_refuses_bad_shapes` (14 refusals, `w` at offset 8 included, nothing launched); `pdl_order_gemv_tc_fp8{,_split2,_split4}`; compute-sanitizer clean on the exact inputs and refusals.
+
+Resources: 76 registers (unsplit), 80 (split and planted entries); 8,192 bytes of shared memory (9,216 split); no local memory.
+
+**The micro-bench** (`gemv_tc_fp8_bench`, 28 December 2026, ceiling 247.0 GB/s; tc time over `gemv_fp8_reference` for one row, `gemv_fp8_rows` for more):
+
+| `n` x `k` (splits) | 1 row | 2 | 4 | 8 | 16 |
+| --- | --- | --- | --- | --- | --- |
+| 6,144 x 4,096 (2) | 107.1 us, 95% (0.998) | 92% (0.99) | 93% (0.97) | 94% (0.86) | 94% (0.63) |
+| 4,096 x 4,096 (4) | 74.3 us, 92% (0.975) | 93% (0.94) | 93% (0.93) | 93% (0.84) | 93% (0.63) |
+| 24,576 x 4,096 (2) | 413.7 us, 99% (0.974) | 99% (0.97) | 98% (0.98) | 98% (0.90) | 98% (0.65) |
+| 4,096 x 12,288 (4) | 213.3 us, 96% (0.991) | 96% (0.95) | 94% (0.95) | 96% (0.84) | 95% (0.65) |
+
+Flat in `m`; one row no slower than the FP8 GEMV on any shape, so FP8 takes the tc kernel at one row too (no bits trade).
 
 ### FP8 KV cache: store and decode
 
