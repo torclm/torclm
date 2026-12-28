@@ -173,6 +173,22 @@ impl Checkpoint {
         })
     }
 
+    /// The checkpoint of the one safetensors file `path`: its header only, never an index, so
+    /// every tensor's file is `path` (an EAGLE-3 drafter, whose file is hashed before it is
+    /// read). Its folder is the file's.
+    pub fn open_single(path: &Path) -> Result<Checkpoint, LoadError> {
+        let tensors = read_header(path)?
+            .into_iter()
+            .map(|t| (t.name.clone(), t))
+            .collect();
+        Ok(Checkpoint {
+            dir: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            tensors,
+            fused: Vec::new(),
+            host: BTreeSet::new(),
+        })
+    }
+
     /// This checkpoint without the tensors in `names` (those absent are ignored): what a family
     /// loads when the checkpoint carries tensors it does not use. Its fused weights and host
     /// tensors are kept as they are (the loader refuses one whose member was removed).

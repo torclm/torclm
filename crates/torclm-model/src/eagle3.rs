@@ -361,6 +361,13 @@ impl Eagle3Checkpoint {
         pin: Pin,
     ) -> Result<Eagle3Checkpoint, ModelError> {
         let weights = dir.join(WEIGHTS_FILE);
+        // An index would let a checkpoint open other files than the one hashed: refused first.
+        if dir.join("model.safetensors.index.json").exists() {
+            return Err(refused(
+                "a sharded drafter (`model.safetensors.index.json`); TorcLM reads one \
+                 `model.safetensors`, the file it hashes",
+            ));
+        }
         if !weights.is_file() {
             if let Some(pickle) = pickle_file(dir)? {
                 return Err(refused(format!(
@@ -368,12 +375,6 @@ impl Eagle3Checkpoint {
                      TorcLM reads `model.safetensors` only",
                     pickle.display()
                 )));
-            }
-            if dir.join("model.safetensors.index.json").is_file() {
-                return Err(refused(
-                    "a sharded drafter (`model.safetensors.index.json`); TorcLM reads one \
-                     `model.safetensors`",
-                ));
             }
             return Err(LoadError::MissingFile { path: weights }.into());
         }
@@ -390,7 +391,15 @@ impl Eagle3Checkpoint {
             )));
         }
         let layout = Eagle3Layout::from_config(&read_config(dir)?, target)?;
-        let ckpt = Checkpoint::open(dir)?;
+        // The hashed file and nothing else: no index is followed, and every tensor is in it.
+        let ckpt = Checkpoint::open_single(&weights)?;
+        if let Some(t) = ckpt.tensors.values().find(|t| t.file != weights) {
+            return Err(refused(format!(
+                "tensor `{}` is in {}, not in the hashed file",
+                t.name,
+                t.file.display()
+            )));
+        }
         layout.check(&ckpt)?;
         check_d2t(&ckpt, target.vocab as u64)?;
         let embedding = if layout.shares_embedding(target_embed) {

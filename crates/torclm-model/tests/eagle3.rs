@@ -367,3 +367,25 @@ fn memory_plan_counts_drafter() {
         assert_eq!(both.workspace, plain.workspace);
     }
 }
+
+#[test]
+fn eagle3_refuses_index_beside_pinned_file() {
+    // A valid file beside an index naming other shards: refused before hashing or reading, so
+    // no weight outside the hashed file is ever loaded.
+    let dir = tempfile::tempdir().unwrap();
+    write_drafter(dir.path(), HEADER, CONFIG);
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        r#"{"weight_map": {"fc.weight": "other.safetensors"}}"#,
+    )
+    .unwrap();
+    for pin in [Pin::Pinned(PINNED), Pin::Logged] {
+        let reason = refusal(Eagle3Checkpoint::open(dir.path(), &QWEN3_8B, None, pin));
+        assert!(reason.contains("model.safetensors.index.json"), "{reason}");
+    }
+    // Without the index, every tensor comes from the one file.
+    std::fs::remove_file(dir.path().join("model.safetensors.index.json")).unwrap();
+    let drafter = open(dir.path(), &QWEN3_8B).unwrap();
+    let file = dir.path().join("model.safetensors");
+    assert!(drafter.ckpt.tensors.values().all(|t| t.file == file));
+}
