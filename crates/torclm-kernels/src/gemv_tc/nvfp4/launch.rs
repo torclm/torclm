@@ -8,7 +8,7 @@ use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use super::kernels;
 
-use super::super::{INFO, MIN_K, PLANT_NONE, SUPER_VALUES, TILE_ROWS, accepts};
+use super::super::{INFO, MIN_K, PLANT_NONE, SUPER_VALUES, TILE_ROWS, accepts, takes_splits};
 use crate::Bf16;
 use crate::gemv::{BLOCK_THREADS, MAX_ROWS, misaligned};
 use crate::gemv_nvfp4::{Nvfp4Weight, check_matrix};
@@ -31,7 +31,8 @@ impl Nvfp4Tc {
 
     /// Checks and launches: when `plant` is [`PLANT_NONE`], the entry of the shape's split
     /// count ([`splits`](super::super::splits)), plain or PDL; else the planted entry (plain, unsplit:
-    /// the same body at one split).
+    /// the same body at one split). `at_splits` (checks only, with no plant) picks the plain
+    /// entry of that count instead of the shape's.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch(
         &self,
@@ -42,18 +43,29 @@ impl Nvfp4Tc {
         (m, n, k): (usize, usize, usize),
         y: &mut DeviceBuffer<Bf16>,
         plant: u32,
+        at_splits: Option<usize>,
     ) -> Result<(), GpuError> {
         const KERNEL: &str = "gemv_tc_nvfp4";
-        let splits = if plant == PLANT_NONE {
-            super::super::splits(n, k)
-        } else {
-            1
-        };
-        let config = launch_config(KERNEL, (x, m), w, (n, k, splits), y)?;
         let launch_error = |detail: String| GpuError::KernelLaunch {
             kernel: KERNEL,
             detail,
         };
+        let splits = match (plant, at_splits) {
+            (PLANT_NONE, Some(s)) if takes_splits(k, s) => s,
+            (PLANT_NONE, Some(s)) => {
+                return Err(launch_error(format!(
+                    "{s} blocks a tile do not take k {k} (1, 2 or 4, a super-chunk a warp)"
+                )));
+            }
+            (_, Some(_)) => {
+                return Err(launch_error(
+                    "a planted launch takes its own split count".to_string(),
+                ));
+            }
+            (PLANT_NONE, None) => super::super::splits(n, k),
+            (_, None) => 1,
+        };
+        let config = launch_config(KERNEL, (x, m), w, (n, k, splits), y)?;
         let args = (m as u64, n as u64, k as u64);
         if plant != PLANT_NONE {
             let prepared = self

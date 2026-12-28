@@ -8,6 +8,7 @@ use torclm_gpu::{GpuError, KernelResources, kernel_resources};
 
 use super::super::{
     INFO, MIN_K, PLANT_NONE, PLANT_RANK_ORDER, SUPER_VALUES, TILE_ROWS, accepts_fp8, splits,
+    takes_splits,
 };
 use super::kernels;
 use crate::Bf16;
@@ -32,7 +33,8 @@ impl Fp8Tc {
 
     /// Checks and launches: when `plant` is [`PLANT_NONE`], the entry of the shape's split
     /// count ([`splits`]), plain or PDL; else a planted entry (plain): the unsplit one, or for
-    /// the rank-order plant the 4-block one (refused unless the shape splits in 4).
+    /// the rank-order plant the 4-block one (refused unless the shape splits in 4). `at_splits`
+    /// (checks only, with no plant) picks the plain entry of that count instead of the shape's.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch(
         &self,
@@ -43,15 +45,27 @@ impl Fp8Tc {
         (m, n, k): (usize, usize, usize),
         y: &mut DeviceBuffer<Bf16>,
         plant: u32,
+        at_splits: Option<usize>,
     ) -> Result<(), GpuError> {
         const KERNEL: &str = "gemv_tc_fp8";
         let launch_error = |detail: String| GpuError::KernelLaunch {
             kernel: KERNEL,
             detail,
         };
-        let splits = match plant {
-            PLANT_NONE => splits(n, k),
-            PLANT_RANK_ORDER => {
+        let splits = match (plant, at_splits) {
+            (PLANT_NONE, Some(s)) if takes_splits(k, s) => s,
+            (PLANT_NONE, Some(s)) => {
+                return Err(launch_error(format!(
+                    "{s} blocks a tile do not take k {k} (1, 2 or 4, a super-chunk a warp)"
+                )));
+            }
+            (_, Some(_)) => {
+                return Err(launch_error(
+                    "a planted launch takes its own split count".to_string(),
+                ));
+            }
+            (PLANT_NONE, None) => splits(n, k),
+            (PLANT_RANK_ORDER, None) => {
                 if accepts_fp8(n, k) && splits(n, k) != 4 {
                     return Err(launch_error(format!(
                         "the rank-order plant needs a shape split in 4 blocks, not {n} x {k}"
@@ -59,7 +73,7 @@ impl Fp8Tc {
                 }
                 4
             }
-            _ => 1,
+            (_, None) => 1,
         };
         let config = launch_config(KERNEL, (x, m), (w, scales), (n, k, splits), y)?;
         let args = (m as u64, n as u64, k as u64);

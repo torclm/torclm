@@ -16,12 +16,15 @@
 //!   reference, bound zero.
 //! - `gemv_tc_nvfp4_rows_invariant`: every row of 1- to 16-row launches has the bits of a
 //!   one-row launch of that row, on the served projections.
+//! - `gemv_tc_fused_equals_members_at_fused_splits` (in `fused`, NVFP4 and FP8): a fused q/k/v
+//!   weight equals its members bit for bit at the same split-k.
 //! - `gemv_tc_planted_*` (in `faults`), `gemv_tc_nvfp4_refuses_bad_shapes` (in `refusals`),
 //!   `gemv_tc_nvfp4_bench` (in `bench`).
 
 mod bench;
 mod faults;
 mod fp8;
+mod fused;
 pub(crate) mod order;
 mod refusals;
 
@@ -48,6 +51,10 @@ pub fn all() -> Vec<Check> {
         ("gemv_tc_nvfp4_matches_cpu", gemv_tc_nvfp4_matches_cpu),
         ("gemv_tc_nvfp4_exact_inputs", gemv_tc_nvfp4_exact_inputs),
         ("gemv_tc_nvfp4_rows_invariant", gemv_tc_nvfp4_rows_invariant),
+        (
+            "gemv_tc_fused_equals_members_at_fused_splits",
+            fused::gemv_tc_fused_equals_members_at_fused_splits,
+        ),
         (
             "gemv_tc_planted_warp_order_swapped",
             faults::gemv_tc_planted_warp_order_swapped,

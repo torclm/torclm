@@ -21,7 +21,7 @@ type Outcome = (String, Result<(), GpuError>);
 
 /// Every refusal: `m` 0 and 17; `n` 0, 8 and 24 (not a multiple of 16); `k` 1,088 (a multiple of
 /// 16 and 64, not of 128), 896 (below 1,024) and 0; a short `packed`; block scales one short; a
-/// global scale of NaN; a short `x` or `y`; then (arena views) `x` at offset 8, `packed` at
+/// global scale of NaN; a short `x` or `y`; explicit split counts 0, 2, 3 and 4 at `k` 1,024; then (arena views) `x` at offset 8, `packed` at
 /// offset 4 (on 4 bytes, the GEMV's alignment, not 16) and `scales` at offset 1. Each gives
 /// `KernelLaunch`, the launch count does not move, the output keeps its values; the same views
 /// aligned are accepted, and a valid launch still runs after them all.
@@ -70,6 +70,14 @@ pub(super) fn gemv_tc_nvfp4_refuses_bad_shapes(gpu: &Gpu, _scratch: &Path) -> Re
         "short y".to_string(),
         tc.nvfp4(s, &x, good, m, n, k, &mut short_y),
     ));
+    // Explicit split counts (V14a): 3 is no entry, 2 and 4 leave warps without a super-chunk
+    // at k 1,024 (eight super-chunks), 0 is none.
+    for at in [0, 2, 3, 4] {
+        outcomes.push((
+            format!("{at} splits at k {k}"),
+            tc.nvfp4_at_splits(s, &x, good, (m, n, k), &mut y, at),
+        ));
+    }
     expect_refused(&outcomes, before)?;
     let count = outcomes.len() + misaligned(gpu, &tc, &mut y)?;
     s.synchronize().map_err(text)?;
