@@ -7,8 +7,8 @@
 //! The MMA does 16 × 8 × 16 products an instruction, so the products of up to 16 rows cost what
 //! one row's do and the kernel stays bound by the weight's bytes.
 //!
-//! **The order** (shared by every format's kernel, NVFP4 first in 0.7.0 V2, FP8 in V9, BF16 later,
-//! so a quantized run still equals a run of its dequantized BF16 copy on this route):
+//! **The order** (shared by every format's kernel, NVFP4 first in 0.7.0 V2, FP8 in V9, BF16 in
+//! V12, so a quantized run still equals a run of its dequantized BF16 copy on this route):
 //! - "Swap-AB": a block takes 16 weight rows as the MMA's M (rows `16 b` to `16 b + 15`) and the
 //!   batch rows as its N: one `m16n8k16` tile for up to 8 rows, two (sharing the A fragment) for
 //!   9 to 16. A column of `x` past `m` is zero and its outputs are never stored, so a row's
@@ -53,6 +53,7 @@ use crate::Bf16;
 use crate::gemv_nvfp4::Nvfp4Weight;
 use crate::registry::ModuleInfo;
 
+mod bf16;
 mod fp8;
 mod nvfp4;
 
@@ -87,6 +88,14 @@ pub const INFO: ModuleInfo = ModuleInfo {
         "gemv_tc_fp8_split4_pdl",
         "gemv_tc_fp8_planted",
         "gemv_tc_fp8_planted_split4",
+        "gemv_tc_bf16",
+        "gemv_tc_bf16_pdl",
+        "gemv_tc_bf16_split2",
+        "gemv_tc_bf16_split2_pdl",
+        "gemv_tc_bf16_split4",
+        "gemv_tc_bf16_split4_pdl",
+        "gemv_tc_bf16_planted",
+        "gemv_tc_bf16_planted_split4",
     ],
 };
 
@@ -140,13 +149,13 @@ pub enum Plant {
     WarpOrderSwapped,
     /// The first block of every pair of block scales a lane reads (blocks `2 j`) takes the next
     /// block's scale (`2 j + 1`); on FP8, every even super-chunk reads the next super-chunk's
-    /// cell of the scale grid.
+    /// cell of the scale grid. BF16 weights have no scale: refused there.
     NextBlockScale,
     /// Column `g` of the B fragment (batch row `g`) loads its neighbour's row, `g ^ 1`, when that
     /// row exists.
     NeighbourBFragment,
-    /// The ranks' sums added in order `S - 1` to 0 (FP8 only, on the 4-block entry
-    /// `gemv_tc_fp8_planted_split4`).
+    /// The ranks' sums added in order `S - 1` to 0 (FP8 and BF16, on the 4-block entries
+    /// `gemv_tc_fp8_planted_split4`, `gemv_tc_bf16_planted_split4`).
     RankOrderReversed,
 }
 
@@ -174,6 +183,7 @@ impl Plant {
 pub struct GemvTc {
     nvfp4: nvfp4::Nvfp4Tc,
     fp8: fp8::Fp8Tc,
+    bf16: bf16::Bf16Tc,
     pdl: bool,
 }
 
@@ -183,6 +193,7 @@ impl GemvTc {
         Ok(Self {
             nvfp4: nvfp4::Nvfp4Tc::load(ctx)?,
             fp8: fp8::Fp8Tc::load(ctx)?,
+            bf16: bf16::Bf16Tc::load(ctx)?,
             pdl: false,
         })
     }
@@ -277,10 +288,53 @@ impl GemvTc {
             .launch(stream, false, x, (w, scales), (m, n, k), y, plant.code())
     }
 
+    /// `y = x . w^T` for `m` rows of activations, `1 <= m <= 16`, on BF16 weights: `w` is the
+    /// `[n][k]` BF16 matrix (a projection of a BF16 checkpoint, or any checkpoint's `lm_head`),
+    /// `x` is `m x k` and `y` `m x n`, row-major. The weights are the A fragment as stored, then
+    /// the [order](self) above, NVFP4's and FP8's: a quantized matrix and its dequantized BF16
+    /// copy give the same bits. Every row's output has the bits that row gets alone.
+    /// Asynchronous: ordered on `stream`.
+    ///
+    /// Refused ([`GpuError::KernelLaunch`]), nothing launched: `m` 0 or above 16; a shape
+    /// [`accepts`] does not take; `w` shorter than `n · k`; `w` or `x` off a 16-byte boundary;
+    /// `x` shorter than `m · k` or `y` than `m · n`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        w: &DeviceBuffer<Bf16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        y: &mut DeviceBuffer<Bf16>,
+    ) -> Result<(), GpuError> {
+        self.bf16
+            .launch(stream, self.pdl, x, w, (m, n, k), y, PLANT_NONE)
+    }
+
+    /// [`bf16`](Self::bf16) with a planted fault, on the plain entry `gemv_tc_bf16_planted` (or
+    /// `gemv_tc_bf16_planted_split4` for [`Plant::RankOrderReversed`], refused unless
+    /// [`splits`] gives 4; [`Plant::NextBlockScale`] is refused, a BF16 weight has no scale):
+    /// for the checks, never on a serving path. The same refusals.
+    pub fn bf16_planted(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        w: &DeviceBuffer<Bf16>,
+        (m, n, k): (usize, usize, usize),
+        y: &mut DeviceBuffer<Bf16>,
+        plant: Plant,
+    ) -> Result<(), GpuError> {
+        self.bf16
+            .launch(stream, false, x, w, (m, n, k), y, plant.code())
+    }
+
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
         let mut all = self.nvfp4.resources()?;
         all.extend(self.fp8.resources()?);
+        all.extend(self.bf16.resources()?);
         Ok(all)
     }
 }
@@ -321,6 +375,9 @@ mod tests {
 
     #[test]
     fn the_served_shapes_split_as_measured() {
+        // lm_head (Qwen3-8B; Qwen3-4B's tied head is 151,936 x 2,560).
+        assert_eq!(splits(151_936, 4096), 2);
+        assert!(accepts(151_936, 4096) && accepts(151_936, 2560));
         assert_eq!(splits(6144, 4096), 2);
         assert_eq!(splits(4096, 4096), 4);
         assert_eq!(splits(24_576, 4096), 2);
