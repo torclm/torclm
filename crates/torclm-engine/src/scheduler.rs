@@ -122,7 +122,9 @@ pub fn schedule(queue: &mut Queue, alloc: &mut BlockAllocator, config: &EngineCo
     let mut mix = first;
     let mut idle_passes = 0;
     loop {
-        let admit_ok = plan.preempted.is_empty();
+        // A step that preempted admits nobody (the request just preempted would come back at
+        // once), unless nobody runs any more: then admission is the only way forward.
+        let admit_ok = plan.preempted.is_empty() || queue.running.is_empty();
         let pass = plan_step(queue, alloc, config, mix, admit_ok);
         let progress = !pass.preempted.is_empty() || !pass.never_fits.is_empty();
         plan.preempted.extend(pass.preempted);
@@ -218,7 +220,7 @@ fn plan_step(
             }
         }
     }
-    if admit_ok && plan.preempted.is_empty() && mix != Mix::Decode {
+    if (admit_ok && plan.preempted.is_empty() || queue.running.is_empty()) && mix != Mix::Decode {
         admit(queue, alloc, config, &mut plan, budget);
     }
     plan

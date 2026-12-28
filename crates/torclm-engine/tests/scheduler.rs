@@ -826,3 +826,22 @@ fn an_exhausted_pool_never_gives_an_empty_plan() {
         }
     }
 }
+
+/// A step that preempts and then finds its last running request can never fit: nobody runs, so
+/// the preempted request is admitted again in the same call, never an empty plan with a request
+/// waiting (which the engine would take for a stuck queue).
+#[test]
+fn a_preemption_then_never_fits_still_admits() {
+    let mut alloc = BlockAllocator::new(3);
+    let mut queue = Queue::new();
+    // A: 32 of a 100-token prompt computed (2 blocks); its next chunk needs 5 blocks of 3.
+    queue.running.push(prefilling(1, 100, 32, &mut alloc));
+    // B: decoding in its one block.
+    queue.running.push(decoding(2, 5, 3, &mut alloc));
+    assert_eq!(alloc.free_blocks(), 0);
+    let plan = schedule(&mut queue, &mut alloc, &EngineConfig::default());
+    assert_eq!(plan.preempted, ids([2]));
+    assert_eq!(plan.never_fits, ids([1]));
+    assert_eq!(planned(&plan), vec![(2, 8)], "{plan:?}");
+    check_blocks(&queue, &alloc, &plan);
+}
