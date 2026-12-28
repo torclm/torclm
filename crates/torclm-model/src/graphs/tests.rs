@@ -187,7 +187,13 @@ fn graph_key_names_route() {
         PrecisionConfig::EXACT.route(false),
         LinearRoute::GemvForSmallBatches
     );
-    assert_eq!(PrecisionConfig::default().route(false), tc.route);
+    // Nothing on is an FP8 opt-in configuration (0.7.0 V9): its tc route names NVFP4 only.
+    assert_eq!(
+        PrecisionConfig::default().route(false),
+        LinearRoute::TcForDecodeRows {
+            formats: TcFormats::NVFP4
+        }
+    );
 }
 
 #[test]

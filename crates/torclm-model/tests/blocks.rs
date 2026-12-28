@@ -452,3 +452,58 @@ fn linear_launch_table() {
     assert_eq!(linear_kernel(17, tc), LinearKernel::Mma);
     assert_eq!(linear_kernel(0, tc), LinearKernel::Mma);
 }
+
+/// 0.7.0 V9 fix round 1: only the FP8 checkpoints' default configuration (FP8 KV cache and FP8
+/// activations, with or without `qkv` kept) sends FP8 decode rows to `gemv_tc_fp8`; FP8's
+/// opt-in configurations keep the FP8 GEMV, NVFP4 keeps the tc kernel in each of them.
+#[test]
+fn fp8_configurations_route_their_decode_rows() {
+    use torclm_kernels::registry::{AttentionP, GemmInput, Projection, TcFormats};
+    use torclm_model::{KvDtype, PrecisionConfig};
+    let shape = (4096, 4096);
+    let cfg = |kv, gemm_a| PrecisionConfig {
+        attention_p: AttentionP::Bf16,
+        kv,
+        gemm_a,
+    };
+    let a8 = GemmInput::Fp8 { keep_bf16: None };
+    let a8xqkv = GemmInput::Fp8 {
+        keep_bf16: Some(Projection::Qkv),
+    };
+    for (name, precision, fp8_tc) in [
+        ("kv8a8 (Qwen auto)", cfg(KvDtype::Fp8E4m3, a8), true),
+        (
+            "kv8a8xqkv (NVIDIA auto)",
+            cfg(KvDtype::Fp8E4m3, a8xqkv),
+            true,
+        ),
+        ("kv8", cfg(KvDtype::Fp8E4m3, GemmInput::Bf16), false),
+        ("a8", cfg(KvDtype::Bf16, a8), false),
+        ("a8xqkv", cfg(KvDtype::Bf16, a8xqkv), false),
+        ("nothing on", cfg(KvDtype::Bf16, GemmInput::Bf16), false),
+    ] {
+        let route = precision.route(false);
+        let fp8 = linear_launch(1, shape, route, LinearFormat::Fp8, false).kernel_name();
+        let nvfp4 = linear_launch(1, shape, route, LinearFormat::Nvfp4, false).kernel_name();
+        let want = if fp8_tc {
+            "gemv_tc_fp8"
+        } else {
+            "gemv_fp8_reference"
+        };
+        assert_eq!(fp8, want, "{name}");
+        assert_eq!(nvfp4, "gemv_tc_nvfp4", "{name}");
+        if !fp8_tc {
+            assert_eq!(
+                route,
+                LinearRoute::TcForDecodeRows {
+                    formats: TcFormats::NVFP4
+                },
+                "{name}"
+            );
+            assert_eq!(route.as_str(), "tc (nvfp4)");
+        } else {
+            assert_eq!(route.as_str(), "tc (nvfp4, fp8)");
+        }
+        assert_eq!(precision.route(true), LinearRoute::MmaAlways, "{name}");
+    }
+}

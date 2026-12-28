@@ -172,7 +172,7 @@ The `-v2` files supersede the first FP8 files (kept unchanged), which took the c
 | Run of `torclm-gpu-checks` | `Qwen/Qwen3-8B` | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-NVFP4` |
 | --- | --- | --- | --- | --- |
 | no precision option (`auto`) | `-bf16p` | `-bf16p-kv8a8` with the `-bf16p-kv8a8-tc` tolerances (0.7.0 V9: tc decode route) | `-bf16p-kv8a8xqkv` with the `-bf16p-kv8a8xqkv-tc` tolerances | `-bf16p-kv8` with the `-bf16p-kv8-tc` tolerances (W4A16; 0.7.0's tc decode route) |
-| `--kv-cache-dtype bf16 --gemm-a bf16` (nothing on) | `-bf16p` | `-bf16p` | `-bf16p` (`-bf16p-v2` tolerances) | no references |
+| `--kv-cache-dtype bf16 --gemm-a bf16` (nothing on; FP8 decode rows on the GEMV, 0.7.0 V9) | `-bf16p` | `-bf16p` | `-bf16p` (`-bf16p-v2` tolerances) | no references |
 | `--kv-cache-dtype fp8 --gemm-a bf16` | `-bf16p-kv8` (opt-in) | `-bf16p-kv8` | `-bf16p-kv8` | `-bf16p-kv8` |
 | `--gemm-a fp8 --kv-cache-dtype bf16` | refused | `-bf16p-a8` | `-bf16p-a8` (all FP8) | refused |
 | `--gemm-a fp8:keep=qkv --kv-cache-dtype bf16` | refused | no references | `-bf16p-a8xqkv` | refused |

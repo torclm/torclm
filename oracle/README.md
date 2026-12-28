@@ -571,7 +571,7 @@ cargo xtask oracle-sensitivity --reference <rev>-bf16p-kv8a8 --nudged <rev>-bf16
 
 NVIDIA's checkpoint the same with `--gemm-a fp8:keep=qkv` and `kv8a8xqkv`; both with YaRN
 (`-yarn4` folders, `-tc-yarn4` tolerances). FP8's opt-in configurations (`kv8`, `a8`, nothing
-on) have no tc references yet: their decode rows now also run on the tc kernel.
+on) have no tc references: the engine keeps their decode rows on the FP8 GEMV.
 
 ## Long contexts: YaRN
 
