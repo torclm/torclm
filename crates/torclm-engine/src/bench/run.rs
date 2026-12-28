@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use torclm_cache::{BLOCK_SIZE, BlockHash};
 use torclm_model::generation::SamplingDefaults;
 
-use super::lab::{Borrowed, Window, decode_window, first_token, reply};
+use super::lab::{Borrowed, Window, decode_window, first_token, replies};
 use super::report::{Line, Measured};
 use super::stats::{Summary, repeat};
 use super::workloads::{DECODE_STEPS, PromptSize, REPLY_TOKENS, Workload};
@@ -171,7 +171,7 @@ impl Bench<'_, '_> {
                     flop: self.costs.prompt_flop(cached, prompt.len()),
                 }
             }
-            Workload::Reply { .. } => {
+            Workload::Reply { batch, .. } => {
                 let config = EngineConfig {
                     spec: self.spec.clone(),
                     ..self.config(None)
@@ -184,7 +184,9 @@ impl Bench<'_, '_> {
                 let runs = {
                     let mut core = EngineCore::new(Borrowed::new(&mut *self.session), config)
                         .map_err(|e| e.to_string())?;
-                    repeat(repeats, || reply(&mut core, request.clone(), prompt))?
+                    repeat(repeats, || {
+                        replies(&mut core, request.clone(), prompt, batch)
+                    })?
                 };
                 let first = runs.first().ok_or("no run")?;
                 if runs
@@ -230,6 +232,7 @@ mod tests {
         };
         assert_eq!(needs(decode, 1000), (1129, 4 * 1145));
         let reply = Workload::Reply {
+            batch: 1,
             prompt: PromptSize::CodeEdit,
         };
         assert_eq!(needs(reply, 500), (1012, 1028));

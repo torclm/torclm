@@ -14,9 +14,10 @@
 //! rather than overwrite a shared prefix), and once the step ran each request publishes the
 //! blocks it completed as prompt rows.
 //!
-//! With speculation on ([`EngineConfig::spec`], 0.7.0), a greedy request running alone drafts up
-//! to k ids before the plan ([`crate::spec`]); the step computes its last token and the drafts
-//! as consecutive decode rows, each a logit row, and the request emits the drafts the model
+//! With speculation on ([`EngineConfig::spec`], 0.7.0), every greedy decoding request drafts up
+//! to k ids before the plan (k shared under 16 decode rows a step, [`crate::spec::spec_budget`]),
+//! and no prompt chunk shares a step with a speculating request (the scheduler's turns). The
+//! step computes each request's last token and drafts as consecutive decode rows, each a logit row, and the request emits the drafts the model
 //! agrees with and the model's next id, stopping where the plain decoder stops. The drafts are
 //! clamped first so that no row reaches a position plain decoding would not write and no id is
 //! emitted past `max_tokens` or the bound.
@@ -237,7 +238,6 @@ impl<S: Step> EngineCore<S> {
         }
         let mut seq = Seq::new(id, prompt);
         seq.cache_salt = options.cache_salt.clone();
-        self.queue.push_waiting(seq);
         let mut request = Request {
             prompt_len,
             options,
@@ -247,6 +247,8 @@ impl<S: Step> EngineCore<S> {
             spec: None,
         };
         request.spec = Speculation::for_request(self.config.spec.as_ref(), &request);
+        seq.speculates = request.spec.is_some();
+        self.queue.push_waiting(seq);
         self.requests.insert(id, request);
         Ok(())
     }

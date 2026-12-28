@@ -1,6 +1,8 @@
 //! What a greedy verify step gives: the drafts kept and the model's next id, and the counts a
 //! speculating request keeps.
 
+use torclm_model::RequestId;
+
 /// A speculating request's counts, sent with its end ([`Event::Finished`](crate::Event)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpecStats {
@@ -39,6 +41,41 @@ impl SpecStats {
             self.drafted, self.accepted, self.steps
         )
     }
+}
+
+/// The drafts each speculating request may take in a step of at most `cap` decode rows (16, the
+/// row-invariant decode route, less the rows of the decoding requests that do not speculate),
+/// `k` asked, for `requests` given with their last verify's acceptance (0 to 1): request `i`
+/// gets `budget[i]` drafts, `1 + budget[i]` rows.
+///
+/// All get `k` when `n · (k + 1) <= cap`. Otherwise every request keeps its own row and the
+/// `cap - n` rows left are shared: `(cap - n) / n` drafts each, and the remainder one more each to
+/// the requests of highest acceptance (ties to the lower id), so k shrinks first for the lowest
+/// recent acceptance. At 8 requests and a cap of 16, k = 1 (two rows each); 0 for every request
+/// when the cap is below `n`. Deterministic: the same input gives the same budget, whatever the
+/// order of equal entries.
+pub fn spec_budget(requests: &[(RequestId, f32)], k: usize, cap: usize) -> Vec<usize> {
+    let n = requests.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n.saturating_mul(k.saturating_add(1)) <= cap {
+        return vec![k; n];
+    }
+    let spare = cap.saturating_sub(n);
+    // `spare < n · k` here, so `base < k` and `base + 1 <= k`.
+    let (base, extra) = (spare / n, spare % n);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        let (ia, aa) = requests[a];
+        let (ib, ab) = requests[b];
+        ab.total_cmp(&aa).then(ia.0.cmp(&ib.0))
+    });
+    let mut budget = vec![base; n];
+    for &i in order.iter().take(extra) {
+        budget[i] += 1;
+    }
+    budget
 }
 
 /// The greedy verify of `drafts` against `ids`, the model's greedy choices at the rows
@@ -161,5 +198,68 @@ mod tests {
         assert!((s.tokens_per_step() - 2.5).abs() < 1e-12);
         assert_eq!(s.fields(), "spec_drafted=10 spec_accepted=6 spec_steps=4");
         assert_eq!(SpecStats::default().tokens_per_step(), 0.0);
+    }
+
+    fn ids(acceptance: &[f32]) -> Vec<(RequestId, f32)> {
+        acceptance
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| (RequestId(i as u64 + 1), a))
+            .collect()
+    }
+
+    #[test]
+    fn spec_budget_table() {
+        // (acceptances, k, cap, budget): k 8 asked at 1, 2, 4 and 8 requests under 16 rows.
+        let table: [(&[f32], usize, usize, &[usize]); 9] = [
+            (&[0.5], 8, 16, &[8]),
+            (&[0.5, 0.5], 8, 16, &[7, 7]),
+            (&[0.5; 4], 8, 16, &[3, 3, 3, 3]),
+            (&[0.5; 8], 8, 16, &[1; 8]),
+            // The remainder goes to the highest acceptance: 3 requests share 13 drafts.
+            (&[0.2, 0.9, 0.5], 8, 16, &[4, 5, 4]),
+            (&[0.2, 0.9, 0.5, 0.7, 0.1], 8, 16, &[2, 3, 2, 2, 2]),
+            // Plain decoders took rows: 8 requests under 12 rows, then under 7.
+            (
+                &[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+                8,
+                12,
+                &[0, 0, 0, 0, 1, 1, 1, 1],
+            ),
+            (&[0.5; 8], 8, 7, &[0; 8]),
+            // Under the cap, everyone gets k.
+            (&[0.0, 1.0], 3, 16, &[3, 3]),
+        ];
+        for (acc, k, cap, want) in table {
+            let got = spec_budget(&ids(acc), k, cap);
+            assert_eq!(got, want, "{acc:?} k {k} cap {cap}");
+            let rows: usize = got.iter().map(|b| b + 1).sum();
+            assert!(rows <= cap.max(acc.len()), "{acc:?}: {rows} rows");
+            assert!(got.iter().all(|&b| b <= k));
+        }
+        assert!(spec_budget(&[], 8, 16).is_empty());
+    }
+
+    #[test]
+    fn spec_budget_deterministic() {
+        // Equal acceptances: the lower id wins, whatever the order given.
+        let a = [
+            (RequestId(7), 0.5),
+            (RequestId(3), 0.5),
+            (RequestId(5), 0.5),
+        ];
+        let b = [
+            (RequestId(3), 0.5),
+            (RequestId(5), 0.5),
+            (RequestId(7), 0.5),
+        ];
+        let ga = spec_budget(&a, 8, 16);
+        let gb = spec_budget(&b, 8, 16);
+        // 13 spare drafts: 4 each, one more to request 3.
+        assert_eq!(ga, [4, 5, 4]);
+        assert_eq!(gb, [5, 4, 4]);
+        for _ in 0..3 {
+            assert_eq!(spec_budget(&a, 8, 16), ga);
+        }
     }
 }

@@ -300,6 +300,7 @@ fn the_gpu_state_is_read_from_nvidia_smi_and_may_be_missing() {
 fn reply(spec: Option<SpecStats>, k: usize) -> Line {
     Line {
         workload: Workload::Reply {
+            batch: 1,
             prompt: PromptSize::CodeEdit,
         },
         prompt_tokens: 512,

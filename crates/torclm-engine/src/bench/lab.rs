@@ -97,6 +97,13 @@ pub struct Live {
     pub last: Option<Instant>,
 }
 
+impl Live {
+    /// The next event the request holds now, if any.
+    pub fn try_event(&mut self) -> Option<Event> {
+        self.rx.try_recv().ok()
+    }
+}
+
 /// Submits `prompt` as request `id`.
 pub fn submit<S: Step>(
     core: &mut EngineCore<S>,
@@ -275,14 +282,14 @@ pub fn first_token<S: Step>(
     Ok(FirstToken { seconds, cached })
 }
 
-/// One greedy reply, alone.
+/// One greedy reply, alone, or `n` replies of the same prompt together.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplyRun {
-    /// Its ids after the first, per second from the first id to the last.
+    /// The ids after each reply's first, per second from the first id to the last.
     pub tokens_per_s: f64,
-    /// Its ids.
+    /// The (first) reply's ids.
     pub ids: Vec<u32>,
-    /// Its speculation counts, when it speculated.
+    /// The (first) reply's speculation counts, when it speculated.
     pub spec: Option<SpecStats>,
 }
 
@@ -293,59 +300,85 @@ pub fn reply<S: Step>(
     options: RequestOptions,
     prompt: &[u32],
 ) -> Result<ReplyRun, String> {
-    let mut live = [submit(core, 0, prompt, options)?];
-    let mut ids = Vec::new();
+    replies(core, options, prompt, 1)
+}
+
+/// `n` requests of `prompt` submitted together on an idle core, each to its end: the ids after
+/// each one's first, per second from the first id of any to the last of any. Greedy replies of
+/// the same prompt are the same: one that differs from the first is an error.
+pub fn replies<S: Step>(
+    core: &mut EngineCore<S>,
+    options: RequestOptions,
+    prompt: &[u32],
+    n: usize,
+) -> Result<ReplyRun, String> {
+    let mut live = (0..n.max(1))
+        .map(|i| submit(core, i as u64, prompt, options.clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut ids: Vec<Vec<u32>> = vec![Vec::new(); live.len()];
+    let mut specs: Vec<Option<SpecStats>> = vec![None; live.len()];
+    let mut done = vec![false; live.len()];
     let mut first = None;
     let mut last = None;
     let mut steps = 0;
-    let spec = 'run: loop {
+    while done.iter().any(|d| !d) {
         if steps == MAX_STEPS {
             return Err(format!("still busy after {MAX_STEPS} steps"));
         }
         core.step().map_err(|e| format!("a step failed: {e}"))?;
         steps += 1;
         let now = Instant::now();
-        loop {
-            match live[0].rx.try_recv() {
-                Ok(Event::Token { id, .. }) => {
-                    ids.push(id);
-                    first.get_or_insert(now);
-                    last = Some(now);
-                }
-                Ok(Event::Finished {
-                    reason: crate::FinishReason::Eos | crate::FinishReason::MaxTokens,
-                    spec: stats,
-                    ..
-                }) => {
-                    break 'run stats;
-                }
-                Ok(Event::Finished { reason, .. }) => {
-                    return Err(format!("the reply ended early: {reason:?}"));
-                }
-                Ok(Event::Error(e)) => return Err(format!("the reply failed: {e}")),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    return Err("the reply's events stopped".to_string());
+        for (i, l) in live.iter_mut().enumerate() {
+            loop {
+                match l.rx.try_recv() {
+                    Ok(Event::Token { id, .. }) => {
+                        ids[i].push(id);
+                        first.get_or_insert(now);
+                        last = Some(now);
+                    }
+                    Ok(Event::Finished {
+                        reason: crate::FinishReason::Eos | crate::FinishReason::MaxTokens,
+                        spec: stats,
+                        ..
+                    }) => {
+                        specs[i] = stats;
+                        done[i] = true;
+                        break;
+                    }
+                    Ok(Event::Finished { reason, .. }) => {
+                        return Err(format!("reply {i} ended early: {reason:?}"));
+                    }
+                    Ok(Event::Error(e)) => return Err(format!("reply {i} failed: {e}")),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(format!("reply {i}'s events stopped"));
+                    }
                 }
             }
         }
-    };
-    live[0].tokens = ids.len();
+    }
+    for (l, i) in live.iter_mut().zip(&ids) {
+        l.tokens = i.len();
+    }
     end(core, &live)?;
+    if let Some(i) = ids.iter().position(|i| *i != ids[0]) {
+        return Err(format!("greedy reply {i} differs from reply 0"));
+    }
     let seconds = match (first, last) {
         (Some(a), Some(b)) => b.duration_since(a).as_secs_f64(),
         _ => 0.0,
     };
-    if ids.len() < 2 || seconds <= 0.0 {
+    let after_first: usize = ids.iter().map(|i| i.len().saturating_sub(1)).sum();
+    if ids[0].len() < 2 || seconds <= 0.0 {
         return Err(format!(
             "a reply of {} id(s) gives no decode rate; it needs at least 2",
-            ids.len()
+            ids[0].len()
         ));
     }
     Ok(ReplyRun {
-        tokens_per_s: (ids.len() - 1) as f64 / seconds,
-        ids,
-        spec,
+        tokens_per_s: after_first as f64 / seconds,
+        ids: ids.swap_remove(0),
+        spec: specs.swap_remove(0),
     })
 }
 

@@ -670,3 +670,178 @@ fn padding_blocks_are_outside_the_allocator() {
     assert!(last_block_used > 0);
     assert!(padded_steps > 100, "{padded_steps} padded steps");
 }
+
+/// A decoding request that speculates, holding `drafts` for the next step.
+fn speculating(id: u64, drafts: &[u32], alloc: &mut BlockAllocator) -> Seq {
+    let mut seq = decoding(id, 20, 2, alloc);
+    seq.speculates = true;
+    seq.drafts = drafts.to_vec();
+    seq
+}
+
+/// What the engine does after a step with verify entries: each keeps its last token only (every
+/// draft rejected) and appends one id; drafts are cleared, as the engine clears them.
+fn apply_rejecting(queue: &mut Queue, plan: &Plan) {
+    for entry in &plan.entries {
+        let seq = queue.running.iter_mut().find(|s| s.id == entry.id).unwrap();
+        assert_eq!(seq.computed, entry.start);
+        seq.computed += entry.rows - entry.drafts;
+        if entry.wants_logits {
+            seq.tokens.push(NEXT);
+        }
+    }
+    for seq in &mut queue.running {
+        seq.drafts.clear();
+    }
+}
+
+#[test]
+fn drafts_never_wait_on_another_request() {
+    let mut alloc = BlockAllocator::new(256);
+    let mut queue = Queue::new();
+    let config = EngineConfig::default();
+    // Three speculating decoders (one without drafts this step), one plain decoder, and a long
+    // prompt waiting.
+    queue.running.push(speculating(1, &[4, 5, 6], &mut alloc));
+    queue.running.push(speculating(2, &[], &mut alloc));
+    queue.running.push(decoding(3, 9, 1, &mut alloc));
+    queue.running.push(speculating(4, &[8], &mut alloc));
+    queue.push_waiting(prompt(5, 700));
+    // A decode step: every speculating request verifies its own drafts in it, whatever the others
+    // hold; no chunk, no admission.
+    let plan = schedule(&mut queue, &mut alloc, &config);
+    assert_eq!(planned(&plan), vec![(1, 4), (2, 1), (3, 1), (4, 2)]);
+    assert_eq!(
+        plan.entries.iter().map(|e| e.drafts).collect::<Vec<_>>(),
+        [3, 0, 0, 1]
+    );
+    assert_eq!(queue.waiting.len(), 1);
+    let batch = build_batch(&queue, &plan).unwrap();
+    assert!(batch.rows().iter().all(|r| r.kind == RowKind::Decode));
+    assert_eq!(batch.logit_rows(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+    check_blocks(&queue, &alloc, &plan);
+    apply_rejecting(&mut queue, &plan);
+    // The chunks' turn: the admission and the plain decoder; the speculating decoders sit out.
+    queue.running[0].drafts = vec![9];
+    let plan = schedule(&mut queue, &mut alloc, &config);
+    assert_eq!(planned(&plan), vec![(3, 1), (5, 512)]);
+    check_blocks(&queue, &alloc, &plan);
+    apply_rejecting(&mut queue, &plan);
+    // Then decoding again (request 5 is still prefilling: it waits for the next chunk step).
+    queue.running[0].drafts = vec![9, 9];
+    let plan = schedule(&mut queue, &mut alloc, &config);
+    assert_eq!(planned(&plan), vec![(1, 3), (2, 1), (3, 1), (4, 1)]);
+    apply_rejecting(&mut queue, &plan);
+    let plan = schedule(&mut queue, &mut alloc, &config);
+    assert_eq!(planned(&plan), vec![(3, 1), (5, 188)]);
+    apply_rejecting(&mut queue, &plan);
+    // No chunk work left: decode steps only.
+    for _ in 0..3 {
+        let plan = schedule(&mut queue, &mut alloc, &config);
+        assert_eq!(planned(&plan), vec![(1, 1), (2, 1), (3, 1), (4, 1), (5, 1)]);
+        apply_rejecting(&mut queue, &plan);
+    }
+}
+
+#[test]
+fn a_blocked_chunk_turn_lets_the_decoders_run() {
+    // Two blocks: the decoder holds them; the waiting prompt cannot be admitted.
+    let mut alloc = BlockAllocator::new(2);
+    let mut queue = Queue::new();
+    queue.running.push(speculating(1, &[3], &mut alloc));
+    queue.push_waiting(prompt(2, 40));
+    let config = EngineConfig::default();
+    for _ in 0..4 {
+        let plan = schedule(&mut queue, &mut alloc, &config);
+        assert_eq!(planned(&plan)[0].0, 1, "{plan:?}");
+        assert_eq!(queue.waiting.len(), 1);
+        apply_rejecting(&mut queue, &plan);
+        queue.running[0].drafts = vec![3];
+    }
+}
+
+#[test]
+fn a_speculating_prompt_mixes_as_before() {
+    // A speculating request still prefilling is a chunk: with nobody speculating in decode, the
+    // step is 0.6.0's, decoders and chunk together.
+    let mut alloc = BlockAllocator::new(64);
+    let mut queue = Queue::new();
+    queue.running.push(decoding(1, 5, 3, &mut alloc));
+    let mut p = prompt(2, 100);
+    p.speculates = true;
+    queue.push_waiting(p);
+    let plan = schedule(&mut queue, &mut alloc, &EngineConfig::default());
+    assert_eq!(planned(&plan), vec![(1, 1), (2, 100)]);
+    assert!(!queue.chunk_turn);
+}
+
+/// A prefilling request with `computed` of its `len` prompt tokens in its blocks.
+fn prefilling(id: u64, len: usize, computed: usize, alloc: &mut BlockAllocator) -> Seq {
+    let mut seq = prompt(id, len);
+    seq.computed = computed;
+    seq.table
+        .extend(alloc.allocate(blocks_for(computed) as u32).unwrap());
+    seq
+}
+
+/// An exhausted pool, a speculating decoder needing a block and a multi-chunk prefill: whichever
+/// was admitted last is preempted, and the other still runs in the same step (never an empty plan
+/// beside a running request), for both admission orders and both turns.
+#[test]
+fn an_exhausted_pool_never_gives_an_empty_plan() {
+    let config = EngineConfig {
+        prefill_cap: 16,
+        ..EngineConfig::default()
+    };
+    for spec_first in [true, false] {
+        for chunk_turn in [false, true] {
+            let mut alloc = BlockAllocator::new(8);
+            let mut queue = Queue::new();
+            // The decoder: 32 tokens computed (2 blocks), its next row needs a third.
+            let mut d = speculating(1, &[5, 6], &mut alloc);
+            d.tokens.truncate(20);
+            d.tokens.extend(std::iter::repeat_n(NEXT, 13));
+            d.computed = 32;
+            // The prefill: 96 of 100 tokens computed, the rest of the pool.
+            let free = alloc.free_blocks() as usize;
+            let p = prefilling(2, 100, 16 * free, &mut alloc);
+            assert_eq!(alloc.free_blocks(), 0);
+            if spec_first {
+                queue.running.push(d);
+                queue.running.push(p);
+            } else {
+                queue.running.push(p);
+                queue.running.push(d);
+            }
+            queue.chunk_turn = chunk_turn;
+            let plan = schedule(&mut queue, &mut alloc, &config);
+            assert!(
+                !plan.entries.is_empty(),
+                "spec first {spec_first}, chunk turn {chunk_turn}: {plan:?}"
+            );
+            assert_eq!(plan.preempted.len(), 1, "{plan:?}");
+            let last = if spec_first { 2 } else { 1 };
+            assert_eq!(plan.preempted[0].0, last);
+            check_blocks(&queue, &alloc, &plan);
+        }
+    }
+}
+
+/// A step that preempts and then finds its last running request can never fit: nobody runs, so
+/// the preempted request is admitted again in the same call, never an empty plan with a request
+/// waiting (which the engine would take for a stuck queue).
+#[test]
+fn a_preemption_then_never_fits_still_admits() {
+    let mut alloc = BlockAllocator::new(3);
+    let mut queue = Queue::new();
+    // A: 32 of a 100-token prompt computed (2 blocks); its next chunk needs 5 blocks of 3.
+    queue.running.push(prefilling(1, 100, 32, &mut alloc));
+    // B: decoding in its one block.
+    queue.running.push(decoding(2, 5, 3, &mut alloc));
+    assert_eq!(alloc.free_blocks(), 0);
+    let plan = schedule(&mut queue, &mut alloc, &EngineConfig::default());
+    assert_eq!(plan.preempted, ids([2]));
+    assert_eq!(plan.never_fits, ids([1]));
+    assert_eq!(planned(&plan), vec![(2, 8)], "{plan:?}");
+    check_blocks(&queue, &alloc, &plan);
+}
