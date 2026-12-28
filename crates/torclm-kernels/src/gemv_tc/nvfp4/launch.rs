@@ -103,11 +103,12 @@ impl Nvfp4Tc {
         }
     }
 
-    /// The registers, local memory and shared memory of each kernel, as [`INFO`].
+    /// The registers, local memory and shared memory of each NVFP4 kernel of [`INFO`].
     pub(crate) fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
         INFO.kernels
             .iter()
             .copied()
+            .filter(|name| name.starts_with("gemv_tc_nvfp4"))
             .map(|name| Ok((name, kernel_resources(self.module.as_cuda_module(), name)?)))
             .collect()
     }

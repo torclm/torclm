@@ -1,5 +1,6 @@
-//! The order checks of the GEMV kernels, BF16, FP8 and NVFP4 weights: one row (`*_reference`) and five
-//! (`*_rows`, and the tensor-core `gemv_tc_nvfp4`), the served model's hidden width, 1,024 outputs (the weights outside the carving).
+//! The order checks of the GEMV kernels, BF16, FP8 and NVFP4 weights: one row (`*_reference`) and
+//! five (`*_rows`, and the tensor-core `gemv_tc_nvfp4` and `gemv_tc_fp8`), the served model's
+//! hidden width, 1,024 outputs (the weights outside the carving).
 
 use cuda_core::{CudaStream, DeviceBuffer};
 use torclm_gpu::{Gpu, GpuError};
@@ -30,6 +31,9 @@ pub(super) fn all() -> Vec<Check> {
         ("pdl_order_gemv_tc_nvfp4", check::<GemvTcNvfp4<1024>>),
         ("pdl_order_gemv_tc_nvfp4_split2", check::<GemvTcNvfp4<2048>>),
         ("pdl_order_gemv_tc_nvfp4_split4", check::<GemvTcNvfp4<4096>>),
+        ("pdl_order_gemv_tc_fp8", check::<GemvTcFp8<1024>>),
+        ("pdl_order_gemv_tc_fp8_split2", check::<GemvTcFp8<2048>>),
+        ("pdl_order_gemv_tc_fp8_split4", check::<GemvTcFp8<4096>>),
     ]
 }
 
@@ -47,14 +51,19 @@ fn bf16_weights(gpu: &Gpu) -> Result<Fixed, String> {
 
 /// FP8 codes (no NaN code: `0x7f` and `0xff` avoided) and positive block scales.
 fn fp8_weights(gpu: &Gpu) -> Result<Fixed, String> {
+    fp8_weights_k(gpu, K)
+}
+
+/// [`fp8_weights`] at reduction width `k`.
+fn fp8_weights_k(gpu: &Gpu, k: usize) -> Result<Fixed, String> {
     let mut state = 22u64;
-    let codes: Vec<u8> = (0..N * K)
+    let codes: Vec<u8> = (0..N * k)
         .map(|_| {
             let c = (crate::kit::splitmix(&mut state) & 0xff) as u8;
             if c & 0x7f == 0x7f { c ^ 1 } else { c }
         })
         .collect();
-    let scales: Vec<f32> = (0..(N / 128) * (K / 128))
+    let scales: Vec<f32> = (0..(N / 128) * (k / 128))
         .map(|i| 1.0 / 64.0 + (i % 7) as f32 / 512.0)
         .collect();
     let s = gpu.stream();
@@ -277,5 +286,38 @@ impl<const KK: usize> Order for GemvTcNvfp4<KK> {
     ) -> Result<(), GpuError> {
         let (x, y) = p.0.0.split_at_mut(1);
         k.gemv_tc.nvfp4(s, &x[0], nvfp4(f), M, N, KK, &mut y[0])
+    }
+}
+
+/// The FP8 tensor-core kernel at `k` 1,024, 2,048 and 4,096 (`n` 1,024): one, two and four blocks
+/// a tile (`gemv_tc::splits`), so each of its three serving kernels (and their twins) runs.
+struct GemvTcFp8<const KK: usize>;
+impl<const KK: usize> Order for GemvTcFp8<KK> {
+    const KERNEL: &'static str = match KK {
+        1024 => "gemv_tc_fp8",
+        2048 => "gemv_tc_fp8_split2",
+        _ => "gemv_tc_fp8_split4",
+    };
+    const GRAPH: bool = true;
+    fn build(gpu: &Gpu) -> Result<Setup, String> {
+        Ok(Setup {
+            parts: vec![
+                Part::Bf16(values(40 + KK as u64, M * KK)),
+                Part::Bf16(vec![Default::default(); M * N]),
+            ],
+            fixed: fp8_weights_k(gpu, KK)?,
+            extra: Extra::default(),
+        })
+    }
+    fn launch(
+        k: &Kernels,
+        s: &CudaStream,
+        p: &mut Parts,
+        f: &Fixed,
+        _: &Extra,
+    ) -> Result<(), GpuError> {
+        let (x, y) = p.0.0.split_at_mut(1);
+        let (codes, scales) = (&f.1.0[0], &f.1.1[0]);
+        k.gemv_tc.fp8(s, &x[0], codes, scales, M, N, KK, &mut y[0])
     }
 }

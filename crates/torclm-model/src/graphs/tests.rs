@@ -166,7 +166,7 @@ fn graph_key_names_route() {
     assert_eq!(
         tc.route,
         LinearRoute::TcForDecodeRows {
-            formats: TcFormats::NVFP4
+            formats: TcFormats::ALL
         }
     );
     let routes = [
@@ -174,6 +174,9 @@ fn graph_key_names_route() {
         LinearRoute::MmaAlways,
         LinearRoute::TcForDecodeRows {
             formats: TcFormats::NONE,
+        },
+        LinearRoute::TcForDecodeRows {
+            formats: TcFormats::NVFP4,
         },
     ];
     for route in routes {

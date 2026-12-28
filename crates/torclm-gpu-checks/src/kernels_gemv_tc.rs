@@ -1,4 +1,5 @@
-//! Checks of the tensor-core decode kernel (0.7.0 V2): `gemv_tc_nvfp4`.
+//! Checks of the tensor-core decode kernel (0.7.0 V2): `gemv_tc_nvfp4`; `gemv_tc_fp8` (V9) in
+//! [`fp8`].
 //!
 //! **The bound** (written before the kernel first ran in the kit). Every weight is dequantized by
 //! ModelOpt's rule, exactly as `gemv_nvfp4` does; then the products are exact (BF16 × BF16 in an
@@ -20,6 +21,7 @@
 
 mod bench;
 mod faults;
+mod fp8;
 pub(crate) mod order;
 mod refusals;
 
@@ -42,7 +44,7 @@ use crate::kit::{download, exact_in_fp32, expect_pass, random_bf16, small_intege
 
 /// Every check of the tensor-core decode kernel, in the order they run.
 pub fn all() -> Vec<Check> {
-    vec![
+    let nvfp4: Vec<Check> = vec![
         ("gemv_tc_nvfp4_matches_cpu", gemv_tc_nvfp4_matches_cpu),
         ("gemv_tc_nvfp4_exact_inputs", gemv_tc_nvfp4_exact_inputs),
         ("gemv_tc_nvfp4_rows_invariant", gemv_tc_nvfp4_rows_invariant),
@@ -63,13 +65,20 @@ pub fn all() -> Vec<Check> {
             refusals::gemv_tc_nvfp4_refuses_bad_shapes,
         ),
         ("gemv_tc_nvfp4_bench", bench::gemv_tc_nvfp4_bench),
-    ]
+    ];
+    nvfp4.into_iter().chain(fp8::all()).collect()
 }
 
 /// Edges as `(n, k)`: one block at the smallest `k` (one super-chunk a warp); 65 blocks at `k`
 /// 1,152 (nine super-chunks: warp 0 takes two, its second iteration adds one of two); 2 blocks
 /// at `k` 4,224 (33 super-chunks: warp 0 three iterations, the last half-filled).
 const EDGES: [(usize, usize); 3] = [(16, 1024), (1040, 1152), (32, 4224)];
+
+/// The FP8 kernel's edges (`n` a multiple of 128, its scale grid): one tile row of the grid at
+/// the smallest `k`; 9 grid rows at `k` 1,152 (nine super-chunks: warp 0 takes two, its second
+/// iteration adds one of two); one at `k` 4,224 (33 super-chunks, four blocks a tile: the last
+/// iteration half-filled).
+const EDGES_FP8: [(usize, usize); 3] = [(128, 1024), (1152, 1152), (128, 4224)];
 
 /// Row counts against float64: one tile partly and wholly filled, then two.
 const ROWS: [usize; 7] = [1, 2, 3, 4, 8, 9, MAX_ROWS];
@@ -236,6 +245,9 @@ mod tests {
             assert!(accepts(n, k), "{n} x {k}");
         }
         assert!(EDGES.iter().any(|&(_, k)| (k / 128) % 8 != 0));
+        for (n, k) in PROJECTIONS.into_iter().chain(EDGES_FP8) {
+            assert!(torclm_kernels::gemv_tc::accepts_fp8(n, k), "{n} x {k}");
+        }
         assert!(ROWS.contains(&8) && ROWS.contains(&9));
     }
 

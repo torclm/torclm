@@ -209,8 +209,8 @@ impl Default for LinearRoute {
 }
 
 impl LinearRoute {
-    /// The route's name, as the start-up line and the prefix cache's root spell it: `tc (nvfp4)`,
-    /// `gemv`, `gemm`.
+    /// The route's name, as the start-up line and the prefix cache's root spell it:
+    /// `tc (nvfp4, fp8)`, `gemv`, `gemm`.
     pub fn as_str(self) -> String {
         match self {
             LinearRoute::TcForDecodeRows { formats } => format!("tc ({formats})"),
@@ -221,8 +221,8 @@ impl LinearRoute {
 }
 
 /// A set of weight formats with a tensor-core decode kernel (`gemv_tc`): which formats
-/// [`LinearRoute::TcForDecodeRows`] sends to it. NVFP4 only in 0.7.0 V4; FP8 and BF16 join with
-/// their kernels.
+/// [`LinearRoute::TcForDecodeRows`] sends to it. NVFP4 from 0.7.0 V4, FP8 from V9; BF16 joins
+/// with its kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TcFormats(u8);
 
@@ -231,8 +231,10 @@ impl TcFormats {
     pub const NONE: TcFormats = TcFormats(0);
     /// NVFP4 weights (`gemv_tc_nvfp4`).
     pub const NVFP4: TcFormats = TcFormats(1);
+    /// FP8 weights (`gemv_tc_fp8`).
+    pub const FP8: TcFormats = TcFormats(2);
     /// Every format with a tc kernel today.
-    pub const ALL: TcFormats = TcFormats::NVFP4;
+    pub const ALL: TcFormats = TcFormats(TcFormats::NVFP4.0 | TcFormats::FP8.0);
 
     /// True when every format of `other` is in `self`.
     pub const fn contains(self, other: TcFormats) -> bool {
@@ -245,13 +247,13 @@ impl TcFormats {
     }
 }
 
-/// The formats' names, comma separated (`nvfp4`), `none` for the empty set.
+/// The formats' names, comma separated (`nvfp4, fp8`), `none` for the empty set.
 impl std::fmt::Display for TcFormats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.is_empty() {
             return f.write_str("none");
         }
-        let names: Vec<&str> = [(TcFormats::NVFP4, "nvfp4")]
+        let names: Vec<&str> = [(TcFormats::NVFP4, "nvfp4"), (TcFormats::FP8, "fp8")]
             .into_iter()
             .filter(|(bit, _)| self.contains(*bit))
             .map(|(_, name)| name)

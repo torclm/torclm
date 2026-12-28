@@ -7,7 +7,7 @@
 //! The MMA does 16 × 8 × 16 products an instruction, so the products of up to 16 rows cost what
 //! one row's do and the kernel stays bound by the weight's bytes.
 //!
-//! **The order** (shared by every format's kernel, NVFP4 first in 0.7.0 V2, FP8 and BF16 later,
+//! **The order** (shared by every format's kernel, NVFP4 first in 0.7.0 V2, FP8 in V9, BF16 later,
 //! so a quantized run still equals a run of its dequantized BF16 copy on this route):
 //! - "Swap-AB": a block takes 16 weight rows as the MMA's M (rows `16 b` to `16 b + 15`) and the
 //!   batch rows as its N: one `m16n8k16` tile for up to 8 rows, two (sharing the A fragment) for
@@ -53,6 +53,7 @@ use crate::Bf16;
 use crate::gemv_nvfp4::Nvfp4Weight;
 use crate::registry::ModuleInfo;
 
+mod fp8;
 mod nvfp4;
 
 /// Weight rows a block computes: the MMA's M.
@@ -78,6 +79,14 @@ pub const INFO: ModuleInfo = ModuleInfo {
         "gemv_tc_nvfp4_split4",
         "gemv_tc_nvfp4_split4_pdl",
         "gemv_tc_nvfp4_planted",
+        "gemv_tc_fp8",
+        "gemv_tc_fp8_pdl",
+        "gemv_tc_fp8_split2",
+        "gemv_tc_fp8_split2_pdl",
+        "gemv_tc_fp8_split4",
+        "gemv_tc_fp8_split4_pdl",
+        "gemv_tc_fp8_planted",
+        "gemv_tc_fp8_planted_split4",
     ],
 };
 
@@ -87,6 +96,13 @@ pub const INFO: ModuleInfo = ModuleInfo {
 /// shapes stay on the GEMV kernels.
 pub fn accepts(n: usize, k: usize) -> bool {
     n > 0 && n.is_multiple_of(TILE_ROWS) && k.is_multiple_of(SUPER_VALUES) && k >= MIN_K
+}
+
+/// Whether `gemv_tc_fp8` takes an `[n][k]` FP8 weight: what [`accepts`] takes, with `n` a
+/// multiple of 128 as the FP8 scale grid needs (`fp8::check_matrix`), so a block's 16 rows lie in
+/// one row of the grid.
+pub fn accepts_fp8(n: usize, k: usize) -> bool {
+    accepts(n, k) && n.is_multiple_of(crate::fp8::BLOCK)
 }
 
 /// How many blocks share one tile's `k` (split-k over a thread-block cluster, summed through
@@ -123,11 +139,15 @@ pub enum Plant {
     /// The warps' partials added in order 7 to 0.
     WarpOrderSwapped,
     /// The first block of every pair of block scales a lane reads (blocks `2 j`) takes the next
-    /// block's scale (`2 j + 1`).
+    /// block's scale (`2 j + 1`); on FP8, every even super-chunk reads the next super-chunk's
+    /// cell of the scale grid.
     NextBlockScale,
     /// Column `g` of the B fragment (batch row `g`) loads its neighbour's row, `g ^ 1`, when that
     /// row exists.
     NeighbourBFragment,
+    /// The ranks' sums added in order `S - 1` to 0 (FP8 only, on the 4-block entry
+    /// `gemv_tc_fp8_planted_split4`).
+    RankOrderReversed,
 }
 
 /// The kernel's codes for [`Plant`] (kernel arguments are plain values).
@@ -135,6 +155,7 @@ pub(crate) const PLANT_NONE: u32 = 0;
 pub(crate) const PLANT_WARP_ORDER: u32 = 1;
 pub(crate) const PLANT_NEXT_SCALE: u32 = 2;
 pub(crate) const PLANT_NEIGHBOUR_B: u32 = 3;
+pub(crate) const PLANT_RANK_ORDER: u32 = 4;
 
 impl Plant {
     /// The code the kernel takes.
@@ -144,6 +165,7 @@ impl Plant {
             Self::WarpOrderSwapped => PLANT_WARP_ORDER,
             Self::NextBlockScale => PLANT_NEXT_SCALE,
             Self::NeighbourBFragment => PLANT_NEIGHBOUR_B,
+            Self::RankOrderReversed => PLANT_RANK_ORDER,
         }
     }
 }
@@ -151,6 +173,7 @@ impl Plant {
 /// The tensor-core decode kernels, loaded on a device.
 pub struct GemvTc {
     nvfp4: nvfp4::Nvfp4Tc,
+    fp8: fp8::Fp8Tc,
     pdl: bool,
 }
 
@@ -159,12 +182,13 @@ impl GemvTc {
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
         Ok(Self {
             nvfp4: nvfp4::Nvfp4Tc::load(ctx)?,
+            fp8: fp8::Fp8Tc::load(ctx)?,
             pdl: false,
         })
     }
 
-    /// Launches the PDL entries (`gemv_tc_nvfp4_pdl`) from now on when `on`, the plain ones when
-    /// off (the default).
+    /// Launches the PDL entries (`gemv_tc_nvfp4_pdl`, `gemv_tc_fp8_pdl`, ...) from now on when
+    /// `on`, the plain ones when off (the default).
     pub fn set_pdl(&mut self, on: bool) {
         self.pdl = on;
     }
@@ -210,9 +234,54 @@ impl GemvTc {
             .launch(stream, false, x, w, (m, n, k), y, plant.code())
     }
 
+    /// `y = x . w^T` for `m` rows of activations, `1 <= m <= 16`, on FP8 weights (W8A16): `w`
+    /// is the `[n][k]` e4m3 matrix and `scales` its FP32 grid (one scale per 128 × 128 block,
+    /// `[n / 128][k / 128]`), `x` is `m x k` and `y` `m x n`, row-major. Each weight is
+    /// dequantized as `fp8_dequantize` does (`fp8::dequant_bf16x2`) into the A fragment, then
+    /// the [order](self) above, NVFP4's: an FP8 and an NVFP4 matrix that dequantize to the same
+    /// BF16 values give the same bits. Every row's output has the bits that row gets alone.
+    /// Asynchronous: ordered on `stream`.
+    ///
+    /// Refused ([`GpuError::KernelLaunch`]), nothing launched: `m` 0 or above 16; a shape
+    /// [`accepts_fp8`] does not take; a matrix or grid `fp8::check_matrix` refuses; `w` or `x`
+    /// off a 16-byte boundary; `x` shorter than `m · k` or `y` than `m · n`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fp8(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        w: &DeviceBuffer<u8>,
+        scales: &DeviceBuffer<f32>,
+        m: usize,
+        n: usize,
+        k: usize,
+        y: &mut DeviceBuffer<Bf16>,
+    ) -> Result<(), GpuError> {
+        self.fp8
+            .launch(stream, self.pdl, x, (w, scales), (m, n, k), y, PLANT_NONE)
+    }
+
+    /// [`fp8`](Self::fp8) with a planted fault, on the plain entry `gemv_tc_fp8_planted` (or
+    /// `gemv_tc_fp8_planted_split4` for [`Plant::RankOrderReversed`], refused unless
+    /// [`splits`] gives 4): for the checks, never on a serving path. The same refusals.
+    pub fn fp8_planted(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        (w, scales): (&DeviceBuffer<u8>, &DeviceBuffer<f32>),
+        (m, n, k): (usize, usize, usize),
+        y: &mut DeviceBuffer<Bf16>,
+        plant: Plant,
+    ) -> Result<(), GpuError> {
+        self.fp8
+            .launch(stream, false, x, (w, scales), (m, n, k), y, plant.code())
+    }
+
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
     pub fn resources(&self) -> Result<Vec<(&'static str, KernelResources)>, GpuError> {
-        self.nvfp4.resources()
+        let mut all = self.nvfp4.resources()?;
+        all.extend(self.fp8.resources()?);
+        Ok(all)
     }
 }
 
@@ -236,6 +305,18 @@ mod tests {
             assert!(!accepts(n, k), "{n} x {k}");
         }
         assert!(accepts(16, 1024));
+        for (n, k) in [
+            (6144, 4096),
+            (4096, 4096),
+            (24_576, 4096),
+            (4096, 12_288),
+            (128, 1024),
+        ] {
+            assert!(accepts_fp8(n, k), "{n} x {k}");
+        }
+        for (n, k) in [(16, 1024), (1040, 1152), (4112, 2176), (128, 896)] {
+            assert!(!accepts_fp8(n, k), "{n} x {k}");
+        }
     }
 
     #[test]
@@ -262,6 +343,7 @@ mod tests {
             Plant::WarpOrderSwapped,
             Plant::NextBlockScale,
             Plant::NeighbourBFragment,
+            Plant::RankOrderReversed,
         ]
         .map(Plant::code);
         for (i, a) in codes.iter().enumerate() {

@@ -109,8 +109,9 @@ else changed, teacher-forced from the same reference as the third. The manifest 
 oracle-sensitivity` measures it against the third reference.
 
 `--decode-route tc` (0.7.0) is the third reference of the tensor-core decode route: with
-`--attention torclm_gemm_bf16p` on an NVFP4 checkpoint (W4A16), every projection call of 16 rows
-or fewer takes the order of the engine's tensor-core decode kernel (`gemv_tc_route.py`) at its
+`--attention torclm_gemm_bf16p` on an NVFP4 checkpoint (W4A16; 0.7.0 V3) or an FP8 checkpoint
+(W8A16 decode rows, with or without `--gemm-a fp8[:keep=...]` for the larger calls; 0.7.0 V9),
+every projection call of 16 rows or fewer takes the order of the engine's tensor-core decode kernel (`gemv_tc_route.py`) at its
 fused launch's split count, and `lm_head`'s the BF16 GEMV order (`gemv_route.py`); larger calls
 stay on the GEMM order. The manifest records `decode_route` (`"tc"`), `gemv_tc_route_py_sha256`
 and `gemv_route_py_sha256`. With `--nudge-route` too, the route nudge of that third reference:
@@ -369,7 +370,8 @@ def parse_args(argv=None):
                          "GEMV order (gemv_route.py)")
     ap.add_argument("--decode-route", choices=DECODE_ROUTES, default="gemm",
                     help="tc: a third reference's calls of 16 rows or fewer on the tensor-core "
-                         "decode kernel's order (gemv_tc_route.py; NVFP4, W4A16, default mode)")
+                         "decode kernel's order (gemv_tc_route.py; NVFP4 W4A16 or FP8, default "
+                         "mode)")
     ap.add_argument("--kv-cache-dtype", choices=KV_DTYPES, default="bf16",
                     help="fp8: keys and values rounded as the engine's FP8 pool stores them")
     ap.add_argument("--gemm-a", default="bf16", metavar="bf16|fp8[:keep=<projection>]|fp4",
@@ -419,11 +421,13 @@ def parse_args(argv=None):
     if args.nudge_route and args.attention not in THIRD_REFERENCES:
         ap.error("--nudge-route nudges a third reference: it needs --attention torclm_gemm or "
                  "torclm_gemm_bf16p")
-    if args.decode_route == "tc" and (args.attention != "torclm_gemm_bf16p"
-                                      or not args.dequantize_nvfp4 or args.gemm_a != "bf16"):
+    tc_weights = ((args.dequantize_nvfp4 and args.gemm_a == "bf16")
+                  or (args.dequantize_fp8 and args.gemm_a != "fp4"))
+    if args.decode_route == "tc" and (args.attention != "torclm_gemm_bf16p" or not tc_weights):
         ap.error("--decode-route tc is the default-mode third reference of an NVFP4 checkpoint "
-                 "(W4A16): it needs --attention torclm_gemm_bf16p and --dequantize-nvfp4, "
-                 "without --gemm-a")
+                 "(W4A16: --dequantize-nvfp4, without --gemm-a) or of an FP8 checkpoint "
+                 "(--dequantize-fp8, --gemm-a bf16 or fp8[:keep=...]): it needs --attention "
+                 "torclm_gemm_bf16p")
     if args.nudge_route and args.nudge_rope_freq:
         ap.error("one nudge a run: --nudge-route or --nudge-rope-freq")
     if args.reruns < 1:

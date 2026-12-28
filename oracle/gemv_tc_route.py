@@ -3,7 +3,10 @@ tc route (`generate.py --decode-route tc`, 0.7.0).
 
 From 0.7.0 the default mode runs every decode row (a projection call of 1 to 16 rows) of an
 NVFP4 checkpoint on the tensor-core kernel `gemv_tc_nvfp4` (`crates/torclm-kernels/src/
-gemv_tc.rs`), whose order is not the GEMV's. The third reference of a default set, the one that
+gemv_tc.rs`), and from 0.7.0 V9 of an FP8 checkpoint on `gemv_tc_fp8`, whose order is not the
+GEMV's. Both kernels share one order on the dequantized BF16 weights (the engine's check
+`gemv_tc_fp8_equals_nvfp4_order`), so this module models both; FP8's `--gemm-a fp8` larger calls
+are routed on top of it (`w8a8.py`), and its calls of 16 rows or fewer fall through to it. The third reference of a default set, the one that
 computes as the GPU does, takes that order for those calls; prompt calls (17 rows and more) stay
 on the GEMM order (`gemm_route.py`), and `lm_head` on the BF16 GEMV order (`gemv_route.py`), as
 the engine computes them until BF16 gets its own tensor-core kernel.
