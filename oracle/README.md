@@ -548,6 +548,31 @@ cargo xtask oracle-tolerances --reference <rev>-bf16p-kv8 --second <rev>-bf16p-k
 cargo xtask oracle-sensitivity --reference <rev>-bf16p-kv8 --nudged <rev>-bf16p-kv8-nudge --nudged <rev>-bf16p-kv8-tc-route --second <rev>-bf16p-kv8-sdpa --third <rev>-bf16p-kv8-tc --tolerances tolerances-<rev8>-bf16p-kv8-tc.json --out tolerances-<rev8>-bf16p-kv8-tc.sensitivity.json
 ```
 
+### FP8 checkpoints on the tensor-core decode route (0.7.0 V9)
+
+From 0.7.0 V9 the default mode runs an FP8 checkpoint's decode rows on `gemv_tc_fp8`, which
+shares `gemv_tc_nvfp4`'s order exactly: the engine's `gemv_tc_fp8_equals_nvfp4_order` holds an
+FP8 matrix and an NVFP4 matrix that dequantize to the same BF16 values to the same bits, on the
+served shapes at 1, 5 and 16 rows. `gemv_tc_route.py` models the order on the dequantized BF16
+weights, so the same module serves both formats; its comparison with the engine's kernel was
+made once, on NVFP4 (above), and the FP8 kernel is held to that kernel bit for bit. The FP8
+defaults (`auto`: Qwen's checkpoint `-bf16p-kv8a8`, NVIDIA's `-bf16p-kv8a8xqkv`) therefore get
+a tc third reference and its route nudge the same way, with the configuration's W8A8 order
+(`w8a8.py`, `--mma-accumulation truncated:26` as their 0.4.0 third references) for the calls of
+more than 16 rows, routed on top of the tc order (calls of 16 rows or fewer fall through to it),
+teacher-forced from the committed 0.4.0 first references:
+
+```
+python generate.py --model <snapshot> --dequantize-fp8 --kv-cache-dtype fp8 --gemm-a fp8 --mma-accumulation truncated:26 --attention torclm_gemm_bf16p --decode-route tc --teacher-forced-from <rev>-bf16p-kv8a8 --out <rev>-bf16p-kv8a8-tc
+python generate.py ... (the same) --nudge-route --out <rev>-bf16p-kv8a8-tc-route
+cargo xtask oracle-tolerances --reference <rev>-bf16p-kv8a8 --second <rev>-bf16p-kv8a8-sdpa --third <rev>-bf16p-kv8a8-tc --widest-pair --corpus-gap-floor --out tolerances-<rev8>-bf16p-kv8a8-tc.json
+cargo xtask oracle-sensitivity --reference <rev>-bf16p-kv8a8 --nudged <rev>-bf16p-kv8a8-nudge --nudged <rev>-bf16p-kv8a8-tc-route --second <rev>-bf16p-kv8a8-sdpa --third <rev>-bf16p-kv8a8-tc --tolerances tolerances-<rev8>-bf16p-kv8a8-tc.json --out tolerances-<rev8>-bf16p-kv8a8-tc.sensitivity.json
+```
+
+NVIDIA's checkpoint the same with `--gemm-a fp8:keep=qkv` and `kv8a8xqkv`; both with YaRN
+(`-yarn4` folders, `-tc-yarn4` tolerances). FP8's opt-in configurations (`kv8`, `a8`, nothing
+on) have no tc references: the engine keeps their decode rows on the FP8 GEMV.
+
 ## Long contexts: YaRN
 
 Qwen3 reaches 131,072 positions only with YaRN, a change of the RoPE frequencies (Qwen's model

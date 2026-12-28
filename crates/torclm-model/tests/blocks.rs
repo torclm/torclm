@@ -338,10 +338,10 @@ fn rope_table_equals_the_reference() {
     }
 }
 
-/// 0.7.0 V4: the launch table, route × rows × format × shape. The default route sends 1 to 16
-/// rows of an NVFP4 projection the tc kernel takes to `gemv_tc_nvfp4` (W4A16, with or without
-/// FP4 activations asked for), shapes it refuses and the formats without a tc kernel to 0.6.0's
-/// GEMV, more rows to the GEMM; `--exact`'s route (`GemvForSmallBatches`) and the reproducible
+/// 0.7.0 V4 and V9: the launch table, route × rows × format × shape. The default route sends 1 to
+/// 16 rows of an NVFP4 or FP8 projection the tc kernel takes to `gemv_tc_nvfp4` or `gemv_tc_fp8`
+/// (W4A16 or W8A16, with or without quantized activations asked for: those stay on the GEMM
+/// route), shapes it refuses and BF16 (no tc kernel yet) to 0.6.0's GEMV, more rows to the GEMM; `--exact`'s route (`GemvForSmallBatches`) and the reproducible
 /// one launch what 0.6.0 launched, for every format.
 #[test]
 fn linear_launch_table() {
@@ -352,9 +352,11 @@ fn linear_launch_table() {
     assert_eq!(
         tc,
         LinearRoute::TcForDecodeRows {
-            formats: TcFormats::NVFP4
+            formats: TcFormats::ALL
         }
     );
+    assert!(TcFormats::ALL.contains(TcFormats::NVFP4) && TcFormats::ALL.contains(TcFormats::FP8));
+    assert_eq!(tc.as_str(), "tc (nvfp4, fp8)");
     // The fused qkv (6,144 × 4,096), o (4,096 × 4,096), fused gate_up (24,576 × 4,096) and down
     // (4,096 × 12,288) of Qwen3-8B, then shapes the tc kernel refuses: `k` under 1,024 or not a
     // multiple of 128, `n` not a multiple of 16.
@@ -388,14 +390,29 @@ fn linear_launch_table() {
                     gemv_nvfp4,
                     "{at}"
                 );
-                // No tc kernel for BF16 (`lm_head` included) and FP8 yet: their GEMV.
+                assert_eq!(name(rows, shape, tc, Fp8, q), "gemv_tc_fp8", "{at}");
+                assert_eq!(
+                    name(rows, shape, GemvForSmallBatches, Fp8, q),
+                    gemv_fp8,
+                    "{at}"
+                );
+                // No tc kernel for BF16 (`lm_head` included) yet: its GEMV.
                 assert_eq!(name(rows, shape, tc, Bf16, q), gemv_bf16, "{at}");
-                assert_eq!(name(rows, shape, tc, Fp8, q), gemv_fp8, "{at}");
-                // A tc route naming no format is the GEMV route.
+                // A tc route naming no format is the GEMV route; one naming the other format
+                // only sends this one to its GEMV.
                 let none = LinearRoute::TcForDecodeRows {
                     formats: TcFormats::NONE,
                 };
                 assert_eq!(name(rows, shape, none, Nvfp4, q), gemv_nvfp4, "{at}");
+                assert_eq!(name(rows, shape, none, Fp8, q), gemv_fp8, "{at}");
+                let nvfp4_only = LinearRoute::TcForDecodeRows {
+                    formats: TcFormats::NVFP4,
+                };
+                assert_eq!(name(rows, shape, nvfp4_only, Fp8, q), gemv_fp8, "{at}");
+                let fp8_only = LinearRoute::TcForDecodeRows {
+                    formats: TcFormats::FP8,
+                };
+                assert_eq!(name(rows, shape, fp8_only, Nvfp4, q), gemv_nvfp4, "{at}");
                 // Reproducible: the GEMM.
                 let gemm = if q { "gemm_w4a4" } else { "gemm_mma_nvfp4" };
                 assert_eq!(name(rows, shape, MmaAlways, Nvfp4, q), gemm, "{at}");
@@ -407,6 +424,11 @@ fn linear_launch_table() {
                     gemv_nvfp4,
                     "{at}: falls back"
                 );
+            }
+            // FP8 also needs `n` a multiple of 128 (its scale grid): 4,112 rows fall back.
+            for shape in [(4096, 896), (4096, 4160), (4112, 4096)] {
+                let at = format!("{rows} rows, {shape:?}");
+                assert_eq!(name(rows, shape, tc, Fp8, q), gemv_fp8, "{at}: falls back");
             }
             // `lm_head` (151,936 × 4,096, BF16) stays on the BF16 GEMV.
             assert_eq!(name(rows, (151_936, 4096), tc, Bf16, false), gemv_bf16);
@@ -429,4 +451,59 @@ fn linear_launch_table() {
     }
     assert_eq!(linear_kernel(17, tc), LinearKernel::Mma);
     assert_eq!(linear_kernel(0, tc), LinearKernel::Mma);
+}
+
+/// 0.7.0 V9 fix round 1: only the FP8 checkpoints' default configuration (FP8 KV cache and FP8
+/// activations, with or without `qkv` kept) sends FP8 decode rows to `gemv_tc_fp8`; FP8's
+/// opt-in configurations keep the FP8 GEMV, NVFP4 keeps the tc kernel in each of them.
+#[test]
+fn fp8_configurations_route_their_decode_rows() {
+    use torclm_kernels::registry::{AttentionP, GemmInput, Projection, TcFormats};
+    use torclm_model::{KvDtype, PrecisionConfig};
+    let shape = (4096, 4096);
+    let cfg = |kv, gemm_a| PrecisionConfig {
+        attention_p: AttentionP::Bf16,
+        kv,
+        gemm_a,
+    };
+    let a8 = GemmInput::Fp8 { keep_bf16: None };
+    let a8xqkv = GemmInput::Fp8 {
+        keep_bf16: Some(Projection::Qkv),
+    };
+    for (name, precision, fp8_tc) in [
+        ("kv8a8 (Qwen auto)", cfg(KvDtype::Fp8E4m3, a8), true),
+        (
+            "kv8a8xqkv (NVIDIA auto)",
+            cfg(KvDtype::Fp8E4m3, a8xqkv),
+            true,
+        ),
+        ("kv8", cfg(KvDtype::Fp8E4m3, GemmInput::Bf16), false),
+        ("a8", cfg(KvDtype::Bf16, a8), false),
+        ("a8xqkv", cfg(KvDtype::Bf16, a8xqkv), false),
+        ("nothing on", cfg(KvDtype::Bf16, GemmInput::Bf16), false),
+    ] {
+        let route = precision.route(false);
+        let fp8 = linear_launch(1, shape, route, LinearFormat::Fp8, false).kernel_name();
+        let nvfp4 = linear_launch(1, shape, route, LinearFormat::Nvfp4, false).kernel_name();
+        let want = if fp8_tc {
+            "gemv_tc_fp8"
+        } else {
+            "gemv_fp8_reference"
+        };
+        assert_eq!(fp8, want, "{name}");
+        assert_eq!(nvfp4, "gemv_tc_nvfp4", "{name}");
+        if !fp8_tc {
+            assert_eq!(
+                route,
+                LinearRoute::TcForDecodeRows {
+                    formats: TcFormats::NVFP4
+                },
+                "{name}"
+            );
+            assert_eq!(route.as_str(), "tc (nvfp4)");
+        } else {
+            assert_eq!(route.as_str(), "tc (nvfp4, fp8)");
+        }
+        assert_eq!(precision.route(true), LinearRoute::MmaAlways, "{name}");
+    }
 }

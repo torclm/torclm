@@ -89,12 +89,13 @@ pub fn linear_kernel(rows: usize, route: LinearRoute) -> LinearKernel {
     }
 }
 
-/// The tc formats' bit of a weight format: NVFP4's; BF16 and FP8 have no tc kernel yet (0.7.0
-/// V9, V12).
+/// The tc formats' bit of a weight format: NVFP4's (0.7.0 V4) and FP8's (V9); BF16 has no tc
+/// kernel yet (V12).
 fn tc_bit(format: LinearFormat) -> Option<TcFormats> {
     match format {
         LinearFormat::Nvfp4 => Some(TcFormats::NVFP4),
-        LinearFormat::Bf16 | LinearFormat::Fp8 => None,
+        LinearFormat::Fp8 => Some(TcFormats::FP8),
+        LinearFormat::Bf16 => None,
     }
 }
 
@@ -207,6 +208,8 @@ pub enum LinearLaunch {
     GemmW4a4,
     /// `gemv_tc_nvfp4` (its split-k entry for the shape, `gemv_tc::splits`).
     GemvTcNvfp4,
+    /// `gemv_tc_fp8` (its split-k entry for the shape, `gemv_tc::splits`).
+    GemvTcFp8,
 }
 
 impl LinearLaunch {
@@ -226,6 +229,7 @@ impl LinearLaunch {
             LinearLaunch::GemmMmaNvfp4 => "gemm_mma_nvfp4",
             LinearLaunch::GemmW4a4 => "gemm_w4a4",
             LinearLaunch::GemvTcNvfp4 => "gemv_tc_nvfp4",
+            LinearLaunch::GemvTcFp8 => "gemv_tc_fp8",
         }
     }
 }
@@ -239,8 +243,9 @@ impl LinearLaunch {
 /// included, and no GEMV step; FP8 (W8A8) to FP8 weights, FP4 (W4A4) to NVFP4 weights, never to
 /// BF16 weights (`gemm_a` names one kind, which the precision configuration only allows on its
 /// weight format). On [`LinearKernel::Tc`], a format the route does not name, or a shape the tc
-/// kernel refuses (`gemv_tc::accepts`), takes 0.6.0's GEMV of that row count instead; the tc
-/// kernel keeps BF16 activations, as the GEMV does.
+/// kernel refuses (`gemv_tc::accepts`, `gemv_tc::accepts_fp8`), takes 0.6.0's GEMV of that row
+/// count instead; the tc kernel keeps BF16 activations, as the GEMV does (W8A8 and W4A4 stay on
+/// the GEMM route).
 pub fn linear_launch(
     rows: usize,
     (n, k): (usize, usize),
@@ -251,9 +256,12 @@ pub fn linear_launch(
     use LinearFormat as F;
     use LinearKernel as K;
     let kernel = match linear_kernel(rows, route) {
-        K::Tc if decode_rows_on_tc(route, format) && gemv_tc::accepts(n, k) => {
-            return LinearLaunch::GemvTcNvfp4;
-        }
+        K::Tc if decode_rows_on_tc(route, format) => match format {
+            F::Nvfp4 if gemv_tc::accepts(n, k) => return LinearLaunch::GemvTcNvfp4,
+            F::Fp8 if gemv_tc::accepts_fp8(n, k) => return LinearLaunch::GemvTcFp8,
+            _ if rows == 1 => K::Gemv,
+            _ => K::GemvRows,
+        },
         K::Tc if rows == 1 => K::Gemv,
         K::Tc => K::GemvRows,
         other => other,
@@ -383,6 +391,7 @@ pub(super) fn linear_with(
         (L::GemvTcNvfp4, LinearWeight::Nvfp4 { w, .. }) => {
             kernels.gemv_tc.nvfp4(s, x, w, rows, n, k, y)?
         }
+        (L::GemvTcFp8, Fp8 { w, scales }) => kernels.gemv_tc.fp8(s, x, w, scales, rows, n, k, y)?,
         (L::GemmMmaNvfp4, LinearWeight::Nvfp4 { w, .. }) => {
             kernels.gemm_mma_nvfp4.matmul_t(s, x, w, rows, n, k, y)?
         }

@@ -237,7 +237,7 @@ fn prefix_root_names_route() {
             reproducible,
         })
     };
-    assert_eq!(D.route(false), LinearRoute::default());
+    // `D` (nothing on) is an FP8 opt-in configuration: FP8 decode rows keep the GEMV (0.7.0 V9).
     assert_eq!(D.route(false).as_str(), "tc (nvfp4)");
     assert_eq!(PrecisionConfig::EXACT.route(false).as_str(), "gemv");
     assert_eq!(D.route(true).as_str(), "gemm");
@@ -257,7 +257,7 @@ fn prefix_root_names_route() {
         let root = prefix_root(checkpoint, ROPE_AS_CONFIGURED, precision, reproducible);
         let route = precision.route(reproducible).as_str();
         assert_eq!(root, parts(precision, &route, reproducible), "{route}");
-        for other in ["tc (nvfp4)", "gemv", "gemm"] {
+        for other in ["tc (nvfp4)", "tc (nvfp4, fp8)", "gemv", "gemm"] {
             if other != route {
                 assert_ne!(
                     root,

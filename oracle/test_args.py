@@ -287,7 +287,14 @@ class LossyOptions(unittest.TestCase):
             self.rejected(third[:3] + bad + third[5:], "--decode-route tc")
         self.rejected(third[:1] + third[3:5] + ["--attention", "torclm_gemm"] + third[5:],
                       "--decode-route tc")  # --exact's third reference: no tc route
-        self.rejected(third[1:], "--decode-route tc")  # not NVFP4
+        self.rejected(third[1:], "--decode-route tc")  # neither NVFP4 nor FP8
+        # FP8 (0.7.0 V9): W8A16 decode rows, with W8A8 (or W8A8 but one projection) for the rest.
+        fp8 = ["--dequantize-fp8"] + third[1:]
+        for gemm_a in ([], ["--gemm-a", "fp8", "--mma-accumulation", "truncated:26"],
+                       ["--gemm-a", "fp8:keep=qkv", "--mma-accumulation", "truncated:26"]):
+            fields = generate.option_fields(self.parse(fp8 + gemm_a), here)
+            self.assertEqual({k: fields[k] for k in tc}, tc)
+        self.rejected(fp8[:3] + ["--attention", "torclm_bf16p"] + fp8[5:], "--decode-route tc")
         self.rejected(third + ["--gemm-a", "fp4", "--fp4-mma-accumulation", "rz"],
                       "--decode-route tc")
         self.rejected(third[:-1] + ["gemv"], "invalid choice")
