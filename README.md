@@ -180,7 +180,7 @@ Released:
 
 Next:
 
-- **0.7.0**: speculative decoding with Qwen3 drafters.
+- **0.7.0** (in progress): faster decode for small batches on NVFP4 and FP8 weights (a tensor-core kernel for 1 to 16 rows; BF16 keeps its GEMV), and speculative decoding, n-gram and EAGLE-3 (`--speculative-config`, [serving](docs/serving.md#speculative-decoding)).
 
 Then Qwen3.8-27B (M5), drafters and the agent APIs (M6) and Inkling 2 Mini (M7) on the way to 1.0. The [roadmap](docs/roadmap.md) says when each step counts as done.
 
