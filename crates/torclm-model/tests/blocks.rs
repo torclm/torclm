@@ -453,14 +453,21 @@ fn linear_launch_table() {
     assert_eq!(linear_kernel(0, tc), LinearKernel::Mma);
 }
 
-/// 0.7.0 V9 fix round 1: only the FP8 checkpoints' default configuration (FP8 KV cache and FP8
-/// activations, with or without `qkv` kept) sends FP8 decode rows to `gemv_tc_fp8`; FP8's
-/// opt-in configurations keep the FP8 GEMV, NVFP4 keeps the tc kernel in each of them.
+/// 0.7.0 V9 fix round 1 and V12: FP8 decode rows take the tc kernel only in an FP8 checkpoint's
+/// own default configuration (what `auto` chooses for its weights), the one whose references
+/// were made on that order. Every other configuration sends NVFP4 decode rows to the tc kernel
+/// and FP8 ones to the GEMV: FP8's opt-ins and the other FP8 format's default (NVIDIA all-FP8
+/// with an FP8 KV cache; Qwen with `qkv` kept, the two combinations V9 parked to V12). BF16
+/// projections and `lm_head` stay on the GEMV everywhere (no BF16 tc kernel in 0.7.0).
 #[test]
-fn fp8_configurations_route_their_decode_rows() {
+fn configurations_route_their_decode_rows() {
+    use WeightFormat::{
+        Bf16 as WBf16, Fp8Block128 as Qwen, Fp8PerTensor as Nvidia, Nvfp4 as WNvfp4,
+    };
     use torclm_kernels::registry::{AttentionP, GemmInput, Projection, TcFormats};
-    use torclm_model::{KvDtype, PrecisionConfig};
+    use torclm_model::{KvDtype, PrecisionConfig, WeightFormat};
     let shape = (4096, 4096);
+    let head = (151_936, 4096);
     let cfg = |kv, gemm_a| PrecisionConfig {
         attention_p: AttentionP::Bf16,
         kv,
@@ -470,40 +477,65 @@ fn fp8_configurations_route_their_decode_rows() {
     let a8xqkv = GemmInput::Fp8 {
         keep_bf16: Some(Projection::Qkv),
     };
-    for (name, precision, fp8_tc) in [
-        ("kv8a8 (Qwen auto)", cfg(KvDtype::Fp8E4m3, a8), true),
+    let (kv8, kv16, b) = (KvDtype::Fp8E4m3, KvDtype::Bf16, GemmInput::Bf16);
+    for (name, weights, precision, all_tc) in [
+        ("Qwen FP8 auto (kv8a8)", Qwen, cfg(kv8, a8), true),
         (
-            "kv8a8xqkv (NVIDIA auto)",
-            cfg(KvDtype::Fp8E4m3, a8xqkv),
+            "NVIDIA FP8 auto (kv8a8xqkv)",
+            Nvidia,
+            cfg(kv8, a8xqkv),
             true,
         ),
-        ("kv8", cfg(KvDtype::Fp8E4m3, GemmInput::Bf16), false),
-        ("a8", cfg(KvDtype::Bf16, a8), false),
-        ("a8xqkv", cfg(KvDtype::Bf16, a8xqkv), false),
-        ("nothing on", cfg(KvDtype::Bf16, GemmInput::Bf16), false),
+        ("NVFP4 auto (kv8)", WNvfp4, cfg(kv8, b), true),
+        ("BF16 auto (nothing on)", WBf16, cfg(kv16, b), true),
+        // V9's parked combinations: the other FP8 format's default.
+        ("NVIDIA FP8 kv8a8 (all FP8)", Nvidia, cfg(kv8, a8), false),
+        ("Qwen FP8 kv8a8xqkv", Qwen, cfg(kv8, a8xqkv), false),
+        ("Qwen FP8 kv8", Qwen, cfg(kv8, b), false),
+        ("Qwen FP8 a8", Qwen, cfg(kv16, a8), false),
+        ("Qwen FP8 a8xqkv", Qwen, cfg(kv16, a8xqkv), false),
+        ("Qwen FP8 nothing on", Qwen, cfg(kv16, b), false),
+        ("NVIDIA FP8 kv8", Nvidia, cfg(kv8, b), false),
+        ("NVIDIA FP8 nothing on", Nvidia, cfg(kv16, b), false),
+        ("BF16 kv8", WBf16, cfg(kv8, b), false),
+        ("NVFP4 nothing on", WNvfp4, cfg(kv16, b), false),
     ] {
-        let route = precision.route(false);
-        let fp8 = linear_launch(1, shape, route, LinearFormat::Fp8, false).kernel_name();
-        let nvfp4 = linear_launch(1, shape, route, LinearFormat::Nvfp4, false).kernel_name();
-        let want = if fp8_tc {
+        let route = precision.route(false, weights);
+        let launch = |shape, format| linear_launch(1, shape, route, format, false).kernel_name();
+        let fp8 = if all_tc {
             "gemv_tc_fp8"
         } else {
             "gemv_fp8_reference"
         };
-        assert_eq!(fp8, want, "{name}");
-        assert_eq!(nvfp4, "gemv_tc_nvfp4", "{name}");
-        if !fp8_tc {
-            assert_eq!(
-                route,
-                LinearRoute::TcForDecodeRows {
-                    formats: TcFormats::NVFP4
-                },
-                "{name}"
-            );
-            assert_eq!(route.as_str(), "tc (nvfp4)");
+        let bf16 = "gemv_reference";
+        assert_eq!(precision.is_default_for(weights), all_tc, "{name}");
+        assert_eq!(launch(shape, LinearFormat::Fp8), fp8, "{name}");
+        assert_eq!(launch(shape, LinearFormat::Bf16), bf16, "{name}");
+        assert_eq!(launch(head, LinearFormat::Bf16), bf16, "{name}: lm_head");
+        assert_eq!(
+            launch(shape, LinearFormat::Nvfp4),
+            "gemv_tc_nvfp4",
+            "{name}"
+        );
+        let formats = if all_tc {
+            TcFormats::ALL
         } else {
-            assert_eq!(route.as_str(), "tc (nvfp4, fp8)");
-        }
-        assert_eq!(precision.route(true), LinearRoute::MmaAlways, "{name}");
+            TcFormats::NVFP4
+        };
+        assert_eq!(route, LinearRoute::TcForDecodeRows { formats }, "{name}");
+        assert_eq!(
+            precision.route(true, weights),
+            LinearRoute::MmaAlways,
+            "{name}"
+        );
+    }
+    // `--exact`: 0.6.0's GEMV for every format, `lm_head` included, whatever the weights.
+    for weights in [WBf16, Qwen, Nvidia, WNvfp4] {
+        let route = PrecisionConfig::EXACT.route(false, weights);
+        assert_eq!(route, LinearRoute::GemvForSmallBatches);
+        assert_eq!(
+            linear_launch(1, head, route, LinearFormat::Bf16, false).kernel_name(),
+            "gemv_reference"
+        );
     }
 }

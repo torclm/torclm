@@ -184,14 +184,21 @@ fn graph_key_names_route() {
     }
     // The session's choice follows the precision: `--exact` is the GEMV route.
     assert_eq!(
-        PrecisionConfig::EXACT.route(false),
+        PrecisionConfig::EXACT.route(false, crate::WeightFormat::Bf16),
         LinearRoute::GemvForSmallBatches
     );
-    // Nothing on is an FP8 opt-in configuration (0.7.0 V9): its tc route names NVFP4 only.
+    // Nothing on is an FP8 opt-in configuration (0.7.0 V9): its tc route names NVFP4 only; for
+    // BF16 weights it is the default, whose route names every tc format (V12).
     assert_eq!(
-        PrecisionConfig::default().route(false),
+        PrecisionConfig::default().route(false, crate::WeightFormat::Fp8Block128),
         LinearRoute::TcForDecodeRows {
             formats: TcFormats::NVFP4
+        }
+    );
+    assert_eq!(
+        PrecisionConfig::default().route(false, crate::WeightFormat::Bf16),
+        LinearRoute::TcForDecodeRows {
+            formats: TcFormats::ALL
         }
     );
 }

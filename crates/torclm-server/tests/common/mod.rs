@@ -43,6 +43,7 @@ pub fn config(step_rows: usize) -> EngineConfig {
         block_limit: None,
         prefix_cache: Some(prefix_root(
             "test fixtures",
+            torclm_model::WeightFormat::Bf16,
             ROPE_AS_CONFIGURED,
             torclm_model::PrecisionConfig::default(),
             false,

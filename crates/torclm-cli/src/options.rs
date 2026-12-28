@@ -306,7 +306,7 @@ pub fn resolve_precision(
     lines.extend(PrecisionConfig::auto_line(request, weights));
     let bytes = family.state_spec().with_kv(config.kv).bytes_per_token();
     lines.push(config.kv.line(bytes));
-    lines.push(weights.decode_rows_line(config.route(reproducible)));
+    lines.push(weights.decode_rows_line(config.route(reproducible, weights)));
     Ok(Precision { config, lines })
 }
 

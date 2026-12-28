@@ -163,7 +163,7 @@ pub(super) fn toggles(session: &mut Session<'_>, blocks: &mut Blocks) -> Result<
         session.set_reproducible(reproducible);
         session.set_pdl(pdl_on);
         // The precision's route (W4A4 keeps the GEMV for decode rows, 0.7.0 V4b).
-        let route = session.precision().route(reproducible);
+        let route = session.route_for(reproducible);
         if mode(session)? != (route, pdl_on) {
             return Err(format!(
                 "{label}: the graphs are captured for {:?}, the session should run {route:?} \

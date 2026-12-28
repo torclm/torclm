@@ -101,7 +101,7 @@ pub(crate) fn model_equals_copy(
     let (bf16, bf16_planted) = (as_bf16()?, as_bf16()?);
     let mut fp8 = Session::from_weights(gpu, family, arena, &weights, &options).map_err(text)?;
     // The default route of NVFP4 weights in the default mode (0.7.0 V4) sends their decode rows
-    // to the tensor-core decode kernel, which has no BF16 variant before 0.7.0 V12: the copy's
+    // to the tensor-core decode kernel, which has no BF16 variant in 0.7.0: the copy's
     // decode rows run the GEMV, so the two compare on the reproducible route only until then.
     // `--exact` keeps the GEMV route, and both routes compare.
     let routes: &[bool] = if fp8.decode_rows_on_tc() {
@@ -159,7 +159,7 @@ pub(crate) fn model_equals_copy(
         "default and reproducible routes"
     } else {
         "reproducible route only: the default route's decode rows are on the tensor-core decode \
-         kernel, whose BF16 variant comes in 0.7.0 V12"
+         kernel, which has no BF16 variant in 0.7.0"
     };
     Ok(torclm_families::CheckOutcome::PassWith(format!(
         "{} ({which}, the prompts batched and each alone): {runs} runs, {steps} steps \

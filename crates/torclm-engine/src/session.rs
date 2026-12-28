@@ -283,7 +283,9 @@ impl<'g> Session<'g> {
         let model = family.bind(gpu, weights)?;
         let loading = Instant::now();
         let mut kernels = Kernels::load(gpu.context())?;
-        kernels.linear_route = options.precision.route(options.reproducible);
+        kernels.linear_route = options
+            .precision
+            .route(options.reproducible, family.weight_format());
         options.precision.apply(&mut kernels);
         kernels.set_pdl(options.launch.pdl);
         observe(OpenEvent::Stage {
@@ -351,11 +353,18 @@ impl<'g> Session<'g> {
     /// The route is part of the kernel choice the graphs were captured for: a change drops them
     /// and captures them again for the new route (when graphs are on).
     pub fn set_reproducible(&mut self, on: bool) {
-        let route = self.precision().route(on);
+        let route = self.route_for(on);
         if route != self.kernels.linear_route {
             self.kernels.linear_route = route;
             self.recapture();
         }
+    }
+
+    /// The route the session's precision gives its checkpoint's weights
+    /// ([`PrecisionConfig::route`]), in the reproducible mode or not.
+    pub fn route_for(&self, reproducible: bool) -> LinearRoute {
+        self.precision()
+            .route(reproducible, self.family.weight_format())
     }
 
     /// How the checkpoint stores its projections (the family's `weight_format`).

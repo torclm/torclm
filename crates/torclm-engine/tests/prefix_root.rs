@@ -2,7 +2,10 @@
 
 use torclm_cache::{BLOCK_SIZE, chain_hashes};
 use torclm_engine::{ROPE_AS_CONFIGURED, checkpoint_name, prefix_root};
-use torclm_model::PrecisionConfig;
+use torclm_model::{PrecisionConfig, WeightFormat};
+
+/// The checkpoints' weights: NVFP4, so `D` (nothing on) is an opt-in configuration of theirs.
+const W: WeightFormat = WeightFormat::Nvfp4;
 
 /// The default precision configuration.
 const D: PrecisionConfig = PrecisionConfig {
@@ -17,15 +20,15 @@ fn the_root_names_the_checkpoint_its_config_and_the_mode() {
     std::fs::write(dir.path().join("config.json"), br#"{"a": 1}"#).unwrap();
     let first = checkpoint_name(dir.path()).unwrap();
     assert!(first.contains("config.json sha256 "));
-    let root = prefix_root(&first, ROPE_AS_CONFIGURED, D, false);
-    assert_eq!(root, prefix_root(&first, ROPE_AS_CONFIGURED, D, false));
-    assert_ne!(root, prefix_root(&first, ROPE_AS_CONFIGURED, D, true));
-    assert_ne!(root, prefix_root(&first, "yarn factor 4", D, false));
+    let root = prefix_root(&first, W, ROPE_AS_CONFIGURED, D, false);
+    assert_eq!(root, prefix_root(&first, W, ROPE_AS_CONFIGURED, D, false));
+    assert_ne!(root, prefix_root(&first, W, ROPE_AS_CONFIGURED, D, true));
+    assert_ne!(root, prefix_root(&first, W, "yarn factor 4", D, false));
     // Another configuration in the same folder is another checkpoint.
     std::fs::write(dir.path().join("config.json"), br#"{"a": 2}"#).unwrap();
     let second = checkpoint_name(dir.path()).unwrap();
     assert_ne!(first, second);
-    assert_ne!(root, prefix_root(&second, ROPE_AS_CONFIGURED, D, false));
+    assert_ne!(root, prefix_root(&second, W, ROPE_AS_CONFIGURED, D, false));
     // Another folder with the same configuration too.
     let other = tempfile::tempdir().unwrap();
     std::fs::write(other.path().join("config.json"), br#"{"a": 2}"#).unwrap();
@@ -40,27 +43,30 @@ fn yarn_settings_change_the_root() {
     use torclm_engine::rope_settings;
     use torclm_model::{HfOverrides, Yarn};
     let checkpoint = "folder m; config.json sha256 0";
-    let plain = prefix_root(checkpoint, &rope_settings(None), D, false);
+    let plain = prefix_root(checkpoint, W, &rope_settings(None), D, false);
     assert_eq!(rope_settings(None), ROPE_AS_CONFIGURED);
-    assert_eq!(plain, prefix_root(checkpoint, ROPE_AS_CONFIGURED, D, false));
+    assert_eq!(
+        plain,
+        prefix_root(checkpoint, W, ROPE_AS_CONFIGURED, D, false)
+    );
     // vLLM's recipe, as `--hf-overrides` parses it.
     let recipe = HfOverrides::parse(
         r#"{"rope_parameters":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768},"max_position_embeddings":131072}"#,
     )
     .unwrap();
     let four = recipe.yarn.unwrap();
-    let yarn4 = prefix_root(checkpoint, &rope_settings(Some(&four)), D, false);
+    let yarn4 = prefix_root(checkpoint, W, &rope_settings(Some(&four)), D, false);
     assert_ne!(yarn4, plain, "YaRN and the plain RoPE share no block");
     assert_eq!(
         yarn4,
-        prefix_root(checkpoint, &rope_settings(Some(&four)), D, false),
+        prefix_root(checkpoint, W, &rope_settings(Some(&four)), D, false),
         "the same settings name the same root"
     );
     let two = Yarn {
         factor: 2.0,
         ..four
     };
-    let yarn2 = prefix_root(checkpoint, &rope_settings(Some(&two)), D, false);
+    let yarn2 = prefix_root(checkpoint, W, &rope_settings(Some(&two)), D, false);
     assert_ne!(yarn2, yarn4, "two factors share no block");
     assert_ne!(yarn2, plain);
     let other_original = Yarn {
@@ -68,7 +74,13 @@ fn yarn_settings_change_the_root() {
         ..four
     };
     assert_ne!(
-        prefix_root(checkpoint, &rope_settings(Some(&other_original)), D, false),
+        prefix_root(
+            checkpoint,
+            W,
+            &rope_settings(Some(&other_original)),
+            D,
+            false
+        ),
         yarn4
     );
 }
@@ -81,9 +93,10 @@ fn the_precision_configuration_changes_the_root_and_every_block_name() {
     assert_eq!(D, PrecisionConfig::default());
     let tokens: Vec<u32> = (0..(4 * BLOCK_SIZE) as u32).collect();
     for reproducible in [false, true] {
-        let default = prefix_root(checkpoint, ROPE_AS_CONFIGURED, D, reproducible);
+        let default = prefix_root(checkpoint, W, ROPE_AS_CONFIGURED, D, reproducible);
         let exact = prefix_root(
             checkpoint,
+            W,
             ROPE_AS_CONFIGURED,
             PrecisionConfig::EXACT,
             reproducible,
@@ -95,7 +108,7 @@ fn the_precision_configuration_changes_the_root_and_every_block_name() {
         // And the configuration is not confused with the mode.
         assert_ne!(
             exact,
-            prefix_root(checkpoint, ROPE_AS_CONFIGURED, D, !reproducible)
+            prefix_root(checkpoint, W, ROPE_AS_CONFIGURED, D, !reproducible)
         );
     }
 }
@@ -111,7 +124,7 @@ fn fp8_and_bf16_configs_have_different_roots() {
     let root = |config: &str| {
         std::fs::write(dir.path().join("config.json"), config).unwrap();
         let name = checkpoint_name(dir.path()).unwrap();
-        prefix_root(&name, ROPE_AS_CONFIGURED, D, false)
+        prefix_root(&name, W, ROPE_AS_CONFIGURED, D, false)
     };
     let (bf16_root, fp8_root) = (root(bf16), root(fp8));
     assert_ne!(bf16_root, fp8_root);
@@ -136,7 +149,7 @@ fn prefix_root_differs_for_nvfp4() {
     let root = |config: &str| {
         std::fs::write(dir.path().join("config.json"), config).unwrap();
         let name = checkpoint_name(dir.path()).unwrap();
-        prefix_root(&name, ROPE_AS_CONFIGURED, D, false)
+        prefix_root(&name, W, ROPE_AS_CONFIGURED, D, false)
     };
     let [bf16, fp8, nvfp4] = configs.map(root);
     assert_ne!(nvfp4, bf16);
@@ -166,7 +179,7 @@ fn kv_and_gemm_a_change_the_root() {
         ] {
             let precision = PrecisionConfig { kv, gemm_a, ..D };
             for reproducible in [false, true] {
-                let root = prefix_root(checkpoint, ROPE_AS_CONFIGURED, precision, reproducible);
+                let root = prefix_root(checkpoint, W, ROPE_AS_CONFIGURED, precision, reproducible);
                 roots.push(root);
                 names.extend(chain_hashes(root, &tokens));
             }
@@ -204,7 +217,7 @@ fn prefix_root_names_the_gemm_a_mode() {
                 .to_string()
                 .ends_with(&format!("gemm_a={}", gemm_a.as_str()))
         );
-        prefix_root(checkpoint, ROPE_AS_CONFIGURED, precision, reproducible)
+        prefix_root(checkpoint, W, ROPE_AS_CONFIGURED, precision, reproducible)
     };
     assert_eq!(GemmInput::Fp4.as_str(), "fp4");
     for reproducible in [false, true] {
@@ -237,25 +250,30 @@ fn prefix_root_names_route() {
             reproducible,
         })
     };
-    // `D` (nothing on) is an FP8 opt-in configuration: FP8 decode rows keep the GEMV (0.7.0 V9).
-    assert_eq!(D.route(false).as_str(), "tc (nvfp4)");
-    assert_eq!(PrecisionConfig::EXACT.route(false).as_str(), "gemv");
-    assert_eq!(D.route(true).as_str(), "gemm");
+    // `D` (nothing on) is an NVFP4 opt-in configuration: only NVFP4 decode rows on the tc kernel,
+    // for BF16 weights it is the default, whose route names every tc format (0.7.0 V12).
+    assert_eq!(D.route(false, W).as_str(), "tc (nvfp4)");
+    assert_eq!(
+        D.route(false, WeightFormat::Bf16).as_str(),
+        "tc (nvfp4, fp8)"
+    );
+    assert_eq!(PrecisionConfig::EXACT.route(false, W).as_str(), "gemv");
+    assert_eq!(D.route(true, W).as_str(), "gemm");
     // W4A4 (opt-in) keeps 0.6.0's GEMV for decode rows: its references were made there (V4b).
     let a4 = PrecisionConfig {
         gemm_a: torclm_model::GemmInput::Fp4,
         ..D
     };
-    assert_eq!(a4.route(false), LinearRoute::GemvForSmallBatches);
-    assert_eq!(a4.route(true), LinearRoute::MmaAlways);
+    assert_eq!(a4.route(false, W), LinearRoute::GemvForSmallBatches);
+    assert_eq!(a4.route(true, W), LinearRoute::MmaAlways);
     for (precision, reproducible) in [
         (D, false),
         (D, true),
         (PrecisionConfig::EXACT, false),
         (PrecisionConfig::EXACT, true),
     ] {
-        let root = prefix_root(checkpoint, ROPE_AS_CONFIGURED, precision, reproducible);
-        let route = precision.route(reproducible).as_str();
+        let root = prefix_root(checkpoint, W, ROPE_AS_CONFIGURED, precision, reproducible);
+        let route = precision.route(reproducible, W).as_str();
         assert_eq!(root, parts(precision, &route, reproducible), "{route}");
         for other in ["tc (nvfp4)", "tc (nvfp4, fp8)", "gemv", "gemm"] {
             if other != route {
