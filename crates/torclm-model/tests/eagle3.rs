@@ -389,3 +389,15 @@ fn eagle3_refuses_index_beside_pinned_file() {
     let file = dir.path().join("model.safetensors");
     assert!(drafter.ckpt.tensors.values().all(|t| t.file == file));
 }
+
+#[test]
+fn eagle3_refuses_overflowing_head_sizes() {
+    for key in ["num_attention_heads", "num_key_value_heads"] {
+        let mut c: Value = serde_json::from_str(CONFIG).unwrap();
+        c["transformer_layer_config"][key] = u64::MAX.into();
+        let error = Eagle3Layout::from_config(&c.to_string(), &QWEN3_8B).unwrap_err();
+        let text = error.to_string();
+        assert!(matches!(error, ModelError::Drafter(_)), "{text}");
+        assert!(text.contains(key) && text.contains("overflows"), "{text}");
+    }
+}

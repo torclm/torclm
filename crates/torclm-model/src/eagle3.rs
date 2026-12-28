@@ -215,7 +215,17 @@ impl Eagle3Layout {
             )));
         }
         let size = |n: u64| usize::try_from(n).map_err(|_| refused("a size out of range"));
-        let (q, kv) = (heads * head_dim, kv_heads * head_dim);
+        let product = |a: u64, key: &str| {
+            a.checked_mul(head_dim).ok_or_else(|| {
+                refused(format!(
+                    "config.json: `{key}` × `head_dim` ({a} × {head_dim}) overflows"
+                ))
+            })
+        };
+        let (q, kv) = (
+            product(heads, "num_attention_heads")?,
+            product(kv_heads, "num_key_value_heads")?,
+        );
         let inter = layer.intermediate_size;
         Ok(Eagle3Layout {
             fc: [hidden, 3 * hidden],
