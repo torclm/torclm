@@ -288,6 +288,9 @@ fn gemv_tc_bf16_rows_invariant(gpu: &Gpu, _scratch: &Path) -> Result<(), String>
     Ok(())
 }
 
+/// A quantized tc launch of `m` rows into `y`.
+type QuantizedLaunch<'a> = &'a dyn Fn(usize, &mut DeviceBuffer<Bf16>) -> Result<(), GpuError>;
+
 /// One quantized launch against `gemv_tc_bf16` on the dequantized copy, bit for bit, at 1, 5 and
 /// 16 rows.
 fn equal_on_copy(
@@ -297,7 +300,7 @@ fn equal_on_copy(
     (n, k): (usize, usize),
     copy: &Bf16Matrix,
     x: &DeviceBuffer<Bf16>,
-    quantized: &dyn Fn(usize, &mut DeviceBuffer<Bf16>) -> Result<(), GpuError>,
+    quantized: QuantizedLaunch<'_>,
 ) -> Result<(), String> {
     for m in [1, 5, MAX_ROWS] {
         let mut y = zeroed(gpu, m * n)?;

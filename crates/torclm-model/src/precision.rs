@@ -369,24 +369,29 @@ impl PrecisionConfig {
         kernels.gemm_a = self.gemm_a;
     }
 
-    /// The linear route this configuration serves with (0.7.0): the reproducible mode
-    /// (`reproducible`) sends every projection to the GEMM ([`LinearRoute::MmaAlways`]);
-    /// `--exact` ([`is_exact`](Self::is_exact)) keeps 0.6.0's GEMV kernels for decode rows
-    /// ([`LinearRoute::GemvForSmallBatches`], the owner's decision of 24 December 2026), and so
-    /// does W4A4 (`gemm_a=fp4`, opt-in): its references were made on 0.6.0's GEMV decode order,
-    /// so its decode rows stay there rather than take references of their own (0.7.0 V4b); every
-    /// other configuration sends decode rows to the tensor-core decode kernel
-    /// ([`LinearRoute::TcForDecodeRows`]) for NVFP4 weights, and for FP8 weights only in the FP8
-    /// checkpoints' default configuration (an FP8 KV cache with FP8 activations, `auto`'s choice,
-    /// whose references were remade on that route in 0.7.0 V9); FP8's opt-in configurations
-    /// (`kv8` alone, `a8` alone, nothing on) keep 0.6.0's FP8 GEMV for decode rows, the order
-    /// their references were made on.
-    pub fn route(&self, reproducible: bool) -> LinearRoute {
+    /// The linear route this configuration serves a checkpoint of `weights` with (0.7.0): the
+    /// reproducible mode (`reproducible`) sends every projection to the GEMM
+    /// ([`LinearRoute::MmaAlways`]); `--exact` ([`is_exact`](Self::is_exact)) keeps 0.6.0's GEMV
+    /// kernels for decode rows ([`LinearRoute::GemvForSmallBatches`], the owner's decision of 24
+    /// December 2026), and so does W4A4 (`gemm_a=fp4`, opt-in): its references were made on 0.6.0's
+    /// GEMV decode order, so its decode rows stay there rather than take references of their own
+    /// (0.7.0 V4b). Otherwise decode rows go to the tensor-core decode kernel
+    /// ([`LinearRoute::TcForDecodeRows`]):
+    /// - in the checkpoint's default configuration ([`is_default_for`](Self::is_default_for):
+    ///   what `auto` chooses for its weights, BF16 attention weights), for every format
+    ///   ([`TcFormats::ALL`]): its projections and `lm_head` (BF16 in every checkpoint), the
+    ///   order its references were made on (0.7.0 V12: BF16, and NVFP4 and FP8 remade with
+    ///   `lm_head` on that kernel);
+    /// - in every other configuration, for NVFP4 weights only ([`TcFormats::NVFP4`], as since
+    ///   0.7.0 V4): FP8 and BF16 projections and `lm_head` keep 0.6.0's GEMV, the order their
+    ///   opt-in references were made on (FP8's `kv8`, `a8`, nothing on, the other FP8 format's
+    ///   default; BF16's `kv8`).
+    pub fn route(&self, reproducible: bool, weights: WeightFormat) -> LinearRoute {
         if reproducible {
             LinearRoute::MmaAlways
         } else if self.is_exact() || self.gemm_a == GemmInput::Fp4 {
             LinearRoute::GemvForSmallBatches
-        } else if self.fp8_default() {
+        } else if self.is_default_for(weights) {
             LinearRoute::default()
         } else {
             LinearRoute::TcForDecodeRows {
@@ -395,12 +400,12 @@ impl PrecisionConfig {
         }
     }
 
-    /// True for the FP8 checkpoints' default configuration: an FP8 KV cache and FP8 activations
-    /// on the GEMM route (with or without one projection kept on BF16), BF16 attention weights.
-    fn fp8_default(&self) -> bool {
-        self.kv == KvDtype::Fp8E4m3
-            && matches!(self.gemm_a, GemmInput::Fp8 { .. })
-            && self.attention_p == AttentionP::Bf16
+    /// True for the default configuration of a checkpoint whose weights are `weights`: the KV
+    /// cache and activations `auto` chooses for them ([`PrecisionConfig::auto_for`]), BF16
+    /// attention weights.
+    pub fn is_default_for(&self, weights: WeightFormat) -> bool {
+        let auto = PrecisionConfig::auto_for(weights);
+        self.attention_p == AttentionP::Bf16 && self.kv == auto.kv && self.gemm_a == auto.gemm_a
     }
 
     /// The configuration `kernels` runs over a KV pool of type `kv`.

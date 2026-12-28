@@ -308,6 +308,7 @@ impl Bench<'_, '_> {
         self.session.set_reproducible(reproducible);
         let root = prefix_root(
             &self.checkpoint,
+            self.session.weight_format(),
             ROPE_AS_CONFIGURED,
             self.session.precision(),
             reproducible,
@@ -336,6 +337,7 @@ impl Bench<'_, '_> {
         self.session.set_reproducible(reproducible);
         let root = prefix_root(
             &self.checkpoint,
+            self.session.weight_format(),
             ROPE_AS_CONFIGURED,
             self.session.precision(),
             reproducible,

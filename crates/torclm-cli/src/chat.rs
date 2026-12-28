@@ -141,6 +141,7 @@ pub fn run(
         prefill_cap: options.context,
         prefix_cache: prefix_cache(
             dir,
+            family.weight_format(),
             family.yarn().as_ref(),
             options.prefix_caching,
             session.precision,

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 use torclm_cache::{BlockHash, RootParts};
-use torclm_model::{PrecisionConfig, Yarn};
+use torclm_model::{PrecisionConfig, WeightFormat, Yarn};
 
 use crate::EngineError;
 
@@ -51,12 +51,13 @@ pub fn checkpoint_name(dir: &Path) -> Result<String, EngineError> {
     ))
 }
 
-/// The chain root for `checkpoint` ([`checkpoint_name`]) served with the RoPE settings `rope`
-/// ([`rope_settings`]), under `precision` (spelled as its start-up line spells it; its KV cache
-/// type is also the root's element type), in the reproducible mode or not, and the linear route
-/// both give ([`PrecisionConfig::route`]).
+/// The chain root for `checkpoint` ([`checkpoint_name`], whose weights are `weights`) served
+/// with the RoPE settings `rope` ([`rope_settings`]), under `precision` (spelled as its start-up
+/// line spells it; its KV cache type is also the root's element type), in the reproducible mode
+/// or not, and the linear route they give ([`PrecisionConfig::route`]).
 pub fn prefix_root(
     checkpoint: &str,
+    weights: WeightFormat,
     rope: &str,
     precision: PrecisionConfig,
     reproducible: bool,
@@ -66,7 +67,7 @@ pub fn prefix_root(
         rope,
         dtype: precision.kv.as_str(),
         precision: &precision.to_string(),
-        route: &precision.route(reproducible).as_str(),
+        route: &precision.route(reproducible, weights).as_str(),
         reproducible,
     })
 }

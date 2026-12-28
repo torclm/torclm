@@ -6,9 +6,8 @@
 //! (`gemv_tc_bf16_equals_nvfp4_on_dequantized`, `gemv_tc_bf16_equals_fp8_on_dequantized`).
 //!
 //! Per super-chunk a lane reads 64 bytes of each of its two weight rows (its 32 values), so a warp
-//! reads 256 contiguous bytes of each of 16 rows. A warp loads its next super-chunk while it
-//! computes the current one (128 bytes a lane in flight, as the FP8 kernel's two super-chunks of
-//! one byte a value).
+//! reads 256 contiguous bytes of each of 16 rows. A warp loads its next two super-chunks while it
+//! computes the current two, as the FP8 kernel does (256 bytes a lane in flight).
 
 use cuda_device::vector::U32x4;
 use cuda_device::wmma::mma_m16n8k16_f32_bf16;
@@ -409,17 +408,25 @@ mod kernels {
                 x.as_ptr().cast::<U32x4>(),
             )
         };
-        // Warp `wid` takes super-chunks wid, wid + 8, ... (of rank `rank`'s share), in order,
-        // the next one loaded before the current one is added. A load past the last super-chunk
-        // reads the last one again and is never added.
+        // Warp `wid` takes super-chunks wid, wid + 8, ... (of rank `rank`'s share): two an
+        // iteration, the next iteration's two loaded before the current two are added (the FP8
+        // kernel's loop: the second add is conditional, which keeps the loads ahead of the MMAs
+        // in the compiled code). A load past the last super-chunk reads the last one again and
+        // is never added.
         let mut acc = ([0.0f32; 4], [0.0f32; 4]);
         let mut c = rank * WARPS + wid;
         let mut w0 = load_at(pa, pb, c, chunks);
+        let mut w1 = load_at(pa, pb, c + stride, chunks);
         while c < chunks {
-            let next = c + stride;
-            let nw = load_at(pa, pb, next, chunks);
+            let next = c + 2 * stride;
+            let n0w = load_at(pa, pb, next, chunks);
+            let n1w = load_at(pa, pb, next + stride, chunks);
             acc = add_chunk(acc, &w0, xp, (m, k), (g, t), c, two, plant);
-            w0 = nw;
+            if c + stride < chunks {
+                acc = add_chunk(acc, &w1, xp, (m, k), (g, t), c + stride, two, plant);
+            }
+            w0 = n0w;
+            w1 = n1w;
             c = next;
         }
         let (acc0, acc1) = acc;

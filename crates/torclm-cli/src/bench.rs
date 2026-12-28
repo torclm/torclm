@@ -294,6 +294,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         .map_err(|e| CliError::Usage(e.to_string()))?;
     let prefix_root = prefix_cache(
         dir,
+        weights,
         yarn.as_ref(),
         true,
         session_options.precision,

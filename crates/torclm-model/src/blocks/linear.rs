@@ -89,21 +89,20 @@ pub fn linear_kernel(rows: usize, route: LinearRoute) -> LinearKernel {
     }
 }
 
-/// The tc formats' bit of a weight format: NVFP4's (0.7.0 V4) and FP8's (V9); BF16 has no tc
-/// kernel yet (V12).
-fn tc_bit(format: LinearFormat) -> Option<TcFormats> {
+/// The tc formats' bit of a weight format: NVFP4's (0.7.0 V4), FP8's (V9) and BF16's (V12).
+fn tc_bit(format: LinearFormat) -> TcFormats {
     match format {
-        LinearFormat::Nvfp4 => Some(TcFormats::NVFP4),
-        LinearFormat::Fp8 => Some(TcFormats::FP8),
-        LinearFormat::Bf16 => None,
+        LinearFormat::Nvfp4 => TcFormats::NVFP4,
+        LinearFormat::Fp8 => TcFormats::FP8,
+        LinearFormat::Bf16 => TcFormats::BF16,
     }
 }
 
 /// True when `route` sends the decode rows of weights in `format` to the tensor-core decode
 /// kernel (for the shapes it takes): the start-up line's and the checks' question.
 pub fn decode_rows_on_tc(route: LinearRoute, format: LinearFormat) -> bool {
-    match (route, tc_bit(format)) {
-        (LinearRoute::TcForDecodeRows { formats }, Some(bit)) => formats.contains(bit),
+    match route {
+        LinearRoute::TcForDecodeRows { formats } => formats.contains(tc_bit(format)),
         _ => false,
     }
 }
@@ -210,6 +209,8 @@ pub enum LinearLaunch {
     GemvTcNvfp4,
     /// `gemv_tc_fp8` (its split-k entry for the shape, `gemv_tc::splits`).
     GemvTcFp8,
+    /// `gemv_tc_bf16` (its split-k entry for the shape, `gemv_tc::splits`).
+    GemvTcBf16,
 }
 
 impl LinearLaunch {
@@ -230,6 +231,7 @@ impl LinearLaunch {
             LinearLaunch::GemmW4a4 => "gemm_w4a4",
             LinearLaunch::GemvTcNvfp4 => "gemv_tc_nvfp4",
             LinearLaunch::GemvTcFp8 => "gemv_tc_fp8",
+            LinearLaunch::GemvTcBf16 => "gemv_tc_bf16",
         }
     }
 }
@@ -259,6 +261,7 @@ pub fn linear_launch(
         K::Tc if decode_rows_on_tc(route, format) => match format {
             F::Nvfp4 if gemv_tc::accepts(n, k) => return LinearLaunch::GemvTcNvfp4,
             F::Fp8 if gemv_tc::accepts_fp8(n, k) => return LinearLaunch::GemvTcFp8,
+            F::Bf16 if gemv_tc::accepts(n, k) => return LinearLaunch::GemvTcBf16,
             _ if rows == 1 => K::Gemv,
             _ => K::GemvRows,
         },
@@ -392,6 +395,7 @@ pub(super) fn linear_with(
             kernels.gemv_tc.nvfp4(s, x, w, rows, n, k, y)?
         }
         (L::GemvTcFp8, Fp8 { w, scales }) => kernels.gemv_tc.fp8(s, x, w, scales, rows, n, k, y)?,
+        (L::GemvTcBf16, B(w)) => kernels.gemv_tc.bf16(s, x, w, rows, n, k, y)?,
         (L::GemmMmaNvfp4, LinearWeight::Nvfp4 { w, .. }) => {
             kernels.gemm_mma_nvfp4.matmul_t(s, x, w, rows, n, k, y)?
         }

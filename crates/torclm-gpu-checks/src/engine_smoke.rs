@@ -39,10 +39,14 @@ struct Reply {
 pub fn check(model_dir: &Path, oracle_dir: &Path) -> Result<(), String> {
     let (manifest, references) = read_dir(oracle_dir).map_err(text)?;
     let checkpoint = checkpoint_name(model_dir).map_err(text)?;
+    let weights = torclm_families::open(model_dir)
+        .map_err(text)?
+        .weight_format();
     let config = EngineConfig {
         step_rows: STEP_ROWS,
         prefix_cache: Some(prefix_root(
             &checkpoint,
+            weights,
             ROPE_AS_CONFIGURED,
             crate::precision(),
             false,

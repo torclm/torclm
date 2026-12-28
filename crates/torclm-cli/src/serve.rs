@@ -256,11 +256,12 @@ fn print_sampling(defaults: Option<&SamplingDefaults>, overridden: bool) {
     }
 }
 
-/// The prefix cache's chain root for the checkpoint in `dir` served with `yarn` (or the RoPE as
-/// configured), under `precision`, in the given mode (`None` when the cache is off). A hash of
-/// local facts (the folder, its `config.json`): never printed.
+/// The prefix cache's chain root for the checkpoint in `dir` (its weights `weights`) served with
+/// `yarn` (or the RoPE as configured), under `precision`, in the given mode (`None` when the
+/// cache is off). A hash of local facts (the folder, its `config.json`): never printed.
 pub fn prefix_cache(
     dir: &Path,
+    weights: WeightFormat,
     yarn: Option<&Yarn>,
     on: bool,
     precision: PrecisionConfig,
@@ -272,6 +273,7 @@ pub fn prefix_cache(
     let checkpoint = checkpoint_name(dir)?;
     Ok(Some(prefix_root(
         &checkpoint,
+        weights,
         &rope_settings(yarn),
         precision,
         reproducible,
@@ -312,6 +314,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     check_model_len(&*family, max_model_len)?;
     let precision = resolve_precision(options.precision, &*family, options.reproducible)?;
     let yarn = family.yarn();
+    let weight_format = family.weight_format();
     let spec = family.state_spec().with_kv(precision.config.kv);
     // With `--gpu-memory-utilization`, the drafter's weights, buffers and KV pool come out of the
     // same share: its pool's layer is counted in a token's bytes (the two pools hold the same
@@ -381,6 +384,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         prefill_cap: options.long_prefill_token_threshold,
         prefix_cache: prefix_cache(
             dir,
+            weight_format,
             yarn.as_ref(),
             options.prefix_caching,
             session.precision,

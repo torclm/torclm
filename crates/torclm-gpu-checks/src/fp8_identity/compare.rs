@@ -3,8 +3,9 @@
 //! references' prompts and compared logit by logit, bit for bit: the prompts prefilled in one
 //! step, then a number of decode steps ([`FP8_DECODE_STEPS`], [`NVFP4_DECODE_STEPS`]; each
 //! request fed its greedy id), as one batch of every prompt and with each prompt alone, in the default
-//! route (decode rows on the GEMV kernels, prompt rows on the tensor-core GEMM) and the
-//! reproducible one (every row on the GEMM), under the run's precision (`--exact` or not).
+//! route (decode rows on the tensor-core decode kernel in the default mode, on the GEMV kernels
+//! under `--exact`; prompt rows on the tensor-core GEMM; the copy routed as the quantized
+//! checkpoint) and the reproducible one (every row on the GEMM), under the run's precision.
 //!
 //! Planted first: the copy bound with two tensors of one shape swapped (the first such pair in
 //! name order that are not part of a fused weight: the embedding and the head on an untied
@@ -100,14 +101,23 @@ pub(crate) fn model_equals_copy(
     let as_bf16 = || family.dequantized().map_err(text);
     let (bf16, bf16_planted) = (as_bf16()?, as_bf16()?);
     let mut fp8 = Session::from_weights(gpu, family, arena, &weights, &options).map_err(text)?;
-    // The default route of NVFP4 weights in the default mode (0.7.0 V4) sends their decode rows
-    // to the tensor-core decode kernel, which has no BF16 variant before 0.7.0 V12: the copy's
-    // decode rows run the GEMV, so the two compare on the reproducible route only until then.
-    // `--exact` keeps the GEMV route, and both routes compare.
-    let routes: &[bool] = if fp8.decode_rows_on_tc() {
-        &[true]
-    } else {
+    // The copy is routed as the quantized checkpoint (`Session::route_as`), so in the
+    // checkpoint's default configuration both take the tensor-core decode kernel, `lm_head`
+    // included (0.7.0 V12: the BF16 kernel shares the quantized kernels' order). In an opt-in
+    // configuration whose route sends NVFP4 decode rows to the tc kernel but BF16 ones to the
+    // GEMV, the two compare on the reproducible route only; `--exact` keeps the GEMV route for
+    // both, and both routes compare.
+    let quantized = fp8.weight_format();
+    let default_route = fp8.route_for(false);
+    let same_kernels = fp8.decode_rows_on_tc()
+        == torclm_model::blocks::decode_rows_on_tc(
+            default_route,
+            torclm_model::blocks::LinearFormat::Bf16,
+        );
+    let routes: &[bool] = if same_kernels {
         &[false, true]
+    } else {
+        &[true]
     };
     fp8.set_reproducible(routes[0]);
 
@@ -115,6 +125,7 @@ pub(crate) fn model_equals_copy(
     let (swapped, planted_weights) = swap_first_pair(&copy_weights)?;
     let mut planted =
         Session::from_weights(gpu, bf16_planted, copy, &planted_weights, &options).map_err(text)?;
+    planted.route_as(quantized);
     planted.set_reproducible(routes[0]);
     let caught = lockstep(&mut fp8, &mut planted, &prompts[..1], decode_steps);
     let planted_line = match caught {
@@ -128,6 +139,7 @@ pub(crate) fn model_equals_copy(
     };
     let copy = planted.into_arena();
     let mut copy = Session::from_weights(gpu, bf16, copy, &copy_weights, &options).map_err(text)?;
+    copy.route_as(quantized);
 
     let (mut runs, mut steps, mut rows) = (0, 0, 0);
     for &reproducible in routes {
@@ -156,10 +168,16 @@ pub(crate) fn model_equals_copy(
     }
     let vocab = fp8.vocab();
     let which = if routes.len() == 2 {
-        "default and reproducible routes"
+        format!(
+            "default route ({}) and reproducible route",
+            default_route.as_str()
+        )
     } else {
-        "reproducible route only: the default route's decode rows are on the tensor-core decode \
-         kernel, whose BF16 variant comes in 0.7.0 V12"
+        format!(
+            "reproducible route only: the default route ({}) sends this configuration's quantized \
+             decode rows to the tensor-core decode kernel and BF16 ones to the GEMV",
+            default_route.as_str()
+        )
     };
     Ok(torclm_families::CheckOutcome::PassWith(format!(
         "{} ({which}, the prompts batched and each alone): {runs} runs, {steps} steps \
