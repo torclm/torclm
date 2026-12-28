@@ -598,7 +598,7 @@ Flat in `m`; one row no slower than the FP8 GEMV on any shape, so FP8 takes the 
 
 ### Which kernel serves which rows
 
-Since 0.7.0, a projection call of 1 to 16 rows (decode batches, the verify rows of speculative decoding, prompts of 16 tokens or fewer) takes one of three routes (`LinearRoute`, chosen by `PrecisionConfig::route` from the mode, the precision and the checkpoint's weight format); calls of more rows take the tensor-core GEMM on every route.
+Since 0.7.0, a projection call of 1 to 16 rows (a step of 16 rows or fewer: decode batches, the verify rows of speculative decoding, and a prompt of 16 tokens or fewer when it is the whole step, since the route looks at the step's row count) takes one of three routes (`LinearRoute`, chosen by `PrecisionConfig::route` from the mode, the precision and the checkpoint's weight format); calls of more rows take the tensor-core GEMM on every route.
 
 | Weights | Default mode | `--exact` | `--reproducible` |
 | --- | --- | --- | --- |

@@ -129,7 +129,7 @@ Only the Qwen3 family, at two levels. **Checked against `transformers`** means t
 | Checkpoint | Level of checking | Decode, one request |
 | --- | --- | --- |
 | `Qwen/Qwen3-8B` | checked against `transformers`; the model the engine is tuned on | 14.63 tokens/s (receipts of 0.6.0) |
-| `Qwen/Qwen3-8B-FP8`, `nvidia/Qwen3-8B-FP8` | checked against `transformers`: by default against references made with their FP8 KV cache and FP8 activations, and under `--exact` bit for bit their dequantized BF16 copy; a diagnosed exception on each, stated in [checks](docs/checks.md) | 26.8 tokens/s (receipts of 0.6.0) |
+| `Qwen/Qwen3-8B-FP8`, `nvidia/Qwen3-8B-FP8` | checked against `transformers`: by default against references made with their FP8 KV cache and FP8 activations, and under `--exact` bit for bit their dequantized BF16 copy; the two E1 exceptions of earlier releases pass on the tensor-core decode route and stand only on the GEMV routes (`--exact`, opt-in configurations), stated in [checks](docs/checks.md) | 26.8 tokens/s (0.6.0's figure; 0.7.0's will replace it) |
 | `nvidia/Qwen3-8B-NVFP4` | checked against `transformers`: W4A16 (the default) bit for bit its dequantized BF16 copy, W4A4 (`--gemm-a fp4`) against its own references | 38.9 tokens/s (receipts of 0.6.0) |
 | `Qwen/Qwen3-4B` | checked against `transformers` under `--exact`, with its own, looser tolerances | 25 tokens/s ² |
 | `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B` | runs | 119, 54 tokens/s ² |
