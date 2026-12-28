@@ -206,7 +206,8 @@ mod tests {
     fn chain_pass_reads_and_keeps_the_slots() {
         let p = chain_pass(
             &[(RequestId(3), 1, 40, 9), (RequestId(5), 0, 12, 8)],
-            &|id| vec![id.0 as u32],
+            // Three blocks each (position 40 is in the third), none shared.
+            &|id| (0..3).map(|b| id.0 as u32 * 3 + b).collect(),
         )
         .unwrap();
         assert_eq!(p.source, DraftSource::Slots(vec![1, 0]));
