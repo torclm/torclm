@@ -250,13 +250,32 @@ fn prefix_root_names_route() {
             reproducible,
         })
     };
-    // `D` (nothing on) is an NVFP4 opt-in configuration: only NVFP4 decode rows on the tc kernel,
-    // for BF16 weights it is the default, whose route names every tc format (0.7.0 V12).
+    // `D` (nothing on) is an NVFP4 opt-in configuration: only NVFP4 decode rows on the tc kernel;
+    // for BF16 weights it is the default, whose route names every tc format (0.7.0 V12). The
+    // root names the formats the checkpoint can use (0.7.0 V13): BF16 takes no tc kernel, FP8 and
+    // NVFP4 name their own.
+    use torclm_model::blocks::route_label;
     assert_eq!(D.route(false, W).as_str(), "tc (nvfp4)");
     assert_eq!(
         D.route(false, WeightFormat::Bf16).as_str(),
         "tc (nvfp4, fp8)"
     );
+    let label = |weights: WeightFormat, route| route_label(route, weights.linear_format());
+    assert_eq!(label(W, D.route(false, W)), "tc (nvfp4)");
+    assert_eq!(
+        label(WeightFormat::Bf16, D.route(false, WeightFormat::Bf16)),
+        "gemv"
+    );
+    let fp8 = WeightFormat::Fp8PerTensor;
+    let auto = PrecisionConfig::auto_for(fp8);
+    let fp8_default = PrecisionConfig {
+        kv: auto.kv,
+        gemm_a: auto.gemm_a,
+        ..D
+    };
+    assert_eq!(label(fp8, fp8_default.route(false, fp8)), "tc (fp8)");
+    // An FP8 checkpoint in an opt-in configuration decodes on the GEMV, and names it so.
+    assert_eq!(label(fp8, D.route(false, fp8)), "gemv");
     assert_eq!(PrecisionConfig::EXACT.route(false, W).as_str(), "gemv");
     assert_eq!(D.route(true, W).as_str(), "gemm");
     // W4A4 (opt-in) keeps 0.6.0's GEMV for decode rows: its references were made there (V4b).
@@ -273,9 +292,9 @@ fn prefix_root_names_route() {
         (PrecisionConfig::EXACT, true),
     ] {
         let root = prefix_root(checkpoint, W, ROPE_AS_CONFIGURED, precision, reproducible);
-        let route = precision.route(reproducible, W).as_str();
+        let route = label(W, precision.route(reproducible, W));
         assert_eq!(root, parts(precision, &route, reproducible), "{route}");
-        for other in ["tc (nvfp4)", "tc (nvfp4, fp8)", "gemv", "gemm"] {
+        for other in ["tc (nvfp4)", "tc (fp8)", "gemv", "gemm"] {
             if other != route {
                 assert_ne!(
                     root,

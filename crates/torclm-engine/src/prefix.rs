@@ -54,7 +54,8 @@ pub fn checkpoint_name(dir: &Path) -> Result<String, EngineError> {
 /// The chain root for `checkpoint` ([`checkpoint_name`], whose weights are `weights`) served
 /// with the RoPE settings `rope` ([`rope_settings`]), under `precision` (spelled as its start-up
 /// line spells it; its KV cache type is also the root's element type), in the reproducible mode
-/// or not, and the linear route they give ([`PrecisionConfig::route`]).
+/// or not, and the linear route they give ([`PrecisionConfig::route`], named for the checkpoint's weights:
+/// [`route_label`](torclm_model::blocks::route_label)).
 pub fn prefix_root(
     checkpoint: &str,
     weights: WeightFormat,
@@ -67,7 +68,10 @@ pub fn prefix_root(
         rope,
         dtype: precision.kv.as_str(),
         precision: &precision.to_string(),
-        route: &precision.route(reproducible, weights).as_str(),
+        route: &torclm_model::blocks::route_label(
+            precision.route(reproducible, weights),
+            weights.linear_format(),
+        ),
         reproducible,
     })
 }

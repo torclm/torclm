@@ -28,8 +28,9 @@ use torclm_kernels::Bf16;
 use torclm_kernels::gemv::MAX_ROWS as GEMV_MAX_ROWS;
 use torclm_kernels::gemv_nvfp4::Nvfp4Weight;
 use torclm_kernels::gemv_tc;
-use torclm_kernels::registry::{Kernels, LinearRoute, Projection, TcFormats};
+use torclm_kernels::registry::{Kernels, LinearRoute, Projection};
 
+use super::route::decode_rows_on_tc;
 use super::{holds, product, shape_error};
 
 mod scratch;
@@ -86,25 +87,6 @@ pub fn linear_kernel(rows: usize, route: LinearRoute) -> LinearKernel {
         (1, LinearRoute::GemvForSmallBatches) => LinearKernel::Gemv,
         (2..=GEMV_MAX_ROWS, LinearRoute::GemvForSmallBatches) => LinearKernel::GemvRows,
         _ => LinearKernel::Mma,
-    }
-}
-
-/// The tc formats' bit of a weight format: NVFP4's (0.7.0 V4) and FP8's (V9); BF16 has no tc
-/// kernel yet (V12).
-fn tc_bit(format: LinearFormat) -> Option<TcFormats> {
-    match format {
-        LinearFormat::Nvfp4 => Some(TcFormats::NVFP4),
-        LinearFormat::Fp8 => Some(TcFormats::FP8),
-        LinearFormat::Bf16 => None,
-    }
-}
-
-/// True when `route` sends the decode rows of weights in `format` to the tensor-core decode
-/// kernel (for the shapes it takes): the start-up line's and the checks' question.
-pub fn decode_rows_on_tc(route: LinearRoute, format: LinearFormat) -> bool {
-    match (route, tc_bit(format)) {
-        (LinearRoute::TcForDecodeRows { formats }, Some(bit)) => formats.contains(bit),
-        _ => false,
     }
 }
 
