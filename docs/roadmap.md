@@ -4,6 +4,8 @@ Each milestone ends with its tests and receipts, and a walkthrough a person can 
 
 Current: pre-alpha, release 0.6.0 (NVFP4 weights: `nvidia/Qwen3-8B-NVFP4` checked, W4A16 by default and W4A4 behind `--gemm-a fp4`; [changelog](../CHANGELOG.md)). Release 0.5.0 brought CUDA graphs and programmatic dependent launch for decode steps; release 0.4.0 brought an FP8 KV cache and FP8 activations for prompts; release 0.3.0 was M4b, M4's second step, Qwen3-8B with FP8 weights; release 0.2.0 was M4a, Qwen3-8B in BF16, faster; release 0.1.0 was M3: `torclm serve` answers OpenAI's Chat Completions for several requests at once, batched step by step, and every answer still passes the comparison rule M2 fixed in advance.
 
+Next, release 0.7.0 (not released yet; [changelog](../CHANGELOG.md), unreleased): decode of 1 to 16 rows on a tensor-core kernel for NVFP4 and FP8 weights (BF16 and `lm_head` keep their GEMV; `--exact` keeps 0.6.0's kernels and bits), and speculative decoding with n-gram drafts and an EAGLE-3 head for Qwen3-8B (`--speculative-config`, [serving](serving.md#speculative-decoding)). It helps where a reply repeats its prompt or follows a draft head; it does nothing for free text with n-gram drafts. Its figures will be published with the release.
+
 | # | Milestone | Done when |
 | --- | --- | --- |
 | M0 | Toolchain spike (private, throwaway) | In the pinned container on a GB10 machine: the streaming read ceiling measured with a plain read kernel; a BF16 decode GEMV, an NVFP4 GEMM, and a decode attention kernel, each in Rust and as a CUDA C++ baseline; cubins built with CUDA 13.5's `ptxas` run on the stock R580 driver; Nsight Systems, Nsight Compute and compute-sanitizer work; weight-loading options measured. The outcome was a go for Rust kernels. Done |

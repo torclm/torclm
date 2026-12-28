@@ -37,6 +37,7 @@ use crate::{MAX_LOGIT_ROWS, ModelError};
 
 mod attention;
 mod linear;
+mod route;
 
 pub use attention::{
     RopeLens, attention, check_attention, check_fp8_prompt_attention, check_qk_norm_rope_and_store,
@@ -44,10 +45,10 @@ pub use attention::{
 };
 use linear::linear_with;
 pub use linear::{
-    A8Scratch, LinearFormat, LinearKernel, LinearLaunch, LinearWeight, check_linear,
-    decode_rows_on_tc, linear, linear_from_a4, linear_from_a8, linear_kernel, linear_launch,
-    takes_a4, takes_a8,
+    A8Scratch, LinearFormat, LinearKernel, LinearLaunch, LinearWeight, check_linear, linear,
+    linear_from_a4, linear_from_a8, linear_kernel, linear_launch, takes_a4, takes_a8,
 };
+pub use route::{decode_rows_on_tc, route_label};
 
 fn shape_error(block: &'static str, detail: String) -> ModelError {
     ModelError::Shape { block, detail }

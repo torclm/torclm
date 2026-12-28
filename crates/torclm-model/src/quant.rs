@@ -58,13 +58,16 @@ impl WeightFormat {
     }
 
     /// The start-up line naming the linear route's decode rows for weights of this format:
-    /// `decode rows: tc (nvfp4)` when `route` sends them to the tensor-core decode kernel,
-    /// `decode rows: gemv` on the GEMV kernels, `decode rows: gemm (reproducible)` under
-    /// the reproducible route.
+    /// `decode rows: tc (nvfp4)` (the tc formats this checkpoint can use) when `route` sends
+    /// them to the tensor-core decode kernel, `decode rows: gemv` on the GEMV kernels,
+    /// `decode rows: gemm (reproducible)` under the reproducible route.
     pub fn decode_rows_line(self, route: torclm_kernels::registry::LinearRoute) -> String {
         use torclm_kernels::registry::LinearRoute;
         if crate::blocks::decode_rows_on_tc(route, self.linear_format()) {
-            format!("decode rows: {}", route.as_str())
+            format!(
+                "decode rows: {}",
+                crate::blocks::route_label(route, self.linear_format())
+            )
         } else if route == LinearRoute::MmaAlways {
             "decode rows: gemm (reproducible)".to_string()
         } else {
