@@ -341,3 +341,88 @@ mod tests {
         }
     }
 }
+
+/// What an EAGLE-3 drafter adds to `--gpu-memory-utilization`'s sizing of the pool: its fixed
+/// bytes (weights, aux rows, pass buffers, RoPE table) and a token's bytes over the target's
+/// state `spec` and the drafter's layer (the draft pool holds the target pool's slots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrafterCost {
+    /// Bytes beside the pool.
+    pub fixed: u64,
+    /// A token's bytes in both pools.
+    pub bytes_per_token: u64,
+}
+
+pub fn drafter_cost(
+    d: &torclm_model::eagle3::Eagle3Checkpoint,
+    spec: &torclm_model::StateSpec,
+    shape: &torclm_model::ModelShape,
+    step_rows: usize,
+    sequences: usize,
+) -> DrafterCost {
+    layout_cost(
+        &d.layout,
+        d.device_bytes(),
+        spec,
+        shape,
+        (step_rows, sequences),
+    )
+}
+
+fn layout_cost(
+    layout: &torclm_model::eagle3::Eagle3Layout,
+    weights: u64,
+    spec: &torclm_model::StateSpec,
+    shape: &torclm_model::ModelShape,
+    (step_rows, sequences): (usize, usize),
+) -> DrafterCost {
+    let buffers =
+        torclm_model::draft::DraftHead::workspace_bytes(layout, shape, step_rows, sequences);
+    DrafterCost {
+        fixed: weights.saturating_add(buffers),
+        bytes_per_token: spec.clone().with_draft_layer(layout).bytes_per_token(),
+    }
+}
+
+#[cfg(test)]
+mod drafter_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_memory_utilization_counts_the_drafter() {
+        use torclm_model::{KvDtype, LayerState, ModelShape, StateSpec};
+        let shape = ModelShape {
+            hidden: 4096,
+            layers: 36,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 12288,
+            vocab: 151_936,
+            max_positions: 40_960,
+        };
+        let config = include_str!("../../torclm-model/tests/fixtures/eagle3/config.json");
+        let layout = torclm_model::eagle3::Eagle3Layout::from_config(config, &shape).unwrap();
+        for kv in [KvDtype::Bf16, KvDtype::Fp8E4m3] {
+            let spec = StateSpec {
+                layers: vec![
+                    LayerState::FullAttentionKv {
+                        kv_heads: 8,
+                        head_dim: 128,
+                        dtype: kv,
+                    };
+                    36
+                ],
+            };
+            let c = layout_cost(&layout, 799_303_680, &spec, &shape, (8192, 8));
+            // A token holds the draft layer's BF16 keys and values too.
+            assert_eq!(c.bytes_per_token, spec.bytes_per_token() + 2 * 8 * 128 * 2);
+            // Weights, aux rows (3 x 8,192 x 4,096 BF16) and the pass buffers come off the share.
+            assert!(c.fixed > 799_303_680 + 3 * 8192 * 4096 * 2);
+            assert_eq!(
+                c.fixed - 799_303_680,
+                torclm_model::draft::DraftHead::workspace_bytes(&layout, &shape, 8192, 8)
+            );
+        }
+    }
+}
