@@ -67,3 +67,8 @@ undocumented_unsafe_blocks = "deny"
 
 [profile.release]
 opt-level = 3
+
+# SHA-256 of a 2 GB drafter file (eagle3's tests hash the real length): optimized in test builds
+# too, or a debug hash takes minutes.
+[profile.dev.package.sha2]
+opt-level = 3

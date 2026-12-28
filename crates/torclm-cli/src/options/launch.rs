@@ -8,14 +8,16 @@ use torclm_engine::launch::{LaunchMode, LaunchOptions};
 
 use crate::error::CliError;
 
-/// `--speculative-config` (`serve`, `chat`, `bench`).
+/// `--speculative-config` (`serve`, `chat`, `bench`; `load` for an `eagle3` drafter).
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpecArgs {
     /// Speculative decoding as a JSON object, as in vLLM: `{"method": "ngram",
     /// "num_speculative_tokens": 8}` (1 to 15 drafts a step; `prompt_lookup_min` and
     /// `prompt_lookup_max`, default 2 and 4, are the n-gram sizes looked up in the prompt and the
     /// reply). Greedy requests only; a reply is the same with it or without. Off when not given;
-    /// nothing is downloaded. Any other key is refused.
+    /// nothing is downloaded. Any other key is refused. `{"method": "eagle3", "model": "<folder
+    /// or hub id>", "num_speculative_tokens": 3}` is loaded and checked by `torclm load` only in
+    /// this version.
     #[arg(long, value_name = "JSON", value_parser = spec_arg)]
     speculative_config: Option<SpecConfig>,
 }
@@ -26,15 +28,29 @@ fn spec_arg(text: &str) -> Result<SpecConfig, String> {
 
 impl SpecArgs {
     /// The configuration, refused before any load when this version cannot run it (`eagle3`
-    /// comes later).
+    /// is loaded by `torclm load` only, and runs later).
     pub fn config(&self) -> Result<Option<SpecConfig>, CliError> {
         match &self.speculative_config {
             Some(SpecConfig::Eagle3 { .. }) => Err(CliError::Usage(
-                "--speculative-config: method `eagle3` is not available in this version; use \
-                 `ngram`"
+                "--speculative-config: method `eagle3` does not run in this version (`torclm \
+                 load` loads and checks its drafter); use `ngram`"
                     .to_string(),
             )),
             other => Ok(other.clone()),
+        }
+    }
+
+    /// For `torclm load`: the `model` of an `eagle3` configuration (`None` without one); an
+    /// `ngram` one is refused, having no drafter to load.
+    pub fn drafter_model(&self) -> Result<Option<&str>, CliError> {
+        match &self.speculative_config {
+            None => Ok(None),
+            Some(SpecConfig::Eagle3 { model, .. }) => Ok(Some(model)),
+            Some(other) => Err(CliError::Usage(format!(
+                "--speculative-config: method `{}` has no drafter to load; `torclm load` takes \
+                 `eagle3`",
+                other.method()
+            ))),
         }
     }
 }
@@ -123,6 +139,17 @@ mod tests {
         .unwrap()
         .spec;
         assert!(matches!(eagle.config(), Err(CliError::Usage(m)) if m.contains("eagle3")));
+        // `torclm load` takes the drafter's model, and refuses n-gram (nothing to load).
+        assert_eq!(eagle.drafter_model().unwrap(), Some("a/b"));
+        assert_eq!(off.drafter_model().unwrap(), None);
+        let ngram = Cli::try_parse_from([
+            "torclm",
+            "--speculative-config",
+            r#"{"method":"ngram","num_speculative_tokens":8}"#,
+        ])
+        .unwrap()
+        .spec;
+        assert!(matches!(ngram.drafter_model(), Err(CliError::Usage(m)) if m.contains("ngram")));
     }
 
     #[test]

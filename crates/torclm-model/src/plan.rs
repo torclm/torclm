@@ -5,6 +5,7 @@
 use torclm_cache::{BLOCK_SIZE, blocks_for};
 use torclm_gpu::MemoryRequest;
 
+use crate::eagle3::Eagle3Checkpoint;
 use crate::rope::rope_table_bytes;
 use crate::{
     MAX_LOGIT_ROWS, ModelError, ModelShape, PADDING_BLOCKS, StateSpec, StepGeometry, Workspace,
@@ -65,6 +66,22 @@ pub fn serve_request(
             .saturating_add(a8_bytes),
         graphs: 0,
     }
+}
+
+/// The target's weights and state with an EAGLE-3 drafter beside them: `weights` plus the
+/// drafter's arena ([`Eagle3Checkpoint::device_bytes`], its embedding table only when it is not
+/// shared), and `spec` with the draft layer set appended in the pool's type
+/// ([`StateSpec::with_draft_layer`]). [`serve_request`] over the result counts the drafter's
+/// weights as weights and its KV cache in the pool, at every token slot of it.
+pub fn count_drafter(
+    weights: u64,
+    spec: &StateSpec,
+    drafter: &Eagle3Checkpoint,
+) -> (u64, StateSpec) {
+    (
+        weights.saturating_add(drafter.device_bytes()),
+        spec.clone().with_draft_layer(&drafter.layout),
+    )
 }
 
 /// The bytes the memory plan reserves for one captured decode graph (0.5.0): the reserve of a

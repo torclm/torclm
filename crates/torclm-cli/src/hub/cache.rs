@@ -36,8 +36,11 @@ use crate::error::CliError;
 use crate::fmt::size;
 use crate::logging::Tenths;
 
-/// The files every snapshot must hold besides the weights.
-const REQUIRED: [&str; 3] = ["config.json", "tokenizer.json", "tokenizer_config.json"];
+/// The files every model snapshot must hold besides the weights.
+pub const REQUIRED: &[&str] = &["config.json", "tokenizer.json", "tokenizer_config.json"];
+
+/// The files an EAGLE-3 drafter's snapshot must hold besides the weights (it has no tokenizer).
+pub const DRAFTER_REQUIRED: &[&str] = &["config.json"];
 
 /// A file above this size gets a progress line at each tenth.
 const LARGE_FILE: u64 = 100 << 20;
@@ -62,6 +65,8 @@ pub struct RepoCache {
     /// `models--<owner>--<name>`.
     name: String,
     dir: PathBuf,
+    /// The files a snapshot must hold besides the weights ([`REQUIRED`] for a model).
+    required: &'static [&'static str],
 }
 
 impl RepoCache {
@@ -72,7 +77,21 @@ impl RepoCache {
             root: root.to_path_buf(),
             dir: root.join(&name),
             name,
+            required: REQUIRED,
         }
+    }
+
+    /// The same folder, whose snapshots need `required` besides the weights instead of
+    /// [`REQUIRED`] (a drafter: [`DRAFTER_REQUIRED`]).
+    pub fn requiring(mut self, required: &'static [&'static str]) -> RepoCache {
+        self.required = required;
+        self
+    }
+
+    /// The first file the engine needs that the snapshot `dir` lacks ([`first_missing`] with this
+    /// cache's required files).
+    pub fn first_missing(&self, dir: &Path) -> Result<Option<String>, CliError> {
+        first_missing(dir, self.required)
     }
 
     /// The cache folder.
@@ -117,7 +136,7 @@ impl RepoCache {
         if !dir.is_dir() {
             return Ok(None);
         }
-        Ok(first_missing(&dir)?.is_none().then_some((commit, dir)))
+        Ok(self.first_missing(&dir)?.is_none().then_some((commit, dir)))
     }
 
     /// Makes the cache folder (it must exist to measure its free space).
@@ -400,10 +419,10 @@ fn link(path: &Path, blob: &str) -> Result<(), CliError> {
 }
 
 /// The first file the engine needs that `dir` lacks (links followed), or `None`: the
-/// [`REQUIRED`] files, then every shard `model.safetensors.index.json` names, or
+/// `required` files ([`REQUIRED`] for a model), then every shard `model.safetensors.index.json` names, or
 /// `model.safetensors` without an index.
-pub fn first_missing(dir: &Path) -> Result<Option<String>, CliError> {
-    for name in REQUIRED {
+pub fn first_missing(dir: &Path, required: &[&str]) -> Result<Option<String>, CliError> {
+    for name in required {
         if !dir.join(name).is_file() {
             return Ok(Some(name.to_string()));
         }
