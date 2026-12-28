@@ -6,7 +6,9 @@
 //! - products (`fc`, q/k/v, `o`, gate/up, `down`): `dot_mma_output(want, k, sum_abs)`, the
 //!   FP32-accumulated product rounded to BF16 (a serial truncating depth `k`, which covers the
 //!   GEMV's and the tensor-core kernel's orders alike);
-//! - norms: one BF16 ulp of `|want|` plus 2^-20 relative (FP32's sum of squares and rsqrt);
+//! - norms: the kernel's own two roundings (`round(round(x · rsqrt) · w)`, `kernels::rmsnorm`)
+//!   in the reference, then one BF16 ulp of `|want|` (the FP32 inverse may move the inner
+//!   rounding by one step) plus 2^-20 relative;
 //! - RoPE: zero, from the engine's own BF16 table with the kernel's three roundings (its module
 //!   documents it bit-exact against float64);
 //! - attention: 2^-7 of `Σ p·|v|` (P rounded to BF16, 2^-9 relative, doubled for FP32's exp and
@@ -102,6 +104,21 @@ fn product(x: &[f64], w: &[f64], rows: usize, n: usize, k: usize) -> (Vec<f64>, 
         }
     }
     (y, b)
+}
+
+/// RMSNorm as the kernel rounds it: the normalized value to BF16, then its product with the
+/// weight to BF16.
+fn rms_norm_bf16(x: &[f64], w: &[f64], eps: f64) -> Vec<f64> {
+    let width = w.len();
+    x.chunks(width)
+        .flat_map(|row| {
+            let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f64>() / width as f64 + eps).sqrt();
+            row.iter()
+                .zip(w)
+                .map(move |(v, g)| bf16(bf16(v * inv) * g))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn norm_bounds(want: &[f64]) -> Vec<f64> {
@@ -335,9 +352,9 @@ pub fn check(gpu: &Gpu, session: &mut Session<'_>, prompt: &[u32]) -> Result<(),
     let (want, bound) = product(&a, &w("fc.weight")?, n, h, 3 * h);
     v.push(compare("h (fc)", &h_dev, &want, &bound, h));
     let (en_dev, hn_dev) = split(&cat_dev, h);
-    let want = rms_norm(&h_dev, &layer("hidden_norm")?, eps);
+    let want = rms_norm_bf16(&h_dev, &layer("hidden_norm")?, eps);
     v.push(compare("hn", &hn_dev, &want, &norm_bounds(&want), h));
-    let want = rms_norm(&emb, &layer("input_layernorm")?, eps);
+    let want = rms_norm_bf16(&emb, &layer("input_layernorm")?, eps);
     v.push(compare("en", &en_dev, &want, &norm_bounds(&want), h));
     let (q_dev, k_dev, v_dev) = (st(Stage::Q)?, st(Stage::K)?, st(Stage::V)?);
     for (name, got, wname, width) in [
@@ -370,7 +387,7 @@ pub fn check(gpu: &Gpu, session: &mut Session<'_>, prompt: &[u32]) -> Result<(),
     let bound: Vec<f64> = want.iter().map(|w| ulp(*w)).collect();
     v.push(compare("x", &x_dev, &want, &bound, h));
     let n_dev = st(Stage::N)?;
-    let want = rms_norm(&x_dev, &layer("post_attention_layernorm")?, eps);
+    let want = rms_norm_bf16(&x_dev, &layer("post_attention_layernorm")?, eps);
     v.push(compare("n", &n_dev, &want, &norm_bounds(&want), h));
     let gu_dev = st(Stage::GateUp)?;
     let (g_dev, u_dev) = split(&gu_dev, inter);
