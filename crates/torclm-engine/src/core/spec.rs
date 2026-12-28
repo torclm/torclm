@@ -8,8 +8,9 @@ use super::next::{Choice, next_id};
 use super::{Ending, EngineCore, Request, publish};
 use crate::greedy::argmax_lowest_id;
 use crate::request::Seq;
+use crate::sample::{Probs, probabilities};
 use crate::spec::driver::verify_rows;
-use crate::spec::spec_budget;
+use crate::spec::{Draft, Draws, accept_each, covers, spec_budget};
 use crate::spec::{Drafter, NgramDrafter, SpecConfig, SpecStats};
 use crate::{EngineError, Step};
 
@@ -24,28 +25,27 @@ pub(super) struct Speculation {
 }
 
 impl Speculation {
-    /// The speculation of a new request under `config`: only for a request whose every id is
-    /// the device's greedy choice (no forced ids: the verify step reads one id a row).
+    /// The speculation of a new request under `config`: only for a request whose settings the
+    /// rejection sampler covers ([`covers`]), with no forced id, log-probabilities or captured
+    /// logits (each wants its own row's view per id); the others run without drafts.
     pub(super) fn for_request(config: Option<&SpecConfig>, request: &Request) -> Option<Self> {
+        let o = &request.options;
+        let covered =
+            covers(&o.sampling) && o.forced.is_empty() && o.top_logprobs == 0 && !o.capture_logits;
         match config {
-            Some(&SpecConfig::Ngram { k, min, max })
-                if request.greedy_on_device() && request.options.forced.is_empty() =>
-            {
-                Some(Speculation {
-                    drafter: Box::new(NgramDrafter::new(min, max)),
-                    k,
-                    last_acceptance: 1.0,
-                    stats: SpecStats::default(),
-                })
-            }
+            Some(&SpecConfig::Ngram { k, min, max }) if covered => Some(Speculation {
+                drafter: Box::new(NgramDrafter::new(min, max)),
+                k,
+                last_acceptance: 1.0,
+                stats: SpecStats::default(),
+            }),
             _ => None,
         }
     }
 }
 
 impl<S: Step> EngineCore<S> {
-    /// Drafts for every speculating request that decodes this step (its next id is the device's
-    /// greedy choice): up to the k [`spec_budget`] gives it, so that the step's decode rows stay
+    /// Drafts for every speculating request that decodes this step: up to the k [`spec_budget`] gives it, so that the step's decode rows stay
     /// within 16 (the row-invariant decode route; the decoding requests that do not speculate
     /// take one row each), and fewer so that the rows stay below `bound - 1` (plain decoding never
     /// writes the position of the bound's last id), no id is emitted past `max_tokens`, and the
@@ -108,7 +108,8 @@ impl<S: Step> EngineCore<S> {
 /// its kept drafts (`computed` past them; a rejected draft's slots are overwritten later, and a
 /// decode row is never published), emits the kept drafts and the model's next id through
 /// [`next_id`] (so the stops are the plain decoder's, checked id by id), and returns how it
-/// ends, if it does.
+/// ends, if it does. A greedy request on the device's choice keeps the drafts equal to its
+/// greedy ids; any other goes through the rejection sampler ([`rejection`]).
 pub(super) fn verify(
     seq: &mut Seq,
     request: Option<&mut Request>,
@@ -118,24 +119,17 @@ pub(super) fn verify(
     alloc: &mut BlockAllocator,
 ) -> Option<Ending> {
     let drafts = std::mem::take(&mut seq.drafts);
-    let rows: Vec<Result<u32, usize>> = choices
-        .into_iter()
-        .map(|c| match c {
-            Choice::Id(id) => Ok(id),
-            Choice::NotFinite(at) => Err(at),
-            Choice::Logits(row) => argmax_lowest_id(&row).map_err(|e| match e {
-                EngineError::NonFinite { index, .. } => index,
-                _ => 0,
-            }),
-        })
-        .collect();
-    let (ids, non_finite) = if rows.len() == drafts.len() + 1 {
-        verify_rows(&drafts, &rows)
-    } else {
+    let sampled = request.as_deref().is_some_and(|r| !r.greedy_on_device());
+    let (ids, tail) = if choices.len() != drafts.len() + 1 {
         // The step checked the shape; never reached.
-        (Vec::new(), Some(0))
+        (Vec::new(), Some(Choice::NotFinite(0)))
+    } else if sampled {
+        let request = request.as_deref().expect("a sampled request");
+        rejection(seq, request, &drafts, choices)
+    } else {
+        greedy(&drafts, choices)
     };
-    let accepted = match non_finite {
+    let accepted = match tail {
         Some(_) => ids.len(),
         None => ids.len().saturating_sub(1),
     };
@@ -161,5 +155,64 @@ pub(super) fn verify(
             return Some(ending);
         }
     }
-    non_finite.and_then(|at| next_id(seq, request, Choice::NotFinite(at), bound))
+    // The row the plain decoder would fail on: through `next_id`, so the failure is its own.
+    tail.and_then(|row| next_id(seq, request, row, bound))
+}
+
+/// The greedy verify: each row's greedy id (the device's, or the host's argmax), the ids to emit
+/// and, when the rows the plain decoder reads reach a non-finite one, that row.
+fn greedy(drafts: &[u32], choices: Vec<Choice>) -> (Vec<u32>, Option<Choice>) {
+    let rows: Vec<Result<u32, usize>> = choices
+        .into_iter()
+        .map(|c| match c {
+            Choice::Id(id) => Ok(id),
+            Choice::NotFinite(at) => Err(at),
+            Choice::Logits(row) => argmax_lowest_id(&row).map_err(|e| match e {
+                EngineError::NonFinite { index, .. } => index,
+                _ => 0,
+            }),
+        })
+        .collect();
+    let (ids, non_finite) = verify_rows(drafts, &rows);
+    (ids, non_finite.map(Choice::NotFinite))
+}
+
+/// The sampled verify (0.7.0 V8): the rejection sampler over the n-gram's point-mass drafts,
+/// row `j`'s distribution the plain sampler's ([`probabilities`]) with the reply's counts as
+/// they are after the drafts before it, the draws keyed by the request's seed and each id's
+/// position. Only the rows the plain decoder would compute are read: the ids to emit, and the
+/// row it would fail on (not finite), if the test reaches one.
+pub(super) fn rejection(
+    seq: &Seq,
+    request: &Request,
+    drafts: &[u32],
+    choices: Vec<Choice>,
+) -> (Vec<u32>, Option<Choice>) {
+    let s = &request.options.sampling;
+    let q: Vec<Draft> = drafts.iter().map(|&d| Draft::OneHot(d)).collect();
+    let rng = Draws {
+        seed: s.seed,
+        position: u32::try_from(seq.tokens.len()).unwrap_or(u32::MAX),
+    };
+    // `emit` keeps the counts only while a penalty is on; so does this copy.
+    let mut counts = request.counts.clone();
+    let outcome = accept_each(&q, &rng, |j| {
+        if j > 0 && s.penalized() {
+            *counts.entry(drafts[j - 1]).or_insert(0) += 1;
+        }
+        match &choices[j] {
+            Choice::Logits(row) => probabilities(row, s, &counts).map_err(|_| j),
+            // A step gives ids only when every request is greedy on the device; kept for shape.
+            Choice::Id(id) => Ok(Probs::point(*id)),
+            Choice::NotFinite(_) => Err(j),
+        }
+    });
+    match outcome {
+        Ok((kept, next)) => {
+            let mut ids = drafts[..kept].to_vec();
+            ids.push(next);
+            (ids, None)
+        }
+        Err(j) => (drafts[..j].to_vec(), choices.into_iter().nth(j)),
+    }
 }

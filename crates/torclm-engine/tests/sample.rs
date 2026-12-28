@@ -410,3 +410,63 @@ fn resolve_takes_and_checks_the_penalties() {
         }
     }
 }
+
+/// A recorded fixture of the sampler's choices (0.7.0 V8 rewrote `sample` on
+/// `probabilities`): coarse rows with frequent ties, over temperatures, top-k, top-p, penalties
+/// and positions, hashed (FNV-1a over the ids). The value was recorded on the sampler before the
+/// rewrite (v0.6.0's, unchanged since); any changed draw changes it.
+#[test]
+fn sample_bits_unchanged() {
+    let mut state = 0x5eed_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state
+    };
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut counts = std::collections::HashMap::new();
+    for (i, id) in [3u32, 3, 17, 900, 5].into_iter().enumerate() {
+        *counts.entry(id).or_insert(0) += 1 + i as u32 % 2;
+    }
+    for row in 0..24 {
+        let vocab = [33usize, 1000, 4096][row % 3];
+        let logits: Vec<f32> = (0..vocab)
+            .map(|_| {
+                let v = (next() >> 40) as f32 / 16_777_216.0 * 16.0 - 8.0;
+                f32::from_bits(v.to_bits() & 0xffff_0000)
+            })
+            .collect();
+        for (t, k, p) in [
+            (0.0, 0, 1.0),
+            (0.6, 20, 0.95),
+            (1.0, 0, 1.0),
+            (0.7, 0, 0.8),
+            (1.3, 5, 1.0),
+            (2.0, 64, 0.5),
+            (0.6, 100, 0.95),
+        ] {
+            for (presence, frequency) in [(0.0, 0.0), (0.5, 0.3)] {
+                let s = Sampling {
+                    temperature: t,
+                    top_k: k,
+                    top_p: p,
+                    presence_penalty: presence,
+                    frequency_penalty: frequency,
+                    seed: next(),
+                };
+                for position in [0u32, 7, 4093] {
+                    let mut row = logits.clone();
+                    apply_penalties(&mut row, &s, &counts);
+                    let id = sample(&row, &s, position).expect("a finite row");
+                    for b in id.to_le_bytes() {
+                        digest = (digest ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(digest, RECORDED, "{digest:#018x}");
+}
+
+const RECORDED: u64 = 0x0fca_c5ea_bff0_9518;

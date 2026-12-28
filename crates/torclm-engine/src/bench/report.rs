@@ -32,7 +32,7 @@ pub enum Measured {
         /// FLOP of the rows computed (`Costs::prompt_flop`).
         flop: f64,
     },
-    /// A greedy reply alone, to its end.
+    /// A greedy (or seeded sampled) reply alone, to its end.
     Reply {
         /// Its ids after the first, per second.
         tokens_per_s: Summary,
@@ -46,6 +46,8 @@ pub enum Measured {
         method: Option<&'static str>,
         /// `num_speculative_tokens` (0: off).
         k: usize,
+        /// Sampled with the checkpoint's defaults and one seed, not greedy.
+        sampled: bool,
     },
 }
 
@@ -263,7 +265,9 @@ impl Line {
                 spec,
                 method,
                 k,
+                sampled,
             } => {
+                let kind = if sampled { "sampled" } else { "greedy" };
                 let speculation = match (method, spec) {
                     (Some(method), Some(s)) => format!(
                         "speculative {method} k={k}: {} of {} drafts kept ({:.1}%), {:.2} tokens \
@@ -276,7 +280,7 @@ impl Line {
                     _ => "speculative off".to_string(),
                 };
                 format!(
-                    "{name}: {} tokens, greedy reply of {ids} ids (digest {digest:016x}): {:.2} \
+                    "{name}: {} tokens, {kind} reply of {ids} ids (digest {digest:016x}): {:.2} \
                      tokens/s (median of {}, {:.2} to {:.2}), {speculation}, launch {}",
                     self.prompt_tokens, t.median, t.runs, t.min, t.max, run.launch
                 )

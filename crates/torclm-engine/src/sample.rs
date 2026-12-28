@@ -209,16 +209,149 @@ fn best_k(logits: &[f32], k: usize) -> Vec<u32> {
     best
 }
 
-/// Chooses a token from `logits` for the generated `position` (the prompt length plus the index
-/// in the reply). Temperature 0 is [`argmax_lowest_id`]; otherwise top-k, then the temperature
-/// softmax in `f64`, then top-p, then the exponential race. Non-finite logits are refused.
-pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, EngineError> {
+/// A request's next-token distribution after the sampler's transforms: the kept ids in the
+/// sampler's order (highest logit first when top-k or top-p cut, else the vocabulary's order)
+/// with their probabilities, renormalized over the kept ids (the top-p cut keeps a prefix whose
+/// softmax sums to less than 1; the sampler's race draws from it renormalized). Never empty, and at least one
+/// probability is positive. Temperature 0 is the point mass on the greedy id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Probs {
+    ids: Vec<u32>,
+    /// The race's weights: the softmax over the candidates before the top-p cut, so the race
+    /// draws exactly as the sampler before 0.7.0 did (a race is unchanged by a common scale but
+    /// for rounding).
+    w: Vec<f64>,
+    /// `1 / Σ w`: a weight times it is the probability (kept lazy, so the plain sampler pays
+    /// nothing for it).
+    scale: f64,
+}
+
+impl Probs {
+    /// The point mass on `id`.
+    pub fn point(id: u32) -> Probs {
+        Probs {
+            ids: vec![id],
+            w: vec![1.0],
+            scale: 1.0,
+        }
+    }
+
+    /// `ids` with their weights `w`, normalized; `None` unless both have the same non-zero
+    /// length, every weight is finite and not negative, and one is positive.
+    pub fn new(ids: Vec<u32>, w: Vec<f64>) -> Option<Probs> {
+        let valid = !ids.is_empty()
+            && ids.len() == w.len()
+            && w.iter().all(|x| x.is_finite() && *x >= 0.0)
+            && w.iter().any(|x| *x > 0.0);
+        valid.then(|| Probs::weighted(ids, w))
+    }
+
+    fn weighted(ids: Vec<u32>, w: Vec<f64>) -> Probs {
+        let total: f64 = w.iter().sum();
+        Probs {
+            ids,
+            w,
+            scale: 1.0 / total,
+        }
+    }
+
+    /// The kept ids, in the sampler's order.
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    /// Their probabilities (summing to 1 up to rounding), in the order of [`Probs::ids`].
+    pub fn probs(&self) -> impl Iterator<Item = f64> + '_ {
+        self.w.iter().map(|x| x * self.scale)
+    }
+
+    /// The probability of `id` (0 when it was not kept).
+    pub fn get(&self, id: u32) -> f64 {
+        self.ids
+            .iter()
+            .position(|&i| i == id)
+            .map_or(0.0, |at| self.w[at] * self.scale)
+    }
+
+    /// The draw of the plain sampler for the id at `position` under `seed`: the exponential race,
+    /// every kept id `t` with probability `p_t > 0` timed `-ln(uniform(seed, position, t)) / p_t`,
+    /// the earliest winning (ties to the lower id).
+    pub fn draw(&self, seed: u64, position: u32) -> u32 {
+        let mut best: Option<(f64, u32)> = None;
+        for (&id, &p) in self.ids.iter().zip(&self.w) {
+            if p <= 0.0 {
+                continue;
+            }
+            let time = -uniform(seed, position, id).ln() / p;
+            let wins = match best {
+                None => true,
+                Some((t_best, id_best)) => time < t_best || (time == t_best && id < id_best),
+            };
+            if wins {
+                best = Some((time, id));
+            }
+        }
+        // `new` and `probabilities` keep a positive probability, so a winner exists.
+        best.map_or(self.ids[0], |(_, id)| id)
+    }
+}
+
+/// The order of the transforms (a planted fault for the rejection sampler's tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// The plain sampler's: penalties on the logits, then top-k, temperature, top-p.
+    Shared,
+    /// Planted: the penalties after the temperature (scaled by it).
+    #[cfg(test)]
+    PenaltiesAfter,
+}
+
+/// The distribution the plain sampler draws from for one row of `logits`, given the reply's id
+/// `counts`: the penalties (on a copy of the row, when on and `counts` is not empty), then
+/// top-k, the temperature softmax in `f64`, and top-p. Temperature 0 is the point mass on the
+/// greedy id ([`argmax_lowest_id`]) of the penalized row. Non-finite logits are refused. The
+/// speculative rejection sampler ([`crate::spec::reject`]) takes its target distribution from
+/// here, so a verify row is transformed exactly as a plain decode row.
+pub fn probabilities(
+    logits: &[f32],
+    s: &Sampling,
+    counts: &HashMap<u32, u32>,
+) -> Result<Probs, EngineError> {
+    probabilities_in(logits, s, counts, Order::Shared)
+}
+
+pub(crate) fn probabilities_in(
+    logits: &[f32],
+    s: &Sampling,
+    counts: &HashMap<u32, u32>,
+    order: Order,
+) -> Result<Probs, EngineError> {
     debug_assert!(
         s.temperature.is_finite() && s.temperature >= 0.0 && s.top_p > 0.0 && s.top_p <= 1.0,
         "unresolved sampling settings: {s:?}"
     );
+    let penalized;
+    let logits = if s.penalized() && !counts.is_empty() {
+        let mut row = logits.to_vec();
+        match order {
+            Order::Shared => apply_penalties(&mut row, s, counts),
+            #[cfg(test)]
+            Order::PenaltiesAfter => {
+                let scaled = Sampling {
+                    presence_penalty: s.presence_penalty * s.temperature,
+                    frequency_penalty: s.frequency_penalty * s.temperature,
+                    ..*s
+                };
+                apply_penalties(&mut row, &scaled, counts);
+            }
+        }
+        penalized = row;
+        penalized.as_slice()
+    } else {
+        logits
+    };
     if s.temperature == 0.0 {
-        return argmax_lowest_id(logits);
+        return argmax_lowest_id(logits).map(Probs::point);
     }
     if logits.is_empty() {
         return Err(EngineError::Shape("an empty row of logits".to_string()));
@@ -231,7 +364,7 @@ pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, Engine
     // lowest id. Top-k gives them in that order; without top-k, they are sorted only when there
     // is a nucleus cut (top-p 1: the race needs no order).
     let nucleus = s.top_p < 1.0;
-    let candidates = if s.top_k > 0 && s.top_k < logits.len() {
+    let mut candidates = if s.top_k > 0 && s.top_k < logits.len() {
         top_k_ids(logits, s.top_k)
     } else {
         let mut all: Vec<u32> = (0..vocab).collect();
@@ -263,25 +396,19 @@ pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, Engine
             }
         }
     }
+    candidates.truncate(kept);
+    probs.truncate(kept);
+    // The most probable candidate has a probability that does not underflow (its term is 1).
+    Ok(Probs::weighted(candidates, probs))
+}
 
-    // The race over the kept prefix; a token whose probability underflowed to 0 never wins.
-    let mut best: Option<(f64, u32)> = None;
-    for (&id, &p) in candidates.iter().zip(&probs).take(kept) {
-        if p <= 0.0 {
-            continue;
-        }
-        let time = -uniform(s.seed, position, id).ln() / p;
-        let wins = match best {
-            None => true,
-            Some((t_best, id_best)) => time < t_best || (time == t_best && id < id_best),
-        };
-        if wins {
-            best = Some((time, id));
-        }
-    }
-    // The most probable candidate has a probability that does not underflow, so a winner exists.
-    best.map(|(_, id)| id)
-        .ok_or_else(|| EngineError::Shape("no candidate in the sampling race".to_string()))
+/// Chooses a token from `logits` for the generated `position` (the prompt length plus the index
+/// in the reply): the [`Probs::draw`] of [`probabilities`] without counts (a caller applies the
+/// penalties first, [`apply_penalties`]). Temperature 0 is [`argmax_lowest_id`]; otherwise top-k,
+/// then the temperature softmax in `f64`, then top-p, then the exponential race. Non-finite
+/// logits are refused.
+pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, EngineError> {
+    Ok(probabilities(logits, s, &HashMap::new())?.draw(s.seed, position))
 }
 
 #[cfg(test)]

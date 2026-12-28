@@ -171,14 +171,24 @@ impl Bench<'_, '_> {
                     flop: self.costs.prompt_flop(cached, prompt.len()),
                 }
             }
-            Workload::Reply { batch, .. } => {
+            Workload::Reply { batch, sampled, .. } => {
                 let config = EngineConfig {
                     spec: self.spec.clone(),
                     ..self.config(None)
                 };
+                let sampling = if sampled {
+                    let defaults = self
+                        .sampling
+                        .as_ref()
+                        .ok_or("the checkpoint gives no sampling defaults to sample with")?;
+                    options(Some(defaults), 0)?.sampling
+                } else {
+                    RequestOptions::default().sampling
+                };
                 let request = RequestOptions {
                     max_tokens: Some(REPLY_TOKENS),
                     stop_ids: self.eos.clone(),
+                    sampling,
                     ..RequestOptions::default()
                 };
                 let runs = {
@@ -193,7 +203,10 @@ impl Bench<'_, '_> {
                     .iter()
                     .any(|r| r.ids != first.ids || r.spec != first.spec)
                 {
-                    return Err("a greedy reply differed between runs".to_string());
+                    return Err(
+                        "a reply differed between runs (greedy, or sampled with one seed)"
+                            .to_string(),
+                    );
                 }
                 let rates: Vec<f64> = runs.iter().map(|r| r.tokens_per_s).collect();
                 Measured::Reply {
@@ -203,6 +216,7 @@ impl Bench<'_, '_> {
                     spec: first.spec,
                     method: self.spec.as_ref().map(SpecConfig::method),
                     k: self.spec.as_ref().map_or(0, SpecConfig::k),
+                    sampled,
                 }
             }
         };
@@ -234,6 +248,7 @@ mod tests {
         let reply = Workload::Reply {
             batch: 1,
             prompt: PromptSize::CodeEdit,
+            sampled: false,
         };
         assert_eq!(needs(reply, 500), (1012, 1028));
     }
