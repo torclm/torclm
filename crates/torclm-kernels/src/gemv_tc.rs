@@ -122,6 +122,15 @@ pub fn splits(n: usize, k: usize) -> usize {
     }
 }
 
+/// `splits` when [`fp8_at_splits`](GemvTc::fp8_at_splits) and
+/// [`nvfp4_at_splits`](GemvTc::nvfp4_at_splits) take it for an `[n][k]` weight: 1, 2 or 4, with
+/// every warp of the `splits` blocks given a super-chunk. Not [`splits`]'s choice: a check runs
+/// a member of a fused weight (q of q/k/v) in the fused shape's order, which [`splits`] picks
+/// from the fused row count (`splits(6144, 4096)` is 2, `splits(4096, 4096)` is 4).
+pub fn takes_splits(k: usize, splits: usize) -> bool {
+    matches!(splits, 1 | 2 | 4) && k / SUPER_VALUES >= splits * WARPS
+}
+
 /// The depth of an output for the bound (`dot_mma_output` in
 /// `torclm_reference::compare::bounds`): the `k / 8` products a warp chains through its MMAs,
 /// plus the 8 FP32 additions over warps (one more than happen, the first being to `+0`).
@@ -215,7 +224,24 @@ impl GemvTc {
         y: &mut DeviceBuffer<Bf16>,
     ) -> Result<(), GpuError> {
         self.nvfp4
-            .launch(stream, self.pdl, x, w, (m, n, k), y, PLANT_NONE)
+            .launch(stream, self.pdl, x, w, (m, n, k), y, PLANT_NONE, None)
+    }
+
+    /// [`nvfp4`](Self::nvfp4) at `splits` blocks a tile instead of [`splits`]'s count for the
+    /// shape, on the plain serving entry of that count: for the checks (a fused weight's member
+    /// summed in the fused weight's order), never on a serving path. The same refusals, and
+    /// `splits` that [`takes_splits`] refuses.
+    pub fn nvfp4_at_splits(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        w: Nvfp4Weight<'_>,
+        (m, n, k): (usize, usize, usize),
+        y: &mut DeviceBuffer<Bf16>,
+        splits: usize,
+    ) -> Result<(), GpuError> {
+        self.nvfp4
+            .launch(stream, false, x, w, (m, n, k), y, PLANT_NONE, Some(splits))
     }
 
     /// [`nvfp4`](Self::nvfp4) with a planted fault, on the plain entry `gemv_tc_nvfp4_planted`:
@@ -231,7 +257,7 @@ impl GemvTc {
         plant: Plant,
     ) -> Result<(), GpuError> {
         self.nvfp4
-            .launch(stream, false, x, w, (m, n, k), y, plant.code())
+            .launch(stream, false, x, w, (m, n, k), y, plant.code(), None)
     }
 
     /// `y = x . w^T` for `m` rows of activations, `1 <= m <= 16`, on FP8 weights (W8A16): `w`
@@ -257,8 +283,41 @@ impl GemvTc {
         k: usize,
         y: &mut DeviceBuffer<Bf16>,
     ) -> Result<(), GpuError> {
-        self.fp8
-            .launch(stream, self.pdl, x, (w, scales), (m, n, k), y, PLANT_NONE)
+        self.fp8.launch(
+            stream,
+            self.pdl,
+            x,
+            (w, scales),
+            (m, n, k),
+            y,
+            PLANT_NONE,
+            None,
+        )
+    }
+
+    /// [`fp8`](Self::fp8) at `splits` blocks a tile instead of [`splits`]'s count for the shape,
+    /// on the plain serving entry of that count: for the checks (a fused weight's member summed
+    /// in the fused weight's order), never on a serving path. The same refusals, and `splits`
+    /// that [`takes_splits`] refuses.
+    pub fn fp8_at_splits(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<Bf16>,
+        (w, scales): (&DeviceBuffer<u8>, &DeviceBuffer<f32>),
+        (m, n, k): (usize, usize, usize),
+        y: &mut DeviceBuffer<Bf16>,
+        splits: usize,
+    ) -> Result<(), GpuError> {
+        self.fp8.launch(
+            stream,
+            false,
+            x,
+            (w, scales),
+            (m, n, k),
+            y,
+            PLANT_NONE,
+            Some(splits),
+        )
     }
 
     /// [`fp8`](Self::fp8) with a planted fault, on the plain entry `gemv_tc_fp8_planted` (or
@@ -273,8 +332,16 @@ impl GemvTc {
         y: &mut DeviceBuffer<Bf16>,
         plant: Plant,
     ) -> Result<(), GpuError> {
-        self.fp8
-            .launch(stream, false, x, (w, scales), (m, n, k), y, plant.code())
+        self.fp8.launch(
+            stream,
+            false,
+            x,
+            (w, scales),
+            (m, n, k),
+            y,
+            plant.code(),
+            None,
+        )
     }
 
     /// The registers, local memory and shared memory of each kernel, as [`INFO`].
@@ -327,6 +394,19 @@ mod tests {
         assert_eq!(splits(4096, 12_288), 4);
         assert_eq!(splits(16, 1024), 1);
         assert_eq!(splits(4096, 2048), 2);
+    }
+
+    #[test]
+    fn fused_qkv_splits_unlike_its_members() {
+        // Why the fused-bands check runs q/k/v's members at the fused count (V14a): the fused
+        // 6,144-row weight takes 2, q (4,096 rows) and k, v (1,024) take 4; gate/up agree.
+        assert_eq!(splits(6144, 4096), 2);
+        assert_eq!(splits(4096, 4096), 4);
+        assert_eq!(splits(1024, 4096), 4);
+        assert_eq!(splits(24_576, 4096), splits(12_288, 4096));
+        assert!(takes_splits(4096, 2) && takes_splits(4096, 4) && takes_splits(1024, 1));
+        assert!(!takes_splits(2048, 4) && !takes_splits(4096, 3) && !takes_splits(4096, 8));
+        assert!(!takes_splits(4096, 0));
     }
 
     #[test]
