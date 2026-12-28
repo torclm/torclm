@@ -443,6 +443,7 @@ fn checks(
         let own = drafter(model, drafter_dir, false)?;
         let mut session = open(gpu, model, Some(&own))?;
         let mut t = SpecStats::default();
+        let before = session.draft_time();
         for r in &references {
             let (_, s) = alone(&mut session, Some(eagle(&name, 3)), &r.input_ids, &request)?;
             let s = s.unwrap_or_default();
@@ -450,6 +451,16 @@ fn checks(
             t.accepted += s.accepted;
             t.steps += s.steps;
         }
+        let after = session.draft_time();
+        let (passes, secs) = (after.0 - before.0, after.1 - before.1);
+        println!(
+            "INFO {GREEDY}: draft time, k 3, one request: {:.2} ms a decode step ({} passes, \
+             {:.2} ms a pass, {} steps)",
+            secs * 1e3 / t.steps.max(1) as f64,
+            passes,
+            secs * 1e3 / passes.max(1) as f64,
+            t.steps
+        );
         println!(
             "INFO {GREEDY}: own embedding, k 3: {} of {} drafts kept ({:.1} %), {:.2} tokens a step",
             t.accepted,

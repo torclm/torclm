@@ -14,6 +14,8 @@ use crate::EngineError;
 /// An EAGLE-3 draft head bound beside the model, and the target's embedding table's region when
 /// it reads that one.
 pub(super) struct Drafter {
+    /// Passes run and their wall-clock seconds (each pass that returns drafts waits for them).
+    pub(super) time: (u64, f64),
     pub(super) head: DraftHead,
     pub(super) shared_embed: Option<Region>,
 }
@@ -59,7 +61,11 @@ impl Drafter {
             name: "eagle3 drafter loaded",
             seconds: binding.elapsed().as_secs_f64(),
         });
-        Ok(Drafter { head, shared_embed })
+        Ok(Drafter {
+            time: (0, 0.0),
+            head,
+            shared_embed,
+        })
     }
 }
 
@@ -103,6 +109,7 @@ impl Session<'_> {
         &mut self,
         pass: &crate::spec::DraftPass,
     ) -> Result<Vec<Option<u32>>, EngineError> {
+        let started = Instant::now();
         let d = self
             .drafter
             .as_mut()
@@ -115,7 +122,7 @@ impl Session<'_> {
             ),
             None => None,
         };
-        Ok(d.head.pass(
+        let drafts = d.head.pass(
             self.gpu,
             &self.kernels,
             &mut self.ws,
@@ -123,6 +130,15 @@ impl Session<'_> {
             &pass.batch,
             &pass.source,
             &pass.outs,
-        )?)
+        )?;
+        d.time.0 += 1;
+        d.time.1 += started.elapsed().as_secs_f64();
+        Ok(drafts)
+    }
+
+    /// The draft passes run since the drafter opened and their wall-clock seconds (`(0, 0.0)`
+    /// without a drafter): for the checks and the bench, which divide by the steps.
+    pub fn draft_time(&self) -> (u64, f64) {
+        self.drafter.as_ref().map_or((0, 0.0), |d| d.time)
     }
 }

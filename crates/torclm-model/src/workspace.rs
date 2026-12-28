@@ -355,7 +355,8 @@ impl Workspace {
         )?)
     }
 
-    /// The first `rows` rows of each aux plane on the host, as `f64` (`[plane][row][hidden]`),
+    /// Checks only (it copies the three whole planes): the first `rows` rows of each aux plane on
+    /// the host, as `f64` (`[plane][row][hidden]`),
     /// for the checks; `None` when the workspace does not capture them.
     pub fn aux_to_host(&self, gpu: &Gpu, rows: usize) -> Result<Option<Vec<f64>>, ModelError> {
         let Some(aux) = &self.aux else {

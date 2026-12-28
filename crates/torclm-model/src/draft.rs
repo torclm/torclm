@@ -39,6 +39,8 @@ use crate::rope::{rope_table_bytes, upload_rope_table};
 mod buffers;
 mod host;
 
+pub use host::Stage;
+
 use crate::{
     AUX_PLANES, KvCache, LoadStats, ModelError, ModelShape, StateSpec, StepBatch, Workspace,
 };
@@ -291,6 +293,9 @@ impl DraftHead {
                 d.slots
             )));
         }
+        // The target workspace's device batch is replaced: safe because every target step
+        // uploads its own batch before its forward (graphed or not). An optimization that skips
+        // an unchanged upload must re-upload after a draft pass.
         ws.upload_batch(gpu, batch, self.kv.slots())?;
         let s = gpu.stream();
         let up = |v: &[u32]| torclm_gpu::alloc::from_host(s, v).map_err(ModelError::from);

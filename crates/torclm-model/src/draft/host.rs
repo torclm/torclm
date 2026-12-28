@@ -6,7 +6,68 @@ use torclm_kernels::Bf16;
 use super::DraftHead;
 use crate::ModelError;
 
+/// A buffer of the last pass, for the checks' stage-by-stage reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// `fc`'s output (or the slot's row), `[rows][hidden]`.
+    H,
+    /// `[en | hn]` interleaved, `[rows][2 hidden]`.
+    Cat,
+    /// The queries before RoPE.
+    Q,
+    /// The keys before RoPE.
+    K,
+    /// The values.
+    V,
+    /// The queries after RoPE.
+    QRot,
+    /// The attention output, `[rows][heads · head_dim]`.
+    Att,
+    /// `o_proj`'s output.
+    O,
+    /// `hn + o`.
+    X,
+    /// `post_attention_layernorm(x)`.
+    N,
+    /// `[gate | up]` interleaved, `[rows][2 inter]`.
+    GateUp,
+    /// SwiGLU's output.
+    Act,
+    /// `down_proj`'s output.
+    Down,
+    /// `x + down`: the pre-norm output.
+    Out,
+}
+
 impl DraftHead {
+    /// The first `rows` rows of the last pass's buffer `stage`, as `f64`, for the checks.
+    pub fn stage_to_host(
+        &self,
+        gpu: &Gpu,
+        stage: Stage,
+        rows: usize,
+    ) -> Result<Vec<f64>, ModelError> {
+        let (b, d) = (&self.buffers, &self.dims);
+        let (buf, width) = match stage {
+            Stage::H => (&b.h, d.hidden),
+            Stage::Cat => (&b.cat, 2 * d.hidden),
+            Stage::Q => (&b.q, d.q),
+            Stage::K => (&b.k, d.kv),
+            Stage::V => (&b.v, d.kv),
+            Stage::QRot => (&b.q_rot, d.q),
+            Stage::Att => (&b.att, d.q),
+            Stage::O => (&b.o, d.hidden),
+            Stage::X => (&b.x, d.hidden),
+            Stage::N => (&b.n, d.hidden),
+            Stage::GateUp => (&b.gate_up, 2 * d.inter),
+            Stage::Act => (&b.act, d.inter),
+            Stage::Down => (&b.down, d.hidden),
+            Stage::Out => (&b.out, d.hidden),
+        };
+        let host = torclm_gpu::copy::buffer_prefix_to_host(gpu, buf, rows * width)?;
+        Ok(host.iter().map(|v| f64::from(v.to_f32())).collect())
+    }
+
     /// The first `rows` rows of the last pass's pre-norm output, as `f64`, for the checks.
     pub fn out_to_host(&self, gpu: &Gpu, rows: usize) -> Result<Vec<f64>, ModelError> {
         let h = self.dims.hidden;
