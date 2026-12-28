@@ -251,11 +251,11 @@ fn prefix_root_names_route() {
         })
     };
     // `D` (nothing on) is an NVFP4 opt-in configuration: only NVFP4 decode rows on the tc kernel,
-    // `lm_head` on the GEMV (0.7.0 V12); for BF16 weights it is the default: every format.
+    // for BF16 weights it is the default, whose route names every tc format (0.7.0 V12).
     assert_eq!(D.route(false, W).as_str(), "tc (nvfp4)");
     assert_eq!(
         D.route(false, WeightFormat::Bf16).as_str(),
-        "tc (nvfp4, fp8, bf16)"
+        "tc (nvfp4, fp8)"
     );
     assert_eq!(PrecisionConfig::EXACT.route(false, W).as_str(), "gemv");
     assert_eq!(D.route(true, W).as_str(), "gemm");
@@ -275,7 +275,7 @@ fn prefix_root_names_route() {
         let root = prefix_root(checkpoint, W, ROPE_AS_CONFIGURED, precision, reproducible);
         let route = precision.route(reproducible, W).as_str();
         assert_eq!(root, parts(precision, &route, reproducible), "{route}");
-        for other in ["tc (nvfp4)", "tc (nvfp4, fp8, bf16)", "gemv", "gemm"] {
+        for other in ["tc (nvfp4)", "tc (nvfp4, fp8)", "gemv", "gemm"] {
             if other != route {
                 assert_ne!(
                     root,

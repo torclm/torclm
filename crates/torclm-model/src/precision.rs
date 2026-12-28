@@ -378,14 +378,16 @@ impl PrecisionConfig {
     /// (0.7.0 V4b). Otherwise decode rows go to the tensor-core decode kernel
     /// ([`LinearRoute::TcForDecodeRows`]):
     /// - in the checkpoint's default configuration ([`is_default_for`](Self::is_default_for):
-    ///   what `auto` chooses for its weights, BF16 attention weights), for every format
-    ///   ([`TcFormats::ALL`]): its projections and `lm_head` (BF16 in every checkpoint), the
-    ///   order its references were made on (0.7.0 V12: BF16, and NVFP4 and FP8 remade with
-    ///   `lm_head` on that kernel);
+    ///   what `auto` chooses for its weights, BF16 attention weights), for every format with a
+    ///   tc kernel ([`TcFormats::ALL`]: NVFP4, and FP8 whose default references were made on
+    ///   that route in 0.7.0 V9);
     /// - in every other configuration, for NVFP4 weights only ([`TcFormats::NVFP4`], as since
-    ///   0.7.0 V4): FP8 and BF16 projections and `lm_head` keep 0.6.0's GEMV, the order their
-    ///   opt-in references were made on (FP8's `kv8`, `a8`, nothing on, the other FP8 format's
-    ///   default; BF16's `kv8`).
+    ///   0.7.0 V4): FP8 decode rows keep 0.6.0's GEMV, the order their references were made on
+    ///   (FP8's `kv8`, `a8`, nothing on, and the other FP8 format's default: NVIDIA all-FP8 with
+    ///   an FP8 KV cache, Qwen with `qkv` kept; 0.7.0 V12).
+    ///
+    /// BF16 projections and `lm_head` take the GEMV in every configuration (the owner's decision
+    /// of 28 December 2026: no BF16 tc kernel in 0.7.0).
     pub fn route(&self, reproducible: bool, weights: WeightFormat) -> LinearRoute {
         if reproducible {
             LinearRoute::MmaAlways

@@ -3,15 +3,13 @@ tc route (`generate.py --decode-route tc`, 0.7.0).
 
 From 0.7.0 the default mode runs every decode row (a projection call of 1 to 16 rows) of an
 NVFP4 checkpoint on the tensor-core kernel `gemv_tc_nvfp4` (`crates/torclm-kernels/src/
-gemv_tc.rs`), from 0.7.0 V9 of an FP8 checkpoint on `gemv_tc_fp8`, and from 0.7.0 V12 of a BF16
-checkpoint, and every checkpoint's `lm_head`, on `gemv_tc_bf16`, whose order is not the GEMV's.
-The three kernels share one order on the (dequantized) BF16 weights (the engine's checks
-`gemv_tc_fp8_equals_nvfp4_order`, `gemv_tc_bf16_equals_nvfp4_on_dequantized` and
-`gemv_tc_bf16_equals_fp8_on_dequantized`), so this module models all three; FP8's `--gemm-a fp8`
-larger calls are routed on top of it (`w8a8.py`), and its calls of 16 rows or fewer fall through
-to it. The third reference of a default set, the one that computes as the GPU does, takes that
-order for those calls, `lm_head`'s included (at its own shape's split count); prompt calls (17
-rows and more) stay on the GEMM order (`gemm_route.py`).
+gemv_tc.rs`), and from 0.7.0 V9 of an FP8 checkpoint on `gemv_tc_fp8`, whose order is not the
+GEMV's. Both kernels share one order on the dequantized BF16 weights (the engine's check
+`gemv_tc_fp8_equals_nvfp4_order`), so this module models both; FP8's `--gemm-a fp8` larger calls
+are routed on top of it (`w8a8.py`), and its calls of 16 rows or fewer fall through to it. The third reference of a default set, the one that
+computes as the GPU does, takes that order for those calls; prompt calls (17 rows and more) stay
+on the GEMM order (`gemm_route.py`), and `lm_head` on the BF16 GEMV order (`gemv_route.py`), as
+the engine computes them until BF16 gets its own tensor-core kernel.
 
 The order, for one output (`gemv_tc.rs`, "The order"; the CPU's `gemv_tc_order_reference` in
 `crates/torclm-gpu-checks/src/kernels_gemv_tc/order.rs`):
@@ -163,15 +161,13 @@ def splits_of(name, weight):
 def route_small_calls(model, linear=None, lm_head_linear=None):
     """Sends every call of 16 rows or fewer of each projection of `model` (q, k, v, o, gate,
     up, down) to `linear` (default `gemv_tc_route_linear` at its fused launch's split count),
-    and of `lm_head` to `lm_head_linear` (default: `linear` at the head's own split count, the
-    engine's `gemv_tc_bf16` from 0.7.0 V12), on top of each module's current forward, which
-    keeps the larger calls. Returns how many modules were routed."""
-    linear = linear or gemv_tc_route_linear
+    and of `lm_head` to `lm_head_linear` (default `gemv_route.gemv_route_linear`: the BF16
+    GEMV), on top of each module's current forward, which keeps the larger calls. Returns how
+    many modules were routed."""
     if lm_head_linear is None:
-        def lm_head_linear(x, w):
-            n, k = w.shape
-            assert accepts(n, k), f"lm_head {n} x {k}: not a shape the tc kernel takes"
-            return linear(x, w, splits(n, k))
+        import gemv_route
+        lm_head_linear = gemv_route.gemv_route_linear
+    linear = linear or gemv_tc_route_linear
     routed = 0
     for name, module in model.named_modules():
         if not isinstance(module, torch.nn.Linear):

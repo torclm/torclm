@@ -172,8 +172,7 @@ pub struct Kernels {
 /// How `blocks::linear` chooses a projection's kernel.
 ///
 /// By default ([`LinearRoute::TcForDecodeRows`], 0.7.0) a call of up to [`gemv::MAX_ROWS`] rows
-/// (decode batches, `lm_head`'s logit rows, and prompts of 16 tokens or fewer) runs on the
-/// tensor-core decode kernel
+/// (decode batches, and prompts of 16 tokens or fewer) runs on the tensor-core decode kernel
 /// (`gemv_tc_<format>`) when the weight's format is one of the route's [`TcFormats`] and the
 /// kernel takes the shape (`gemv_tc::accepts`), else on 0.6.0's GEMV kernels. Either way each row
 /// gets the bits it gets alone. More rows (prompts) go to the tensor-core GEMM (`gemm_mma`).
@@ -211,7 +210,7 @@ impl Default for LinearRoute {
 
 impl LinearRoute {
     /// The route's name, as the start-up line and the prefix cache's root spell it:
-    /// `tc (nvfp4, fp8, bf16)`, `gemv`, `gemm`.
+    /// `tc (nvfp4, fp8)`, `gemv`, `gemm`.
     pub fn as_str(self) -> String {
         match self {
             LinearRoute::TcForDecodeRows { formats } => format!("tc ({formats})"),
@@ -222,8 +221,8 @@ impl LinearRoute {
 }
 
 /// A set of weight formats with a tensor-core decode kernel (`gemv_tc`): which formats
-/// [`LinearRoute::TcForDecodeRows`] sends to it. NVFP4 from 0.7.0 V4, FP8 from V9, BF16 (the
-/// projections of a BF16 checkpoint and every checkpoint's `lm_head`) from V12.
+/// [`LinearRoute::TcForDecodeRows`] sends to it. NVFP4 from 0.7.0 V4, FP8 from V9; BF16 joins
+/// with its kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TcFormats(u8);
 
@@ -234,10 +233,8 @@ impl TcFormats {
     pub const NVFP4: TcFormats = TcFormats(1);
     /// FP8 weights (`gemv_tc_fp8`).
     pub const FP8: TcFormats = TcFormats(2);
-    /// BF16 weights (`gemv_tc_bf16`).
-    pub const BF16: TcFormats = TcFormats(4);
-    /// Every format with a tc kernel.
-    pub const ALL: TcFormats = TcFormats(TcFormats::NVFP4.0 | TcFormats::FP8.0 | TcFormats::BF16.0);
+    /// Every format with a tc kernel today.
+    pub const ALL: TcFormats = TcFormats(TcFormats::NVFP4.0 | TcFormats::FP8.0);
 
     /// True when every format of `other` is in `self`.
     pub const fn contains(self, other: TcFormats) -> bool {
@@ -250,21 +247,17 @@ impl TcFormats {
     }
 }
 
-/// The formats' names, comma separated (`nvfp4, fp8, bf16`), `none` for the empty set.
+/// The formats' names, comma separated (`nvfp4, fp8`), `none` for the empty set.
 impl std::fmt::Display for TcFormats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.is_empty() {
             return f.write_str("none");
         }
-        let names: Vec<&str> = [
-            (TcFormats::NVFP4, "nvfp4"),
-            (TcFormats::FP8, "fp8"),
-            (TcFormats::BF16, "bf16"),
-        ]
-        .into_iter()
-        .filter(|(bit, _)| self.contains(*bit))
-        .map(|(_, name)| name)
-        .collect();
+        let names: Vec<&str> = [(TcFormats::NVFP4, "nvfp4"), (TcFormats::FP8, "fp8")]
+            .into_iter()
+            .filter(|(bit, _)| self.contains(*bit))
+            .map(|(_, name)| name)
+            .collect();
         f.write_str(&names.join(", "))
     }
 }

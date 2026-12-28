@@ -111,10 +111,6 @@ pub struct Session<'g> {
     last_phases: Option<StepPhases>,
     /// The EAGLE-3 draft head, when one was opened with the model (0.7.0 V11).
     drafter: Option<Drafter>,
-    /// The weight format the linear route is chosen for ([`PrecisionConfig::route`]): the
-    /// checkpoint's, unless a check routes a dequantized copy as its quantized checkpoint
-    /// ([`route_as`](Session::route_as)).
-    route_weights: torclm_model::WeightFormat,
 }
 
 impl<'g> Session<'g> {
@@ -287,8 +283,9 @@ impl<'g> Session<'g> {
         let model = family.bind(gpu, weights)?;
         let loading = Instant::now();
         let mut kernels = Kernels::load(gpu.context())?;
-        let route_weights = family.weight_format();
-        kernels.linear_route = options.precision.route(options.reproducible, route_weights);
+        kernels.linear_route = options
+            .precision
+            .route(options.reproducible, family.weight_format());
         options.precision.apply(&mut kernels);
         kernels.set_pdl(options.launch.pdl);
         observe(OpenEvent::Stage {
@@ -337,7 +334,6 @@ impl<'g> Session<'g> {
             phase_timing: false,
             last_phases: None,
             drafter,
-            route_weights,
         };
         session.capture_graphs(observe);
         Ok(session)
@@ -364,20 +360,11 @@ impl<'g> Session<'g> {
         }
     }
 
-    /// The route the session's precision gives its checkpoint's weights (or the weights it is
-    /// routed as, [`route_as`](Session::route_as)), in the reproducible mode or not.
+    /// The route the session's precision gives its checkpoint's weights
+    /// ([`PrecisionConfig::route`]), in the reproducible mode or not.
     pub fn route_for(&self, reproducible: bool) -> LinearRoute {
-        self.precision().route(reproducible, self.route_weights)
-    }
-
-    /// For checks only: chooses the linear route as for a checkpoint of `weights` from now on
-    /// (the identity checks bind a quantized checkpoint's dequantized BF16 copy and route it as
-    /// the quantized one, so both take the same kernels' order), keeping the reproducible mode.
-    #[doc(hidden)]
-    pub fn route_as(&mut self, weights: torclm_model::WeightFormat) {
-        self.route_weights = weights;
-        let reproducible = self.reproducible();
-        self.set_reproducible(reproducible);
+        self.precision()
+            .route(reproducible, self.family.weight_format())
     }
 
     /// How the checkpoint stores its projections (the family's `weight_format`).

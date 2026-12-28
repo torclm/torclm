@@ -519,8 +519,8 @@ computes as the GPU does, made and pushed before the engine's first forward pass
   q, k, v as one 6,144 × 4,096 weight and gate, up as one 24,576 × 4,096 take 2; o and down
   take 4). A Triton kernel issues one `tl.dot` of 16 values per MMA step, as `gemm_route.py`
   does; `tc_order` is the plain model with float64 partials, exact when every step is.
-  `lm_head` kept the BF16 GEMV order (`gemv_route.py`) until 0.7.0 V12 (below); calls of 17
-  rows and more stay on the GEMM order. The manifest
+  `lm_head` keeps the BF16 GEMV order (`gemv_route.py`), as the engine does until BF16 has its
+  own tensor-core kernel; calls of 17 rows and more stay on the GEMM order. The manifest
   records `decode_route` (`"tc"`), `gemv_tc_route_py_sha256` and `gemv_route_py_sha256`.
 - **Its route nudge**: the same with `--nudge-route` (decode rows on the GEMV order instead),
   the route the engine takes under `--exact` and for a shape the tensor-core kernel does not
@@ -572,43 +572,6 @@ cargo xtask oracle-sensitivity --reference <rev>-bf16p-kv8a8 --nudged <rev>-bf16
 NVIDIA's checkpoint the same with `--gemm-a fp8:keep=qkv` and `kv8a8xqkv`; both with YaRN
 (`-yarn4` folders, `-tc-yarn4` tolerances). FP8's opt-in configurations (`kv8`, `a8`, nothing
 on) have no tc references: the engine keeps their decode rows on the FP8 GEMV.
-
-### BF16 and `lm_head` on the tensor-core decode route (0.7.0 V12)
-
-From 0.7.0 V12 the default mode also runs BF16 decode rows on `gemv_tc_bf16`: a BF16 checkpoint's
-projections and every checkpoint's `lm_head` (BF16 in all of them), in each checkpoint's own
-default configuration (what `auto` chooses for its weights). The BF16 kernel shares the order of
-the other two: the engine's `gemv_tc_bf16_equals_nvfp4_on_dequantized` and
-`gemv_tc_bf16_equals_fp8_on_dequantized` hold an NVFP4 (FP8) matrix and its dequantized BF16
-copy to the same bits on the served shapes at 1, 5 and 16 rows, so `gemv_tc_route.py` models it
-unchanged; `lm_head` now takes that order too, at its own shape's split count (151,936 × 4,096:
-2), instead of the BF16 GEMV order.
-
-That changes the bits of every default-mode tc third reference, so the sets are remade, each from
-the same committed first reference as before and with the same commands, with `generate.py` of
-the tree (the route nudges too: a route nudge shares its third reference's scripts):
-
-- NVFP4 (`-bf16p-kv8`), Qwen FP8 (`-bf16p-kv8a8`), NVIDIA FP8 (`-bf16p-kv8a8xqkv`): folders
-  `<rev>-<cfg>[-yarn4]-tc2` and `-tc2-route`, tolerances `tolerances-<rev8>-<cfg>-tc2[-yarn4].json`
-  and their `.sensitivity.json`. The `-tc` folders and tolerances of 0.7.0 V3 and V9 stay as the
-  record of the route before `lm_head` moved.
-- BF16 (`Qwen/Qwen3-8B`, `-bf16p`, a BF16 KV cache): a tc third reference and its route nudge
-  for the first time, teacher-forced from 0.2.0's first references, `<rev>-bf16p[-yarn4]-tc` and
-  `-tc-route`:
-
-```
-python generate.py --model <snapshot> --attention torclm_gemm_bf16p --decode-route tc --teacher-forced-from <rev>-bf16p --out <rev>-bf16p-tc
-python generate.py ... (the same) --nudge-route --out <rev>-bf16p-tc-route
-cargo xtask oracle-tolerances --reference <rev>-bf16p --second <rev>-bf16p-sdpa --third <rev>-bf16p-tc --widest-pair --corpus-gap-floor --out tolerances-<rev8>-bf16p-tc.json
-cargo xtask oracle-sensitivity --reference <rev>-bf16p --nudged <rev>-bf16p-tc-route --second <rev>-bf16p-sdpa --third <rev>-bf16p-tc --tolerances tolerances-<rev8>-bf16p-tc.json --out tolerances-<rev8>-bf16p-tc.sensitivity.json
-```
-
-BF16's set has no RoPE nudge (0.2.0's default set had none): its sensitivity takes the route
-nudge and the references' own criterion. Configurations other than a checkpoint's default keep
-`lm_head` (and FP8 and BF16 projections) on the GEMV order their references were made on: FP8's
-opt-ins and the other FP8 format's default (NVIDIA all-FP8 with an FP8 KV cache, Qwen with `qkv`
-kept), BF16 with an FP8 KV cache, NVFP4's opt-ins (whose NVFP4 projections stay on the tc
-kernel, as since V4). `--exact` keeps 0.6.0's GEMV for every call, `lm_head` included.
 
 ## Long contexts: YaRN
 

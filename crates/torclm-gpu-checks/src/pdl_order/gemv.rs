@@ -1,6 +1,5 @@
 //! The order checks of the GEMV kernels, BF16, FP8 and NVFP4 weights: one row (`*_reference`) and
-//! five (`*_rows`, and the tensor-core `gemv_tc_nvfp4`, `gemv_tc_fp8` and `gemv_tc_bf16`), the
-//! served model's
+//! five (`*_rows`, and the tensor-core `gemv_tc_nvfp4` and `gemv_tc_fp8`), the served model's
 //! hidden width, 1,024 outputs (the weights outside the carving).
 
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -35,9 +34,6 @@ pub(super) fn all() -> Vec<Check> {
         ("pdl_order_gemv_tc_fp8", check::<GemvTcFp8<1024>>),
         ("pdl_order_gemv_tc_fp8_split2", check::<GemvTcFp8<2048>>),
         ("pdl_order_gemv_tc_fp8_split4", check::<GemvTcFp8<4096>>),
-        ("pdl_order_gemv_tc_bf16", check::<GemvTcBf16<1024>>),
-        ("pdl_order_gemv_tc_bf16_split2", check::<GemvTcBf16<2048>>),
-        ("pdl_order_gemv_tc_bf16_split4", check::<GemvTcBf16<4096>>),
     ]
 }
 
@@ -323,37 +319,5 @@ impl<const KK: usize> Order for GemvTcFp8<KK> {
         let (x, y) = p.0.0.split_at_mut(1);
         let (codes, scales) = (&f.1.0[0], &f.1.1[0]);
         k.gemv_tc.fp8(s, &x[0], codes, scales, M, N, KK, &mut y[0])
-    }
-}
-
-/// The BF16 tensor-core kernel at `k` 1,024, 2,048 and 4,096 (`n` 1,024): one, two and four
-/// blocks a tile (`gemv_tc::splits`), so each of its three serving kernels (and their twins) runs.
-struct GemvTcBf16<const KK: usize>;
-impl<const KK: usize> Order for GemvTcBf16<KK> {
-    const KERNEL: &'static str = match KK {
-        1024 => "gemv_tc_bf16",
-        2048 => "gemv_tc_bf16_split2",
-        _ => "gemv_tc_bf16_split4",
-    };
-    const GRAPH: bool = true;
-    fn build(gpu: &Gpu) -> Result<Setup, String> {
-        Ok(Setup {
-            parts: vec![
-                Part::Bf16(values(60 + KK as u64, M * KK)),
-                Part::Bf16(vec![Default::default(); M * N]),
-            ],
-            fixed: (vec![weight(gpu, 61, N * KK)?], (Vec::new(), Vec::new())),
-            extra: Extra::default(),
-        })
-    }
-    fn launch(
-        k: &Kernels,
-        s: &CudaStream,
-        p: &mut Parts,
-        f: &Fixed,
-        _: &Extra,
-    ) -> Result<(), GpuError> {
-        let (x, y) = p.0.0.split_at_mut(1);
-        k.gemv_tc.bf16(s, &x[0], &f.0[0], M, N, KK, &mut y[0])
     }
 }

@@ -188,7 +188,7 @@ fn graph_key_names_route() {
         LinearRoute::GemvForSmallBatches
     );
     // Nothing on is an FP8 opt-in configuration (0.7.0 V9): its tc route names NVFP4 only; for
-    // BF16 weights it is the default, every format (V12).
+    // BF16 weights it is the default, whose route names every tc format (V12).
     assert_eq!(
         PrecisionConfig::default().route(false, crate::WeightFormat::Fp8Block128),
         LinearRoute::TcForDecodeRows {

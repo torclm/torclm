@@ -287,11 +287,7 @@ class LossyOptions(unittest.TestCase):
             self.rejected(third[:3] + bad + third[5:], "--decode-route tc")
         self.rejected(third[:1] + third[3:5] + ["--attention", "torclm_gemm"] + third[5:],
                       "--decode-route tc")  # --exact's third reference: no tc route
-        # BF16 (0.7.0 V12): its default only (a BF16 KV cache, BF16 activations).
-        bf16 = third[3:]
-        fields = generate.option_fields(self.parse(bf16), here)
-        self.assertEqual({k: fields[k] for k in tc}, tc)
-        self.rejected(third[1:], "--decode-route tc")  # BF16 weights with an FP8 KV cache
+        self.rejected(third[1:], "--decode-route tc")  # neither NVFP4 nor FP8
         # FP8 (0.7.0 V9): W8A16 decode rows, with W8A8 (or W8A8 but one projection) for the rest.
         fp8 = ["--dequantize-fp8"] + third[1:]
         for gemm_a in ([], ["--gemm-a", "fp8", "--mma-accumulation", "truncated:26"],

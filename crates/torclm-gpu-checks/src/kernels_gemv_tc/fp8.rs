@@ -127,9 +127,9 @@ fn gemv_tc_fp8_matches_cpu(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
 /// The order cases' weight rows: row `i` all `[1, 2, 4, -1][i % 4]` (e4m3 `0x38`, `0x40`,
 /// `0x48`, `0xb8`), scale 1, `n` 128 (the smallest FP8 `n`: eight tiles, each the 16 rows of
 /// [`order::WarpOrderCase`](super::order::WarpOrderCase)).
-pub(super) const CASE_N: usize = 128;
+const CASE_N: usize = 128;
 const CASE_CODES: [u8; 4] = [0x38, 0x40, 0x48, 0xb8];
-pub(super) const CASE_VALUES: [f64; 4] = [1.0, 2.0, 4.0, -1.0];
+const CASE_VALUES: [f64; 4] = [1.0, 2.0, 4.0, -1.0];
 
 /// An order case on FP8 weights: `x` (16 rows of `k`) on the host and the device, the weights,
 /// and their values on the host.
@@ -172,14 +172,14 @@ impl OrderCase {
 }
 
 /// The rank-order case's `k`: four blocks a tile at 128 rows.
-pub(super) const RANK_K: usize = 4096;
+const RANK_K: usize = 4096;
 
 /// The rank-order case's `x`: row `r` holds `s 2^24`, `s 2^16`, `s`, `s` at the first value of
 /// super-chunks 0, 8, 16 and 24 (warp 0 of ranks 0 to 3), zero elsewhere, `s = ±2^(r % 3)`. In
 /// rank order 0 to 3 the total is `2^24 + 2^16` (the two `1`s are FP32 ties that stay), a BF16
 /// tie that rounds to `2^24`; in order 3 to 0 the small terms meet first, `2^24 + 2^16 + 2` is
 /// exact in FP32 and rounds up to `2^24 + 2^17`. Every rank's sum is one exact product.
-pub(super) fn rank_case_x() -> Vec<f64> {
+fn rank_case_x() -> Vec<f64> {
     let k = RANK_K;
     let mut x = vec![0.0f64; MAX_ROWS * k];
     for r in 0..MAX_ROWS {
@@ -195,23 +195,13 @@ pub(super) fn rank_case_x() -> Vec<f64> {
 /// single products, so the order reference's sum over warps is exact and only the ranks' order
 /// decides.
 fn rank_case_want(case: &OrderCase, forward: bool) -> Vec<f64> {
-    rank_order_want(&case.x_host, &case.w_host, (CASE_N, case.k), forward)
-}
-
-/// [`rank_case_want`] for `x` (16 rows) and `w` (`n` rows) of `k` values on the host: also the
-/// BF16 kernel's (`super::bf16`).
-pub(super) fn rank_order_want(
-    x_host: &[f64],
-    w_host: &[f64],
-    (n, k): (usize, usize),
-    forward: bool,
-) -> Vec<f64> {
     if forward {
-        return gemv_tc_order_reference(x_host, w_host, (MAX_ROWS, n, k), WARP_ORDER, 4);
+        return case.want(WARP_ORDER, 4);
     }
-    let mut y = Vec::with_capacity(MAX_ROWS * n);
-    for row in x_host.chunks(k) {
-        for col in w_host.chunks(k) {
+    let k = case.k;
+    let mut y = Vec::with_capacity(MAX_ROWS * CASE_N);
+    for row in case.x_host.chunks(k) {
+        for col in case.w_host.chunks(k) {
             let mut rank = [0.0f64; 4];
             for (c, (xs, ws)) in row
                 .chunks(SUPER_VALUES)
@@ -351,7 +341,7 @@ fn gemv_tc_fp8_rows_invariant(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
 /// The e4m3 code of each value an NVFP4 weight of global `1/2` and block scales 1/2, 1 and 2
 /// takes, divided by the FP8 scale `1/2`: `e2m1 × block scale`, every one an e4m3 value. Keyed
 /// by the FP32 bits, so `-0` keeps its sign.
-pub(super) fn e4m3_codes() -> HashMap<u32, u8> {
+fn e4m3_codes() -> HashMap<u32, u8> {
     let mut codes = HashMap::new();
     for b in 0..=255u8 {
         if let Some(v) = e4m3_to_f32(b) {

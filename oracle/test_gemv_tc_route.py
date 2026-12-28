@@ -125,22 +125,6 @@ class Order(unittest.TestCase):
                                 ("tc", (64, 12288), 4), ("tc", (32, 4096), 2),
                                 ("gemv", (32, 4096))])
 
-    def test_lm_head_takes_the_tc_order_by_default(self):
-        # 0.7.0 V12: `lm_head` on the tc order at its own shape's split count (Qwen3-8B's
-        # 151,936 x 4,096 head splits in 2; this 32 x 4,096 one in 4).
-        seen = []
-
-        def linear(x, w, sp):
-            seen.append((tuple(w.shape), sp))
-            return torch.zeros(*x.shape[:-1], w.shape[0], dtype=x.dtype)
-
-        model = torch.nn.Module()
-        model.lm_head = torch.nn.Linear(4096, 32, bias=False, dtype=torch.bfloat16)
-        self.assertEqual(tc.route_small_calls(model, linear), 1)
-        model.lm_head(torch.zeros(3, 4096, dtype=torch.bfloat16))
-        self.assertEqual(seen, [((32, 4096), 4)])
-        self.assertEqual(tc.splits(151936, 4096), 2)
-
     def test_refuses_an_unknown_projection(self):
         model = torch.nn.Module()
         model.w_proj = torch.nn.Linear(4096, 16, bias=False, dtype=torch.bfloat16)
