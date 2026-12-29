@@ -4,7 +4,9 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
-Toward 0.7.0, two things. Decode steps of 1 to 16 rows run on a tensor-core kernel for NVFP4 and FP8 weights, and requests can speculate (`--speculative-config`, n-gram or EAGLE-3), greedy or sampled.
+## [0.7.0] - 2026-12-29
+
+Faster small batches and opt-in speculative decoding. Decode steps of 1 to 16 rows run on a tensor-core kernel for NVFP4 and FP8 weights: on `nvidia/Qwen3-8B-NVFP4` eight requests decode at 307.6 tokens/s instead of 190, on the FP8 checkpoints at 212 instead of 183. Requests can speculate with `--speculative-config`, with n-gram drafts or an EAGLE-3 head, greedy or sampled; a greedy reply keeps the plain decoder's ids. BF16 keeps its GEMV and its speed ([speculative decoding](docs/serving.md#speculative-decoding), [measuring speed](docs/bench.md#small-batches-and-speculative-decoding-receipts-of-070s-code)).
 
 - **Outputs.** In the default mode, outputs change only on NVFP4 and FP8 decode rows (the tensor-core kernel adds in another order than the GEMV), within each precision's bound and held to references made on the new route. BF16 outputs are unchanged: BF16 projections and `lm_head` stay on the GEMV in 0.7.0. `--exact` is unchanged and gives 0.6.0's bits.
 - **Speculation.** Off unless asked for, and then nothing changes about what a greedy request replies: its ids are the plain decoder's. It helps where a reply repeats its prompt (code edits, field extraction) or, with an EAGLE-3 head, in chat; free text gains nothing from n-gram drafts, and sampled requests gain less than greedy ones ([speculative decoding](docs/serving.md#speculative-decoding)).
@@ -30,6 +32,16 @@ Toward 0.7.0, two things. Decode steps of 1 to 16 rows run on a tensor-core kern
 - **Speculation for sampled requests** (0.7.0 V8): the standard rejection sampler of speculative decoding, so requests with a temperature, top-k, top-p or penalties speculate too (Qwen3's defaults sample). Each verify row's distribution is the plain sampler's, with the penalties counted as if the drafts before it were kept; the n-gram drafts are point masses, kept exactly when the plain sampler's keyed draw at that position equals them, so a seeded reply is the plain reply for its seed, id for id, and reproduces whatever k. Requests with log-probabilities, captured logits or forced ids decode without drafts. Checked on the CPU (chi-square over 10^6 draws against fixed distributions, one-hot and full drafts; planted faults caught) and on the GPU (`spec_sampled_frequencies`: token frequencies over 2,000 seeds on four prompts, speculation on against off, threshold fixed first). `torclm bench` gains `chat-sampled` ([speculative decoding](docs/serving.md#speculative-decoding)).
 - **The EAGLE-3 drafter, loaded and checked** (0.7.0 V10): `torclm load <target> --speculative-config '{"method": "eagle3", "model": "RedHatAI/Qwen3-8B-speculator.eagle3", "num_speculative_tokens": 3}'` fetches the pinned drafter (revision `1bd6def5`, its `model.safetensors` held to its SHA-256) or reads a folder (its SHA-256 printed), refuses a pickle file, another layout, another hidden size or vocabulary, a missing `d2t`, before any allocation, uses the target's BF16 embedding table instead of its own (a constant multiple of it, which the drafter's input norm cancels: 0.80 GB loaded instead of 2.04 GB), loads it beside the target and reports `MemAvailable`'s fall against the plan. ([the EAGLE-3 drafter](docs/serving.md#the-eagle-3-drafter)).
 - **EAGLE-3 speculative decoding** (0.7.0 V11): `--speculative-config '{"method": "eagle3", "model": "RedHatAI/Qwen3-8B-speculator.eagle3", "num_speculative_tokens": 3}'` on `serve`, `chat` and `bench`. Each target step copies the residual stream entering layers 2, 18 and 33 into a fixed buffer (inside the step, graphed with it; logits unchanged bit for bit, `aux_capture_changes_no_bit`, and the copies are the stream bit for bit, `aux_capture_equals_hidden_to_host`); before the next step the head catches up over the rows each speculating request kept (the draft prefill is the catch-up of the prompt's chunks), and once the step is planned it chains its further drafts on its own output. The head runs on the engine's kernels, eagerly, held to a float64 reference (`eagle3_draft_matches_cpu_reference`). A greedy reply is the plain decoder's, id for id, at k 1 and 3, alone and 4 and 8 together (`spec_greedy_identical_eagle3`); sampled requests take the drafts as point masses. The memory plan counts the head's weights, its KV pool (BF16 whatever the target's, the target pool's slots), the aux rows and its buffers. A drafter whose config names other aux layers than (2, L/2, L-3) is refused ([the EAGLE-3 drafter](docs/serving.md#the-eagle-3-drafter)).
+
+### Checked
+
+Measured on a DGX Spark on 28 and 29 December 2026; checks on `c3312e0` (the later commits of this release change only documentation and the version), speed on `5475935` (the next commit changes a check only), CI idle and nothing else on the GPU for every speed figure ([measuring speed](docs/bench.md#small-batches-and-speculative-decoding-receipts-of-070s-code)).
+
+- **Checks, with the EAGLE-3 drafter on every checkpoint.** BF16 323 lines pass, Qwen FP8 325, NVIDIA FP8 327, both passes identical; NVFP4 325. `--exact` on all four, W4A4 (319) and the FP8 opt-in configurations pass. Only the documented exceptions fail: BF16 with an FP8 KV cache (`03-three-turns`) and NVIDIA FP8 with BF16 activations and KV cache (E1). Compute-sanitizer 18 of 18 clean.
+- **Small batches, against 0.6.0.** NVFP4: one request 40.4 tokens/s (+3.9 %), four 159.1 (+33 %), eight 307.6 (+62 %). Qwen FP8: 28.1 (+4.6 %), 110.6 (+8.4 %), 212.1 (+16 %). NVIDIA FP8: 27.7 (+3.4 %), 110.4 (+8.4 %), 211.1 (+15 %). Warm first token −25 % on FP8, −42 % on NVFP4. BF16 unchanged.
+- **Speculation**, the same ids as without: n-gram (k 8) 4.2 to 4.4× on a code edit, 1.7 to 1.9× on field extraction, 0 to +4 % on free text; EAGLE-3 (k 3) on chat 1.36× (NVFP4) to 1.78× (BF16); sampled chat with n-gram +5 to 6 %; four code edits together 2.6 to 2.7×.
+- **Nothing slower with speculation off**: 56 lines on the four checkpoints within noise against the 0.6.0 build (one NVIDIA FP8 4K first-token line read +1.6 %, +0.2 % when re-measured alone the next day).
+- **Missed, stated.** The EAGLE-3 head's pass takes 3.6 ms against the 1.5 ms first planned; its memory use is the plan plus 0.25 GB.
 
 ## [0.6.0] - 2026-12-23
 
@@ -315,7 +327,8 @@ Honest limits of 0.1.0:
 - **No proxy support for hub downloads**: `HTTPS_PROXY` and the like are ignored; behind a proxy, download with `hf download` and run TorcLM on the cache (`--offline`).
 - **No packages**: one archive for aarch64 Linux, `sm_121a`; other machines build from source.
 
-[Unreleased]: https://github.com/torclm/torclm/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/torclm/torclm/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/torclm/torclm/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/torclm/torclm/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/torclm/torclm/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/torclm/torclm/compare/v0.3.0...v0.4.0

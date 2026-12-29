@@ -26,14 +26,15 @@
 
 ## What it is
 
-TorcLM runs a language model on one NVIDIA DGX Spark (or another GB10 machine), kernels included, and serves it to one person and a few coding agents through OpenAI's Chat Completions API. It is written in Rust, GPU kernels too, and it is pre-alpha: release 0.6.0 serves the Qwen3 family, tuned on Qwen3-8B.
+TorcLM runs a language model on one NVIDIA DGX Spark (or another GB10 machine), kernels included, and serves it to one person and a few coding agents through OpenAI's Chat Completions API. It is written in Rust, GPU kernels too, and it is pre-alpha: release 0.7.0 serves the Qwen3 family, tuned on Qwen3-8B.
 
-What 0.6.0 gives today:
+What 0.7.0 gives today:
 
 - **A server for coding agents.** `torclm serve` answers OpenAI's Chat Completions, streamed or not, with reasoning and tool calls parsed from the model's text; OpenCode and other OpenAI-compatible clients connect to it.
 - **Several requests at once.** Requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, requests beyond capacity wait instead of being refused, and a prefix cache reuses a conversation's earlier turns.
 - **Qwen3-8B in BF16 and in its two FP8 checkpoints**, `Qwen/Qwen3-8B-FP8` and `nvidia/Qwen3-8B-FP8`, served as published. On the FP8 checkpoints the KV cache and the prompts' activations are FP8 by default (W8A8); `--exact` turns every lossy mode off.
 - **Qwen3-8B with NVFP4 weights**, `nvidia/Qwen3-8B-NVFP4`: 4-bit weights turned back into BF16 in the kernels by default (W4A16, a run bit for bit its dequantized BF16 copy), or 4-bit activations on the FP4 tensor cores for prompts with `--gemm-a fp4` (W4A4). The 14B and 32B NVFP4 checkpoints, NVIDIA's and Red Hat's, run.
+- **Speculative decoding, opt-in** (`--speculative-config`): n-gram drafts from the prompt and the reply, or an EAGLE-3 head (`RedHatAI/Qwen3-8B-speculator.eagle3`); a greedy reply keeps the plain decoder's ids, and sampled requests speculate too ([serving](docs/serving.md#speculative-decoding)).
 - **Long contexts**: up to 131,072 positions with YaRN, off unless asked for.
 - **Kernels in Rust**, compiled ahead of time for `sm_121a`, each with a slower reference beside it. Decode steps replay a CUDA graph and launch their kernels with programmatic dependent launch, both checked to give the same bits as launching kernels one by one.
 - **Checked against Hugging Face `transformers`**, alone and batched, under tolerances committed before the engine first ran; `--reproducible` makes a reply bit-identical whatever runs beside it.
@@ -68,17 +69,17 @@ TorcLM needs a DGX Spark or another GB10 machine (compute capability 12.1, aarch
 **1. Pull the image.**
 
 ```sh
-docker pull ghcr.io/torclm/torclm:0.6.0
+docker pull ghcr.io/torclm/torclm:0.7.0
 ```
 
 The image holds the release's binary and nothing else. There are two flavours of it, with the same binary:
 
 | Tag | What it is |
 | --- | --- |
-| `0.6.0`, `0.6`, `latest` | on a distroless base, no shell |
-| `0.6.0-ubuntu24.04`, `0.6-ubuntu24.04`, `latest-ubuntu24.04` | on Ubuntu 24.04, with a shell |
+| `0.7.0`, `0.7`, `latest` | on a distroless base, no shell |
+| `0.7.0-ubuntu24.04`, `0.7-ubuntu24.04`, `latest-ubuntu24.04` | on Ubuntu 24.04, with a shell |
 
-An exact tag such as `0.6.0` is never overwritten. To pin one build, use its digest: `ghcr.io/torclm/torclm@sha256:…`. The tags, the digests and how to check an image's provenance are in [serving](docs/serving.md#the-container-image).
+An exact tag such as `0.7.0` is never overwritten. To pin one build, use its digest: `ghcr.io/torclm/torclm@sha256:…`. The tags, the digests and how to check an image's provenance are in [serving](docs/serving.md#the-container-image).
 
 **2. Serve Qwen3-8B.** The model comes from the Hugging Face cache (`~/.cache/huggingface/hub`): download it first with `hf download Qwen/Qwen3-8B`. The whole hub folder is mounted, read-only, because a snapshot's files are links into the cache's `blobs/`. A read-only cache cannot take a download, so the model must be there already, and `--offline` keeps the server from trying.
 
@@ -88,7 +89,7 @@ docker run --rm --gpus all \
   -e TORCLM_API_KEY -e HF_HUB_CACHE=/hf/hub \
   -v "$HOME/.cache/huggingface/hub:/hf/hub:ro" \
   -p 127.0.0.1:8000:8000 \
-  ghcr.io/torclm/torclm:0.6.0 \
+  ghcr.io/torclm/torclm:0.7.0 \
   serve --model Qwen/Qwen3-8B --offline --host 0.0.0.0
 ```
 
@@ -107,12 +108,12 @@ curl -sN http://127.0.0.1:8000/v1/chat/completions \
 
 ### Other ways to install
 
-**Release archive.** Download `torclm-0.6.0-aarch64-linux-sm_121a.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/torclm/torclm/releases/tag/v0.6.0), then:
+**Release archive.** Download `torclm-0.7.0-aarch64-linux-sm_121a.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/torclm/torclm/releases/tag/v0.7.0), then:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar xzf torclm-0.6.0-aarch64-linux-sm_121a.tar.gz
-./torclm-0.6.0-aarch64-linux-sm_121a/torclm check
+tar xzf torclm-0.7.0-aarch64-linux-sm_121a.tar.gz
+./torclm-0.7.0-aarch64-linux-sm_121a/torclm check
 ```
 
 The archive holds the `torclm` binary (its kernels compiled in for `sm_121a`), `LICENSE`, `NOTICE`, the changelog and the third-party licences. The binary links only the system C libraries (glibc 2.39 or newer, as on DGX OS) and loads the NVIDIA driver at run time; `torclm check` says whether a machine qualifies. It serves with `./torclm serve --model Qwen/Qwen3-8B --port 8000`, `TORCLM_API_KEY` set, and listens on `127.0.0.1` only unless `--host` says otherwise. A model that is not in the cache is downloaded into it once; `--offline` uses the cache only.
@@ -121,7 +122,7 @@ The archive holds the `torclm` binary (its kernels compiled in for `sm_121a`), `
 
 ### Commands and options
 
-`torclm` also checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`) and measures speed (`torclm bench`). With Docker, `torclm check` runs as `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.6.0 check`.
+`torclm` also checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`) and measures speed (`torclm bench`). With Docker, `torclm check` runs as `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.7.0 check`.
 
 `--model` takes a folder or a hub id ([serving](docs/serving.md#the-model-a-folder-or-a-hub-id)); `--override-generation-config '{"max_new_tokens": N}'` caps every reply ([the output cap](docs/serving.md#the-output-cap)); `--exact` turns the lossy modes off, and `--kv-cache-dtype` and `--gemm-a` choose them one by one ([precision](docs/serving.md#precision)). The server has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy ([exposure and the key](docs/serving.md#exposure-and-the-key)). [Serving](docs/serving.md) has every option, [long contexts with YaRN](docs/serving.md#long-contexts-yarn) and [the prefix cache](docs/serving.md#the-prefix-cache).
 
@@ -180,12 +181,9 @@ Released:
 - **0.4.0**: an FP8 KV cache and FP8 activations for prompts, by default on the FP8 checkpoints.
 - **0.5.0**: CUDA graphs and programmatic dependent launch for decode steps.
 - **0.6.0**: NVFP4 weights, `nvidia/Qwen3-8B-NVFP4` checked, the 14B and 32B ones running; W4A16 by default and W4A4 behind `--gemm-a fp4`.
+- **0.7.0**: faster decode for small batches on NVFP4 and FP8 weights (a tensor-core kernel for 1 to 16 rows; BF16 keeps its GEMV), and speculative decoding, n-gram and EAGLE-3 (`--speculative-config`, [serving](docs/serving.md#speculative-decoding)).
 
-Next:
-
-- **0.7.0** (in progress): faster decode for small batches on NVFP4 and FP8 weights (a tensor-core kernel for 1 to 16 rows; BF16 keeps its GEMV), and speculative decoding, n-gram and EAGLE-3 (`--speculative-config`, [serving](docs/serving.md#speculative-decoding)).
-
-Then Qwen3.8-27B (M5), drafters and the agent APIs (M6) and Inkling 2 Mini (M7) on the way to 1.0. The [roadmap](docs/roadmap.md) says when each step counts as done.
+Next: Qwen3.8-27B (M5), drafters and the agent APIs (M6) and Inkling 2 Mini (M7) on the way to 1.0. The [roadmap](docs/roadmap.md) says when each step counts as done.
 
 ## What it will be
 
