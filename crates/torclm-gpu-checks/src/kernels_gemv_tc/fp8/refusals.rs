@@ -143,3 +143,61 @@ fn misaligned(gpu: &Gpu, tc: &GemvTc, y: &mut DeviceBuffer<Bf16>) -> Result<usiz
     s.synchronize().map_err(text)?;
     Ok(outcomes.len())
 }
+
+/// `fp8_at_splits` at `splits` (every shape valid otherwise): the outcomes, the launch count
+/// unmoved and the output unchanged; then the same shape at 1 split still launches. NVFP4's
+/// explicit-split refusals (`gemv_tc_nvfp4_refuses_bad_shapes`) mirrored on FP8.
+fn at_splits_refused(gpu: &Gpu, k: usize, refused: &[usize]) -> Result<usize, String> {
+    let tc = load(gpu)?;
+    let (m, n) = (3usize, 256usize);
+    let w = DeviceBuffer::from_host(gpu.stream(), &random_fp8(9620, n * k)).map_err(text)?;
+    let scales =
+        DeviceBuffer::from_host(gpu.stream(), &vec![0.01f32; grid_cells(n, k)]).map_err(text)?;
+    let x = upload_bf16(gpu, &scattered_bf16(9621, m * k))?;
+    let sentinel = scattered_bf16(9622, m * n);
+    let mut y = upload_bf16(gpu, &sentinel)?;
+    let s = gpu.stream();
+    let before = launches::count();
+    let outcomes: Vec<Outcome> = refused
+        .iter()
+        .map(|&at| {
+            (
+                format!("{at} splits at k {k}"),
+                tc.fp8_at_splits(s, &x, (&w, &scales), (m, n, k), &mut y, at),
+            )
+        })
+        .collect();
+    expect_refused(&outcomes, before)?;
+    s.synchronize().map_err(text)?;
+    let want: Vec<u16> = sentinel.iter().map(|v| v.to_bits()).collect();
+    same_bits(
+        "the output after the refused launches",
+        &bits(gpu, &y)?,
+        &want,
+    )?;
+    tc.fp8_at_splits(s, &x, (&w, &scales), (m, n, k), &mut y, 1)
+        .map_err(text)?;
+    s.synchronize().map_err(text)?;
+    Ok(outcomes.len())
+}
+
+/// Split counts that are no entry: 0, 3, 5 and 8 at `k` 4,096 (32 super-chunks, enough for
+/// eight warps on four blocks, so only the count itself is wrong). Each gives `KernelLaunch`,
+/// nothing launched, the output kept.
+pub(super) fn fp8_at_splits_refuses_bad_split(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
+    let count = at_splits_refused(gpu, 4096, &[0, 3, 5, 8])?;
+    println!("INFO fp8_at_splits: {count} bad split counts refused, none launched");
+    Ok(())
+}
+
+/// Split counts of the entry set that `k` cannot feed: 2 and 4 at `k` 1,024 (eight
+/// super-chunks; 2 or 4 blocks of eight warps would leave warps without one). Each gives
+/// `KernelLaunch`, nothing launched, the output kept; 1 at the same `k` launches.
+pub(super) fn fp8_at_splits_refuses_split_not_dividing_k(
+    gpu: &Gpu,
+    _scratch: &Path,
+) -> Result<(), String> {
+    let count = at_splits_refused(gpu, 1024, &[2, 4])?;
+    println!("INFO fp8_at_splits: {count} split counts k 1,024 cannot feed refused, none launched");
+    Ok(())
+}

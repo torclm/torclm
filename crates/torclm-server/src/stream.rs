@@ -24,7 +24,7 @@ use torclm_engine::{EngineHandle, Event};
 use torclm_model::RequestId;
 
 use crate::ids::new_call_id;
-use crate::reply::{Ending, Outcome, Reply, finish_word};
+use crate::reply::{Ending, Outcome, Reply, finish_word, spec_after_stop};
 use crate::request_log::RequestLog;
 
 /// Cancels the request in the engine when dropped, unless disarmed (the request ended).
@@ -93,6 +93,9 @@ pub(crate) struct ReplyStream {
     /// The function calls sent so far: the next one's index.
     calls_sent: usize,
     ended: bool,
+    /// A stop string ended the reply: the log line's word and counts, written once the engine
+    /// ends the cancelled request with its speculation counts.
+    after_stop: Option<(&'static str, usize, usize)>,
 }
 
 impl ReplyStream {
@@ -120,6 +123,7 @@ impl ReplyStream {
             out: VecDeque::new(),
             calls_sent: 0,
             ended: false,
+            after_stop: None,
         };
         stream.push(&first);
         stream
@@ -195,12 +199,14 @@ impl ReplyStream {
                 }
                 self.out.push_back(SseEvent::default().data("[DONE]"));
                 self.log.tool_calls(self.calls_sent);
-                self.log.ended(
-                    finish_word(ending, finish),
-                    200,
-                    prompt_tokens,
-                    completion_tokens,
-                );
+                let word = finish_word(ending, finish);
+                if ending == Ending::StopString {
+                    // The counts come with the engine's end of the cancelled request: the line
+                    // waits for it after `[DONE]` is sent (see `poll_next`).
+                    self.after_stop = Some((word, prompt_tokens, completion_tokens));
+                } else {
+                    self.log.ended(word, 200, prompt_tokens, completion_tokens);
+                }
                 self.ended = true;
             }
             Outcome::Failed {
@@ -227,6 +233,16 @@ impl ReplyStream {
     }
 }
 
+impl Drop for ReplyStream {
+    /// A client gone after `[DONE]` but before the engine's end: the reply was complete, so the
+    /// line says how it ended, without the counts.
+    fn drop(&mut self) {
+        if let Some((word, prompt, completion)) = self.after_stop.take() {
+            self.log.ended(word, 200, prompt, completion);
+        }
+    }
+}
+
 impl Stream for ReplyStream {
     type Item = Result<SseEvent, Infallible>;
 
@@ -235,6 +251,20 @@ impl Stream for ReplyStream {
         loop {
             if let Some(event) = this.out.pop_front() {
                 return Poll::Ready(Some(Ok(event)));
+            }
+            if let Some((word, prompt, completion)) = this.after_stop {
+                // `[DONE]` is out; the stream closes once the engine's end gives the counts.
+                match this.events.poll_recv(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(event) => {
+                        if let Some(spec) = spec_after_stop(event, completion) {
+                            this.log.spec(spec);
+                            this.log.ended(word, 200, prompt, completion);
+                            this.after_stop = None;
+                        }
+                        continue;
+                    }
+                }
             }
             if this.ended {
                 return Poll::Ready(None);

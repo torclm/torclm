@@ -271,7 +271,7 @@ fn greedy(
                 if let Some(d) = differ(ids, &plains[i]) {
                     failures.push(format!("{n} requests k {k} {}: {d}", references[i].id));
                 }
-                accepted += stats.map_or(0, |s| s.accepted);
+                accepted += stats.as_ref().map_or(0, |s| s.accepted);
             }
             println!("INFO {GREEDY}: {n} requests together, k {k}: {accepted} drafts kept");
             if accepted == 0 {

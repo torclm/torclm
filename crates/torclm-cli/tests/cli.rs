@@ -629,3 +629,57 @@ fn version_prints_the_release_and_the_commit() {
     assert!(line.starts_with(&expected), "{line}");
     assert!(line.trim_end().ends_with(')'), "{line}");
 }
+
+/// A pickle file where `model.safetensors` should be: refused with the same exit code for the
+/// target model and for an EAGLE-3 drafter (1, a failure, not a wrong command line), before
+/// anything is read from it.
+#[test]
+fn pickle_drafter_exit_code_matches_target_model() {
+    let qwen3_config = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models/qwen3/tests/fixtures/config.json");
+    let pickle: &[u8] = b"\x80\x02}q\x00.";
+
+    // The target: a Qwen3 configuration and a pickle, no safetensors.
+    let target = tempfile::tempdir().unwrap();
+    std::fs::copy(&qwen3_config, target.path().join("config.json")).unwrap();
+    std::fs::write(target.path().join("pytorch_model.bin"), pickle).unwrap();
+    let target_output = torclm(&["load", target.path().to_str().unwrap()]);
+
+    // The drafter: a target that opens (a Qwen3 configuration, an empty safetensors file) and a
+    // drafter folder holding a pickle.
+    let model = tempfile::tempdir().unwrap();
+    std::fs::copy(&qwen3_config, model.path().join("config.json")).unwrap();
+    let mut empty = 2u64.to_le_bytes().to_vec();
+    empty.extend_from_slice(b"{}");
+    std::fs::write(model.path().join("model.safetensors"), empty).unwrap();
+    let drafter = tempfile::tempdir().unwrap();
+    std::fs::write(drafter.path().join("pytorch_model.bin"), pickle).unwrap();
+    let spec = format!(
+        r#"{{"method": "eagle3", "model": "{}", "num_speculative_tokens": 3}}"#,
+        drafter.path().display()
+    );
+    let drafter_output = torclm(&[
+        "load",
+        model.path().to_str().unwrap(),
+        "--speculative-config",
+        &spec,
+    ]);
+    assert!(
+        stderr(&drafter_output).contains("is a pickle file"),
+        "{}",
+        stderr(&drafter_output)
+    );
+
+    assert_eq!(
+        target_output.status.code(),
+        Some(1),
+        "{}",
+        stderr(&target_output)
+    );
+    assert_eq!(
+        drafter_output.status.code(),
+        target_output.status.code(),
+        "{}",
+        stderr(&drafter_output)
+    );
+}

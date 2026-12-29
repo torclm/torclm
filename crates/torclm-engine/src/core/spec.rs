@@ -415,9 +415,7 @@ pub(super) fn verify(
     publish(seq, alloc);
     let request = request?;
     if let Some(spec) = &mut request.spec {
-        spec.stats.drafted += drafts.len();
-        spec.stats.accepted += accepted;
-        spec.stats.steps += 1;
+        spec.stats.record_step(drafts.len(), accepted);
         spec.last_acceptance = if drafts.is_empty() {
             1.0
         } else {

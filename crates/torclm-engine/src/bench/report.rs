@@ -6,7 +6,7 @@ use super::yardstick::{Yardstick, memory_share, peak_share};
 use crate::{PhaseTimes, SpecStats};
 
 /// What a workload measured.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Measured {
     /// A decode workload.
     Decode {
@@ -52,7 +52,7 @@ pub enum Measured {
 }
 
 /// One workload's result.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Line {
     /// The workload.
     pub workload: Workload,
@@ -140,7 +140,7 @@ spec,k,accept,tokens_per_step";
 fn spec_columns(measured: &Measured) -> String {
     match *measured {
         Measured::Reply {
-            spec: Some(s),
+            spec: Some(ref s),
             method: Some(method),
             k,
             ..
@@ -262,7 +262,7 @@ impl Line {
                 tokens_per_s: t,
                 ids,
                 digest,
-                spec,
+                ref spec,
                 method,
                 k,
                 sampled,
