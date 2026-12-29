@@ -297,7 +297,7 @@ Two lines first read just past their noise (Qwen FP8's warm 4K first token, +2.6
 | Eight requests, 1K | 174.2 → 271.4 (+56 %) | 169.3 → 192.7 (+14 %) | 169.2 → 192.9 (+14 %) | 105.3 → 105.3 |
 | Eight requests, 4K | 144.4 → 202.5 (+40 %) | 140.1 → 157.8 (+13 %) | 140.3 → 157.5 (+12 %) | 86.18 → 86.07 |
 
-NVFP4 and FP8 decode rows now run on a tensor-core kernel for 1 to 16 rows ([kernels](kernels.md)); BF16 and `lm_head` stay on the GEMV, so BF16's decode is unchanged. A warm first token is shorter on every quantized checkpoint (−25 % on FP8, −42 % at 4K on NVFP4) because the one uncached row now takes the decode kernels. Targets for small batches: NVFP4 one request at least 0.6.0 − 1 %, four at least +20 %, eight at least +35 %; FP8 and BF16 one request at least 0.6.0 − 1 %: all met.
+NVFP4 and FP8 decode rows now run on a tensor-core kernel for 1 to 16 rows ([kernels](kernels.md)); BF16 and `lm_head` stay on the GEMV, so BF16's decode is unchanged. BF16's cold first token is 3-5 % shorter: its SwiGLU is fused into the gate/up GEMM since 0.7.0 (the prompt-path change, which also took W4A4's 4K first token from 0.85 to 0.57 s, measured on that change's commit). A warm first token is shorter on every quantized checkpoint (−25 % on FP8, −42 % at 4K on NVFP4) because the one uncached row now takes the decode kernels. Targets for small batches: NVFP4 one request at least 0.6.0 − 1 %, four at least +20 %, eight at least +35 %; FP8 and BF16 one request at least 0.6.0 − 1 %: all met.
 
 **Speculation on** (A = off, B = on, the same build; one greedy request alone unless named; tokens/s and the factor):
 
