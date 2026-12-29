@@ -40,21 +40,24 @@ What 0.6.0 gives today:
 
 ## Speed
 
-Release 0.6.0 on a DGX Spark, measured with `torclm bench` on 22 and 23 December 2026 on `18b2877` (the code of 0.6.0), CI idle and nothing else on the GPU, A-B-B-A (the BF16 and FP8 columns against the v0.5.0 binary, W4A16 against W4A4), two runs each.
+Release 0.7.0 on a DGX Spark, measured with `torclm bench` on 28 and 29 December 2026 on `5475935` (the code of 0.7.0), CI idle and nothing else on the GPU, A-B-B-A against the 0.6.0 build, two runs each.
 
-| Workload | `nvidia/Qwen3-8B-NVFP4`, W4A16 | the same, W4A4 | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` | `Qwen/Qwen3-8B`, BF16 |
-| --- | --- | --- | --- | --- | --- |
-| First token of a 4,000-token prompt | 1.141 s | 0.849 s | 0.722 s | 0.74-0.76 s | 0.981 s |
-| First token of a 32,000-token prompt, cold | 14.85 s | 12.62 s | 11.6 s | 11.8 s | 13.54 s |
-| Decode, one request, short prompt | 38.9 tokens/s | 38.3 tokens/s | 26.8 tokens/s | 26.8 tokens/s | 14.63 tokens/s |
-| Decode, one request, at 32K context | 24.6 tokens/s | 24.6 tokens/s | 19.2 tokens/s | 19.2 tokens/s | 10.87 tokens/s |
-| Decode, 8 requests at 4K context, in total | 144.6 tokens/s | 144.6 tokens/s | 140.7 tokens/s | 140.2 tokens/s | 85.9 tokens/s |
-| KV cache tokens in the default 18 GiB pool | 254,192 | 254,192 | 254,192 | 254,192 | 131,072 |
-| Weights in memory | 6.41 GB | 6.41 GB | 9.44 GB | 9.44 GB | 16.38 GB |
+| Workload | `nvidia/Qwen3-8B-NVFP4` | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` | `Qwen/Qwen3-8B`, BF16 |
+| --- | --- | --- | --- | --- |
+| First token of a 4,000-token prompt | 1.155 s | 0.727 s | 0.75-0.77 s | 0.930 s |
+| First token of a 32,000-token prompt, cold | 15.05 s | 11.58 s | 11.8-12.0 s | 13.10 s |
+| Decode, one request, short prompt | 40.4 tokens/s | 28.1 tokens/s | 27.7 tokens/s | 14.63 tokens/s |
+| Decode, one request, at 32K context | 25.2 tokens/s | 19.7 tokens/s | 19.7 tokens/s | 10.87 tokens/s |
+| Decode, 8 requests, short prompt, in total | 307.6 tokens/s | 212.1 tokens/s | 211.1 tokens/s | 112.7 tokens/s |
+| Decode, 8 requests at 4K context, in total | 202.5 tokens/s | 157.8 tokens/s | 157.5 tokens/s | 86.1 tokens/s |
+| One code edit, n-gram speculation (k 8) | 164.5 tokens/s (4.2×) | 118.4 tokens/s (4.3×) | 115.8 tokens/s (4.2×) | 63.5 tokens/s (4.4×) |
+| One chat reply, EAGLE-3 speculation (k 3) | 53.7 tokens/s (1.36×) | 43.2 tokens/s (1.56×) | 42.2 tokens/s (1.54×) | 26.0 tokens/s (1.78×) |
+| KV cache tokens in the default 18 GiB pool | 254,192 | 254,192 | 254,192 | 131,072 |
+| Weights in memory | 6.41 GB | 9.44 GB | 9.44 GB | 16.38 GB |
 
-Every column runs at its checkpoint's defaults (W4A16 and an FP8 KV cache for NVFP4, the W4A4 column with `--gemm-a fp4`; FP8 KV cache and FP8 activations for FP8, where NVIDIA's `qkv` projection keeps BF16 activations), with CUDA graphs and programmatic dependent launch on. On BF16 and FP8 the answers are 0.5.0's, bit for bit, and no line is slower than 0.5.0 beyond its noise. On NVFP4, W4A16 is bit for bit the checkpoint's dequantized BF16 copy; W4A4 is held to its own references.
+Every column runs at its checkpoint's defaults (W4A16 and an FP8 KV cache for NVFP4; FP8 KV cache and FP8 activations for FP8, where NVIDIA's `qkv` projection keeps BF16 activations), with CUDA graphs and programmatic dependent launch on; the speculation lines add `--speculative-config` and give the factor over the same reply without it, with the same ids. Against 0.6.0, NVFP4 decodes 4 % faster for one request and 62 % for eight, FP8 5 % and 16 %; BF16 keeps its GEMV and its speed. No line is slower than 0.6.0 beyond its noise. W4A4 (`--gemm-a fp4`) changes the prompt only: its 0.6.0 figures stand (4K first token 0.849 s).
 
-Missed targets, stated: W4A16's 4K first token (1.141 s against 1.1), one request at 32K (24.6 tokens/s against 25), and W4A4's 4K first token (0.85 s against 0.6). In either mode, NVFP4's first token is still slower than the FP8 checkpoints' ([measuring speed](docs/bench.md#nvfp4-weights-receipts-of-060s-code)). Qwen's FP8 checkpoint keeps one diagnosed exception on one prompt of its references ([checks](docs/checks.md)).
+Speculation helps most where the reply repeats its prompt (a code edit, n-gram) and EAGLE-3 helps every reply; on free text n-gram changes nothing (−0.1 to +4 %), and a sampled chat gains 5-6 %. NVFP4's first token is still slower than the FP8 checkpoints' ([measuring speed](docs/bench.md#small-batches-and-speculative-decoding-receipts-of-070s-code)).
 
 Every workload, each option alone, the method and vLLM on the same machine for information: [measuring speed](docs/bench.md). Each release's receipts: [measuring speed](docs/bench.md#receipts-by-release), the [changelog](CHANGELOG.md) and the [roadmap](docs/roadmap.md).
 
@@ -128,9 +131,9 @@ Only the Qwen3 family, at two levels. **Checked against `transformers`** means t
 
 | Checkpoint | Level of checking | Decode, one request |
 | --- | --- | --- |
-| `Qwen/Qwen3-8B` | checked against `transformers`; the model the engine is tuned on | 14.63 tokens/s (receipts of 0.6.0) |
-| `Qwen/Qwen3-8B-FP8`, `nvidia/Qwen3-8B-FP8` | checked against `transformers`: by default against references made with their FP8 KV cache and FP8 activations, and under `--exact` bit for bit their dequantized BF16 copy; the two E1 exceptions of earlier releases pass on the tensor-core decode route and stand only on the GEMV routes (`--exact`, opt-in configurations), stated in [checks](docs/checks.md) | 26.8 tokens/s (0.6.0's figure; 0.7.0's will replace it) |
-| `nvidia/Qwen3-8B-NVFP4` | checked against `transformers`: W4A16 (the default) bit for bit its dequantized BF16 copy, W4A4 (`--gemm-a fp4`) against its own references | 38.9 tokens/s (receipts of 0.6.0) |
+| `Qwen/Qwen3-8B` | checked against `transformers`; the model the engine is tuned on | 14.63 tokens/s (receipts of 0.7.0) |
+| `Qwen/Qwen3-8B-FP8`, `nvidia/Qwen3-8B-FP8` | checked against `transformers`: by default against references made with their FP8 KV cache and FP8 activations, and under `--exact` bit for bit their dequantized BF16 copy; the two E1 exceptions of earlier releases pass on the tensor-core decode route and stand only on the GEMV routes (`--exact`, opt-in configurations), stated in [checks](docs/checks.md) | 28.1, 27.7 tokens/s (receipts of 0.7.0) |
+| `nvidia/Qwen3-8B-NVFP4` | checked against `transformers`: W4A16 (the default) bit for bit its dequantized BF16 copy, W4A4 (`--gemm-a fp4`) against its own references | 40.4 tokens/s (receipts of 0.7.0) |
 | `Qwen/Qwen3-4B` | checked against `transformers` under `--exact`, with its own, looser tolerances | 25 tokens/s ² |
 | `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B` | runs | 119, 54 tokens/s ² |
 | `Qwen/Qwen3-4B-Instruct-2507` | runs (40,960 of its 262,144 positions) | 25 tokens/s ² |

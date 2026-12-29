@@ -277,6 +277,45 @@ Two lines first read just past their noise (Qwen FP8's warm 4K first token, +2.6
 
 **Checks on the same commit**, twice (the second pass with `CUDA_DISABLE_PTX_JIT=1`), lines identical between the passes: BF16, Qwen FP8 and NVIDIA FP8 at their defaults give v0.5.0's lines exactly, plus the new kernel checks (29 lines, all PASS), with Qwen FP8's two documented `03-three-turns` lines as before ([checks](checks.md)). NVFP4: 270 PASS in the default mode, 269 with `--gemm-a fp4`, and under `--exact` the oracle sets, E1 and the whole-model bit identity (`nvfp4_model_equals`), none failing. The long prompts on NVFP4 against the BF16 model's references, information only: the 30K prompt leaves the BF16 limits (its free run parts after 6 ids, corpus NLL 0.25 away), as a 4-bit checkpoint is expected to; the YaRN long set needs this checkpoint's own RoPE table and was not judged. Compute-sanitizer (`memcheck`, `racecheck`, `synccheck`) on the NVFP4 GEMV, the NVFP4 GEMM, the W4A4 quantizer and product and the FP4 MMA tile: 0 errors (one `racecheck` run stalled at its 30-minute cap and was clean when re-run alone, as in 0.3.0).
 
+### Small batches and speculative decoding: receipts of 0.7.0's code
+
+`torclm bench` on `main` at `5475935` (every 0.7.0 task merged; `c3312e0` after it changes a check and the launch entry that check uses, not a serving path), on a DGX Spark on 28 and 29 December 2026, CI idle and nothing else on the GPU, every checkpoint at the engine's defaults (graphs and PDL). Each line is an A-B-B-A, as for 0.6.0 below.
+
+**Speculation off: 0.7.0 against 0.6.0's code** (A = the 0.6.0 build, `18b2877`; B = `5475935`). Nothing is slower beyond its noise (the larger of the two spreads, at least 1 %). One line first read just past it (NVIDIA FP8, 4K first token, cold: +1.6 % against a 1.4 % spread). Measured again alone the same day, it read +0.2 %: noise.
+
+| Workload | `nvidia/Qwen3-8B-NVFP4` | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` | `Qwen/Qwen3-8B`, BF16 |
+| --- | --- | --- | --- | --- |
+| First token, 4K cold (s) | 1.145 → 1.155 | 0.720 → 0.727 | 0.757 → 0.770 (recheck: 0.751 → 0.752) | 0.979 → 0.930 |
+| First token, 4K warm (s) | 0.0649 → 0.0379 | 0.0652 → 0.0488 | 0.0637 → 0.0489 | 0.0815 → 0.0813 |
+| First token, 32K cold (s) | 14.95 → 15.05 | 11.54 → 11.58 | 11.81 → 11.98 (recheck: 11.76 → 11.76) | 13.50 → 13.10 |
+| One request, short (tokens/s) | 38.86 → 40.38 (+3.9 %) | 26.81 → 28.05 (+4.6 %) | 26.80 → 27.72 (+3.4 %) | 14.65 → 14.63 |
+| One request, 4K | 35.98 → 37.37 | 25.36 → 26.52 | 25.38 → 26.49 | 14.12 → 14.12 |
+| One request, 32K | 24.69 → 25.16 | 19.22 → 19.73 | 19.22 → 19.75 | 10.88 → 10.87 |
+| Four requests, short | 119.3 → 159.1 (+33 %) | 102.1 → 110.6 (+8.4 %) | 101.9 → 110.4 (+8.4 %) | 58.12 → 58.10 |
+| Four requests, 4K | 96.4 → 122.4 (+27 %) | 86.0 → 91.7 | 86.2 → 91.3 | 49.46 → 49.56 |
+| Eight requests, short | 189.9 → 307.6 (+62 %) | 183.2 → 212.1 (+16 %) | 183.1 → 211.1 (+15 %) | 111.9 → 112.7 |
+| Eight requests, 1K | 174.2 → 271.4 (+56 %) | 169.3 → 192.7 (+14 %) | 169.2 → 192.9 (+14 %) | 105.3 → 105.3 |
+| Eight requests, 4K | 144.4 → 202.5 (+40 %) | 140.1 → 157.8 (+13 %) | 140.3 → 157.5 (+12 %) | 86.18 → 86.07 |
+
+NVFP4 and FP8 decode rows now run on a tensor-core kernel for 1 to 16 rows ([kernels](kernels.md)); BF16 and `lm_head` stay on the GEMV, so BF16's decode is unchanged. A warm first token is shorter on every quantized checkpoint (−25 % on FP8, −42 % at 4K on NVFP4) because the one uncached row now takes the decode kernels. Targets for small batches: NVFP4 one request at least 0.6.0 − 1 %, four at least +20 %, eight at least +35 %; FP8 and BF16 one request at least 0.6.0 − 1 %: all met.
+
+**Speculation on** (A = off, B = on, the same build; one greedy request alone unless named; tokens/s and the factor):
+
+| Workload | Qwen FP8, n-gram k 4 / k 8 | Qwen FP8, EAGLE-3 k 3 | NVFP4, n-gram k 4 / k 8 | NVFP4, EAGLE-3 k 3 |
+| --- | --- | --- | --- | --- |
+| `code-edit` | 27.5 → 88.3 / 118.4 (3.21× / 4.30×) | 27.6 → 71.4 (2.59×) | 39.1 → 125.8 / 164.5 (3.22× / 4.21×) | 39.1 → 92.9 (2.38×) |
+| `json-extract` | 27.5 → 44.1 / 46.3 (1.61× / 1.69×) | 27.5 → 56.1 (2.04×) | 39.2 → 71.0 / 75.1 (1.81× / 1.91×) | 39.1 → 90.7 (2.32×) |
+| `free-text` | 27.8 → 28.9 / 28.8 (+4.2 % / +3.7 %) | 27.8 → 44.5 (1.60×) | 39.7 → 40.0 / 39.8 (+0.8 % / +0.4 %) | 39.6 → 57.3 (1.44×) |
+| `chat` | | 27.8 → 43.2 (1.56×) | | 39.5 → 53.7 (1.36×) |
+| `code-edit-b4` (four together) | 106.2 → 285.5 / 285.1 (2.69× / 2.68×) | | 151.5 → 399.4 / 400.1 (2.64×) | |
+| `chat-sampled` | 27.6 → 28.9 / 28.9 (+4.8 % / +4.6 %) | | 39.3 → 41.7 / 41.6 (+6.2 % / +5.8 %) | |
+
+NVIDIA FP8 and BF16, n-gram k 8 / EAGLE-3 k 3: `code-edit` 4.21× / 2.58× and 4.37× / 2.96×, `chat` 1.08× / 1.54× and 1.07× / 1.78×, `free-text` 1.00× / 1.49× and 1.01× / 1.83×. Every speculating reply has the plain reply's ids (the CSV's digest; the checks below hold it at 1, 4 and 8 requests and k 1, 3 and 8). Targets: n-gram on FP8, `code-edit` k 8 at least 3× (4.30×), `json-extract` at least 1.4× (1.69×), `free-text` not below −2 % (+3.7 %); EAGLE-3 k 3 `chat` at least +30 % on FP8 (+56 %) and +25 % on NVFP4 (+36 %): all met. One draft pass of EAGLE-3 takes about 3.6 ms, against the 1.5 ms first planned, which was below what reading the drafter's BF16 weights takes; graphing it is for a later release.
+
+**Thinking on**, information: through `torclm serve` with EAGLE-3 k 3 (and `--gpu-memory-utilization 0.5`, which plans the drafter's 0.74 GiB and starts), the four reply prompts with thinking off and on, greedy, up to 1,024 ids. Drafts kept, Qwen FP8 / NVFP4: `chat` 38 % / 35 % off, 35 % / 29 % on; `code-edit` 86 % / 84 % off, 44 % / 43 % on; `free-text` 39 % / 37 % off, 56 % / 38 % on; `json-extract` 61 % / 82 % off, 54 % / 50 % on. A thinking reply starts with reasoning text, which the drafter predicts about as well as chat.
+
+**Checks on the same commit**, twice (the second pass with `CUDA_DISABLE_PTX_JIT=1`), lines identical between the passes, with the pinned EAGLE-3 drafter so its checks run on all four checkpoints: BF16 323 PASS, Qwen FP8 325, NVIDIA FP8 327 (`c3312e0`), NVFP4 325 (`c3312e0`), none failing. Qwen FP8's `03-three-turns` and NVIDIA FP8's E1 line, the diagnosed exceptions of earlier releases, pass on the tensor-core route. `--exact` (the oracle sets, E1, chunked prompts; NVFP4's whole-model identity): all pass on the four checkpoints. W4A4 (`--gemm-a fp4`, decode on the GEMV): 319 PASS. The opt-in configurations, which decode on the GEMV, against their own references: Qwen FP8 BF16 KV with BF16 or FP8 activations and FP8 KV with BF16 activations, NVIDIA FP8 FP8 KV, FP8 KV with FP8 activations and BF16 KV with `fp8:keep=qkv`, all pass. The documented exceptions stay where they were: BF16 weights with an FP8 KV cache (`03-three-turns`, NLL 0.134 against 0.089), and NVIDIA FP8 with BF16 activations and KV (E1 one every 3 steps, 0.0169 against 0.0150). Compute-sanitizer (`memcheck`, `racecheck`, `synccheck`) on the NVFP4 and FP8 tensor-core decode kernels, the device argmax, the fused FP4 quantizer and the W4A4 product: 0 errors.
+
 ## vLLM on the same machine, for information
 
 vLLM is measured once a milestone on the same DGX Spark (GB10), on the day of the milestone's receipts, with the same checkpoints and the workloads above. These figures are information, not a target.
@@ -373,3 +412,20 @@ The vLLM figures above for 4 and 8 requests at 1K and 4K were measured with iden
 | BF16, 4 requests, short / 1K | 57.9 / 57.0 | 58.2 / 56.5 | +0.5 % / −0.9 % |
 
 For NVFP4 the shared column is the same day's run with identical copies, and it differs slightly from the table above because it is a separate run; the Qwen FP8 and BF16 shared columns are the figures of 17 and 8 December. A short prompt does not move; the longer the context and the more requests, the more the copies had been sharing: 12 % at 4 requests and 22 % at 8 requests at 4K on NVFP4. Against TorcLM's figures above, vLLM's lead at 4K shrinks accordingly: on NVFP4 from 1.63 to 1.43 times for 4 requests and from 2.06 to 1.62 times for 8 (against the W4A16 default); Qwen's FP8 checkpoint at 4 requests at 4K is level (82.8 against 83.1 tokens/s for 0.4.0). The methods differ as before (HTTP for vLLM, the engine core for TorcLM).
+
+### Speculative decoding with the same drafters (0.7.0, 29 December 2026)
+
+vLLM 0.36.0 (the latest release that day; official image by digest, offline). The checkpoints were at TorcLM's revisions, with the same EAGLE-3 drafter snapshot. n-gram was set to k 8 with lookups from 4 down to 2, as TorcLM's; EAGLE-3 to k 3. The server ran `--gpu-memory-utilization 0.5 --max-model-len 40960`, everything else at vLLM's defaults. The reply prompts of `torclm bench` were sent as token ids over HTTP, greedy, measured as `torclm bench` measures them (median of 3 after 1). TorcLM's figures are the receipts above.
+
+| Reply (tokens/s) | vLLM, Qwen FP8: off / n-gram / EAGLE-3 | TorcLM, Qwen FP8 | vLLM, NVFP4 | TorcLM, NVFP4 |
+| --- | --- | --- | --- | --- |
+| `code-edit` | 22.5 / 118.0 / 66.1 | 27.5 / 118.4 / 71.4 | 39.1 / 149.8 / 99.8 | 39.1 / 164.5 / 92.9 |
+| `json-extract` | 22.3 / 50.1 / 62.5 | 27.5 / 46.3 / 56.1 | 38.9 / 86.9 / 101.6 | 39.2 / 75.1 / 90.7 |
+| `free-text` | 22.6 / 24.0 / 38.2 | 27.8 / 28.8 / 44.5 | 39.2 / 42.7 / 58.4 | 39.7 / 39.8 / 57.3 |
+| `chat` (EAGLE-3) | 22.6 / 39.4 | 27.8 / 43.2 | 39.1 / 56.7 | 39.5 / 53.7 |
+
+Reading, from the figures alone:
+- With speculation off, TorcLM is 22 % faster on Qwen FP8 at one request and level on NVFP4.
+- n-gram on the code edit gives the same speed on FP8 in both engines; TorcLM is 10 % faster on NVFP4. vLLM gains more where the reply repeats little (free text +6 to +9 %, against TorcLM's 0 to +4 %).
+- EAGLE-3 multiplies vLLM's own speed by 1.45 to 2.9, TorcLM's by 1.36 to 2.6. vLLM leads on NVFP4 by 2-12 % and on Qwen FP8's JSON reply by 11 %. TorcLM's draft pass (3.6 ms, not yet in a CUDA graph) is the likely difference.
+- The computations differ (other kernels; vLLM's NVFP4 runs W4A4), so the table compares speed only.
