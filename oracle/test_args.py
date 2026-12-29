@@ -295,8 +295,12 @@ class LossyOptions(unittest.TestCase):
             fields = generate.option_fields(self.parse(fp8 + gemm_a), here)
             self.assertEqual({k: fields[k] for k in tc}, tc)
         self.rejected(fp8[:3] + ["--attention", "torclm_bf16p"] + fp8[5:], "--decode-route tc")
-        self.rejected(third + ["--gemm-a", "fp4", "--fp4-mma-accumulation", "rz"],
-                      "--decode-route tc")
+        # W4A4 (0.8.0 W2): decode rows on the tc order, prompt rows on FP4 activations.
+        fields = generate.option_fields(
+            self.parse(third + ["--gemm-a", "fp4", "--fp4-mma-accumulation", "rz"]), here)
+        self.assertEqual({k: fields[k] for k in tc}, tc)
+        self.assertEqual(fields["gemm_a"], "fp4")
+        self.rejected(fp8 + ["--gemm-a", "fp4"], "--dequantize-nvfp4")
         self.rejected(third[:-1] + ["gemv"], "invalid choice")
 
     def test_refusals(self):
