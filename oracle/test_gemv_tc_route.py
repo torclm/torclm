@@ -132,6 +132,45 @@ class Order(unittest.TestCase):
             tc.route_small_calls(model, lambda x, w, sp: x, lambda x, w: x)
 
 
+@unittest.skipIf(torch is None, "needs torch")
+class W4A4(unittest.TestCase):
+    def test_w4a4_decode_rows_use_tc_order(self):
+        """generate.py's composition under `--gemm-a fp4 --decode-route tc`: a decode row (16 rows
+        or fewer) is the W4A16 tc route's row on the same dequantized weights and BF16
+        activations; a prompt row (17 or more) keeps W4A4's quantized activations."""
+        import nvfp4_dequantize as nd
+        import w4a4
+        n, k = 16, 4096
+        gen = torch.Generator().manual_seed(5)
+        packed = torch.randint(0, 256, (n, k // 2), generator=gen, dtype=torch.uint8)
+        scale = torch.randint(0x28, 0x48, (n, k // 16), generator=gen,
+                              dtype=torch.uint8).view(torch.float8_e4m3fn)
+        g, a_s = torch.tensor(1.7e-3), torch.tensor(0.021)
+        weight = nd.dequantize_weight("w", packed, scale, g)
+
+        def model():
+            m = torch.nn.Module()
+            m.q_proj = torch.nn.Linear(k, n, bias=False, dtype=torch.bfloat16)
+            with torch.no_grad():
+                m.q_proj.weight.copy_(weight)
+            return m
+
+        a4, a16 = model(), model()
+        for m in (a4, a16):  # the tc route, as generate.py routes it (CPU: the plain model)
+            self.assertEqual(tc.route_small_calls(m, tc.tc_order, lambda x, w: x), 1)
+        self.assertEqual(w4a4.route_linears(a4, "fake", {"q_proj.weight": (
+            packed, scale, g, a_s)}), 1)
+        x = (torch.randn(17, k, generator=gen) * 2).bfloat16()
+        sp = tc.splits(*tc.FUSED["q_proj"])
+        for rows in (1, 16):
+            got = a4.q_proj(x[:rows])
+            self.assertTrue(torch.equal(got, a16.q_proj(x[:rows])), rows)
+            self.assertTrue(torch.equal(got, tc.tc_order(x[:rows], weight, sp)), rows)
+        self.assertTrue(torch.equal(a4.q_proj(x),
+                                    w4a4.w4a4_matmul(x, packed, scale, g, a_s, "fake")))
+        self.assertFalse(torch.equal(a4.q_proj(x)[:1], a16.q_proj(x[:1])))
+
+
 @unittest.skipUnless(GPU, "needs a GPU and Triton")
 class Triton(unittest.TestCase):
     def test_hand_built_cases(self):
