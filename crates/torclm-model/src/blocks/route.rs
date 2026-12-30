@@ -25,10 +25,11 @@ fn tc_bits(format: LinearFormat) -> TcFormats {
     }
 }
 
-/// True when `route` sends the decode rows of NVFP4 weights whose projection asks for FP4
-/// activations (`quantized`, W4A4) to the tensor-core decode kernel, or when they do not ask for
-/// them: W4A4 decode rows take it only under a route naming [`TcFormats::W4A4`] (0.8.0 W3).
-pub(crate) fn w4a4_rows_on_tc(route: LinearRoute, quantized: bool) -> bool {
+/// True when `route` sends NVFP4 decode rows to the tensor-core decode kernel, given whether the
+/// projection asks for FP4 activations (`quantized`, W4A4): unquantized rows under any tc route
+/// (the caller has checked NVFP4 is named), W4A4 rows only under a route naming
+/// [`TcFormats::W4A4`] (0.8.0 W3).
+pub(crate) fn nvfp4_rows_on_tc(route: LinearRoute, quantized: bool) -> bool {
     match route {
         LinearRoute::TcForDecodeRows { formats } => !quantized || formats.contains(TcFormats::W4A4),
         _ => false,

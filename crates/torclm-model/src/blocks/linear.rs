@@ -241,7 +241,7 @@ pub fn linear_launch(
     let kernel = match linear_kernel(rows, route) {
         K::Tc if decode_rows_on_tc(route, format) => match format {
             F::Nvfp4
-                if gemv_tc::accepts(n, k) && super::route::w4a4_rows_on_tc(route, quantized) =>
+                if gemv_tc::accepts(n, k) && super::route::nvfp4_rows_on_tc(route, quantized) =>
             {
                 return LinearLaunch::GemvTcNvfp4;
             }
