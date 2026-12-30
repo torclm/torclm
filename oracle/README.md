@@ -573,6 +573,27 @@ NVIDIA's checkpoint the same with `--gemm-a fp8:keep=qkv` and `kv8a8xqkv`; both 
 (`-yarn4` folders, `-tc-yarn4` tolerances). FP8's opt-in configurations (`kv8`, `a8`, nothing
 on) have no tc references: the engine keeps their decode rows on the FP8 GEMV.
 
+### W4A4 on the tensor-core decode route (0.8.0 W2)
+
+From 0.8.0 the default mode's W4A4 (`--gemm-a fp4` on an NVFP4 checkpoint) runs its decode rows
+on `gemv_tc_nvfp4` too: those rows keep BF16 activations and the dequantized weight (W4A16), so
+they take the same order, the same module, as W4A16's tc route; FP4 activations stay on the
+calls of more than 16 rows. `--exact` W4A4 keeps 0.7.0's GEMV and its references. The W4A4 set
+therefore gets a tc third reference and its route nudge, with `w4a4.py`'s `mma64` order (the
+probed `--fp4-mma-accumulation`, as the 0.6.0 third reference) for the larger calls, routed on
+top of the tc order, teacher-forced from the committed 0.6.0 first reference:
+
+```
+python generate.py --model <snapshot> --dequantize-nvfp4 --kv-cache-dtype fp8 --gemm-a fp4 --fp4-mma-accumulation <probe> --attention torclm_gemm_bf16p --decode-route tc --teacher-forced-from <rev>-bf16p-kv8a4 --out <rev>-bf16p-kv8a4-tc
+python generate.py ... (the same) --nudge-route --out <rev>-bf16p-kv8a4-tc-route
+cargo xtask oracle-tolerances --reference <rev>-bf16p-kv8a4 --second <rev>-bf16p-kv8a4-sdpa --third <rev>-bf16p-kv8a4-tc --widest-pair --corpus-gap-floor --out tolerances-<rev8>-bf16p-kv8a4-tc.json
+cargo xtask oracle-sensitivity --reference <rev>-bf16p-kv8a4 --nudged <rev>-bf16p-kv8a4-nudge --nudged <rev>-bf16p-kv8a4-tc-route --second <rev>-bf16p-kv8a4-sdpa --third <rev>-bf16p-kv8a4-tc --tolerances tolerances-<rev8>-bf16p-kv8a4-tc.json --out tolerances-<rev8>-bf16p-kv8a4-tc.sensitivity.json
+```
+
+With YaRN the same (`-yarn4` folders, `-tc-yarn4` tolerances). `test_gemv_tc_route.py`
+(`test_w4a4_decode_rows_use_tc_order`) checks the composition: a W4A4 decode row equals the
+W4A16 tc row on the same weights, a prompt row keeps the FP4 activations.
+
 ## Long contexts: YaRN
 
 Qwen3 reaches 131,072 positions only with YaRN, a change of the RoPE frequencies (Qwen's model

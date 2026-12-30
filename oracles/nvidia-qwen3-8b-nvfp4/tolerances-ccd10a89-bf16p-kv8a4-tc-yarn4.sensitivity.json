@@ -1,0 +1,532 @@
+{
+  "reference": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8a4-yarn4",
+  "tolerances": "tolerances-ccd10a89-bf16p-kv8a4-tc-yarn4.json",
+  "tolerances_sha256": "fbbdcab16e2ffe1813db0e3af0f49b53d94ab4e9cba99003f0e8fd6ed5f3ba90",
+  "date": "2026-12-29",
+  "share": 0.5,
+  "prompts": [
+    {
+      "prompt": "01-one-line",
+      "gap_shift": 0.625,
+      "top1": 0.35258644819259644,
+      "mean_abs": 0.16536744115276905,
+      "nll": 0.005482169998047192,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.0,
+          "mean_abs": 0.0,
+          "nll": 0.0,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.625,
+          "top1": 0.35258644819259644,
+          "mean_abs": 0.16536744115276905,
+          "nll": 0.005482169998047192,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          15,
+          29,
+          41
+        ],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          5,
+          10,
+          11,
+          12,
+          15,
+          16,
+          17,
+          19,
+          20,
+          22,
+          24,
+          25,
+          26,
+          27,
+          29,
+          31,
+          35,
+          36,
+          38,
+          39,
+          41
+        ]
+      }
+    },
+    {
+      "prompt": "02-long-text",
+      "gap_shift": 1.25,
+      "top1": 1.045639991760254,
+      "mean_abs": 0.7558652148142355,
+      "nll": 0.061258241677436875,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 1.25,
+          "top1": 1.045639991760254,
+          "mean_abs": 0.7558652148142355,
+          "nll": 0.061258241677436875,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.5000002011656761,
+          "top1": 0.22733700275421143,
+          "mean_abs": 0.14792158598710556,
+          "nll": 0.007023223425631109,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          7,
+          9,
+          13,
+          21,
+          22,
+          30,
+          34,
+          37,
+          43,
+          44,
+          48,
+          55,
+          61
+        ],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          0,
+          2,
+          3,
+          7,
+          8,
+          9,
+          13,
+          14,
+          16,
+          19,
+          20,
+          21,
+          22,
+          23,
+          27,
+          30,
+          31,
+          32,
+          34,
+          35,
+          37,
+          42,
+          43,
+          44,
+          45,
+          47,
+          48,
+          50,
+          52,
+          55,
+          56,
+          57,
+          58,
+          60,
+          61,
+          62,
+          63
+        ]
+      }
+    },
+    {
+      "prompt": "03-three-turns",
+      "gap_shift": 0.125,
+      "top1": 0.08104446530342102,
+      "mean_abs": 0.11212742963744643,
+      "nll": 0.013318255736628678,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.125,
+          "top1": 0.049324095249176025,
+          "mean_abs": 0.013679952559806495,
+          "nll": 0.002858190029869815,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.125,
+          "top1": 0.08104446530342102,
+          "mean_abs": 0.11212742963744643,
+          "nll": 0.013318255736628678,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          0,
+          7,
+          12
+        ],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          0,
+          1,
+          6,
+          7,
+          8,
+          12,
+          14
+        ]
+      }
+    },
+    {
+      "prompt": "04-tools",
+      "gap_shift": 0.0,
+      "top1": 0.005346654448658228,
+      "mean_abs": 0.031166573963877786,
+      "nll": 0.00008630173426726537,
+      "over_half": [],
+      "sensitive": false,
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.005346654448658228,
+          "mean_abs": 0.031166573963877786,
+          "nll": 0.00008630173426726537,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.0,
+          "top1": 0.0006864424794912338,
+          "mean_abs": 0.007823383985857357,
+          "nll": 0.000011235082175336548,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [],
+        "min_margin": 5.9999999238643795,
+        "margin_below_at": []
+      }
+    },
+    {
+      "prompt": "05-thinking-on",
+      "gap_shift": 0.2500000298023224,
+      "top1": 0.11374795436859131,
+      "mean_abs": 0.10598570705730893,
+      "nll": 0.004580491443260892,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.0,
+          "mean_abs": 0.0,
+          "nll": 0.0,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.2500000298023224,
+          "top1": 0.11374795436859131,
+          "mean_abs": 0.10598570705730893,
+          "nll": 0.004580491443260892,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          58
+        ],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          4,
+          5,
+          6,
+          7,
+          8,
+          10,
+          11,
+          12,
+          18,
+          19,
+          26,
+          30,
+          39,
+          42,
+          51,
+          52,
+          53,
+          54,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63
+        ]
+      }
+    },
+    {
+      "prompt": "06-thinking-off",
+      "gap_shift": 0.25,
+      "top1": 0.15546417236328125,
+      "mean_abs": 0.07718240310216509,
+      "nll": 0.0001760893106060868,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.0027537792921066284,
+          "mean_abs": 0.0016447371362071288,
+          "nll": 0.00004302780143916607,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.25,
+          "top1": 0.15546417236328125,
+          "mean_abs": 0.07718240310216509,
+          "nll": 0.0001760893106060868,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          0,
+          11
+        ],
+        "min_margin": 0.125,
+        "margin_below_at": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          8,
+          11,
+          12,
+          15,
+          20,
+          31,
+          34,
+          38,
+          39,
+          40,
+          41,
+          42,
+          44,
+          45,
+          46,
+          50,
+          51,
+          52,
+          59,
+          61
+        ]
+      }
+    },
+    {
+      "prompt": "07-french-chinese",
+      "gap_shift": 1.0,
+      "top1": 0.4666622281074524,
+      "mean_abs": 0.16746368655515276,
+      "nll": 0.006334623209562018,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: another top-1",
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.001059219241142273,
+          "mean_abs": 0.004170844519990169,
+          "nll": 0.000011440043635957409,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 1.0,
+          "top1": 0.4666622281074524,
+          "mean_abs": 0.16746368655515276,
+          "nll": 0.006334623209562018,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [
+          0,
+          4,
+          5,
+          9,
+          17,
+          42,
+          54
+        ],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          8,
+          9,
+          16,
+          17,
+          18,
+          19,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          30,
+          31,
+          32,
+          33,
+          35,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          47,
+          49,
+          50,
+          51,
+          54,
+          55,
+          56,
+          58,
+          62
+        ]
+      }
+    },
+    {
+      "prompt": "08-code-emoji-literal",
+      "gap_shift": 0.2500000596046448,
+      "top1": 0.07170349359512329,
+      "mean_abs": 0.06961479284845475,
+      "nll": 0.00138255787224828,
+      "over_half": [],
+      "sensitive": true,
+      "by": [
+        "references: margin below the widest gap"
+      ],
+      "per_nudge": [
+        {
+          "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+          "gap_shift": 0.0,
+          "top1": 0.02672962099313736,
+          "mean_abs": 0.014843480736449883,
+          "nll": 3.5576594630271074e-6,
+          "over_half": []
+        },
+        {
+          "nudge": "route: decode rows on the GEMV order",
+          "gap_shift": 0.2500000596046448,
+          "top1": 0.07170349359512329,
+          "mean_abs": 0.06961479284845475,
+          "nll": 0.00138255787224828,
+          "over_half": []
+        }
+      ],
+      "references": {
+        "top1_differs_at": [],
+        "min_margin": 0.0,
+        "margin_below_at": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          8,
+          9,
+          10,
+          11,
+          13,
+          14,
+          19,
+          20,
+          21,
+          28,
+          35
+        ]
+      }
+    }
+  ],
+  "nudges": [
+    {
+      "nudge": "rope inv_freq[0] + 1 FP32 ulp",
+      "nudged": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8a4-yarn4-nudge",
+      "against": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8a4-yarn4"
+    },
+    {
+      "nudge": "route: decode rows on the GEMV order",
+      "nudged": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8a4-yarn4-tc-route",
+      "against": "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8a4-yarn4-tc"
+    }
+  ],
+  "reference_criterion": {
+    "others": [
+      "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8a4-yarn4-sdpa",
+      "ccd10a893cbca613259517c3efe08e151ddf2b8e-bf16p-kv8a4-yarn4-tc"
+    ],
+    "widest_gap": 5.645912259817123
+  }
+}
