@@ -166,6 +166,9 @@ impl Session<'_> {
             d.time.0 += passes as u64;
             d.time.1 += started.elapsed().as_secs_f64();
             self.graphs.chain_replays += 1;
+            if rows.iter().any(|r| r.drafts != rows[0].drafts) {
+                self.graphs.chain_uneven += 1;
+            }
         }
         Ok(out)
     }

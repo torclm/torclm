@@ -70,6 +70,8 @@ pub(super) struct Graphs {
     pub(super) chain_off: bool,
     /// Chains that replayed their graphs.
     pub(super) chain_replays: u64,
+    /// Of those, chains whose requests drafted different counts (padding rows inside a pass).
+    pub(super) chain_uneven: u64,
 }
 
 impl Graphs {
@@ -86,7 +88,7 @@ impl Graphs {
         let max_splits = max_splits(shape.heads, scratch);
         let keys = DecodeGraphs::keys(options.max_running, options.step_rows, max_splits, weights);
         let chain_keys = if drafter {
-            ChainKey::keys(options.max_running)
+            ChainKey::keys(options.max_running, max_splits)
         } else {
             Vec::new()
         };
@@ -111,6 +113,7 @@ impl Graphs {
             chain_keys,
             chain_off: false,
             chain_replays: 0,
+            chain_uneven: 0,
         }
     }
 
@@ -369,6 +372,12 @@ impl Session<'_> {
         )
     }
 
+    /// For checks only: the replayed chains whose requests drafted different counts.
+    #[doc(hidden)]
+    pub fn chain_uneven(&self) -> u64 {
+        self.graphs.chain_uneven
+    }
+
     /// For checks only: the steps that replayed a graph so far.
     #[doc(hidden)]
     pub fn replays(&self) -> u64 {
@@ -469,8 +478,9 @@ mod tests {
 
     #[test]
     fn memory_plan_counts_chain_graphs() {
-        // 0.8.0 W5: with a drafter open, the draft chain's pass graphs (both ids, each row
-        // bucket: 1, 2, 4, 8 at 8 running) are reserved beside the 40 decode graphs.
+        // 0.8.0 W5: with a drafter open, the draft chain's pass graphs (each row bucket: 1, 2,
+        // 4, 8 at 8 running, both ids, each of the 8 split buckets) are reserved beside the 40
+        // decode graphs.
         let shape = ModelShape {
             hidden: 4096,
             layers: 36,
@@ -485,14 +495,14 @@ mod tests {
         options.max_running = 8;
         let plain = Graphs::planned(&options, &shape, WeightFormat::Bf16, false);
         let drafting = Graphs::planned(&options, &shape, WeightFormat::Bf16, true);
-        assert_eq!(drafting.chain_keys.len(), 8);
-        assert_eq!(drafting.reserved(), (40 + 8) * GRAPH_BYTES_EACH);
+        assert_eq!(drafting.chain_keys.len(), 64);
+        assert_eq!(drafting.reserved(), (40 + 64) * GRAPH_BYTES_EACH);
         assert_eq!(plain.reserved(), 40 * GRAPH_BYTES_EACH);
         // Turned on later (a check), they are held to the same reserve.
         options.launch.graphs = false;
         let mut later = Graphs::planned(&options, &shape, WeightFormat::Bf16, true);
         assert_eq!(later.reserved(), 0);
         later.want(true);
-        assert_eq!(later.reserved(), (40 + 8) * GRAPH_BYTES_EACH);
+        assert_eq!(later.reserved(), (40 + 64) * GRAPH_BYTES_EACH);
     }
 }

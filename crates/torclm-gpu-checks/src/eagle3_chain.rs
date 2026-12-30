@@ -152,6 +152,32 @@ pub fn identity(
             );
         }
     }
+    // Uneven drafts forced: request 0 stops 6 ids in, so its last steps draft fewer than k 3
+    // beside three requests still at 3 (its chain ends before theirs: padding rows inside a
+    // pass). The graphed run must replay such chains, and equal the eager run.
+    if long.len() >= 4 {
+        let mut options = vec![request.clone(); 4];
+        options[0].max_tokens = Some(6);
+        let uneven = session.chain_uneven();
+        session.set_chain_graphs_off(false);
+        let graphed = logged(session, Some(eagle(model, 3)), &long[..4], &options)?;
+        let replayed_uneven = session.chain_uneven() - uneven;
+        session.set_chain_graphs_off(true);
+        let eager = logged(session, Some(eagle(model, 3)), &long[..4], &options)?;
+        session.set_chain_graphs_off(false);
+        if graphed.0 != eager.0 || graphed.1 != eager.1 {
+            failures.push("uneven drafts: the graphed run differs from the eager run".to_string());
+        }
+        if replayed_uneven == 0 {
+            failures.push("uneven drafts: no uneven chain was replayed".to_string());
+        }
+        println!(
+            "INFO {CHAIN_EQ}: uneven drafts (request 0 capped at 6 ids), k 3, 4 requests: {} \
+             steps, {} chains replayed, {replayed_uneven} of them uneven",
+            graphed.0.len(),
+            graphed.2
+        );
+    }
     if failures.is_empty() {
         Ok(())
     } else {
@@ -358,6 +384,17 @@ pub fn timing(gpu: &Gpu, session: &mut Session<'_>, prompt: &[u32]) -> Result<()
             share(g2 / 2.0)
         ),
         _ => println!("INFO {TIMING}: graphed: no chain graph (graphs off)"),
+    }
+    if graphed {
+        session.draft_chain(&[row(3)]).map_err(text)?;
+        let head = session.draft_head_ref().ok_or("no drafter")?;
+        let (stage, host) = head.last_chain_host();
+        println!(
+            "INFO {TIMING}: graphed k 3 chain, host before its wait: {:.3} ms, of which staging \
+             {:.3} ms (two passes)",
+            host * 1e3,
+            stage * 1e3
+        );
     }
     Ok(())
 }

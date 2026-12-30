@@ -116,6 +116,8 @@ pub struct DraftHead {
     /// The graphed chain's own step inputs and decode scratch (0.8.0 W5): its passes are staged
     /// here, never in the target's workspace.
     chain_batch: DeviceBatch,
+    /// The host's seconds in the last graphed chain (staging, all), for the timing check.
+    chain_host: (f64, f64),
     load: LoadStats,
 }
 
@@ -255,6 +257,7 @@ impl DraftHead {
             buffers,
             inputs,
             chain_batch,
+            chain_host: (0.0, 0.0),
             load: loaded.stats,
         })
     }
