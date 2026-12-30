@@ -20,7 +20,7 @@
 //! - `gemv_tc_fp8_planted_*`: warp order swapped, next super-chunk's scale cell, neighbour B
 //!   fragment, and (at four blocks a tile) the ranks' sums reversed.
 //! - `gemv_tc_fp8_refuses_bad_shapes`, `fp8_at_splits_refuses_bad_split` and
-//!   `fp8_at_splits_refuses_split_not_dividing_k` (explicit split counts, as NVFP4's),
+//!   `fp8_at_splits_refuses_splits_k_cannot_feed` (explicit split counts, as NVFP4's),
 //!   `gemv_tc_fp8_bench`.
 
 mod bench;
@@ -86,8 +86,8 @@ pub(super) fn all() -> Vec<Check> {
             refusals::fp8_at_splits_refuses_bad_split,
         ),
         (
-            "fp8_at_splits_refuses_split_not_dividing_k",
-            refusals::fp8_at_splits_refuses_split_not_dividing_k,
+            "fp8_at_splits_refuses_splits_k_cannot_feed",
+            refusals::fp8_at_splits_refuses_splits_k_cannot_feed,
         ),
         ("gemv_tc_fp8_bench", bench::gemv_tc_fp8_bench),
     ]

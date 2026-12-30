@@ -296,7 +296,8 @@ async fn whole(
                 let word = finish_word(ending, finish);
                 if ending == Ending::StopString {
                     // The counts come with the engine's end of the cancelled request: the line
-                    // waits for them, the reply does not.
+                    // waits for them, the reply does not. A shutdown may drop this task before the
+                    // end arrives, and with it the line: a log line only, the reply is sent.
                     tokio::spawn(async move {
                         log.spec(await_spec_after_stop(&mut events, completion_tokens).await);
                         log.ended(word, 200, prompt_tokens, completion_tokens);

@@ -193,7 +193,7 @@ pub(super) fn fp8_at_splits_refuses_bad_split(gpu: &Gpu, _scratch: &Path) -> Res
 /// Split counts of the entry set that `k` cannot feed: 2 and 4 at `k` 1,024 (eight
 /// super-chunks; 2 or 4 blocks of eight warps would leave warps without one). Each gives
 /// `KernelLaunch`, nothing launched, the output kept; 1 at the same `k` launches.
-pub(super) fn fp8_at_splits_refuses_split_not_dividing_k(
+pub(super) fn fp8_at_splits_refuses_splits_k_cannot_feed(
     gpu: &Gpu,
     _scratch: &Path,
 ) -> Result<(), String> {
