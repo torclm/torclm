@@ -68,6 +68,26 @@ pub fn together(
     options: &RequestOptions,
     shape: Shape,
 ) -> Result<Run, String> {
+    let each = vec![options.clone(); arrivals.len()];
+    together_each(session, spec, arrivals, &each, shape)
+}
+
+/// [`together`] with each request's own options (`options[i]` for `arrivals[i]`; 0.8.0 W5's
+/// greedy and sampled requests side by side).
+pub fn together_each(
+    session: &mut Session<'_>,
+    spec: Option<SpecConfig>,
+    arrivals: &[Arrival<'_>],
+    options: &[RequestOptions],
+    shape: Shape,
+) -> Result<Run, String> {
+    if options.len() != arrivals.len() {
+        return Err(format!(
+            "{} requests, {} options",
+            arrivals.len(),
+            options.len()
+        ));
+    }
     let rows = session.max_rows();
     let config = EngineConfig {
         max_running: MAX_RUNNING,
@@ -86,7 +106,10 @@ pub fn together(
     loop {
         for (i, a) in arrivals.iter().enumerate() {
             if a.at_step == step {
-                live.push((i, submit(&mut core, i as u64, a.prompt, options.clone())?));
+                live.push((
+                    i,
+                    submit(&mut core, i as u64, a.prompt, options[i].clone())?,
+                ));
             }
         }
         let pending = arrivals.iter().any(|a| a.at_step > step);
