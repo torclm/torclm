@@ -111,6 +111,9 @@ pub struct Session<'g> {
     last_phases: Option<StepPhases>,
     /// The EAGLE-3 draft head, when one was opened with the model (0.7.0 V11).
     drafter: Option<Drafter>,
+    /// For checks: the token ids of every step's rows (a verify step's drafts among them),
+    /// when recording.
+    token_log: Option<Vec<Vec<u32>>>,
 }
 
 impl<'g> Session<'g> {
@@ -183,8 +186,13 @@ impl<'g> Session<'g> {
                 options.max_running,
             ));
         }
-        request.graphs =
-            Graphs::planned(options, family.shape(), family.weight_format()).reserved();
+        request.graphs = Graphs::planned(
+            options,
+            family.shape(),
+            family.weight_format(),
+            drafter.is_some(),
+        )
+        .reserved();
         let available = mem_available_bytes()?;
         // The host's figure first: a run it refuses is not worth a probe.
         plan(available, options.reserve, request)?;
@@ -237,7 +245,7 @@ impl<'g> Session<'g> {
             a8_bytes(family.as_ref(), options),
         );
         request.graphs =
-            Graphs::planned(options, family.shape(), family.weight_format()).reserved();
+            Graphs::planned(options, family.shape(), family.weight_format(), false).reserved();
         let plan = plan(mem_available_bytes()?, options.reserve, request)?;
         let load = LoadStats {
             bytes: 0,
@@ -318,7 +326,12 @@ impl<'g> Session<'g> {
             None => None,
         };
         let mut session = Session {
-            graphs: Graphs::planned(options, family.shape(), family.weight_format()),
+            graphs: Graphs::planned(
+                options,
+                family.shape(),
+                family.weight_format(),
+                drafter.is_some(),
+            ),
             gpu,
             family,
             arena,
@@ -334,6 +347,7 @@ impl<'g> Session<'g> {
             phase_timing: false,
             last_phases: None,
             drafter,
+            token_log: None,
         };
         session.capture_graphs(observe);
         Ok(session)
@@ -495,6 +509,9 @@ impl Step for Session<'_> {
         // Every step ends with the greedy choice on the device (`torclm_model::greedy_choice`,
         // eager or in the replayed graph): only its words cross, and the logits when asked.
         let rows = batch.logit_rows().len();
+        if let Some(log) = &mut self.token_log {
+            log.push(batch.rows().iter().map(|r| r.token).collect());
+        }
         let started = Instant::now();
         let (mut staged, mut launched) = (started, started);
         let replayed = if self.phase_timing {
@@ -543,6 +560,13 @@ impl Step for Session<'_> {
 
     fn draft(&mut self, pass: &crate::spec::DraftPass) -> Result<Vec<Option<u32>>, EngineError> {
         self.draft_pass(pass)
+    }
+
+    fn draft_chain(
+        &mut self,
+        rows: &[torclm_model::draft::ChainRow],
+    ) -> Result<Option<Vec<Vec<Option<u32>>>>, EngineError> {
+        self.draft_chain_graphed(rows)
     }
 
     fn capacity(&self) -> usize {

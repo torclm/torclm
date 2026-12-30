@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use torclm_gpu::{Gpu, Region};
-use torclm_model::draft::DraftHead;
+use torclm_model::draft::{ChainRow, DraftHead};
 use torclm_model::eagle3::{Eagle3Checkpoint, Embedding};
 use torclm_model::{Family, WeightMap, Workspace};
 
@@ -134,6 +134,56 @@ impl Session<'_> {
         d.time.0 += 1;
         d.time.1 += started.elapsed().as_secs_f64();
         Ok(drafts)
+    }
+
+    /// The step's chain on the draft head's captured pass graphs (0.8.0 W5, `Step::draft_chain`):
+    /// `None` when they are not captured (graphs off, no drafter), turned off by a check, or have
+    /// no bucket for the chain.
+    pub(super) fn draft_chain_graphed(
+        &mut self,
+        rows: &[ChainRow],
+    ) -> Result<Option<Vec<Vec<Option<u32>>>>, EngineError> {
+        let (Some(d), Some(graphs)) = (self.drafter.as_mut(), self.graphs.chain.as_ref()) else {
+            return Ok(None);
+        };
+        if self.graphs.chain_off {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let embed = match &d.shared_embed {
+            Some(region) => Some(
+                self.arena
+                    .view_as::<torclm_kernels::Bf16>(self.gpu, region)
+                    .map_err(torclm_model::ModelError::from)?,
+            ),
+            None => None,
+        };
+        let out = d
+            .head
+            .chain(self.gpu, &self.kernels, graphs, embed.as_deref(), rows)?;
+        if out.is_some() {
+            let passes = rows.iter().map(|r| r.drafts).max().unwrap_or(1) - 1;
+            d.time.0 += passes as u64;
+            d.time.1 += started.elapsed().as_secs_f64();
+            self.graphs.chain_replays += 1;
+        }
+        Ok(out)
+    }
+
+    /// For checks only: records the token ids of every step's rows from now on (`on`), or stops
+    /// (and forgets them).
+    #[doc(hidden)]
+    pub fn set_token_log(&mut self, on: bool) {
+        self.token_log = on.then(Vec::new);
+    }
+
+    /// For checks only: the token ids recorded so far, one list a step (emptied).
+    #[doc(hidden)]
+    pub fn take_token_log(&mut self) -> Vec<Vec<u32>> {
+        self.token_log
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// The draft passes run since the drafter opened and their wall-clock seconds (`(0, 0.0)`

@@ -144,3 +144,58 @@ pub fn range_mut<T: DeviceCopy + AnyBitPattern>(
         _parent: PhantomData,
     })
 }
+
+/// The whole of `buffer` seen as values of `U` (0.8.0 W5: a `u32` id table read by the BF16 row
+/// gather as pairs of BF16 words, which it copies bit for bit), sharing its memory as [`prefix`]
+/// does. Refused when its bytes are not a whole number of `U`, or its address is not aligned
+/// for `U`.
+pub fn cast<T: DeviceCopy + AnyBitPattern, U: DeviceCopy + AnyBitPattern>(
+    buffer: &DeviceBuffer<T>,
+) -> Result<Prefix<'_, U>, GpuError> {
+    Ok(Prefix {
+        buffer: view_as(buffer)?,
+        _parent: PhantomData,
+    })
+}
+
+/// [`cast`], to write through.
+pub fn cast_mut<T: DeviceCopy + AnyBitPattern, U: DeviceCopy + AnyBitPattern>(
+    buffer: &mut DeviceBuffer<T>,
+) -> Result<PrefixMut<'_, U>, GpuError> {
+    Ok(PrefixMut {
+        buffer: view_as(buffer)?,
+        _parent: PhantomData,
+    })
+}
+
+/// The whole of `buffer` as values of `U`, or the refusal.
+fn view_as<T: DeviceCopy + AnyBitPattern, U: DeviceCopy + AnyBitPattern>(
+    buffer: &DeviceBuffer<T>,
+) -> Result<DeviceBuffer<U>, GpuError> {
+    let bytes = buffer.num_bytes();
+    let elem = size_of::<U>();
+    if elem == 0
+        || !bytes.is_multiple_of(elem)
+        || !buffer.cu_deviceptr().is_multiple_of(align_of::<U>() as u64)
+    {
+        return Err(GpuError::KernelLaunch {
+            kernel: "cast",
+            detail: format!(
+                "a buffer of {bytes} bytes at {:#x} is not a whole number of {elem}-byte values",
+                buffer.cu_deviceptr()
+            ),
+        });
+    }
+    let driver = || GpuError::driver("viewing a buffer as another type");
+    let storage = buffer.storage().slice_bytes(0, bytes).map_err(driver())?;
+    // SAFETY: the contract of `from_storage_copy`, point by point.
+    // - Initialization and validity: `U: AnyBitPattern` makes every byte pattern a valid `U`.
+    // - Validity across aliases: `buffer`'s values stay valid whatever a write through the view
+    //   leaves, because `T: AnyBitPattern` too.
+    // - `storage` is the whole allocation of `buffer`, `bytes / elem` values of `U`, at an address
+    //   aligned for `U` (checked above; the constructor checks both again).
+    // - Raw accesses obey the access-exclusion contract: the view shares the allocation's access
+    //   tracker, so launches through either handle are ordered as for one buffer.
+    // Ownership: a reference-counted handle, as in `view`; dropping it frees nothing.
+    unsafe { DeviceBuffer::<U>::from_storage_copy(storage, bytes / elem) }.map_err(driver())
+}

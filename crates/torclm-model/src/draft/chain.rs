@@ -1,0 +1,392 @@
+//! The graphed EAGLE-3 chain (0.8.0 W5).
+//!
+//! Between the plan and the verify step, draft `j + 1` of each speculating request runs one pass
+//! after draft `j`'s, with draft `j`'s id (`core::spec`'s chain). Eager, each pass uploads its
+//! batch, launches about thirty kernels and waits for its ids, so a chain of k − 1 passes waits
+//! k − 1 times. Graphed, a pass is one captured graph, and the passes follow each other on the
+//! stream with no wait: pass `j + 1` takes its ids from pass `j`'s argmax words on the device
+//! ([`PassIds::Mapped`], through the id table of `inputs`), and the words of every pass are
+//! read once, at the end.
+//!
+//! **The keys.** A pass's launches depend on its rows (filled to a row bucket, as the decode
+//! steps are: `row_bucket`) and on where its ids come from: the first chained pass reads the
+//! staged ids (the frontier's drafts, [`PassIds::Staged`]), the others the mapped ones. So one
+//! graph a ([`ChainKey`]) pair: 2 × the row buckets (8 at `max_running` 8), whatever k. The
+//! chain is these graphs replayed in turn, each after its pass's inputs are staged (positions,
+//! tables and slots change from pass to pass; the staging is stream-ordered and does not wait).
+//! The decode attention runs the scratch's widest grid in every key: a grid wider than a row's
+//! context is bit-neutral (`attention_decode::split_bucket`), so the key needs no split bucket.
+//!
+//! **Rows.** Row `i` of every pass is the same request, so pass `j + 1`'s row `i` reads pass
+//! `j`'s word `i`. A request whose chain is shorter than the longest (the budget gave it fewer
+//! drafts) is a padding row in the passes past its own: a row of the padding request on the
+//! padding blocks, which writes nothing a request reads. Padding rows read slot 0 (any slot:
+//! reading changes nothing) and keep nothing.
+//!
+//! **Bits.** A real row of a graphed pass computes what the same row of the eager pass computes:
+//! the same launches over the same values, its row count padded within the same route
+//! (`padding`: 1 stays 1, 2 to 16 stay on the batched GEMV), its ids the same target ids (the
+//! table holds `i + d2t[i]`; the gather copies them), its grid wider (bit-neutral). A draft that
+//! is not finite stops its request's chain, as the eager chain does: the host reads the passes
+//! after it and drops them (the device kept running the row with the id it had).
+
+use std::collections::BTreeMap;
+
+use cuda_core::DeviceBuffer;
+use torclm_gpu::{BakedGraph, Fingerprint, Gpu, capture_baked, cast, cast_mut, prefix, range_mut};
+use torclm_kernels::Bf16;
+use torclm_kernels::attention_decode::{check_decode_grid, max_splits};
+use torclm_kernels::registry::Kernels;
+
+use super::inputs::{KEEP, MAX_CHAIN_PASSES};
+use super::{DraftHead, PassBatch, shape_error};
+use crate::graphs::KernelChoice;
+use crate::{
+    KvDtype, ModelError, PADDING_REQUEST, RequestId, Row, RowKind, SeqBlocks, StepBatch,
+    row_buckets,
+};
+
+/// Where a pass's token ids come from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum PassIds {
+    /// The staged batch's ids (an eager pass, or the chain's first: the frontier's drafts).
+    Staged,
+    /// The target ids of the last pass's argmax words, on the device (a chained pass).
+    Mapped,
+}
+
+/// The shape of a captured chain pass: its rows (a row bucket) and where its ids come from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct ChainKey {
+    /// Rows, padding rows included.
+    pub rows: usize,
+    /// Where its ids come from.
+    pub ids: PassIds,
+}
+
+impl ChainKey {
+    /// Every key a session of `max_running` requests can need: each row bucket, both ids.
+    pub fn keys(max_running: usize) -> Vec<ChainKey> {
+        row_buckets(max_running)
+            .into_iter()
+            .flat_map(|rows| [PassIds::Staged, PassIds::Mapped].map(|ids| ChainKey { rows, ids }))
+            .collect()
+    }
+}
+
+/// One request's chain: its first chained row at `start` (the verify step's first row, the
+/// position of its last token) with the frontier's draft `first`, `drafts` drafts in all
+/// (`drafts − 1` chained passes), its output kept in `slot`, its block table `table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainRow {
+    /// The request.
+    pub request: RequestId,
+    /// Its draft slot.
+    pub slot: usize,
+    /// The position of its first chained row.
+    pub start: usize,
+    /// Its drafts, the frontier's included.
+    pub drafts: usize,
+    /// The frontier's draft: the id of its first chained row.
+    pub first: u32,
+    /// Its block table.
+    pub table: Vec<u32>,
+}
+
+/// The captured chain passes of a draft head, for one [`KernelChoice`].
+pub struct ChainGraphs {
+    choice: KernelChoice,
+    graphs: BTreeMap<ChainKey, BakedGraph>,
+}
+
+impl ChainGraphs {
+    /// Graphs captured.
+    pub fn len(&self) -> usize {
+        self.graphs.len()
+    }
+
+    /// Whether none was captured.
+    pub fn is_empty(&self) -> bool {
+        self.graphs.is_empty()
+    }
+
+    /// The captured keys, in order.
+    pub fn captured(&self) -> impl Iterator<Item = ChainKey> + '_ {
+        self.graphs.keys().copied()
+    }
+
+    /// The bucket a chain of `rows` requests replays under, if both its graphs were captured.
+    pub fn bucket(&self, rows: usize, max_running: usize) -> Option<usize> {
+        let rows = crate::row_bucket(rows, max_running)?;
+        [PassIds::Staged, PassIds::Mapped]
+            .iter()
+            .all(|&ids| self.graphs.contains_key(&ChainKey { rows, ids }))
+            .then_some(rows)
+    }
+}
+
+impl DraftHead {
+    /// The decode grid of every chain pass: the widest the chain's scratch holds.
+    fn chain_splits(&self) -> Result<usize, ModelError> {
+        let scratch = self.chain_batch.decode_scratch()?.len();
+        Ok(max_splits(self.shape.heads, scratch))
+    }
+
+    /// Stages pass `rows` (filled to its bucket) into the chain's step inputs, with its slots
+    /// and which slot each row keeps (`scatter`): the checks of `Workspace::upload_batch`
+    /// first, then the copies, queued and not waited for.
+    fn stage_chain_pass(
+        &mut self,
+        gpu: &Gpu,
+        batch: &StepBatch,
+        slots: &[u32],
+        scatter: &[u32],
+    ) -> Result<(), ModelError> {
+        let splits = self.chain_splits()?;
+        let end = batch.rows().iter().map(|r| r.position as usize + 1).max();
+        let scratch = self.chain_batch.decode_scratch()?.len();
+        check_decode_grid(
+            end.unwrap_or(0),
+            splits,
+            max_splits(self.shape.heads, scratch),
+        )
+        .map_err(|detail| shape_error(format!("a chain pass's grid: {detail}")))?;
+        let pool = self.kv.slots();
+        batch.check_fits(pool.planned)?;
+        batch.check_tokens(self.shape.vocab)?;
+        if batch.rows().len() > self.dims.slots {
+            return Err(shape_error(format!(
+                "a chain pass of {} rows; it holds {}",
+                batch.rows().len(),
+                self.dims.slots
+            )));
+        }
+        if let Some(x) = slots.iter().find(|&&x| x as usize >= self.dims.slots) {
+            return Err(shape_error(format!("slot {x} of {}", self.dims.slots)));
+        }
+        self.chain_batch
+            .replace(gpu, batch, pool, (self.shape.max_positions, Some(splits)))?;
+        let rows: Vec<u32> = (0..batch.rows().len() as u32).collect();
+        self.inputs.stage(gpu, false, slots, &rows, scatter)
+    }
+
+    /// Lists everything a chain pass reads or writes: the drafter's arena, the target's
+    /// embedding table when it is shared, the draft KV pool, the pass's buffers, the chain's
+    /// step inputs and scratch, the index inputs and tables, the RoPE table.
+    fn chain_fingerprint<'a>(
+        &'a self,
+        target_embed: Option<&'a DeviceBuffer<Bf16>>,
+    ) -> Fingerprint<'a> {
+        let mut fp = Fingerprint::new();
+        fp.arena(&self.arena);
+        if let Some(e) = target_embed {
+            fp.buffer(e);
+        }
+        self.kv.fingerprint(&mut fp);
+        self.buffers.fingerprint(&mut fp);
+        self.chain_batch.fingerprint(&mut fp);
+        self.inputs.fingerprint(&mut fp);
+        fp.buffer(&self.rope);
+        fp
+    }
+
+    /// A pass of `rows` padding rows: what a capture stages. It writes only the padding blocks
+    /// and keeps no slot.
+    fn padding_pass(&self, rows: usize) -> Result<StepBatch, ModelError> {
+        let padding = self.kv.padding();
+        let all = (0..rows as u32)
+            .map(|position| Row {
+                request: PADDING_REQUEST,
+                position,
+                token: 0,
+                kind: RowKind::Decode,
+            })
+            .collect();
+        Ok(StepBatch::with_tables(
+            all,
+            Vec::new(),
+            vec![SeqBlocks {
+                request: PADDING_REQUEST,
+                blocks: padding.table(),
+            }],
+        )?)
+    }
+
+    /// Captures a graph of one chain pass for each of `keys`, for the kernel choice of
+    /// `kernels`: per key, a pass of padding rows is staged, launched once eagerly (a warm-up),
+    /// then its launches are recorded ([`DraftHead::launch`], the eager pass's body). Stops at
+    /// the first error, dropping what it captured. `target_embed` is the target's embedding
+    /// table when the drafter shares it.
+    pub fn capture_chain(
+        &mut self,
+        gpu: &Gpu,
+        kernels: &Kernels,
+        target_embed: Option<&DeviceBuffer<Bf16>>,
+        keys: &[ChainKey],
+    ) -> Result<ChainGraphs, ModelError> {
+        let choice = KernelChoice::of(kernels, KvDtype::Bf16);
+        let mut graphs = BTreeMap::new();
+        for &key in keys {
+            if key.rows == 0 || key.rows > self.dims.slots {
+                return Err(shape_error(format!(
+                    "a chain key of {} rows; the head holds {}",
+                    key.rows, self.dims.slots
+                )));
+            }
+            let batch = self.padding_pass(key.rows)?;
+            self.stage_chain_pass(
+                gpu,
+                &batch,
+                &vec![0; key.rows],
+                &vec![KEEP; self.dims.slots],
+            )?;
+            let rows = (key.rows, key.rows);
+            // The warm-up, then the recording of the same launches.
+            self.launch(
+                gpu,
+                kernels,
+                PassBatch::Chain,
+                None,
+                key.ids,
+                target_embed,
+                rows,
+            )?;
+            let baked = self.chain_fingerprint(target_embed).into_baked();
+            let graph = capture_baked(gpu.stream(), baked, |_| {
+                self.launch(
+                    gpu,
+                    kernels,
+                    PassBatch::Chain,
+                    None,
+                    key.ids,
+                    target_embed,
+                    rows,
+                )
+            })?;
+            graphs.insert(
+                key,
+                graph.named(format!("draft chain rows {} ids {:?}", key.rows, key.ids)),
+            );
+        }
+        Ok(ChainGraphs { choice, graphs })
+    }
+
+    /// The chain of `rows` (one a speculating request, in a fixed order) on `graphs`: each
+    /// chained pass staged and its graph replayed, with no wait, then the words of every pass
+    /// read once. For each row, its drafts after the first (`drafts − 1` of them), the target
+    /// id or `None` where a draft is not finite (the host stops the request's drafts there).
+    /// `None` (nothing launched) when `graphs` has no bucket for the rows, or the chain is
+    /// longer than [`MAX_CHAIN_PASSES`]: the caller runs it eager. Refused when `kernels`
+    /// launch another [`KernelChoice`] than the graphs were captured for, or an allocation they
+    /// baked in has moved.
+    pub fn chain(
+        &mut self,
+        gpu: &Gpu,
+        kernels: &Kernels,
+        graphs: &ChainGraphs,
+        target_embed: Option<&DeviceBuffer<Bf16>>,
+        rows: &[ChainRow],
+    ) -> Result<Option<Vec<Vec<Option<u32>>>>, ModelError> {
+        let longest = rows.iter().map(|r| r.drafts).max().unwrap_or(0);
+        let passes = longest.saturating_sub(1);
+        let slots = self.dims.slots;
+        let Some(bucket) = graphs.bucket(rows.len(), slots) else {
+            return Ok(None);
+        };
+        if passes == 0 || passes > MAX_CHAIN_PASSES {
+            return Ok(None);
+        }
+        let now = KernelChoice::of(kernels, KvDtype::Bf16);
+        if now != graphs.choice {
+            return Err(shape_error(format!(
+                "the chain graphs were captured for {:?}; the kernels now launch {now:?}",
+                graphs.choice
+            )));
+        }
+        let padding = self.kv.padding();
+        for j in 1..=passes {
+            let mut all = Vec::with_capacity(bucket);
+            let mut tables: Vec<SeqBlocks> = Vec::new();
+            let mut source = Vec::with_capacity(bucket);
+            let mut scatter = vec![KEEP; slots];
+            let mut pad = 0u32;
+            for i in 0..bucket {
+                match rows.get(i).filter(|r| r.drafts > j) {
+                    Some(r) => {
+                        all.push(Row {
+                            request: r.request,
+                            position: u32::try_from(r.start + j - 1).unwrap_or(u32::MAX),
+                            token: r.first,
+                            kind: RowKind::Decode,
+                        });
+                        if !tables.iter().any(|t| t.request == r.request) {
+                            tables.push(SeqBlocks {
+                                request: r.request,
+                                blocks: r.table.clone(),
+                            });
+                        }
+                        source.push(r.slot as u32);
+                        if let Some(x) = scatter.get_mut(r.slot) {
+                            *x = i as u32;
+                        }
+                    }
+                    None => {
+                        all.push(Row {
+                            request: PADDING_REQUEST,
+                            position: pad,
+                            token: 0,
+                            kind: RowKind::Decode,
+                        });
+                        pad += 1;
+                        source.push(0);
+                    }
+                }
+            }
+            if pad > 0 {
+                tables.push(SeqBlocks {
+                    request: PADDING_REQUEST,
+                    blocks: padding.table(),
+                });
+            }
+            let batch = StepBatch::with_tables(all, Vec::new(), tables)?;
+            self.stage_chain_pass(gpu, &batch, &source, &scatter)?;
+            let key = ChainKey {
+                rows: bucket,
+                ids: if j == 1 {
+                    PassIds::Staged
+                } else {
+                    PassIds::Mapped
+                },
+            };
+            let graph = graphs
+                .graphs
+                .get(&key)
+                .ok_or_else(|| shape_error(format!("no chain graph for {key:?}")))?;
+            graph.launch(gpu.stream(), &self.chain_fingerprint(target_embed))?;
+            // The pass's words into the chain's, at pass j's row (two BF16 words a word).
+            let inputs = &mut self.inputs;
+            let words = cast::<u32, Bf16>(&self.buffers.words)?;
+            let mut out = cast_mut::<u32, Bf16>(&mut inputs.chain_words)?;
+            kernels.embed.gather_rows(
+                gpu.stream(),
+                &words,
+                2,
+                slots,
+                &*prefix(&inputs.iota, bucket)?,
+                &mut *range_mut(&mut *out, (j - 1) * slots * 2, bucket * 2)?,
+            )?;
+        }
+        let words =
+            torclm_gpu::copy::buffer_prefix_to_host(gpu, &self.inputs.chain_words, passes * slots)?;
+        Ok(Some(
+            rows.iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    (1..r.drafts)
+                        .map(|j| self.draft_of(words[(j - 1) * slots + i]))
+                        .collect()
+                })
+                .collect(),
+        ))
+    }
+}

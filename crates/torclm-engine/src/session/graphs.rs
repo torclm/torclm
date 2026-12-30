@@ -25,6 +25,7 @@ use std::time::Instant;
 
 use torclm_gpu::mem_available_bytes;
 use torclm_kernels::attention_decode::{max_splits, scratch_len};
+use torclm_model::draft::{ChainGraphs, ChainKey};
 use torclm_model::graphs::{DecodeGraphs, GraphKey, ReplayLimits, check_replay, padding_batch};
 use torclm_model::plan::graph_bytes;
 use torclm_model::{
@@ -60,19 +61,35 @@ pub(super) struct Graphs {
     bytes: u64,
     /// Steps that replayed a graph.
     replays: u64,
+    /// The EAGLE-3 chain's pass graphs (0.8.0 W5), captured with the decode graphs when a
+    /// drafter is open; `None` with them off, without a drafter, or turned off by a check.
+    pub(super) chain: Option<ChainGraphs>,
+    /// Every chain key the session can need (none without a drafter).
+    chain_keys: Vec<ChainKey>,
+    /// The check hook: the chain runs eager although its graphs are captured.
+    pub(super) chain_off: bool,
+    /// Chains that replayed their graphs.
+    pub(super) chain_replays: u64,
 }
 
 impl Graphs {
-    /// What a session of `options` over a model of `shape` plans: the keys, and the memory to
-    /// reserve for them (none when graphs are off).
+    /// What a session of `options` over a model of `shape` plans: the keys (the draft chain's
+    /// too when a `drafter` is open, 0.8.0 W5), and the memory to reserve for them (none when
+    /// graphs are off).
     pub(super) fn planned(
         options: &SessionOptions,
         shape: &ModelShape,
         weights: WeightFormat,
+        drafter: bool,
     ) -> Graphs {
         let scratch = scratch_len(shape.heads, shape.head_dim, shape.max_positions).unwrap_or(0);
         let max_splits = max_splits(shape.heads, scratch);
         let keys = DecodeGraphs::keys(options.max_running, options.step_rows, max_splits, weights);
+        let chain_keys = if drafter {
+            ChainKey::keys(options.max_running)
+        } else {
+            Vec::new()
+        };
         let wanted = options.launch.graphs;
         Graphs {
             set: None,
@@ -80,12 +97,20 @@ impl Graphs {
             fail_for_test: options.launch.fail_capture_for_test,
             unchecked_memory: options.launch.unchecked_graph_memory_for_test,
             off: None,
-            reserved: if wanted { graph_bytes(keys.len()) } else { 0 },
+            reserved: if wanted {
+                graph_bytes(keys.len() + chain_keys.len())
+            } else {
+                0
+            },
             keys,
             max_splits,
             weights,
             bytes: 0,
             replays: 0,
+            chain: None,
+            chain_keys,
+            chain_off: false,
+            chain_replays: 0,
         }
     }
 
@@ -101,7 +126,7 @@ impl Graphs {
     pub(super) fn want(&mut self, on: bool) {
         self.wanted = on;
         if on && self.reserved == 0 {
-            self.reserved = graph_bytes(self.keys.len());
+            self.reserved = graph_bytes(self.keys.len() + self.chain_keys.len());
         }
     }
 
@@ -159,6 +184,7 @@ impl Session<'_> {
     /// them off and records why. Never fails the session: graphs off is 0.4.0's eager loop.
     pub(super) fn capture_graphs(&mut self, observe: &mut dyn FnMut(OpenEvent)) {
         self.graphs.set = None;
+        self.graphs.chain = None;
         self.graphs.off = None;
         if !self.graphs.wanted {
             return;
@@ -171,6 +197,7 @@ impl Session<'_> {
             }),
             Err(why) => {
                 self.graphs.set = None;
+                self.graphs.chain = None;
                 self.graphs.off = Some(why);
             }
         }
@@ -201,6 +228,31 @@ impl Session<'_> {
                 .replay(&run, key)
                 .map_err(|e| format!("the first replay failed: {e}"))?;
         }
+        // The draft chain's passes (0.8.0 W5): captured with their own warm-up launch, which
+        // also uploads each graph's first copy.
+        let chain = match self.drafter.as_mut() {
+            Some(d) if !self.graphs.chain_keys.is_empty() => {
+                let embed = match &d.shared_embed {
+                    Some(region) => Some(
+                        self.arena
+                            .view_as::<torclm_kernels::Bf16>(self.gpu, region)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    None => None,
+                };
+                Some(
+                    d.head
+                        .capture_chain(
+                            self.gpu,
+                            &self.kernels,
+                            embed.as_deref(),
+                            &self.graphs.chain_keys,
+                        )
+                        .map_err(|e| format!("the draft chain's capture failed: {e}"))?,
+                )
+            }
+            _ => None,
+        };
         self.gpu
             .stream()
             .synchronize()
@@ -212,6 +264,7 @@ impl Session<'_> {
         }
         self.graphs.bytes = bytes;
         self.graphs.set = Some(captured);
+        self.graphs.chain = chain;
         Ok(())
     }
 
@@ -299,6 +352,23 @@ impl Session<'_> {
         self.capture_graphs(&mut |_| {});
     }
 
+    /// For checks only: runs the EAGLE-3 chain eager (`off`) although its graphs are captured,
+    /// or replays them again (the eager-versus-graphed identity check), between steps.
+    #[doc(hidden)]
+    pub fn set_chain_graphs_off(&mut self, off: bool) {
+        self.graphs.chain_off = off;
+    }
+
+    /// For checks only: the chains that replayed their graphs so far, and the chain graphs
+    /// captured.
+    #[doc(hidden)]
+    pub fn chain_replays(&self) -> (u64, usize) {
+        (
+            self.graphs.chain_replays,
+            self.graphs.chain.as_ref().map_or(0, |c| c.len()),
+        )
+    }
+
     /// For checks only: the steps that replayed a graph so far.
     #[doc(hidden)]
     pub fn replays(&self) -> u64 {
@@ -348,7 +418,7 @@ mod tests {
         };
         let mut options = SessionOptions::single_request(4096, 0);
         options.max_running = 8;
-        let planned = Graphs::planned(&options, &shape, WeightFormat::Bf16);
+        let planned = Graphs::planned(&options, &shape, WeightFormat::Bf16, false);
         // The row buckets 1-8 and the verify bucket 16 (0.7.0), 8 split buckets each.
         assert_eq!(planned.keys.len(), 40);
         let reserved = planned.reserved();
@@ -358,7 +428,7 @@ mod tests {
             ..options.launch
         };
         assert_eq!(
-            Graphs::planned(&options, &shape, WeightFormat::Bf16).reserved(),
+            Graphs::planned(&options, &shape, WeightFormat::Bf16, false).reserved(),
             0
         );
         assert!(check_graph_memory(reserved, reserved).is_ok());
@@ -389,11 +459,40 @@ mod tests {
         };
         let mut options = SessionOptions::single_request(4096, 0);
         options.launch.graphs = false;
-        let mut graphs = Graphs::planned(&options, &shape, WeightFormat::Bf16);
+        let mut graphs = Graphs::planned(&options, &shape, WeightFormat::Bf16, false);
         assert_eq!(graphs.reserved(), 0);
         graphs.want(true);
         assert_eq!(graphs.reserved(), 8 * GRAPH_BYTES_EACH);
         graphs.want(false);
         assert_eq!(graphs.reserved(), 8 * GRAPH_BYTES_EACH);
+    }
+
+    #[test]
+    fn memory_plan_counts_chain_graphs() {
+        // 0.8.0 W5: with a drafter open, the draft chain's pass graphs (both ids, each row
+        // bucket: 1, 2, 4, 8 at 8 running) are reserved beside the 40 decode graphs.
+        let shape = ModelShape {
+            hidden: 4096,
+            layers: 36,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 12_288,
+            vocab: 151_936,
+            max_positions: 40_960,
+        };
+        let mut options = SessionOptions::single_request(4096, 0);
+        options.max_running = 8;
+        let plain = Graphs::planned(&options, &shape, WeightFormat::Bf16, false);
+        let drafting = Graphs::planned(&options, &shape, WeightFormat::Bf16, true);
+        assert_eq!(drafting.chain_keys.len(), 8);
+        assert_eq!(drafting.reserved(), (40 + 8) * GRAPH_BYTES_EACH);
+        assert_eq!(plain.reserved(), 40 * GRAPH_BYTES_EACH);
+        // Turned on later (a check), they are held to the same reserve.
+        options.launch.graphs = false;
+        let mut later = Graphs::planned(&options, &shape, WeightFormat::Bf16, true);
+        assert_eq!(later.reserved(), 0);
+        later.want(true);
+        assert_eq!(later.reserved(), (40 + 8) * GRAPH_BYTES_EACH);
     }
 }

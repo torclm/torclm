@@ -117,6 +117,28 @@ impl DraftHead {
         ))
     }
 
+    /// The keys (after RoPE) and values of the draft cache's first `slots` slots, as `f64`
+    /// (`[slot][kv heads · head_dim]` each), for the checks.
+    pub fn kv_prefix_to_host(
+        &self,
+        gpu: &Gpu,
+        slots: usize,
+    ) -> Result<(Vec<f64>, Vec<f64>), ModelError> {
+        let width = self.dims.kv;
+        let crate::LayerKv { view, .. } = self.kv.layer(0);
+        let crate::state::KvView::Bf16 { k, v } = view else {
+            return Err(ModelError::Shape {
+                block: "draft",
+                detail: "the draft cache is not BF16".to_string(),
+            });
+        };
+        let read = |b: &cuda_core::DeviceBuffer<Bf16>| -> Result<Vec<f64>, ModelError> {
+            let host = torclm_gpu::copy::buffer_prefix_to_host(gpu, b, slots * width)?;
+            Ok(host.iter().map(|x| f64::from(x.to_f32())).collect())
+        };
+        Ok((read(k)?, read(v)?))
+    }
+
     /// `d2t`: the target id of draft id `i` is `i + d2t[i]`.
     pub fn d2t(&self) -> &[i64] {
         &self.d2t

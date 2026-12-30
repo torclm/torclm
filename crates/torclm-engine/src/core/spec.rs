@@ -3,6 +3,7 @@
 //! and the EAGLE-3 drafter's passes ([`crate::spec::eagle3`]).
 
 use torclm_cache::BlockAllocator;
+use torclm_model::draft::ChainRow;
 use torclm_model::{MAX_REQUEST_LOGIT_ROWS, RequestId, Row};
 
 use super::next::{Choice, next_id};
@@ -296,6 +297,9 @@ impl<S: Step> EngineCore<S> {
             }
         }
         let longest = chains.iter().map(|c| c.3).max().unwrap_or(0);
+        if longest > 1 && self.chain_graphed(&chains)? {
+            return Ok(());
+        }
         let mut stopped: Vec<RequestId> = Vec::new();
         for j in 1..longest {
             let rows: Vec<(RequestId, usize, usize, u32)> = chains
@@ -334,6 +338,50 @@ impl<S: Step> EngineCore<S> {
             }
         }
         Ok(())
+    }
+
+    /// The chain of `chains` (`(request, slot, start, drafts)`) as one sequence on the model's
+    /// captured passes (0.8.0 W5, [`Step::draft_chain`]): the drafts written as the pass-by-pass
+    /// chain writes them (a draft that is not finite stops its request's drafts there). False
+    /// when the model runs no graph for it: the caller runs the passes.
+    fn chain_graphed(
+        &mut self,
+        chains: &[(RequestId, usize, usize, usize)],
+    ) -> Result<bool, EngineError> {
+        let mut rows = Vec::with_capacity(chains.len());
+        for &(id, slot, start, drafts) in chains {
+            let Some(seq) = self.queue.running.iter().find(|s| s.id == id) else {
+                continue;
+            };
+            let Some(&first) = seq.drafts.first() else {
+                continue;
+            };
+            rows.push(ChainRow {
+                request: id,
+                slot,
+                start,
+                drafts,
+                first,
+                table: seq.table.blocks().to_vec(),
+            });
+        }
+        let Some(drafts) = self.model.draft_chain(&rows)? else {
+            return Ok(false);
+        };
+        for (row, chained) in rows.iter().zip(drafts) {
+            let Some(seq) = self.queue.running.iter_mut().find(|s| s.id == row.request) else {
+                continue;
+            };
+            for (j, draft) in (1..).zip(chained) {
+                let Some(d) = draft else {
+                    break;
+                };
+                if let Some(later) = seq.drafts.get_mut(j..) {
+                    later.fill(d);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// A preempted request recomputes its rows: its frontier and slot go.
