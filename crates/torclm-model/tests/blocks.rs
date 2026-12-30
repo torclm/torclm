@@ -357,6 +357,11 @@ fn linear_launch_table() {
     );
     assert!(TcFormats::ALL.contains(TcFormats::NVFP4) && TcFormats::ALL.contains(TcFormats::FP8));
     assert_eq!(tc.as_str(), "tc (nvfp4, fp8)");
+    let w4a4 = LinearRoute::TcForDecodeRows {
+        formats: TcFormats::NVFP4.union(TcFormats::W4A4),
+    };
+    assert_eq!(w4a4.as_str(), "tc (nvfp4, w4a4)");
+    assert!(!TcFormats::ALL.contains(TcFormats::W4A4));
     // The fused qkv (6,144 × 4,096), o (4,096 × 4,096), fused gate_up (24,576 × 4,096) and down
     // (4,096 × 12,288) of Qwen3-8B, then shapes the tc kernel refuses: `k` under 1,024 or not a
     // multiple of 128, `n` not a multiple of 16.
@@ -383,7 +388,14 @@ fn linear_launch_table() {
             };
             for shape in served {
                 let at = format!("{rows} rows, {shape:?}, quantized {q}");
-                assert_eq!(name(rows, shape, tc, Nvfp4, q), "gemv_tc_nvfp4", "{at}");
+                // The default route names NVFP4, not W4A4: quantized NVFP4 decode rows (never
+                // asked for there) keep the GEMV; W4A4's route sends both to the tc kernel
+                // (0.8.0 W3).
+                let default_nvfp4 = if q { gemv_nvfp4 } else { "gemv_tc_nvfp4" };
+                assert_eq!(name(rows, shape, tc, Nvfp4, q), default_nvfp4, "{at}");
+                assert_eq!(name(rows, shape, w4a4, Nvfp4, q), "gemv_tc_nvfp4", "{at}");
+                assert_eq!(name(rows, shape, w4a4, Fp8, q), gemv_fp8, "{at}");
+                assert_eq!(name(rows, shape, w4a4, Bf16, q), gemv_bf16, "{at}");
                 // `--exact`: 0.6.0's GEMV.
                 assert_eq!(
                     name(rows, shape, GemvForSmallBatches, Nvfp4, q),
@@ -424,6 +436,11 @@ fn linear_launch_table() {
                     gemv_nvfp4,
                     "{at}: falls back"
                 );
+                assert_eq!(
+                    name(rows, shape, w4a4, Nvfp4, q),
+                    gemv_nvfp4,
+                    "{at}: falls back"
+                );
             }
             // FP8 also needs `n` a multiple of 128 (its scale grid): 4,112 rows fall back.
             for shape in [(4096, 896), (4096, 4160), (4112, 4096)] {
@@ -435,7 +452,7 @@ fn linear_launch_table() {
         }
         // Prompt rows: the GEMM, on every route.
         for rows in [17, 64, 1143, 4096] {
-            for route in [tc, GemvForSmallBatches, MmaAlways] {
+            for route in [tc, w4a4, GemvForSmallBatches, MmaAlways] {
                 let gemm = if q { "gemm_w4a4" } else { "gemm_mma_nvfp4" };
                 assert_eq!(
                     name(rows, S, route, Nvfp4, q),
@@ -529,6 +546,42 @@ fn configurations_route_their_decode_rows() {
             "{name}"
         );
     }
+    // W4A4 (`--gemm-a fp4`, NVFP4 only): decode rows on the tc kernel, BF16 activations, both
+    // for quantized projections and any the configuration keeps unquantized; prompt rows on
+    // `gemm_w4a4` (0.8.0 W3). Reproducible: the GEMM.
+    let a4 = cfg(kv8, GemmInput::Fp4);
+    let route = a4.route(false, WNvfp4);
+    assert_eq!(
+        route,
+        LinearRoute::TcForDecodeRows {
+            formats: TcFormats::NVFP4.union(TcFormats::W4A4)
+        }
+    );
+    assert_eq!(
+        WNvfp4.decode_rows_line(route),
+        "decode rows: tc (nvfp4, w4a4)"
+    );
+    for rows in 1..=16 {
+        for q in [true, false] {
+            assert_eq!(
+                linear_launch(rows, shape, route, LinearFormat::Nvfp4, q).kernel_name(),
+                "gemv_tc_nvfp4"
+            );
+        }
+        assert_eq!(
+            linear_launch(rows, head, route, LinearFormat::Bf16, false).kernel_name(),
+            if rows == 1 {
+                "gemv_reference"
+            } else {
+                "gemv_rows"
+            }
+        );
+    }
+    assert_eq!(
+        linear_launch(17, shape, route, LinearFormat::Nvfp4, true).kernel_name(),
+        "gemm_w4a4"
+    );
+    assert_eq!(a4.route(true, WNvfp4), LinearRoute::MmaAlways);
     // `--exact`: 0.6.0's GEMV for every format, `lm_head` included, whatever the weights.
     for weights in [WBf16, Qwen, Nvidia, WNvfp4] {
         let route = PrecisionConfig::EXACT.route(false, weights);

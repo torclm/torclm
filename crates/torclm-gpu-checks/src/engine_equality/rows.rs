@@ -1,7 +1,7 @@
 //! `engine_batch_rows_equal_alone` (0.7.0 V4), the run's mode: a decode row's logits are the
 //! bits it gets alone, whatever the rows beside it in a decode step. That is what the decode
-//! kernels promise (the tensor-core decode kernel in the default mode for NVFP4 weights, the GEMV
-//! kernels otherwise): every row's products and sums are its own, at every batch size; decode
+//! kernels promise (the tensor-core decode kernel in the default mode for NVFP4 weights, and under
+//! `--gemm-a fp4` from 0.8.0 W3, the GEMV kernels otherwise): every row's products and sums are its own, at every batch size; decode
 //! attention and the row-wise blocks are per row by construction.
 //!
 //! For 1, 4 and 8 requests (the first prompts in file order), on the session directly, two runs:

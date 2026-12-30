@@ -233,12 +233,27 @@ impl TcFormats {
     pub const NVFP4: TcFormats = TcFormats(1);
     /// FP8 weights (`gemv_tc_fp8`).
     pub const FP8: TcFormats = TcFormats(2);
-    /// Every format with a tc kernel today.
+    /// NVFP4 weights with FP4 activations (W4A4, `--gemm-a fp4`): their decode rows on
+    /// `gemv_tc_nvfp4` too, with BF16 activations as the GEMV's (0.8.0 W3). Meaningful beside
+    /// [`TcFormats::NVFP4`] only.
+    pub const W4A4: TcFormats = TcFormats(4);
+    /// Every weight format with a tc kernel today (the default configurations' set; W4A4 is
+    /// opt-in and not in it).
     pub const ALL: TcFormats = TcFormats(TcFormats::NVFP4.0 | TcFormats::FP8.0);
 
     /// True when every format of `other` is in `self`.
     pub const fn contains(self, other: TcFormats) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// The formats in both sets.
+    pub const fn intersection(self, other: TcFormats) -> TcFormats {
+        TcFormats(self.0 & other.0)
+    }
+
+    /// The formats in either set.
+    pub const fn union(self, other: TcFormats) -> TcFormats {
+        TcFormats(self.0 | other.0)
     }
 
     /// True when the set holds no format.
@@ -247,17 +262,21 @@ impl TcFormats {
     }
 }
 
-/// The formats' names, comma separated (`nvfp4, fp8`), `none` for the empty set.
+/// The formats' names, comma separated (`nvfp4, fp8`, `nvfp4, w4a4`), `none` for the empty set.
 impl std::fmt::Display for TcFormats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.is_empty() {
             return f.write_str("none");
         }
-        let names: Vec<&str> = [(TcFormats::NVFP4, "nvfp4"), (TcFormats::FP8, "fp8")]
-            .into_iter()
-            .filter(|(bit, _)| self.contains(*bit))
-            .map(|(_, name)| name)
-            .collect();
+        let names: Vec<&str> = [
+            (TcFormats::NVFP4, "nvfp4"),
+            (TcFormats::W4A4, "w4a4"),
+            (TcFormats::FP8, "fp8"),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| self.contains(*bit))
+        .map(|(_, name)| name)
+        .collect();
         f.write_str(&names.join(", "))
     }
 }

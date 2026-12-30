@@ -22,8 +22,8 @@
 //! - `w4a4_planted`: a wrong `input_scale`, the next block's scale, `alpha` left out, the nibbles
 //!   of the activations swapped: each must make the product differ from the reference.
 //! - `w4a4_decode_rows_equal_w4a16`: through `blocks::linear` with `gemm_a=fp4`, a step of 1 to 16
-//!   rows (the GEMV route) gives the bits of `gemm_a=bf16` (W4A16), and a step of 17 rows the bits
-//!   of the W4A4 kernels.
+//!   rows gives the bits of `gemm_a=bf16` (W4A16), on W4A4's route (the tc kernel, `tc (nvfp4,
+//!   w4a4)`, 0.8.0 W3) and on the GEMV route, and a step of 17 rows the bits of the W4A4 kernels.
 //! - `gemm_w4a4_refuses_bad_shapes`: refusals with nothing launched.
 //! - `gemm_w4a4_bench`: information, W4A4 (quantize and product) beside W4A16 (`gemm_mma_nvfp4`).
 
@@ -37,7 +37,7 @@ use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 use torclm_kernels::gemm_w4a4::GemmW4a4Kernels;
 use torclm_kernels::gemv_nvfp4::Nvfp4Weight;
-use torclm_kernels::registry::{GemmInput, Kernels, Projection};
+use torclm_kernels::registry::{GemmInput, Kernels, LinearRoute, Projection, TcFormats};
 use torclm_model::blocks::{A8Scratch, LinearWeight, linear};
 use torclm_reference::w4a4;
 
@@ -470,17 +470,28 @@ fn w4a4_decode_rows_equal_w4a16(gpu: &Gpu, _scratch: &Path) -> Result<(), String
         .map_err(text)?;
         bits(gpu, &y)
     };
-    for rows in 1..=16 {
-        kernels.gemm_a = GemmInput::Bf16;
-        let w4a16 = run(&kernels, rows)?;
-        kernels.gemm_a = GemmInput::Fp4;
-        let fp4 = run(&kernels, rows)?;
-        same_bits(
-            &format!("a decode step of {rows} rows, gemm_a=fp4"),
-            &fp4,
-            &w4a16,
-        )?;
+    // W4A4's route (what `--gemm-a fp4` serves, 0.8.0 W3), then 0.6.0's GEMV route.
+    let w4a4_route = LinearRoute::TcForDecodeRows {
+        formats: TcFormats::NVFP4.union(TcFormats::W4A4),
+    };
+    for route in [w4a4_route, LinearRoute::GemvForSmallBatches] {
+        kernels.linear_route = route;
+        for rows in 1..=16 {
+            kernels.gemm_a = GemmInput::Bf16;
+            let w4a16 = run(&kernels, rows)?;
+            kernels.gemm_a = GemmInput::Fp4;
+            let fp4 = run(&kernels, rows)?;
+            same_bits(
+                &format!(
+                    "a decode step of {rows} rows, gemm_a=fp4, route {}",
+                    route.as_str()
+                ),
+                &fp4,
+                &w4a16,
+            )?;
+        }
     }
+    kernels.linear_route = w4a4_route;
     kernels.gemm_a = GemmInput::Fp4;
     let fp4 = run(&kernels, rows_max)?;
     let w4a4 = GemmW4a4Kernels::load(gpu.context()).map_err(text)?;
