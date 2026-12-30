@@ -178,7 +178,12 @@ fn graph_key_names_route() {
         LinearRoute::TcForDecodeRows {
             formats: TcFormats::NVFP4,
         },
+        // W4A4's route (0.8.0 W3) never shares graphs with W4A16's.
+        LinearRoute::TcForDecodeRows {
+            formats: TcFormats::NVFP4.union(TcFormats::W4A4),
+        },
     ];
+    assert_ne!(routes[3], routes[4]);
     for route in routes {
         assert_ne!(KernelChoice { route, ..tc }, tc, "{route:?}");
     }

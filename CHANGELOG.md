@@ -4,6 +4,10 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- **W4A4 decode rows on the tensor-core decode kernel** (0.8.0 W3). Under `--gemm-a fp4`, every projection call of 1 to 16 rows on NVFP4 weights runs on `gemv_tc_nvfp4` (BF16 activations, as the GEMV's) instead of 0.6.0's NVFP4 GEMVs, where the kernel takes the shape; prompt rows stay on `gemm_w4a4`, `lm_head` on the BF16 GEMV. W4A4 outputs change in decode rows' accumulation order, within the bound, and are held to new references made for this route before its first forward pass (`-bf16p-kv8a4-tc`). `--exact` is unchanged. The start-up line and the prefix cache's root name the route: `decode rows: tc (nvfp4, w4a4)`.
+
 ### Fixed
 
 - The log line of a speculating request that a stop string ends now carries its `spec_…` counts, cut at the ids the reply kept (the server waits for the engine's end of the cancelled request; the reply is sent as before).

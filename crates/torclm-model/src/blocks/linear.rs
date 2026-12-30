@@ -226,8 +226,9 @@ impl LinearLaunch {
 /// BF16 weights (`gemm_a` names one kind, which the precision configuration only allows on its
 /// weight format). On [`LinearKernel::Tc`], a format the route does not name, or a shape the tc
 /// kernel refuses (`gemv_tc::accepts`, `gemv_tc::accepts_fp8`), takes 0.6.0's GEMV of that row
-/// count instead; the tc kernel keeps BF16 activations, as the GEMV does (W8A8 and W4A4 stay on
-/// the GEMM route).
+/// count instead; the tc kernel keeps BF16 activations, as the GEMV does (W8A8 and W4A4 quantize on
+/// the GEMM route only). W4A4 decode rows (NVFP4, `quantized`) take the tc kernel only under a
+/// route naming [`TcFormats::W4A4`](torclm_kernels::registry::TcFormats::W4A4) (0.8.0 W3).
 pub fn linear_launch(
     rows: usize,
     (n, k): (usize, usize),
@@ -239,7 +240,11 @@ pub fn linear_launch(
     use LinearKernel as K;
     let kernel = match linear_kernel(rows, route) {
         K::Tc if decode_rows_on_tc(route, format) => match format {
-            F::Nvfp4 if gemv_tc::accepts(n, k) => return LinearLaunch::GemvTcNvfp4,
+            F::Nvfp4
+                if gemv_tc::accepts(n, k) && super::route::w4a4_rows_on_tc(route, quantized) =>
+            {
+                return LinearLaunch::GemvTcNvfp4;
+            }
             F::Fp8 if gemv_tc::accepts_fp8(n, k) => return LinearLaunch::GemvTcFp8,
             _ if rows == 1 => K::Gemv,
             _ => K::GemvRows,

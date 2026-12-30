@@ -373,10 +373,10 @@ impl PrecisionConfig {
     /// reproducible mode (`reproducible`) sends every projection to the GEMM
     /// ([`LinearRoute::MmaAlways`]); `--exact` ([`is_exact`](Self::is_exact)) keeps 0.6.0's GEMV
     /// kernels for decode rows ([`LinearRoute::GemvForSmallBatches`], the owner's decision of 24
-    /// December 2026), and so does W4A4 (`gemm_a=fp4`, opt-in): its references were made on 0.6.0's
-    /// GEMV decode order, so its decode rows stay there rather than take references of their own
-    /// (0.7.0 V4b). Otherwise decode rows go to the tensor-core decode kernel
-    /// ([`LinearRoute::TcForDecodeRows`]):
+    /// December 2026). W4A4 (`gemm_a=fp4`, opt-in) sends its decode rows to the tensor-core
+    /// kernel ([`TcFormats::NVFP4`] and [`TcFormats::W4A4`]), on references made for that order
+    /// (0.8.0 W2, W3; 0.7.0 kept them on the GEMV). Otherwise decode rows go to the tensor-core
+    /// decode kernel ([`LinearRoute::TcForDecodeRows`]):
     /// - in the checkpoint's default configuration ([`is_default_for`](Self::is_default_for):
     ///   what `auto` chooses for its weights, BF16 attention weights), for every format with a
     ///   tc kernel ([`TcFormats::ALL`]: NVFP4, and FP8 whose default references were made on
@@ -391,8 +391,12 @@ impl PrecisionConfig {
     pub fn route(&self, reproducible: bool, weights: WeightFormat) -> LinearRoute {
         if reproducible {
             LinearRoute::MmaAlways
-        } else if self.is_exact() || self.gemm_a == GemmInput::Fp4 {
+        } else if self.is_exact() {
             LinearRoute::GemvForSmallBatches
+        } else if self.gemm_a == GemmInput::Fp4 {
+            LinearRoute::TcForDecodeRows {
+                formats: TcFormats::NVFP4.union(TcFormats::W4A4),
+            }
         } else if self.is_default_for(weights) {
             LinearRoute::default()
         } else {
