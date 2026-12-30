@@ -176,12 +176,12 @@ impl Bench<'_, '_> {
                     spec: self.spec.clone(),
                     ..self.config(None)
                 };
-                let sampling = if sampled {
+                let sampling = if let Some(seed) = sampled {
                     let defaults = self
                         .sampling
                         .as_ref()
                         .ok_or("the checkpoint gives no sampling defaults to sample with")?;
-                    options(Some(defaults), 0)?.sampling
+                    options(Some(defaults), seed)?.sampling
                 } else {
                     RequestOptions::default().sampling
                 };
@@ -216,7 +216,7 @@ impl Bench<'_, '_> {
                     spec: first.spec.clone(),
                     method: self.spec.as_ref().map(SpecConfig::method),
                     k: self.spec.as_ref().map_or(0, SpecConfig::k),
-                    sampled,
+                    sampled: sampled.is_some(),
                 }
             }
         };
@@ -248,7 +248,7 @@ mod tests {
         let reply = Workload::Reply {
             batch: 1,
             prompt: PromptSize::CodeEdit,
-            sampled: false,
+            sampled: None,
         };
         assert_eq!(needs(reply, 500), (1012, 1028));
     }

@@ -96,14 +96,15 @@ pub enum Workload {
     /// from the first id to the last end (an end-of-sequence id, or [`REPLY_TOKENS`] ids): their
     /// ids after each one's first, per second. With `--speculative-config`, they speculate; the
     /// replies are the same. `sampled` (`chat-sampled`, 0.7.0 V8): one request sampled with the
-    /// checkpoint's defaults and seed 0, so every run gives the same reply.
+    /// checkpoint's defaults and seed 0, so every run gives the same reply; 0.8.0 W4 adds every
+    /// reply prompt sampled with seeds 0 and 1 (`<prompt>-sampled`, `<prompt>-sampled-s1`).
     Reply {
         /// Requests together.
         batch: usize,
         /// Their prompt (a reply prompt).
         prompt: PromptSize,
-        /// Sampled with the checkpoint's defaults (seed 0) instead of greedy.
-        sampled: bool,
+        /// Sampled with the checkpoint's defaults and this seed instead of greedy.
+        sampled: Option<u64>,
     },
     /// One request alone, submit to its first id.
     Ttft {
@@ -119,7 +120,7 @@ pub enum Workload {
 /// Every workload, in the order they run (the 120K one only when the model is served with
 /// YaRN): the prompts first, so a long decode never warms the GPU before a compute-bound prompt
 /// (M4a S1 measured a 4K prompt 3 % slower right after `decode-b8-4k`).
-pub const ALL: [Workload; 21] = {
+pub const ALL: [Workload; 28] = {
     use PromptSize::{Chat, CodeEdit, FreeText, JsonExtract, K1, K4, K32, K120, Short};
     const fn d(batch: usize, prompt: PromptSize) -> Workload {
         Workload::Decode { batch, prompt }
@@ -127,11 +128,18 @@ pub const ALL: [Workload; 21] = {
     const fn t(prompt: PromptSize, warm: bool) -> Workload {
         Workload::Ttft { prompt, warm }
     }
+    const fn s(prompt: PromptSize, seed: u64) -> Workload {
+        Workload::Reply {
+            batch: 1,
+            prompt,
+            sampled: Some(seed),
+        }
+    }
     const fn r(prompt: PromptSize) -> Workload {
         Workload::Reply {
             batch: 1,
             prompt,
-            sampled: false,
+            sampled: None,
         }
     }
     [
@@ -157,13 +165,16 @@ pub const ALL: [Workload; 21] = {
         Workload::Reply {
             batch: 4,
             prompt: CodeEdit,
-            sampled: false,
+            sampled: None,
         },
-        Workload::Reply {
-            batch: 1,
-            prompt: Chat,
-            sampled: true,
-        },
+        s(Chat, 0),
+        s(Chat, 1),
+        s(CodeEdit, 0),
+        s(CodeEdit, 1),
+        s(JsonExtract, 0),
+        s(JsonExtract, 1),
+        s(FreeText, 0),
+        s(FreeText, 1),
     ]
 };
 
@@ -181,11 +192,11 @@ impl Workload {
                 batch: 1,
                 prompt,
                 sampled,
-            } => format!(
-                "{}{}",
-                prompt.label(),
-                if sampled { "-sampled" } else { "" }
-            ),
+            } => match sampled {
+                None => prompt.label().to_string(),
+                Some(0) => format!("{}-sampled", prompt.label()),
+                Some(seed) => format!("{}-sampled-s{seed}", prompt.label()),
+            },
             Workload::Reply { batch, prompt, .. } => format!("{}-b{batch}", prompt.label()),
         }
     }
@@ -247,7 +258,7 @@ pub fn parse_workloads(text: Option<&str>, long_context: bool) -> Result<Vec<Wor
                         w,
                         Workload::Reply {
                             batch: 1,
-                            sampled: false,
+                            sampled: None,
                             ..
                         }
                     ),
@@ -372,7 +383,21 @@ mod tests {
         // The sampled chat reply: named only.
         let sampled = parse_workloads(Some("chat-sampled"), false).unwrap();
         assert_eq!(names(&sampled), ["chat-sampled"]);
-        assert!(matches!(sampled[0], Workload::Reply { sampled: true, .. }));
+        assert!(matches!(
+            sampled[0],
+            Workload::Reply {
+                sampled: Some(0),
+                ..
+            }
+        ));
+        let s1 = parse_workloads(Some("free-text-sampled-s1"), false).unwrap();
+        assert!(matches!(
+            s1[0],
+            Workload::Reply {
+                sampled: Some(1),
+                ..
+            }
+        ));
     }
 
     #[test]

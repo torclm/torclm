@@ -9,6 +9,12 @@ use std::collections::HashMap;
 use crate::sample::{Order, Probs, Sampling, probabilities_in};
 use crate::spec::reject::{Draft, DrawKey, Purpose};
 
+/// The draft side's temperature as a share of the request's (0.8.0 W4's one try): `q` is the
+/// head's row at `temperature x DRAFT_TEMPERATURE_SCALE`. Any `q` keeps the target's
+/// distribution (the rejection sampler is given the `q` the draft came from); a sharper one can
+/// be kept more often where the head's row is flatter than the target's. Internal: no option.
+pub(crate) const DRAFT_TEMPERATURE_SCALE: f32 = 1.0;
+
 /// The drafter's distribution `q` over the target's vocabulary for one row of its `logits`
 /// (draft ids, target id = draft id + `d2t[id]`): the same function as the target's `p`
 /// ([`probabilities`](crate::sample::probabilities): penalties, top-k, temperature, top-p) over
@@ -16,6 +22,7 @@ use crate::spec::reject::{Draft, DrawKey, Purpose};
 /// then mapped, ids outside `0..vocab` dropped and the rest renormalized. Zero outside the
 /// mapped ids. `None` when the row is not finite, its length is not `d2t`'s, or no kept id maps
 /// into the vocabulary (no draft).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn draft_distribution(
     logits: &[f32],
     d2t: &[i64],
@@ -23,7 +30,15 @@ pub(crate) fn draft_distribution(
     counts: &HashMap<u32, u32>,
     vocab: usize,
 ) -> Option<Probs> {
-    draft_distribution_in(logits, d2t, settings, counts, vocab, DraftFault::None)
+    draft_distribution_in(
+        logits,
+        d2t,
+        settings,
+        counts,
+        vocab,
+        DRAFT_TEMPERATURE_SCALE,
+        DraftFault::None,
+    )
 }
 
 fn target(id: usize, offset: i64, vocab: usize) -> Option<u32> {
@@ -38,6 +53,7 @@ fn draft_distribution_in(
     settings: &Sampling,
     counts: &HashMap<u32, u32>,
     vocab: usize,
+    scale: f32,
     fault: DraftFault,
 ) -> Option<Probs> {
     if logits.len() != d2t.len() {
@@ -49,7 +65,10 @@ fn draft_distribution_in(
             temperature: 1.0,
             ..*settings
         },
-        _ => *settings,
+        _ => Sampling {
+            temperature: settings.temperature * scale,
+            ..*settings
+        },
     };
     let draft_counts: HashMap<u32, u32> = if s.penalized() && !counts.is_empty() {
         d2t.iter()
@@ -127,6 +146,7 @@ pub(crate) fn draft_from(
         counts,
         vocab,
         position,
+        DRAFT_TEMPERATURE_SCALE,
         DraftFault::None,
     )
 }
@@ -139,9 +159,18 @@ pub(crate) fn draft_from_with(
     counts: &HashMap<u32, u32>,
     vocab: usize,
     position: u32,
+    scale: f32,
     fault: DraftFault,
 ) -> Option<Draft> {
-    let q = draft_distribution(logits, d2t, settings, counts, vocab)?;
+    let q = draft_distribution_in(
+        logits,
+        d2t,
+        settings,
+        counts,
+        vocab,
+        scale,
+        DraftFault::None,
+    )?;
     let key = DrawKey {
         seed: settings.seed,
         position,
@@ -165,7 +194,7 @@ pub(crate) fn draft_from_with(
         #[cfg(test)]
         DraftFault::DraftIsArgmax => q,
         #[cfg(test)]
-        _ => draft_distribution_in(logits, d2t, settings, counts, vocab, fault)?,
+        _ => draft_distribution_in(logits, d2t, settings, counts, vocab, scale, fault)?,
     };
     Some(Draft::Dist(given, d))
 }
@@ -239,6 +268,11 @@ mod tests {
     /// tested (against `p[0]`, and `p[1]` when the first draft was kept); with them, `p[1]` moves
     /// with the first draft's count, so the first id alone is.
     fn dist_trial(n: u64, penalized: bool, fault: DraftFault) -> (f64, f64) {
+        dist_trial_at(n, penalized, 1.0, fault)
+    }
+
+    /// [`dist_trial`] with the draft side's temperature scaled by `scale`.
+    fn dist_trial_at(n: u64, penalized: bool, scale: f32, fault: DraftFault) -> (f64, f64) {
         let map = d2t();
         let counts0: HashMap<u32, u32> = if penalized {
             HashMap::from(COUNTS)
@@ -255,13 +289,13 @@ mod tests {
         let mut second = [0u64; V];
         for seed in 0..n {
             let s = settings(penalized, seed);
-            let d0 = draft_from_with(&DRAFT_ROWS[0], &map, &s, &counts0, V, 100, fault)
+            let d0 = draft_from_with(&DRAFT_ROWS[0], &map, &s, &counts0, V, 100, scale, fault)
                 .expect("a draft");
             let mut counts1 = counts0.clone();
             if penalized {
                 *counts1.entry(d0.id()).or_insert(0) += 1;
             }
-            let d1 = draft_from_with(&DRAFT_ROWS[1], &map, &s, &counts1, V, 101, fault)
+            let d1 = draft_from_with(&DRAFT_ROWS[1], &map, &s, &counts1, V, 101, scale, fault)
                 .expect("a draft");
             let p1 = if penalized {
                 p(1, &counts1)
@@ -295,6 +329,21 @@ mod tests {
         for penalized in [false, true] {
             let (stat, max) = dist_trial(1_000_000, penalized, DraftFault::None);
             assert!(stat <= max, "penalized {penalized}: {stat} > {max}");
+        }
+    }
+
+    /// A sharper `q` (the draft side at a lower temperature than the request's, down to the
+    /// point mass on the head's argmax at 0) keeps `p` as well.
+    #[test]
+    fn rejection_dist_sharpened_preserves_distribution() {
+        for scale in [0.5, 0.25, 0.0] {
+            for penalized in [false, true] {
+                let (stat, max) = dist_trial_at(400_000, penalized, scale, DraftFault::None);
+                assert!(
+                    stat <= max,
+                    "scale {scale} penalized {penalized}: {stat} > {max}"
+                );
+            }
         }
     }
 
