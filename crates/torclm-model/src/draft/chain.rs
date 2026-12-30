@@ -303,52 +303,21 @@ impl DraftHead {
                 graphs.choice
             )));
         }
-        let padding = self.kv.padding();
+        // Rows in order of their drafts, longest first (stable): a request whose chain ends
+        // before the last pass becomes a padding row, and padding rows must form one
+        // contiguous run (`StepBatch::with_tables` refuses a request split by them).
+        let order = chain_order(rows);
+        let sorted: Vec<&ChainRow> = order.iter().map(|&i| &rows[i]).collect();
+        // Every pass's batch is built before anything is launched: a batch the checks refuse
+        // falls back to the eager chain instead of failing the step.
+        let mut built = Vec::with_capacity(passes);
         for j in 1..=passes {
-            let mut all = Vec::with_capacity(bucket);
-            let mut tables: Vec<SeqBlocks> = Vec::new();
-            let mut source = Vec::with_capacity(bucket);
-            let mut scatter = vec![KEEP; slots];
-            let mut pad = 0u32;
-            for i in 0..bucket {
-                match rows.get(i).filter(|r| r.drafts > j) {
-                    Some(r) => {
-                        all.push(Row {
-                            request: r.request,
-                            position: u32::try_from(r.start + j - 1).unwrap_or(u32::MAX),
-                            token: r.first,
-                            kind: RowKind::Decode,
-                        });
-                        if !tables.iter().any(|t| t.request == r.request) {
-                            tables.push(SeqBlocks {
-                                request: r.request,
-                                blocks: r.table.clone(),
-                            });
-                        }
-                        source.push(r.slot as u32);
-                        if let Some(x) = scatter.get_mut(r.slot) {
-                            *x = i as u32;
-                        }
-                    }
-                    None => {
-                        all.push(Row {
-                            request: PADDING_REQUEST,
-                            position: pad,
-                            token: 0,
-                            kind: RowKind::Decode,
-                        });
-                        pad += 1;
-                        source.push(0);
-                    }
-                }
+            match pass_batch(&sorted, j, bucket, slots, self.kv.padding()) {
+                Ok(p) => built.push(p),
+                Err(_) => return Ok(None),
             }
-            if pad > 0 {
-                tables.push(SeqBlocks {
-                    request: PADDING_REQUEST,
-                    blocks: padding.table(),
-                });
-            }
-            let batch = StepBatch::with_tables(all, Vec::new(), tables)?;
+        }
+        for (j, (batch, source, scatter)) in (1..=passes).zip(built) {
             self.stage_chain_pass(gpu, &batch, &source, &scatter)?;
             let key = ChainKey {
                 rows: bucket,
@@ -378,15 +347,157 @@ impl DraftHead {
         }
         let words =
             torclm_gpu::copy::buffer_prefix_to_host(gpu, &self.inputs.chain_words, passes * slots)?;
-        Ok(Some(
-            rows.iter()
-                .enumerate()
-                .map(|(i, r)| {
-                    (1..r.drafts)
-                        .map(|j| self.draft_of(words[(j - 1) * slots + i]))
-                        .collect()
-                })
-                .collect(),
-        ))
+        let mut out = vec![Vec::new(); rows.len()];
+        for (at, &i) in order.iter().enumerate() {
+            out[i] = (1..rows[i].drafts)
+                .map(|j| self.draft_of(words[(j - 1) * slots + at]))
+                .collect();
+        }
+        Ok(Some(out))
+    }
+}
+
+/// The order a chain's rows take in its passes: by drafts, longest first, ties in the caller's
+/// order. A row whose chain ended is then after every row still drafting.
+fn chain_order(rows: &[ChainRow]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(rows[i].drafts));
+    order
+}
+
+/// Pass `j` of the chain of `rows` (in pass order) filled to `bucket` rows: its batch, each
+/// row's slot to read, and each of `slots` slots' row to keep or [`KEEP`].
+fn pass_batch(
+    rows: &[&ChainRow],
+    j: usize,
+    bucket: usize,
+    slots: usize,
+    padding: crate::PaddingBlocks,
+) -> Result<(StepBatch, Vec<u32>, Vec<u32>), ModelError> {
+    let mut all = Vec::with_capacity(bucket);
+    let mut tables: Vec<SeqBlocks> = Vec::new();
+    let mut source = Vec::with_capacity(bucket);
+    let mut scatter = vec![KEEP; slots];
+    let mut pad = 0u32;
+    for i in 0..bucket {
+        match rows.get(i).filter(|r| r.drafts > j) {
+            Some(r) => {
+                all.push(Row {
+                    request: r.request,
+                    position: u32::try_from(r.start + j - 1).unwrap_or(u32::MAX),
+                    token: r.first,
+                    kind: RowKind::Decode,
+                });
+                if !tables.iter().any(|t| t.request == r.request) {
+                    tables.push(SeqBlocks {
+                        request: r.request,
+                        blocks: r.table.clone(),
+                    });
+                }
+                source.push(r.slot as u32);
+                if let Some(x) = scatter.get_mut(r.slot) {
+                    *x = i as u32;
+                }
+            }
+            None => {
+                all.push(Row {
+                    request: PADDING_REQUEST,
+                    position: pad,
+                    token: 0,
+                    kind: RowKind::Decode,
+                });
+                pad += 1;
+                source.push(0);
+            }
+        }
+    }
+    if pad > 0 {
+        tables.push(SeqBlocks {
+            request: PADDING_REQUEST,
+            blocks: padding.table(),
+        });
+    }
+    Ok((
+        StepBatch::with_tables(all, Vec::new(), tables)?,
+        source,
+        scatter,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(drafts: &[usize]) -> Vec<ChainRow> {
+        drafts
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| ChainRow {
+                request: RequestId(i as u64),
+                slot: i,
+                start: 40 + i,
+                drafts: d,
+                first: 7,
+                table: vec![
+                    10 * i as u32,
+                    10 * i as u32 + 1,
+                    10 * i as u32 + 2,
+                    10 * i as u32 + 3,
+                ],
+            })
+            .collect()
+    }
+
+    /// Every pass of uneven chains builds (the padding a contiguous suffix), and each real row
+    /// keeps its slot.
+    fn passes_build(drafts: &[usize], bucket: usize) {
+        let r = rows(drafts);
+        let order = chain_order(&r);
+        let sorted: Vec<&ChainRow> = order.iter().map(|&i| &r[i]).collect();
+        let longest = drafts.iter().copied().max().unwrap();
+        for j in 1..longest {
+            let (batch, source, scatter) = pass_batch(
+                &sorted,
+                j,
+                bucket,
+                8,
+                crate::PaddingBlocks { first_block: 100 },
+            )
+            .unwrap_or_else(|e| panic!("{drafts:?} pass {j}: {e}"));
+            assert_eq!(batch.rows().len(), bucket);
+            assert_eq!(source.len(), bucket);
+            for (at, row) in sorted.iter().enumerate() {
+                let real = row.drafts > j;
+                assert_eq!(batch.rows()[at].request == row.request, real);
+                assert_eq!(scatter[row.slot] == at as u32, real);
+            }
+        }
+    }
+
+    #[test]
+    fn uneven_chains_put_their_ended_rows_last() {
+        passes_build(&[3, 2, 3], 4);
+        passes_build(&[2, 3, 2, 2, 2], 8);
+        passes_build(&[2, 4, 3, 2], 4);
+        assert_eq!(chain_order(&rows(&[3, 2, 3])), vec![0, 2, 1]);
+        assert_eq!(chain_order(&rows(&[2, 3, 2, 2, 2])), vec![1, 0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn unsorted_uneven_chains_are_what_the_batch_refuses() {
+        // The bug the order fixes: in the caller's order, [3, 2, 3]'s second pass puts a padding
+        // row between two requests, then a padding row after them.
+        let r = rows(&[3, 2, 3, 2]);
+        let unsorted: Vec<&ChainRow> = r.iter().collect();
+        assert!(
+            pass_batch(
+                &unsorted,
+                2,
+                4,
+                8,
+                crate::PaddingBlocks { first_block: 100 }
+            )
+            .is_err()
+        );
     }
 }
