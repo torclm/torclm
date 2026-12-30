@@ -231,6 +231,11 @@ impl GemvTc {
     /// shape, on the plain serving entry of that count: for the checks (a fused weight's member
     /// summed in the fused weight's order), never on a serving path. The same refusals, and
     /// `splits` that [`takes_splits`] refuses.
+    ///
+    /// Hidden from the documentation: public only because the checks (`torclm-gpu-checks` and
+    /// a model crate's band checks) live in other crates, and a cargo feature would be on
+    /// in every workspace build anyway (features unify), so it would hide nothing.
+    #[doc(hidden)]
     pub fn nvfp4_at_splits(
         &self,
         stream: &CudaStream,
@@ -299,6 +304,11 @@ impl GemvTc {
     /// on the plain serving entry of that count: for the checks (a fused weight's member summed
     /// in the fused weight's order), never on a serving path. The same refusals, and `splits`
     /// that [`takes_splits`] refuses.
+    ///
+    /// Hidden from the documentation: public only because the checks (`torclm-gpu-checks` and
+    /// a model crate's band checks) live in other crates, and a cargo feature would be on
+    /// in every workspace build anyway (features unify), so it would hide nothing.
+    #[doc(hidden)]
     pub fn fp8_at_splits(
         &self,
         stream: &CudaStream,

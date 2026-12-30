@@ -213,7 +213,7 @@ impl Bench<'_, '_> {
                     tokens_per_s: Summary::of(&rates)?,
                     ids: first.ids.len(),
                     digest: ids_digest(&first.ids),
-                    spec: first.spec,
+                    spec: first.spec.clone(),
                     method: self.spec.as_ref().map(SpecConfig::method),
                     k: self.spec.as_ref().map_or(0, SpecConfig::k),
                     sampled,

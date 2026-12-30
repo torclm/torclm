@@ -25,7 +25,7 @@ use crate::auth::{AllowedHosts, KeyDigest, require_host, require_key};
 use crate::error::{HttpError, json, sampling_refused};
 use crate::ids::{new_call_id, new_chat_id};
 use crate::limit::with_permit;
-use crate::reply::{Outcome, Reply, finish_word};
+use crate::reply::{Ending, Outcome, Reply, await_spec_after_stop, finish_word};
 use crate::reply_limit::reply_limit;
 use crate::request_log::{Logged, RequestLog, access_log};
 use crate::stream::{CancelOnDrop, ChunkHeader, ReplyStream};
@@ -293,12 +293,18 @@ async fn whole(
                     torclm_api::FinishReason::ToolCalls
                 };
                 log.tool_calls(message.tool_calls.len());
-                log.ended(
-                    finish_word(ending, finish),
-                    200,
-                    prompt_tokens,
-                    completion_tokens,
-                );
+                let word = finish_word(ending, finish);
+                if ending == Ending::StopString {
+                    // The counts come with the engine's end of the cancelled request: the line
+                    // waits for them, the reply does not. A shutdown may drop this task before the
+                    // end arrives, and with it the line: a log line only, the reply is sent.
+                    tokio::spawn(async move {
+                        log.spec(await_spec_after_stop(&mut events, completion_tokens).await);
+                        log.ended(word, 200, prompt_tokens, completion_tokens);
+                    });
+                } else {
+                    log.ended(word, 200, prompt_tokens, completion_tokens);
+                }
                 let body = ChatCompletion::new(
                     header.id,
                     header.created,

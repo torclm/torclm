@@ -406,7 +406,7 @@ fn seeded_request_reproduces() {
                     let stats = stats.expect("a covered request speculates");
                     assert_eq!(got, plain[0], "seed {seed} k {k} {:?}", options.sampling);
                     assert_eq!(
-                        *first.get_or_insert(stats),
+                        *first.get_or_insert(stats.clone()),
                         stats,
                         "counts differ between runs"
                     );

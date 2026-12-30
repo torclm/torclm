@@ -127,7 +127,7 @@ impl Reply {
 
     /// The request's speculative decoding counts, once it finished having speculated.
     pub fn spec(&self) -> Option<SpecStats> {
-        self.spec
+        self.spec.clone()
     }
 
     /// Folds the next event (`None`: the events ended) into the reply. After an outcome other
@@ -202,9 +202,111 @@ impl Reply {
     }
 }
 
+/// What an event after a stop string means: the server cancelled the request when the stop
+/// string completed, but the engine may have emitted ids past it in the same step (a verify step
+/// gives several), and its counts come with its end. `Some(spec)` once the engine ended the
+/// request (`Finished`, an error, or no engine), with its counts cut at the `kept` ids the reply
+/// kept ([`SpecStats::kept`]); `None` while more events may come.
+pub(crate) fn spec_after_stop(event: Option<Event>, kept: usize) -> Option<Option<SpecStats>> {
+    match event {
+        Some(Event::Finished { spec, .. }) => Some(spec.map(|s| s.kept(kept))),
+        Some(Event::Error(_)) | None => Some(None),
+        Some(Event::Token { .. }) => None,
+    }
+}
+
+/// Reads `events` until the engine ends a request a stop string ended
+/// ([`spec_after_stop`]): its counts for the `kept` ids.
+pub(crate) async fn await_spec_after_stop(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    kept: usize,
+) -> Option<SpecStats> {
+    loop {
+        if let Some(spec) = spec_after_stop(events.recv().await, kept) {
+            return spec;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn token(id: u32) -> Event {
+        Event::Token {
+            id,
+            top_logprobs: Vec::new(),
+            logits: None,
+            cached_tokens: None,
+        }
+    }
+
+    /// A fake engine's events: three verify steps of 3 drafts, 2 kept (3 ids each) after the
+    /// prompt's id; a stop string completes on the second id of step 2. The engine, cancelled
+    /// then, has already emitted step 2's last id and ends with its whole counts; the reply
+    /// reports the counts of the ids it kept.
+    #[tokio::test]
+    async fn spec_stats_cut_at_stop_string() {
+        let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let tokenizer = Arc::new(Tokenizer::from_dir(&fixtures).unwrap());
+        // Ten ids whose text is plain, no two the same, so the stop string is one id's text.
+        let ids: Vec<u32> = (0..64u32)
+            .filter(|&id| {
+                tokenizer
+                    .decode(&[id], true)
+                    .is_ok_and(|t| t.chars().count() == 1 && t.chars().all(char::is_alphanumeric))
+            })
+            .take(10)
+            .collect();
+        assert_eq!(
+            ids.len(),
+            10,
+            "the fixture's vocabulary has ten one-letter ids"
+        );
+        // The prompt's id, then steps 1, 2, 3 (three ids each); the stop at the 6th id: step 2's
+        // second.
+        let stop = tokenizer.decode(&[ids[5]], true).unwrap();
+        let mut reply = Reply::new(&tokenizer, vec![stop], 4);
+        let mut done = None;
+        for &id in &ids[..6] {
+            if let Outcome::Done {
+                ending,
+                completion_tokens,
+                ..
+            } = reply.on_event(Some(token(id)))
+            {
+                done = Some((ending, completion_tokens));
+            }
+        }
+        let (ending, kept) = done.expect("the stop string ended the reply");
+        assert_eq!((ending, kept), (Ending::StopString, 6));
+
+        let mut whole = SpecStats::default();
+        for _ in 0..3 {
+            whole.record_step(3, 2);
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(token(ids[6])).unwrap();
+        tx.send(Event::Finished {
+            reason: FinishReason::Cancelled,
+            prompt_tokens: 4,
+            completion_tokens: 7,
+            cached_tokens: 0,
+            spec: Some(whole),
+        })
+        .unwrap();
+        let spec = await_spec_after_stop(&mut rx, kept)
+            .await
+            .expect("the request speculated");
+        // Step 1 whole (3 drafted, 2 kept); step 2 cut after 2 ids: both drafts at those
+        // positions checked and kept.
+        assert_eq!((spec.drafted, spec.accepted, spec.steps), (5, 4, 2));
+        assert!(spec.accepted <= spec.drafted);
+        assert!(spec.steps <= kept);
+        // An engine gone or failing gives no counts, and ends the wait.
+        assert_eq!(spec_after_stop(None, kept), Some(None));
+        assert_eq!(spec_after_stop(Some(token(1)), kept), None);
+    }
 
     #[test]
     fn the_log_word_is_the_replys_finish_reason() {

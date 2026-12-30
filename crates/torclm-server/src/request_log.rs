@@ -369,6 +369,7 @@ mod tests {
             drafted: 30,
             accepted: 21,
             steps: 19,
+            ..torclm_engine::SpecStats::default()
         });
         assert!(
             record

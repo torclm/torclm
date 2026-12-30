@@ -4,6 +4,13 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- The log line of a speculating request that a stop string ends now carries its `spec_…` counts, cut at the ids the reply kept (the server waits for the engine's end of the cancelled request; the reply is sent as before).
+- An EAGLE-3 drafter folder holding a pickle file exits 1, as a model folder holding one does; stated in the serving guide.
+- Two refusal checks for the FP8 tensor-core GEMV's explicit split counts, as NVFP4 has; the explicit-split entries are hidden from the API documentation.
+- A test of `cargo xtask gpu-checks` that failed about 3 % of the time on Linux when its fake tools were exec'd while another test thread forked (`ETXTBSY`): the fakes are now written by a child process.
+
 ## [0.7.0] - 2026-12-29
 
 Faster small batches and opt-in speculative decoding. Decode steps of 1 to 16 rows run on a tensor-core kernel for NVFP4 and FP8 weights: on `nvidia/Qwen3-8B-NVFP4` eight requests decode at 307.6 tokens/s instead of 190, on the FP8 checkpoints at 212 instead of 183. Requests can speculate with `--speculative-config`, with n-gram drafts or an EAGLE-3 head, greedy or sampled; a greedy reply keeps the plain decoder's ids. BF16 keeps its GEMV and its speed ([speculative decoding](docs/serving.md#speculative-decoding), [measuring speed](docs/bench.md#small-batches-and-speculative-decoding-receipts-of-070s-code)).

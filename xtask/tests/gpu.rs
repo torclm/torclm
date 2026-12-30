@@ -161,6 +161,36 @@ fn script_verifies_then_builds_then_runs_twice() {
     assert!(at("step sass") < at("step run "));
 }
 
+/// Writes an executable fake tool at `path`, through a child `sh`, never from this process.
+///
+/// Tests run on threads of one process. A file this process holds open for writing is inherited
+/// by any child another test thread forks meanwhile (until that child's exec closes it), and
+/// Linux refuses to exec a file open for writing (`ETXTBSY`): the spawn of the fake then fails
+/// ("cannot start ssh", about 3 % of whole-binary runs at the default thread count). Written by
+/// a child that exits before the fake is run, the file is never open for writing in this
+/// process, so no fork can inherit it.
+#[cfg(unix)]
+fn write_executable(path: &Path, body: &str) {
+    use std::io::Write;
+    let mut child = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "writing {}",
+        path.display()
+    );
+}
+
 /// Runs the lock script in a shell where `flock` only logs, to see what happens in what order.
 #[cfg(unix)]
 #[test]
@@ -169,13 +199,10 @@ fn lock_script_waits_for_the_locks_before_touching_the_folder() {
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let fake = bin.join("flock");
-    std::fs::write(
+    write_executable(
         &fake,
         "#!/bin/sh\necho \"flock $1\"\nif [ -e ../held-by-someone ]; then echo blocked; exit 9; fi\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
     let o = Options {
@@ -236,7 +263,6 @@ fn lock_script_waits_for_the_locks_before_touching_the_folder() {
 #[cfg(unix)]
 mod protocol {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// Fake tools in `dir`; the log is `dir/log`. The fake ssh reads its stdin like the remote
     /// shell: it says the locks are held after the first part (unless `dir/no-ready` exists),
@@ -245,8 +271,7 @@ mod protocol {
         let log = dir.join("log");
         let write = |name: &str, body: String| {
             let path = dir.join(name);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&path, &body);
             path.display().to_string()
         };
         let ssh = write(
@@ -858,15 +883,13 @@ fn a_remote_dir_inside_a_synced_folder_is_refused() {
 #[cfg(unix)]
 #[test]
 fn a_signal_interrupts_a_running_step_and_cleans_up() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let log = dir.path().join("log");
     let tool = |name: &str, body: String| {
         let path = bin.join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&path, &body);
     };
     // `timeout -k 30 <limit> cmd...`: run cmd; "hang" exceeds its limit.
     tool(
@@ -1002,13 +1025,11 @@ fn the_watchdog_ends_the_shell_when_its_parent_is_gone() {
 /// A directory of fake `timeout`, `docker` and `xargs` that log their calls; returns a PATH.
 #[cfg(unix)]
 fn fake_bin(dir: &Path, log: &Path) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let tool = |name: &str, body: String| {
         let path = bin.join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&path, &body);
     };
     tool(
         "timeout",

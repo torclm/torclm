@@ -24,7 +24,7 @@ pub fn covers(s: &Sampling) -> bool {
 }
 
 /// A speculating request's counts, sent with its end ([`Event::Finished`](crate::Event)).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpecStats {
     /// Drafts the verify steps checked.
     pub drafted: usize,
@@ -33,9 +33,50 @@ pub struct SpecStats {
     /// Decode steps of the request (verify steps and steps without drafts; its first id, chosen
     /// by the prompt's last step, is not one).
     pub steps: usize,
+    /// Each decode step's `(drafted, accepted)`, in order (`(0, 0)` for a step without drafts):
+    /// what [`kept`](Self::kept) cuts at the ids a reply kept. Four bytes a step.
+    pub per_step: Vec<(u16, u16)>,
 }
 
 impl SpecStats {
+    /// Counts one decode step that checked `drafted` drafts and kept `accepted` of them.
+    pub fn record_step(&mut self, drafted: usize, accepted: usize) {
+        self.drafted += drafted;
+        self.accepted += accepted;
+        self.steps += 1;
+        let narrow = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        self.per_step.push((narrow(drafted), narrow(accepted)));
+    }
+
+    /// The counts of the first `kept_tokens` ids of the reply only, for a reply cut short of what
+    /// the engine emitted (a stop string the server matched mid-step). The first id is the
+    /// prompt's (no step); a step then gives its kept drafts and the model's id, so a step's
+    /// `accepted + 1` ids follow in order. A step kept whole keeps its counts (rejected drafts
+    /// included); the one step cut after `m` of its ids counts the drafts at
+    /// those positions only: `min(drafted, m)` checked, `min(accepted, m)` kept. Steps with no
+    /// kept id are dropped. So `accepted <= drafted` and `steps < kept_tokens` (or both 0).
+    pub fn kept(&self, kept_tokens: usize) -> SpecStats {
+        let mut out = SpecStats::default();
+        let mut left = kept_tokens.saturating_sub(1);
+        for &(drafted, accepted) in &self.per_step {
+            if left == 0 {
+                break;
+            }
+            let (drafted, accepted) = (usize::from(drafted), usize::from(accepted));
+            let ids = accepted + 1;
+            if left >= ids {
+                // Kept whole: its counts as they are, rejected drafts included.
+                out.record_step(drafted, accepted);
+                left -= ids;
+            } else {
+                // The step the cut falls in: only the drafts at its first `left` positions.
+                out.record_step(drafted.min(left), accepted.min(left));
+                left = 0;
+            }
+        }
+        out
+    }
+
     /// The share of the drafts kept (0 to 1); 0 when nothing was drafted.
     pub fn acceptance(&self) -> f64 {
         if self.drafted == 0 {
@@ -254,11 +295,48 @@ mod tests {
             drafted: 10,
             accepted: 6,
             steps: 4,
+            ..SpecStats::default()
         };
         assert!((s.acceptance() - 0.6).abs() < 1e-12);
         assert!((s.tokens_per_step() - 2.5).abs() < 1e-12);
         assert_eq!(s.fields(), "spec_drafted=10 spec_accepted=6 spec_steps=4");
         assert_eq!(SpecStats::default().tokens_per_step(), 0.0);
+    }
+
+    #[test]
+    fn kept_cuts_the_counts_at_the_ids_kept() {
+        let mut s = SpecStats::default();
+        for _ in 0..3 {
+            s.record_step(3, 2);
+        }
+        s.record_step(0, 0);
+        // 1 + 3 + 3 + 3 + 1 ids in all: kept whole, or past the end, the counts are unchanged.
+        assert_eq!(s.kept(11), s);
+        assert_eq!(s.kept(50), s);
+        // The first id only: no step.
+        assert_eq!(s.kept(1), SpecStats::default());
+        assert_eq!(s.kept(0), SpecStats::default());
+        // Step 2 cut after one id (its first draft, kept): 1 checked, 1 kept there.
+        let cut = s.kept(5);
+        assert_eq!((cut.drafted, cut.accepted, cut.steps), (4, 3, 2));
+        assert_eq!(cut.per_step, vec![(3, 2), (1, 1)]);
+        // A step of 3 drafts, 0 kept, gives one id: keeping it keeps the step whole.
+        let mut r = SpecStats::default();
+        r.record_step(3, 0);
+        assert_eq!(r.kept(2), r);
+        // Whole steps that rejected drafts keep every draft they checked; then a cut step.
+        let mut w = SpecStats::default();
+        for (d, a) in [(3, 0), (3, 1), (3, 2), (3, 3)] {
+            w.record_step(d, a);
+        }
+        // 1 + 1 + 2 + 3 + 4 = 11 ids.
+        assert_eq!(w.kept(11), w);
+        // Cut after 2 of the last step's 4 ids.
+        let cut = w.kept(9);
+        assert_eq!(cut.per_step, vec![(3, 0), (3, 1), (3, 2), (2, 2)]);
+        assert_eq!((cut.drafted, cut.accepted, cut.steps), (11, 5, 4));
+        // Cut at the first id of the (3, 1) step: the first draft, kept.
+        assert_eq!(w.kept(3).per_step, vec![(3, 0), (1, 1)]);
     }
 
     fn ids(acceptance: &[f32]) -> Vec<(RequestId, f32)> {

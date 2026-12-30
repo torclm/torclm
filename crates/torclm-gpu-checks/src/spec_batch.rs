@@ -246,7 +246,7 @@ pub fn check(
                 if let Some(d) = differ(ids, &want) {
                     failures.push(format!("request {i}: {d}"));
                 }
-                accepted += stats.map_or(0, |s| s.accepted);
+                accepted += stats.as_ref().map_or(0, |s| s.accepted);
             }
             if accepted == 0 {
                 failures.push("no draft kept".to_string());
@@ -308,7 +308,7 @@ pub fn check(
                     if let Some(d) = differ(ids, want) {
                         failures.push(format!("k {k} request {i}: {d}"));
                     }
-                    accepted += stats.map_or(0, |s| s.accepted);
+                    accepted += stats.as_ref().map_or(0, |s| s.accepted);
                 }
                 if accepted == 0 {
                     failures.push(format!("k {k}: no draft kept"));

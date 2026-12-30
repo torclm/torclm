@@ -309,8 +309,8 @@ fn reply(spec: Option<SpecStats>, k: usize) -> Line {
             tokens_per_s: summary(109.4, 108.0, 110.0),
             ids: 389,
             digest: 0xabc,
+            method: spec.as_ref().map(|_| "ngram"),
             spec,
-            method: spec.map(|_| "ngram"),
             k,
             sampled: false,
         },
@@ -323,6 +323,7 @@ fn a_reply_row_carries_the_speculation_columns() {
         drafted: 400,
         accepted: 252,
         steps: 136,
+        ..SpecStats::default()
     };
     let on = reply(Some(s), 8);
     assert_eq!(

@@ -98,7 +98,7 @@ fn batches(
                         references[i].id
                     ));
                 }
-                accepted += stats.map_or(0, |s| s.accepted);
+                accepted += stats.as_ref().map_or(0, |s| s.accepted);
             }
             if accepted == 0 {
                 failures.push(format!("{label} {n} requests k {k}: no draft kept"));

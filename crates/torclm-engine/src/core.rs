@@ -401,7 +401,7 @@ impl<S: Step> EngineCore<S> {
             if entry.start >= seq.prompt_len
                 && let Some(spec) = &mut request.spec
             {
-                spec.stats.steps += 1;
+                spec.stats.record_step(0, 0);
             }
             if let Some(ending) = next_id(seq, request, row, bound) {
                 endings.push((entry.id, ending));
@@ -528,7 +528,7 @@ impl<S: Step> EngineCore<S> {
                 prompt_tokens: request.prompt_len,
                 completion_tokens: request.generated,
                 cached_tokens,
-                spec: request.spec.as_ref().map(|s| s.stats),
+                spec: request.spec.as_ref().map(|s| s.stats.clone()),
             },
             Ending::Failed(message) => Event::Error(message),
             Ending::Gone => return,
