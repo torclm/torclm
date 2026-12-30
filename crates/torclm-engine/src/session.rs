@@ -545,6 +545,14 @@ impl Step for Session<'_> {
         self.draft_pass(pass)
     }
 
+    fn draft_logits(&mut self, outs: &[usize]) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.draft_logits_rows(outs)
+    }
+
+    fn draft_d2t(&self) -> Option<Vec<i64>> {
+        self.drafter.as_ref().map(|d| d.head.d2t().to_vec())
+    }
+
     fn capacity(&self) -> usize {
         self.context
     }

@@ -19,21 +19,58 @@
 //!   emitting `x` otherwise, is that pair: `P(x = d) = p(d)`, and given `x != d`, `x` follows the
 //!   residual. So a sampled reply with n-gram drafts is the plain reply for the same seed, id for
 //!   id, when the verify rows' logits are the decode rows' (the row-invariant decode route).
-//! - A full draft distribution (EAGLE-3, [`Draft::Dist`]): the test draws `u` at the purpose
-//!   [`ACCEPT`] and keeps `d` when `u · q(d) <= p(d)`; on a rejection a second draw at
-//!   [`RESIDUAL`] picks from the residual by its cumulative sum, in `p`'s order.
+//! - A full draft distribution (EAGLE-3 on a sampled request, [`Draft::Dist`], 0.8.0 W4): the
+//!   drafter's `q` and `d` drawn from it ([`crate::spec::dist`]); the
+//!   test draws `u` at [`Purpose::Accept`] and keeps `d` when `u · q(d) <= p(d)`; on a rejection
+//!   a second draw at [`Purpose::Residual`] picks from the residual by its cumulative sum, in
+//!   `p`'s order. Any `q` gives `p`'s ids, as long as `d` is drawn from the very `q` the test
+//!   is given (one value holds both); `q` only sets the acceptance.
 
 use std::collections::HashMap;
 
 use crate::philox::uniform;
 use crate::sample::Probs;
 
-/// The purpose of the acceptance draw of a full-distribution draft, in the token slot of the
-/// Philox counter: past every vocabulary id, so it never shares a draw with the race.
-pub const ACCEPT: u32 = u32::MAX;
+/// What a draw of the speculative sampler is for, in the token slot of the Philox counter: past
+/// every vocabulary id, so it never shares a draw with the plain sampler's race, nor with each
+/// other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// The acceptance draw of a full-distribution draft.
+    Accept,
+    /// The residual draw after a rejected full-distribution draft.
+    Residual,
+    /// The drafter's draw of a full-distribution draft from its `q`.
+    Draft,
+}
 
-/// The purpose of the residual draw after a rejected full-distribution draft.
-pub const RESIDUAL: u32 = u32::MAX - 1;
+impl Purpose {
+    /// The token slot of the counter.
+    pub const fn slot(self) -> u32 {
+        match self {
+            Purpose::Accept => u32::MAX,
+            Purpose::Residual => u32::MAX - 1,
+            Purpose::Draft => u32::MAX - 2,
+        }
+    }
+}
+
+/// The key of one draw: the request's seed, the position of the id it concerns, its purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawKey {
+    /// The request's seed.
+    pub seed: u64,
+    /// The position of the id.
+    pub position: u32,
+    /// What the draw is for.
+    pub purpose: Purpose,
+}
+
+impl DrawKey {
+    pub(crate) fn uniform(&self) -> f64 {
+        uniform(self.seed, self.position, self.purpose.slot())
+    }
+}
 
 /// A draft and what the drafter knew of it.
 #[derive(Debug, Clone, PartialEq)]
@@ -142,7 +179,12 @@ pub(crate) fn accept_with<E>(
 /// The test of draft `d` drawn from `q`: `None` when kept, else the id from the residual.
 fn test_dist(p: &Probs, q: &Probs, d: u32, seed: u64, position: u32, fault: Fault) -> Option<u32> {
     let (pd, qd) = (p.get(d), q.get(d));
-    let u = uniform(seed, position, ACCEPT);
+    let key = |purpose| DrawKey {
+        seed,
+        position,
+        purpose,
+    };
+    let u = key(Purpose::Accept).uniform();
     let keep = match fault {
         #[cfg(test)]
         Fault::QIgnored => u <= pd,
@@ -167,7 +209,7 @@ fn test_dist(p: &Probs, q: &Probs, d: u32, seed: u64, position: u32, fault: Faul
         // p <= q everywhere means p = q: the test never rejects but at rounding; draw from p.
         return Some(p.draw(seed, position));
     }
-    let v = uniform(seed, position, RESIDUAL);
+    let v = key(Purpose::Residual).uniform();
     let target = match fault {
         #[cfg(test)]
         Fault::ResidualUnnormalized => v,
@@ -190,7 +232,7 @@ fn test_dist(p: &Probs, q: &Probs, d: u32, seed: u64, position: u32, fault: Faul
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use super::*;
@@ -200,7 +242,7 @@ mod tests {
     /// quantile of one-sided level 1e-6 for `df` degrees of freedom, by the Wilson-Hilferty
     /// approximation (z = 4.753). The draws are seeded, so a test gives one value every run; at
     /// this level a correct sampler fails with probability 1e-6 over the seeds chosen.
-    fn threshold(df: usize) -> f64 {
+    pub(crate) fn threshold(df: usize) -> f64 {
         const Z: f64 = 4.753;
         let d = df as f64;
         let a = 2.0 / (9.0 * d);
@@ -210,7 +252,7 @@ mod tests {
     /// Pearson's statistic of `observed` counts against `expected` probabilities (summing to 1),
     /// and its degrees of freedom (cells with positive expectation, less one). A count in a cell
     /// of zero expectation is an outright failure (infinite).
-    fn chi_square(observed: &[u64], expected: &[f64]) -> (f64, usize) {
+    pub(crate) fn chi_square(observed: &[u64], expected: &[f64]) -> (f64, usize) {
         let n: u64 = observed.iter().sum();
         let mut stat = 0.0;
         let mut cells: usize = 0;
@@ -228,13 +270,13 @@ mod tests {
         (stat, cells.saturating_sub(1).max(1))
     }
 
-    const V: usize = 8;
+    pub(crate) const V: usize = 8;
 
-    fn dense(p: [f64; V]) -> Probs {
+    pub(crate) fn dense(p: [f64; V]) -> Probs {
         Probs::new((0..V as u32).collect(), p.to_vec()).expect("a distribution")
     }
 
-    fn as_dense(p: &Probs) -> [f64; V] {
+    pub(crate) fn as_dense(p: &Probs) -> [f64; V] {
         let mut out = [0.0; V];
         for (&id, x) in p.ids().iter().zip(p.probs()) {
             out[id as usize] += x;
@@ -245,7 +287,7 @@ mod tests {
     const P0: [f64; V] = [0.30, 0.20, 0.15, 0.10, 0.10, 0.07, 0.05, 0.03];
     const P1: [f64; V] = [0.05, 0.10, 0.25, 0.20, 0.15, 0.10, 0.10, 0.05];
     const P2: [f64; V] = [0.125; V];
-    const Q0: [f64; V] = [0.05, 0.10, 0.40, 0.10, 0.05, 0.10, 0.15, 0.05];
+    pub(crate) const Q0: [f64; V] = [0.05, 0.10, 0.40, 0.10, 0.05, 0.10, 0.15, 0.05];
     const Q1: [f64; V] = [0.20, 0.05, 0.05, 0.40, 0.10, 0.10, 0.05, 0.05];
 
     /// The drafts of a trial: point masses on fixed ids, or ids drawn from `q` on a stream of

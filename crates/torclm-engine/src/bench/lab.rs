@@ -69,6 +69,14 @@ impl Step for Borrowed<'_, '_> {
         self.session.draft(pass)
     }
 
+    fn draft_logits(&mut self, outs: &[usize]) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.session.draft_logits(outs)
+    }
+
+    fn draft_d2t(&self) -> Option<Vec<i64>> {
+        self.session.draft_d2t()
+    }
+
     fn capacity(&self) -> usize {
         self.session.capacity()
     }
@@ -496,6 +504,14 @@ impl Step for &mut Timed<'_, '_> {
 
     fn draft(&mut self, pass: &crate::spec::DraftPass) -> Result<Vec<Option<u32>>, EngineError> {
         self.session.draft(pass)
+    }
+
+    fn draft_logits(&mut self, outs: &[usize]) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.session.draft_logits(outs)
+    }
+
+    fn draft_d2t(&self) -> Option<Vec<i64>> {
+        self.session.draft_d2t()
     }
 
     fn capacity(&self) -> usize {

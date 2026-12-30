@@ -19,6 +19,7 @@
 //! every decoding request whose settings are covered, in batches (0.7.0 V7).
 
 pub mod config;
+pub mod dist;
 pub mod driver;
 pub mod eagle3;
 pub mod ngram;

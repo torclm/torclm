@@ -112,6 +112,20 @@ pub trait Step {
             "this model has no EAGLE-3 draft head".to_string(),
         ))
     }
+
+    /// The draft-vocabulary logits of outputs `outs` (indices into its `outs`) of the last
+    /// [`draft`](Step::draft) pass, for a sampled request's draft distribution (0.8.0 W4).
+    /// Refused by a model without a draft head.
+    fn draft_logits(&mut self, _outs: &[usize]) -> Result<Vec<Vec<f32>>, EngineError> {
+        Err(EngineError::Options(
+            "this model has no EAGLE-3 draft head".to_string(),
+        ))
+    }
+
+    /// The draft head's `d2t` (target id = draft id + `d2t[draft id]`), when it has one.
+    fn draft_d2t(&self) -> Option<Vec<i64>> {
+        None
+    }
 }
 
 /// What [`Step::step_argmax`] returns: the greedy id of each logit row, and their logits when

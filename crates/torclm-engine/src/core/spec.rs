@@ -16,15 +16,19 @@ use crate::spec::{Draft, Draws, accept_each, covers, spec_budget};
 use crate::spec::{DraftLimits, Drafter, NgramDrafter, SpecConfig, SpecStats};
 use crate::{EngineError, Step};
 
+mod draws;
+
 /// How a request drafts.
 pub(super) enum Source {
     /// On the host ([`NgramDrafter`]).
     Host(Box<dyn Drafter + Send>),
     /// With the model's EAGLE-3 head: its slot once it has one, and its frontier (the position
-    /// of the last row the head caught up, and that row's draft), when it has one.
+    /// of the last row the head caught up, and that row's draft: the head's argmax as a
+    /// [`Draft::OneHot`] for a request greedy on the device, else drawn from the head's
+    /// distribution as a [`Draft::Dist`]), when it has one.
     Eagle3 {
         slot: Option<usize>,
-        frontier: Option<(usize, u32)>,
+        frontier: Option<(usize, Draft)>,
     },
 }
 
@@ -35,6 +39,10 @@ pub(super) struct Speculation {
     /// The share of the drafts its last verify step kept (1 before any): the budget shrinks k
     /// first for the lowest.
     last_acceptance: f32,
+    /// The EAGLE-3 drafts of a sampled request this step, with the `q` each was drawn from
+    /// (0.8.0 W4), aligned with `Seq::drafts` as far as they go: a draft without one (a
+    /// placeholder after a draft that was not drawn) is tested as a point mass.
+    dists: Vec<Draft>,
     pub(super) stats: SpecStats,
 }
 
@@ -63,6 +71,7 @@ impl Speculation {
             source,
             k,
             last_acceptance: 1.0,
+            dists: Vec::new(),
             stats: SpecStats::default(),
         })
     }
@@ -94,6 +103,9 @@ pub(super) struct Eagle3State {
     pub(super) limits: DraftLimits,
     pub(super) free: Vec<usize>,
     pub(super) last: Vec<StepRows>,
+    /// The head's `d2t` and the target's vocabulary, for a sampled request's drafts.
+    pub(super) d2t: Vec<i64>,
+    pub(super) vocab: usize,
 }
 
 impl Eagle3State {
@@ -102,12 +114,12 @@ impl Eagle3State {
     /// running request.
     pub(super) fn for_config(
         config: &crate::EngineConfig,
-        head: Option<DraftLimits>,
+        model: &impl Step,
     ) -> Result<Option<Eagle3State>, EngineError> {
         if !matches!(config.spec, Some(SpecConfig::Eagle3 { .. })) {
             return Ok(None);
         }
-        let limits = head.ok_or_else(|| {
+        let limits = model.draft_head().ok_or_else(|| {
             EngineError::Options(
                 "speculative method eagle3 needs its drafter loaded with the model".to_string(),
             )
@@ -122,6 +134,8 @@ impl Eagle3State {
             limits,
             free: (0..limits.slots).rev().collect(),
             last: Vec::new(),
+            d2t: model.draft_d2t().unwrap_or_default(),
+            vocab: model.vocab(),
         }))
     }
 }
@@ -175,6 +189,7 @@ impl<S: Step> EngineCore<S> {
                 .min(by_bound)
                 .min(by_max)
                 .min(step_rows.saturating_sub(1));
+            spec.dists.clear();
             if k == 0 {
                 continue;
             }
@@ -189,7 +204,10 @@ impl<S: Step> EngineCore<S> {
                 Source::Eagle3 {
                     frontier: Some((at, first)),
                     ..
-                } if *at + 2 == seq.tokens.len() => seq.drafts = vec![*first; k],
+                } if *at + 2 == seq.tokens.len() => {
+                    seq.drafts = vec![first.id(); k];
+                    spec.dists = vec![first.clone()];
+                }
                 Source::Eagle3 { .. } => {}
             }
         }
@@ -255,9 +273,22 @@ impl<S: Step> EngineCore<S> {
         };
         let passes = catch_up_passes(&rows, eagle.limits.rows, &table)?;
         for pass in passes {
-            let drafts = self.model.draft(&pass)?;
-            for (&(row, _), draft) in pass.outs.iter().zip(drafts) {
-                let r = pass.batch.rows()[row];
+            let ids = self.model.draft(&pass)?;
+            let rows: Vec<Row> = pass
+                .outs
+                .iter()
+                .map(|&(row, _)| pass.batch.rows()[row])
+                .collect();
+            // Each row's draft is for the position after the id it carries.
+            let positions: Vec<usize> = rows.iter().map(|r| r.position as usize + 2).collect();
+            let requests: Vec<RequestId> = rows.iter().map(|r| r.request).collect();
+            let drafts = self.drafts_of_pass(
+                &requests,
+                &positions,
+                ids,
+                &vec![Vec::new(); requests.len()],
+            )?;
+            for (r, draft) in rows.iter().zip(drafts) {
                 if let Some(Source::Eagle3 { frontier, .. }) = self
                     .requests
                     .get_mut(&r.request)
@@ -318,15 +349,44 @@ impl<S: Step> EngineCore<S> {
                     .map_or_else(Vec::new, |s| s.table.blocks().to_vec())
             };
             let pass = chain_pass(&rows, &table)?;
-            let drafts = self.model.draft(&pass)?;
-            for (&(id, ..), draft) in rows.iter().zip(drafts) {
+            let ids = self.model.draft(&pass)?;
+            let requests: Vec<RequestId> = rows.iter().map(|r| r.0).collect();
+            // Draft j is for the position j after the request's next id.
+            let positions: Vec<usize> = requests
+                .iter()
+                .map(|id| {
+                    self.queue
+                        .running
+                        .iter()
+                        .find(|s| s.id == *id)
+                        .map_or(0, |s| s.tokens.len() + j)
+                })
+                .collect();
+            let before: Vec<Vec<u32>> = requests
+                .iter()
+                .map(|id| {
+                    self.queue
+                        .running
+                        .iter()
+                        .find(|s| s.id == *id)
+                        .map_or_else(Vec::new, |s| s.drafts[..j].to_vec())
+                })
+                .collect();
+            let drafts = self.drafts_of_pass(&requests, &positions, ids, &before)?;
+            for (&id, draft) in requests.iter().zip(drafts) {
                 let Some(seq) = self.queue.running.iter_mut().find(|s| s.id == id) else {
                     continue;
                 };
                 match draft {
                     Some(d) => {
                         for later in &mut seq.drafts[j..] {
-                            *later = d;
+                            *later = d.id();
+                        }
+                        if let Some(spec) = self.requests.get_mut(&id).and_then(|q| q.spec.as_mut())
+                            && matches!(d, Draft::Dist(..))
+                            && spec.dists.len() == j
+                        {
+                            spec.dists.push(d);
                         }
                     }
                     None => stopped.push(id),
@@ -464,7 +524,15 @@ pub(super) fn rejection(
     choices: Vec<Choice>,
 ) -> (Vec<u32>, Option<Choice>) {
     let s = &request.options.sampling;
-    let q: Vec<Draft> = drafts.iter().map(|&d| Draft::OneHot(d)).collect();
+    let dists = request.spec.as_ref().map_or(&[][..], |sp| &sp.dists[..]);
+    let q: Vec<Draft> = drafts
+        .iter()
+        .enumerate()
+        .map(|(j, &d)| match dists.get(j) {
+            Some(dist @ Draft::Dist(_, id)) if *id == d => dist.clone(),
+            _ => Draft::OneHot(d),
+        })
+        .collect();
     let rng = Draws {
         seed: s.seed,
         position: u32::try_from(seq.tokens.len()).unwrap_or(u32::MAX),

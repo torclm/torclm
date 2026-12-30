@@ -105,7 +105,7 @@ impl<S: Step> EngineCore<S> {
     /// ([`ConfigError::RunningAboveModel`]).
     pub fn new(model: S, config: EngineConfig) -> Result<EngineCore<S>, EngineError> {
         config.check()?;
-        let eagle = Eagle3State::for_config(&config, model.draft_head())?;
+        let eagle = Eagle3State::for_config(&config, &model)?;
         if config.step_rows != model.max_rows() {
             return Err(ConfigError::StepRowsDiffer {
                 step_rows: config.step_rows,

@@ -80,7 +80,11 @@ fn options() -> SessionOptions {
 
 /// The drafter in `drafter_dir` checked against the model, its embedding the target's when
 /// `shared` (and the target's is BF16 of its shape), its own otherwise.
-fn drafter(model_dir: &Path, drafter_dir: &Path, shared: bool) -> Result<Eagle3Checkpoint, String> {
+pub(crate) fn drafter(
+    model_dir: &Path,
+    drafter_dir: &Path,
+    shared: bool,
+) -> Result<Eagle3Checkpoint, String> {
     let family = torclm_families::open(model_dir).map_err(text)?;
     let ckpt = Checkpoint::open(model_dir).map_err(text)?;
     let embed = if shared {
@@ -93,7 +97,7 @@ fn drafter(model_dir: &Path, drafter_dir: &Path, shared: bool) -> Result<Eagle3C
 
 /// A session over the model, with `drafter` beside it when given; waits for memory a dropped
 /// session is still giving back.
-fn open<'g>(
+pub(crate) fn open<'g>(
     gpu: &'g Gpu,
     model_dir: &Path,
     drafter: Option<&Eagle3Checkpoint>,
@@ -287,7 +291,7 @@ fn greedy(
     Ok((failures, totals))
 }
 
-fn eagle(model: &str, k: usize) -> SpecConfig {
+pub(crate) fn eagle(model: &str, k: usize) -> SpecConfig {
     SpecConfig::Eagle3 {
         model: model.to_string(),
         k,
@@ -295,7 +299,7 @@ fn eagle(model: &str, k: usize) -> SpecConfig {
 }
 
 /// One prompt alone on a new core over `session`, greedy, with `spec`.
-fn alone(
+pub(crate) fn alone(
     session: &mut Session<'_>,
     spec: Option<SpecConfig>,
     prompt: &[u32],

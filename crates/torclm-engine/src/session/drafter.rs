@@ -136,6 +136,15 @@ impl Session<'_> {
         Ok(drafts)
     }
 
+    /// The draft-vocabulary logits of outputs `outs` of the last draft pass (0.8.0 W4).
+    pub(super) fn draft_logits_rows(&self, outs: &[usize]) -> Result<Vec<Vec<f32>>, EngineError> {
+        let d = self
+            .drafter
+            .as_ref()
+            .ok_or_else(|| EngineError::Options("no EAGLE-3 drafter is open".to_string()))?;
+        Ok(d.head.logits_rows(self.gpu, outs)?)
+    }
+
     /// The draft passes run since the drafter opened and their wall-clock seconds (`(0, 0.0)`
     /// without a drafter): for the checks and the bench, which divide by the steps.
     pub fn draft_time(&self) -> (u64, f64) {

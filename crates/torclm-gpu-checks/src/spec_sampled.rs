@@ -60,7 +60,7 @@ const ENDED: u32 = u32::MAX;
 const MAX_RUNNING: usize = 8;
 
 /// The usual chat sampling defaults (temperature 0.6, top-k 20, top-p 0.95) with `seed`, 16 ids, stopping at `eos`.
-fn options(seed: u64, eos: &[u32]) -> RequestOptions {
+pub(crate) fn options(seed: u64, eos: &[u32]) -> RequestOptions {
     RequestOptions {
         max_tokens: Some(TOKENS),
         stop_ids: eos.to_vec(),
@@ -78,7 +78,7 @@ fn options(seed: u64, eos: &[u32]) -> RequestOptions {
 
 /// `prompt` with each of `seeds`, `wave` requests together on one core: the replies in the
 /// order of `seeds`, and the speculation counts summed.
-fn sample(
+pub(crate) fn sample(
     session: &mut Session<'_>,
     spec: Option<SpecConfig>,
     prompt: &[u32],

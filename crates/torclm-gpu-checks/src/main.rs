@@ -49,6 +49,7 @@ mod proofs;
 mod route_probe;
 mod sass;
 mod spec_batch;
+mod spec_dist;
 mod spec_sampled;
 mod spec_tokens;
 mod speed;
@@ -402,6 +403,7 @@ fn main() -> ExitCode {
     failed |= spec_sampled::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
     // EAGLE-3: aux capture, the draft head against a CPU reference, greedy speculation (V11).
     failed |= eagle3::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
+    failed |= spec_dist::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
     // Graph replays against eager steps on the checkpoint (0.5.0 T5).
     match &model_dir {
         Some(model) => graphs::run(&gpu, Path::new(model), &selected, &mut |name, result| {
@@ -526,6 +528,7 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
             spec_sampled::NAME,
         ])
         .chain(eagle3::NAMES)
+        .chain(spec_dist::NAMES)
         .chain(graphs::NAMES)
         .chain(fp8_identity::NAMES)
         .chain(nvfp4_identity::NAMES)

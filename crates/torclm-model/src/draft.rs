@@ -252,6 +252,34 @@ impl DraftHead {
         self.dims.slots
     }
 
+    /// The head's logits (draft ids, `vocab` of them, BF16 widened to `f32`) of the outputs
+    /// `outs` of the last [`pass`](DraftHead::pass) (indices into its `outs`), read back from
+    /// the head's logits buffer (0.8.0 W4: a sampled request's draft distribution). Only the
+    /// rows up to the last one asked cross the bus.
+    pub fn logits_rows(&self, gpu: &Gpu, outs: &[usize]) -> Result<Vec<Vec<f32>>, ModelError> {
+        let Some(&last) = outs.iter().max() else {
+            return Ok(Vec::new());
+        };
+        let v = self.dims.vocab;
+        if last >= self.dims.slots {
+            return Err(shape_error(format!(
+                "logits of output {last}; a pass keeps {}",
+                self.dims.slots
+            )));
+        }
+        let host =
+            torclm_gpu::copy::buffer_prefix_to_host(gpu, &self.buffers.logits, (last + 1) * v)?;
+        Ok(outs
+            .iter()
+            .map(|&o| {
+                host[o * v..(o + 1) * v]
+                    .iter()
+                    .map(|x| x.to_f32())
+                    .collect()
+            })
+            .collect())
+    }
+
     /// The target id of draft id `id`.
     fn target_id(&self, id: u32) -> Option<u32> {
         let offset = *self.d2t.get(id as usize)?;
