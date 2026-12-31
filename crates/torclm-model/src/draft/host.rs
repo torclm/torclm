@@ -4,10 +4,10 @@ use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 
 use super::{DraftHead, Proj};
+use crate::ModelError;
 
 /// An FP8 projection on the host: its e4m3 codes and its FP32 grid.
 pub type Fp8Host = (Vec<u8>, Vec<f32>);
-use crate::ModelError;
 
 /// A buffer of the last pass, for the checks' stage-by-stage reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,11 +142,7 @@ impl DraftHead {
 
     /// Projection `name`'s FP8 codes and grid as the device holds them (0.8.0 W6), for the
     /// checks; `None` when it is not an FP8 projection.
-    pub fn fp8_to_host(
-        &self,
-        gpu: &Gpu,
-        name: &str,
-    ) -> Result<Option<Fp8Host>, ModelError> {
+    pub fn fp8_to_host(&self, gpu: &Gpu, name: &str) -> Result<Option<Fp8Host>, ModelError> {
         let r = &self.regions;
         let proj = match name {
             "fc.weight" => &r.fc,
