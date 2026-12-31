@@ -11,6 +11,8 @@
 //!   output within a stated relative bound, the draft logits from the device's output within the
 //!   tensor-core product's bound (`dot_mma_output`) plus the BF16 rounding of the normed input,
 //!   and the same draft where the reference's two best logits are further apart than that bound.
+//! - `eagle3_fp8_codes_equal_host` (0.8.0 W6, `--draft-weights fp8`): every projection's codes
+//!   and scale grid on the device, read back, equal the host quantizer's for the same file.
 //! - `spec_greedy_identical_eagle3`: every standard reference prompt alone and greedy, without
 //!   speculation and with EAGLE-3 at k 1 and 3, then 4 and 8 together at each k: the same ids
 //!   (bound zero). Acceptance per k is printed, and again with the drafter's own embedding table
@@ -27,7 +29,7 @@ use torclm_engine::{
     SpecStats, Step,
 };
 use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu};
-use torclm_model::eagle3::{Eagle3Checkpoint, Pin};
+use torclm_model::eagle3::{DraftWeights, Eagle3Checkpoint, Pin};
 use torclm_model::{Checkpoint, RequestId, Row, RowKind, StepBatch};
 use torclm_oracle::{OracleFile, read_dir};
 
@@ -40,13 +42,16 @@ pub const AUX_EQUALS: &str = "aux_capture_equals_hidden_to_host";
 pub const AUX_NO_BIT: &str = "aux_capture_changes_no_bit";
 /// The CPU reference's name.
 pub const CPU_REF: &str = "eagle3_draft_matches_cpu_reference";
+/// The FP8 drafter's device codes and grids against the host quantizer (0.8.0 W6).
+pub const FP8_CODES: &str = "eagle3_fp8_codes_equal_host";
 /// The greedy speculation check's name.
 pub const GREEDY: &str = "spec_greedy_identical_eagle3";
 /// Every check here, the graphed chain's (0.8.0 W5) included.
-pub const NAMES: [&str; 8] = [
+pub const NAMES: [&str; 9] = [
     AUX_EQUALS,
     AUX_NO_BIT,
     CPU_REF,
+    FP8_CODES,
     GREEDY,
     crate::eagle3_chain::CHAIN_EQ,
     crate::eagle3_chain::MIXED,
@@ -98,7 +103,11 @@ fn drafter(model_dir: &Path, drafter_dir: &Path, shared: bool) -> Result<Eagle3C
     } else {
         None
     };
-    Eagle3Checkpoint::open(drafter_dir, family.shape(), embed, Pin::Logged).map_err(text)
+    Ok(
+        Eagle3Checkpoint::open(drafter_dir, family.shape(), embed, Pin::Logged)
+            .map_err(text)?
+            .with_weights(crate::args::draft_weights()),
+    )
 }
 
 /// A session over the model, with `drafter` beside it when given; waits for memory a dropped
@@ -297,10 +306,54 @@ fn greedy(
     Ok((failures, totals))
 }
 
+/// Every projection's codes and grid on the device, read back, against the host quantizer's
+/// output for the same file (`Eagle3Checkpoint::quantize_projection`): bit for bit.
+fn fp8_codes(gpu: &Gpu, session: &Session<'_>, d: &Eagle3Checkpoint) -> Result<(), String> {
+    let head = session.draft_head_ref().ok_or("no drafter")?;
+    let mut failures = Vec::new();
+    for (name, n, k) in d.fp8_shapes() {
+        let (codes, grid) = head
+            .fp8_to_host(gpu, name)
+            .map_err(text)?
+            .ok_or_else(|| format!("`{name}` is not FP8 on the device"))?;
+        let (want_codes, want_grid) = d.quantize_projection(name, n, k).map_err(text)?;
+        let bad_codes = codes
+            .iter()
+            .zip(&want_codes)
+            .filter(|(a, b)| a != b)
+            .count();
+        let bad_grid = grid
+            .iter()
+            .zip(&want_grid)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        if codes.len() != want_codes.len()
+            || grid.len() != want_grid.len()
+            || bad_codes + bad_grid > 0
+        {
+            failures.push(format!(
+                "`{name}`: {bad_codes} of {} codes, {bad_grid} of {} scales differ",
+                want_codes.len(),
+                want_grid.len()
+            ));
+        }
+    }
+    println!(
+        "INFO {FP8_CODES}: {} projections compared",
+        d.fp8_shapes().len()
+    );
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
 fn eagle(model: &str, k: usize) -> SpecConfig {
     SpecConfig::Eagle3 {
         model: model.to_string(),
         k,
+        draft_weights: crate::args::draft_weights(),
     }
 }
 
@@ -402,8 +455,11 @@ fn checks(
     }
     let shared = drafter(model, drafter_dir, true)?;
     println!(
-        "INFO eagle3: drafter sha256 {}, embedding {:?}, aux layers {:?}",
-        shared.sha256, shared.embedding, shared.layout.aux_layers
+        "INFO eagle3: drafter sha256 {}, embedding {:?}, aux layers {:?}, weights {}",
+        shared.sha256,
+        shared.embedding,
+        shared.layout.aux_layers,
+        shared.weights.name()
     );
     let mut session = open(gpu, model, Some(&shared))?;
     if let Some(want) = plain_logits {
@@ -426,6 +482,13 @@ fn checks(
             CPU_REF,
             crate::eagle3_reference::check(gpu, &mut session, prompt),
         );
+    }
+    if selected(FP8_CODES) {
+        if shared.weights == DraftWeights::Fp8 {
+            report(FP8_CODES, fp8_codes(gpu, &session, &shared));
+        } else {
+            println!("INFO {FP8_CODES} skipped: the drafter is BF16 (--draft-weights fp8)");
+        }
     }
     let request = RequestOptions {
         max_tokens: Some(manifest.new_tokens),

@@ -3,8 +3,11 @@
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 
-use super::DraftHead;
+use super::{DraftHead, Proj};
 use crate::ModelError;
+
+/// An FP8 projection on the host: its e4m3 codes and its FP32 grid.
+pub type Fp8Host = (Vec<u8>, Vec<f32>);
 
 /// A buffer of the last pass, for the checks' stage-by-stage reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,24 +87,44 @@ impl DraftHead {
     }
 
     /// The drafter's weight `name` on the host as `f64` (`d2t` aside), for the checks' CPU
-    /// reference; `None` for a tensor it does not hold (a shared embedding table).
+    /// reference; `None` for a tensor it does not hold (a shared embedding table). An FP8
+    /// projection (0.8.0 W6) is read back as its codes and grid and dequantized on the host
+    /// (`torclm_reference::fp8::dequantize`, the 128 × 128 block rule the kernels apply): the
+    /// weights the head runs, not the file's.
     pub fn weight_to_host(&self, gpu: &Gpu, name: &str) -> Result<Option<Vec<f64>>, ModelError> {
-        let region = match name {
-            "fc.weight" => &self.regions.fc,
-            "layers.0.hidden_norm.weight" => &self.regions.hidden_norm,
-            "layers.0.input_layernorm.weight" => &self.regions.input_norm,
-            "layers.0.post_attention_layernorm.weight" => &self.regions.post_norm,
-            "layers.0.self_attn.q_proj.weight" => &self.regions.qkv[0],
-            "layers.0.self_attn.k_proj.weight" => &self.regions.qkv[1],
-            "layers.0.self_attn.v_proj.weight" => &self.regions.qkv[2],
-            "layers.0.self_attn.o_proj.weight" => &self.regions.o,
-            "layers.0.mlp.gate_proj.weight" => &self.regions.mlp[0],
-            "layers.0.mlp.up_proj.weight" => &self.regions.mlp[1],
-            "layers.0.mlp.down_proj.weight" => &self.regions.mlp[2],
-            "norm.weight" => &self.regions.norm,
-            "lm_head.weight" => &self.regions.head,
-            "embed_tokens.weight" => match &self.regions.embed {
-                Some(r) => r,
+        let r = &self.regions;
+        let proj = match name {
+            "fc.weight" => Some(&r.fc),
+            "layers.0.self_attn.q_proj.weight" => Some(&r.qkv[0]),
+            "layers.0.self_attn.k_proj.weight" => Some(&r.qkv[1]),
+            "layers.0.self_attn.v_proj.weight" => Some(&r.qkv[2]),
+            "layers.0.self_attn.o_proj.weight" => Some(&r.o),
+            "layers.0.mlp.gate_proj.weight" => Some(&r.mlp[0]),
+            "layers.0.mlp.up_proj.weight" => Some(&r.mlp[1]),
+            "layers.0.mlp.down_proj.weight" => Some(&r.mlp[2]),
+            "lm_head.weight" => Some(&r.head),
+            _ => None,
+        };
+        let region = match (name, proj) {
+            (_, Some(Proj::Bf16(region))) => region,
+            (_, Some(Proj::Fp8(p))) => {
+                let (n, k) = self.projection_shape(name);
+                let codes = torclm_gpu::copy::buffer_prefix_to_host(gpu, &p.w, n * k)?;
+                let grid = torclm_gpu::copy::buffer_prefix_to_host(gpu, &p.scales, p.scales.len())?;
+                let bits = torclm_reference::fp8::dequantize(&codes, &grid, n, k)
+                    .map_err(ModelError::Drafter)?;
+                return Ok(Some(
+                    bits.iter()
+                        .map(|&b| f64::from(Bf16::from_bits(b).to_f32()))
+                        .collect(),
+                ));
+            }
+            ("layers.0.hidden_norm.weight", None) => &r.hidden_norm,
+            ("layers.0.input_layernorm.weight", None) => &r.input_norm,
+            ("layers.0.post_attention_layernorm.weight", None) => &r.post_norm,
+            ("norm.weight", None) => &r.norm,
+            ("embed_tokens.weight", None) => match &r.embed {
+                Some(region) => region,
                 None => return Ok(None),
             },
             _ => return Ok(None),
@@ -115,6 +138,47 @@ impl DraftHead {
                 .map(|b| f64::from(Bf16::from_bits(u16::from_le_bytes(*b)).to_f32()))
                 .collect(),
         ))
+    }
+
+    /// Projection `name`'s FP8 codes and grid as the device holds them (0.8.0 W6), for the
+    /// checks; `None` when it is not an FP8 projection.
+    pub fn fp8_to_host(&self, gpu: &Gpu, name: &str) -> Result<Option<Fp8Host>, ModelError> {
+        let r = &self.regions;
+        let proj = match name {
+            "fc.weight" => &r.fc,
+            "layers.0.self_attn.q_proj.weight" => &r.qkv[0],
+            "layers.0.self_attn.k_proj.weight" => &r.qkv[1],
+            "layers.0.self_attn.v_proj.weight" => &r.qkv[2],
+            "layers.0.self_attn.o_proj.weight" => &r.o,
+            "layers.0.mlp.gate_proj.weight" => &r.mlp[0],
+            "layers.0.mlp.up_proj.weight" => &r.mlp[1],
+            "layers.0.mlp.down_proj.weight" => &r.mlp[2],
+            "lm_head.weight" => &r.head,
+            _ => return Ok(None),
+        };
+        let Proj::Fp8(p) = proj else {
+            return Ok(None);
+        };
+        let codes = torclm_gpu::copy::buffer_prefix_to_host(gpu, &p.w, p.w.len())?;
+        let grid = torclm_gpu::copy::buffer_prefix_to_host(gpu, &p.scales, p.scales.len())?;
+        Ok(Some((codes, grid)))
+    }
+
+    /// The `[n][k]` shape of projection `name` (from the layout).
+    fn projection_shape(&self, name: &str) -> (usize, usize) {
+        let l = &self.layout;
+        let s = match name {
+            "fc.weight" => l.fc,
+            "layers.0.self_attn.q_proj.weight" => l.qkv[0],
+            "layers.0.self_attn.k_proj.weight" => l.qkv[1],
+            "layers.0.self_attn.v_proj.weight" => l.qkv[2],
+            "layers.0.self_attn.o_proj.weight" => l.o,
+            "layers.0.mlp.gate_proj.weight" => l.mlp[0],
+            "layers.0.mlp.up_proj.weight" => l.mlp[1],
+            "layers.0.mlp.down_proj.weight" => l.mlp[2],
+            _ => l.head,
+        };
+        (s[0] as usize, s[1] as usize)
     }
 
     /// The keys (after RoPE) and values of the draft cache's first `slots` slots, as `f64`

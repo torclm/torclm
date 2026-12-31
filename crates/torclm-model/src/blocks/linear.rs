@@ -327,7 +327,7 @@ pub fn linear(
 /// [`linear`] for a product that is none of the layer's projections (`lm_head`, BF16 in every
 /// checkpoint the engine reads): never W8A8.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn linear_with(
+pub(crate) fn linear_with(
     gpu: &Gpu,
     kernels: &Kernels,
     x: &DeviceBuffer<Bf16>,

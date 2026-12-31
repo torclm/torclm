@@ -43,7 +43,7 @@ pub use attention::{
     RopeLens, attention, check_attention, check_fp8_prompt_attention, check_qk_norm_rope_and_store,
     qk_norm_rope_and_store,
 };
-use linear::linear_with;
+pub(crate) use linear::linear_with;
 pub use linear::{
     A8Scratch, LinearFormat, LinearKernel, LinearLaunch, LinearWeight, check_linear, linear,
     linear_from_a4, linear_from_a8, linear_kernel, linear_launch, takes_a4, takes_a8,

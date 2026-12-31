@@ -6,8 +6,9 @@ use torclm_kernels::registry::Kernels;
 use torclm_kernels::{Bf16, Strided};
 
 use super::inputs::DraftInputs;
+use super::proj_linear;
 use super::{DraftHead, PassBatch, PassIds, shape_error};
-use crate::blocks::{add, attention, embed, linear_bf16, rms_norm, swiglu};
+use crate::blocks::{add, attention, embed, rms_norm, swiglu};
 use crate::{AUX_PLANES, ModelError};
 
 impl DraftHead {
@@ -108,7 +109,6 @@ impl DraftHead {
         }
         match planes {
             Some((planes, step)) => {
-                let fc = view(&regions.fc)?;
                 kernels.embed.gather_rows(
                     s,
                     planes,
@@ -117,7 +117,17 @@ impl DraftHead {
                     &ix.source,
                     &mut b.fc_in,
                 )?;
-                linear_bf16(gpu, kernels, &b.fc_in, &fc, n, h, AUX_PLANES * h, &mut b.h)?;
+                proj_linear(
+                    gpu,
+                    kernels,
+                    arena,
+                    &regions.fc,
+                    &b.fc_in,
+                    n,
+                    h,
+                    AUX_PLANES * h,
+                    &mut b.h,
+                )?;
             }
             None => {
                 kernels
@@ -152,9 +162,9 @@ impl DraftHead {
             .embed
             .gather_rows(s, &b.planes, h, 2 * c, &interleave, &mut b.cat)?;
         let [wq, wk, wv] = &regions.qkv;
-        linear_bf16(gpu, kernels, &b.cat, &*view(wq)?, n, d.q, 2 * h, &mut b.q)?;
-        linear_bf16(gpu, kernels, &b.cat, &*view(wk)?, n, d.kv, 2 * h, &mut b.k)?;
-        linear_bf16(gpu, kernels, &b.cat, &*view(wv)?, n, d.kv, 2 * h, &mut b.v)?;
+        proj_linear(gpu, kernels, arena, wq, &b.cat, n, d.q, 2 * h, &mut b.q)?;
+        proj_linear(gpu, kernels, arena, wk, &b.cat, n, d.kv, 2 * h, &mut b.k)?;
+        proj_linear(gpu, kernels, arena, wv, &b.cat, n, d.kv, 2 * h, &mut b.v)?;
         {
             let crate::LayerKvMut { view: cache, .. } = kv.layer_mut(0);
             let crate::state::KvViewMut::Bf16 { k, v } = cache else {
@@ -186,16 +196,7 @@ impl DraftHead {
             batch,
             &mut b.att,
         )?;
-        linear_bf16(
-            gpu,
-            kernels,
-            &b.att,
-            &*view(&regions.o)?,
-            n,
-            h,
-            d.q,
-            &mut b.o,
-        )?;
+        proj_linear(gpu, kernels, arena, &regions.o, &b.att, n, h, d.q, &mut b.o)?;
         add(
             gpu,
             kernels,
@@ -208,21 +209,23 @@ impl DraftHead {
         rms_norm(gpu, kernels, &b.x, &post_norm, n, h, eps, &mut b.n)?;
         let [wg, wu, wd] = &regions.mlp;
         let i = d.inter;
-        linear_bf16(
+        proj_linear(
             gpu,
             kernels,
+            arena,
+            wg,
             &b.n,
-            &*view(wg)?,
             n,
             i,
             h,
             &mut *range_mut(&mut b.mlp_planes, 0, n * i)?,
         )?;
-        linear_bf16(
+        proj_linear(
             gpu,
             kernels,
+            arena,
+            wu,
             &b.n,
-            &*view(wu)?,
             n,
             i,
             h,
@@ -232,7 +235,7 @@ impl DraftHead {
             .embed
             .gather_rows(s, &b.mlp_planes, i, 2 * c, &interleave, &mut b.gate_up)?;
         swiglu(gpu, kernels, &b.gate_up, n, i, &mut b.act)?;
-        linear_bf16(gpu, kernels, &b.act, &*view(wd)?, n, h, i, &mut b.down)?;
+        proj_linear(gpu, kernels, arena, wd, &b.act, n, h, i, &mut b.down)?;
         add(gpu, kernels, &b.x, &b.down, n * h, &mut b.out)?;
         if m == 0 {
             return Ok(());
@@ -247,8 +250,17 @@ impl DraftHead {
             .gather_rows(s, &b.last, h, m, &ix.scatter, &mut b.frontier)?;
         let norm = view(&regions.norm)?;
         rms_norm(gpu, kernels, &b.last, &norm, m, h, eps, &mut b.last_n)?;
-        let head = view(&regions.head)?;
-        linear_bf16(gpu, kernels, &b.last_n, &head, m, d.vocab, h, &mut b.logits)?;
+        proj_linear(
+            gpu,
+            kernels,
+            arena,
+            &regions.head,
+            &b.last_n,
+            m,
+            d.vocab,
+            h,
+            &mut b.logits,
+        )?;
         Ok(kernels
             .argmax
             .argmax_rows(s, &b.logits, m, d.vocab, &mut b.words)?)

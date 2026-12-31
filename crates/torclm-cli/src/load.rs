@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use torclm_gpu::{Arena, Gpu, gb_per_s, mem_available_bytes, plan};
-use torclm_model::eagle3::{Eagle3Checkpoint, Eagle3Weights, Embedding};
+use torclm_model::eagle3::{DraftWeights, Eagle3Checkpoint, Eagle3Weights, Embedding};
 use torclm_model::{Checkpoint, load_with_progress, verify_tensor};
 use tracing::info;
 
@@ -25,6 +25,8 @@ pub struct DrafterArg<'a> {
     pub value: &'a str,
     /// The cache only, never download.
     pub offline: bool,
+    /// `draft_weights`.
+    pub weights: DraftWeights,
 }
 
 /// Runs the command.
@@ -115,7 +117,20 @@ pub fn run(dir: &Path, drafter: Option<DrafterArg<'_>>, config: &Config) -> Resu
             size(loaded.stats.bytes),
             loaded.stats.seconds
         );
-        for name in ["fc.weight", "d2t", "lm_head.weight"] {
+        if d.weights == DraftWeights::Fp8 {
+            println!(
+                "drafter projections quantized to fp8: {} in {:.2} s",
+                loaded.fp8.len(),
+                loaded.quantize_seconds
+            );
+            println!("drafter_quantize_seconds: {:.3}", loaded.quantize_seconds);
+        }
+        let verified: &[&str] = match d.weights {
+            DraftWeights::Bf16 => &["fc.weight", "d2t", "lm_head.weight"],
+            // The projections are codes now, not the file's bytes.
+            DraftWeights::Fp8 => &["d2t", "norm.weight"],
+        };
+        for &name in verified {
             let bytes = verify_tensor(&gpu, &loaded.arena, &loaded.weights, name)?;
             println!("verified drafter `{name}`: {bytes} bytes identical to the file");
         }
@@ -146,13 +161,19 @@ pub fn drafter_for(
     offline: bool,
     config: &Config,
 ) -> Result<Option<Eagle3Checkpoint>, CliError> {
-    let Some(torclm_engine::SpecConfig::Eagle3 { model, .. }) = spec else {
+    let Some(torclm_engine::SpecConfig::Eagle3 {
+        model,
+        draft_weights,
+        ..
+    }) = spec
+    else {
         return Ok(None);
     };
     let ckpt = Checkpoint::open(dir)?;
     let arg = DrafterArg {
         value: model,
         offline,
+        weights: *draft_weights,
     };
     Ok(Some(open_drafter(dir, &ckpt, arg, config)?))
 }
@@ -174,7 +195,8 @@ fn open_drafter(
             .embedding_tensor()
             .and_then(|name| ckpt.tensors.get(name)),
         drafter.pin,
-    )?;
+    )?
+    .with_weights(arg.weights);
     info!(sha256 = %d.sha256, pin = ?drafter.pin, "eagle3 drafter model.safetensors");
     println!("drafter: model.safetensors sha256 {}", d.sha256);
     let l = &d.layout;
@@ -189,6 +211,7 @@ fn open_drafter(
             Embedding::Own => "its own copy",
         }
     );
+    println!("drafter weights: {}", d.weights.name());
     println!("drafter device memory planned: {}", size(d.device_bytes()));
     Ok(d)
 }

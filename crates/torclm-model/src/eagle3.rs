@@ -24,18 +24,22 @@
 //! pool ([`StateSpec::with_draft_layer`]), counted by the start-up memory plan
 //! ([`crate::plan::count_drafter`]).
 
+pub mod quant;
+mod weights;
+
+pub use weights::{DraftWeights, Eagle3Weights, Fp8Projection, PROJECTIONS};
+
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use torclm_gpu::{Arena, Gpu};
 
 use crate::checkpoint::open_regular;
 use crate::{
-    Checkpoint, Dtype, KvDtype, LayerState, LoadError, LoadStats, ModelError, ModelShape,
-    StateSpec, TensorInfo, WeightMap, load, read_config,
+    Checkpoint, Dtype, KvDtype, LayerState, LoadError, ModelError, ModelShape, StateSpec,
+    TensorInfo, read_config,
 };
 
 /// A drafter a family pins: fetched from the hub only at this revision, its weights held to this
@@ -390,9 +394,18 @@ pub struct Eagle3Checkpoint {
     pub sha256: String,
     /// Where its embedding table comes from.
     pub embedding: Embedding,
+    /// How its projections are held on the device ([`Eagle3Checkpoint::with_weights`]; BF16
+    /// from [`Eagle3Checkpoint::open`]).
+    pub weights: DraftWeights,
 }
 
 impl Eagle3Checkpoint {
+    /// The same drafter, its projections held as `weights` once loaded.
+    pub fn with_weights(mut self, weights: DraftWeights) -> Eagle3Checkpoint {
+        self.weights = weights;
+        self
+    }
+
     /// Opens the drafter in `dir` for `target`, whose embedding table is `target_embed` (`None`
     /// when the target has none of that name), trusting the file as `pin` says. Reads the file
     /// once for its SHA-256, then `config.json`, the header and `d2t` (256 KB); allocates
@@ -461,13 +474,46 @@ impl Eagle3Checkpoint {
             ckpt: ckpt.without(&skip),
             sha256,
             embedding,
+            weights: DraftWeights::Bf16,
         })
     }
 
-    /// Arena bytes the drafter's weights take once loaded (the embedding only when it is its
-    /// own).
+    /// Device bytes the drafter's weights take once loaded (the embedding only when it is its
+    /// own): the arena, and under [`DraftWeights::Fp8`] the projections' codes (one byte a
+    /// weight) and scale grids (4 bytes a 128 × 128 block) in buffers of their own, in place of
+    /// their BF16 values (quantized on the host: no BF16 copy of them reaches the device).
     pub fn device_bytes(&self) -> u64 {
-        self.ckpt.device_bytes()
+        match self.weights {
+            DraftWeights::Bf16 => self.ckpt.device_bytes(),
+            DraftWeights::Fp8 => {
+                let fp8: u64 = self.fp8_shapes().iter().fold(0u64, |sum, &(_, n, k)| {
+                    let cells = (n / quant::BLOCK) as u64 * (k / quant::BLOCK) as u64;
+                    sum.saturating_add((n as u64).saturating_mul(k as u64))
+                        .saturating_add(cells.saturating_mul(4))
+                });
+                self.arena_checkpoint().device_bytes().saturating_add(fp8)
+            }
+        }
+    }
+
+    /// The tensors the arena loads: all under [`DraftWeights::Bf16`], all but the projections
+    /// under [`DraftWeights::Fp8`].
+    pub fn arena_checkpoint(&self) -> Checkpoint {
+        match self.weights {
+            DraftWeights::Bf16 => self.ckpt.clone(),
+            DraftWeights::Fp8 => self.ckpt.without(&PROJECTIONS.map(String::from)),
+        }
+    }
+
+    /// The projections' names and `[n][k]` shapes, as [`PROJECTIONS`] orders them.
+    pub fn fp8_shapes(&self) -> Vec<(&'static str, usize, usize)> {
+        PROJECTIONS
+            .iter()
+            .filter_map(|&name| {
+                let t = self.ckpt.tensors.get(name)?;
+                Some((name, t.shape[0] as usize, t.shape[1] as usize))
+            })
+            .collect()
     }
 }
 
@@ -526,32 +572,6 @@ pub fn sha256_file(path: &Path) -> Result<String, ModelError> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
-}
-
-/// The drafter's weights in an arena of their own.
-pub struct Eagle3Weights {
-    /// The arena.
-    pub arena: Arena,
-    /// Where each tensor is.
-    pub weights: WeightMap,
-    /// Where the embedding table comes from (with [`Embedding::Shared`], the target's arena).
-    pub embedding: Embedding,
-    /// What the load moved.
-    pub stats: LoadStats,
-}
-
-impl Eagle3Weights {
-    /// Allocates [`Eagle3Checkpoint::device_bytes`] and loads the drafter's weights.
-    pub fn load(gpu: &Gpu, drafter: &Eagle3Checkpoint) -> Result<Eagle3Weights, ModelError> {
-        let mut arena = Arena::new(gpu, drafter.device_bytes())?;
-        let (weights, stats) = load(&drafter.ckpt, gpu, &mut arena)?;
-        Ok(Eagle3Weights {
-            arena,
-            weights,
-            embedding: drafter.embedding,
-            stats,
-        })
-    }
 }
 
 impl StateSpec {

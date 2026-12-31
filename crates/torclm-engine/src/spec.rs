@@ -24,7 +24,7 @@ pub mod eagle3;
 pub mod ngram;
 pub mod reject;
 
-pub use config::{SpecConfig, SpecConfigError};
+pub use config::{DraftWeights, SpecConfig, SpecConfigError};
 pub use driver::{SpecStats, accept_greedy, covers, spec_budget};
 pub use eagle3::{DraftLimits, DraftPass, DraftSource};
 pub use ngram::{Drafter, NgramDrafter};

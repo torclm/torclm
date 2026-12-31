@@ -191,7 +191,7 @@ impl<'g> Session<'g> {
             options,
             family.shape(),
             family.weight_format(),
-            drafter.is_some(),
+            drafter.map(|d| d.weights),
         )
         .reserved();
         let available = mem_available_bytes()?;
@@ -246,7 +246,7 @@ impl<'g> Session<'g> {
             a8_bytes(family.as_ref(), options),
         );
         request.graphs =
-            Graphs::planned(options, family.shape(), family.weight_format(), false).reserved();
+            Graphs::planned(options, family.shape(), family.weight_format(), None).reserved();
         let plan = plan(mem_available_bytes()?, options.reserve, request)?;
         let load = LoadStats {
             bytes: 0,
@@ -331,7 +331,7 @@ impl<'g> Session<'g> {
                 options,
                 family.shape(),
                 family.weight_format(),
-                drafter.is_some(),
+                drafter.as_ref().map(|d| d.head.weights()),
             ),
             gpu,
             family,

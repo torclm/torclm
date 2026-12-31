@@ -320,6 +320,7 @@ fn eagle3_is_refused_until_its_task() {
         spec: Some(SpecConfig::Eagle3 {
             model: "a/head".to_string(),
             k: 3,
+            draft_weights: Default::default(),
         }),
         ..config(8, 16, 16)
     };
