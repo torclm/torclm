@@ -361,8 +361,13 @@ pub fn timing(gpu: &Gpu, session: &mut Session<'_>, prompt: &[u32]) -> Result<()
     let h = l.fc[0];
     let (q, kv) = (l.qkv[0][0], l.qkv[1][0]);
     let (inter, vocab) = (l.mlp[0][0], l.head[0]);
-    // q, k, v over [en | hn], o, gate, up, down, the head: BF16.
-    let bytes = 2 * ((q + 2 * kv) * 2 * h + h * q + 3 * inter * h + vocab * h);
+    // q, k, v over [en | hn], o, gate, up, down, the head: two bytes a weight in BF16; in FP8
+    // (0.8.0 W6) one byte a weight and four a 128 x 128 block of its grid.
+    let weights = (q + 2 * kv) * 2 * h + h * q + 3 * inter * h + vocab * h;
+    let bytes = match head.weights() {
+        torclm_model::eagle3::DraftWeights::Bf16 => 2 * weights,
+        torclm_model::eagle3::DraftWeights::Fp8 => weights + 4 * (weights / (128 * 128)),
+    };
     let ceiling = crate::kit::ceiling_gb_s(gpu)?;
     let share = |ms: f64| bytes as f64 / (ms * 1e-3) / 1e9 / ceiling * 100.0;
     let floor = bytes as f64 / (ceiling * 1e9) * 1e3;

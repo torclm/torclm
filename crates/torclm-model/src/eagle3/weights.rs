@@ -2,7 +2,7 @@
 //! projections quantized at load ([`quant`]).
 
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Arena, Gpu};
+use torclm_gpu::{Arena, Gpu, PinnedBuffer};
 use torclm_kernels::Bf16;
 
 use super::{Eagle3Checkpoint, Embedding, quant, refused};
@@ -81,21 +81,22 @@ impl Eagle3Weights {
         let start = std::time::Instant::now();
         let mut fp8 = Vec::new();
         if drafter.weights == DraftWeights::Fp8 {
+            // The GB10 copy rule (`docs/gpu-runtime.md`): the codes reach the device from
+            // page-locked memory, a staging buffer of the projection's codes, freed once its
+            // copy is waited for.
+            let s = gpu.stream();
             for (name, n, k) in drafter.fp8_shapes() {
-                let bytes = drafter.ckpt.read_tensor_bytes(name)?;
-                let values: Vec<Bf16> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| Bf16::from_bits(u16::from_le_bytes(*b)))
-                    .collect();
-                drop(bytes);
-                let (codes, grid) = quant::quantize_fp8_block128(&values, n, k)
-                    .map_err(|e| refused(e.in_tensor(name).to_string()))?;
-                drop(values);
-                let s = gpu.stream();
-                let w = torclm_gpu::alloc::from_host(s, &codes)?;
+                let (codes, grid) = drafter.quantize_projection(name, n, k)?;
+                let mut w = torclm_gpu::alloc::zeroed::<u8>(s, codes.len())?;
+                let mut staging = PinnedBuffer::<u8>::new(gpu.context(), codes.len())?;
+                staging.as_mut_slice()?.copy_from_slice(&codes);
+                drop(codes);
+                staging.copy_to_device(s, &mut w)?;
                 let scales = torclm_gpu::alloc::from_host(s, &grid)?;
+                s.synchronize().map_err(torclm_gpu::GpuError::driver(
+                    "waiting for the drafter's codes",
+                ))?;
+                drop(staging);
                 fp8.push((name, Fp8Projection { w, scales }));
             }
         }
@@ -111,5 +112,43 @@ impl Eagle3Weights {
                 0.0
             },
         })
+    }
+}
+
+impl Eagle3Checkpoint {
+    /// Projection `name` (`[n][k]`) read from the file and quantized on the host
+    /// ([`quant::quantize_fp8_block128`]; a non-finite weight refused naming the tensor): its
+    /// codes and grid. The file's bytes and their BF16 copy are dropped before it returns.
+    pub fn quantize_projection(
+        &self,
+        name: &str,
+        n: usize,
+        k: usize,
+    ) -> Result<(Vec<u8>, Vec<f32>), ModelError> {
+        let info = self
+            .ckpt
+            .tensors
+            .get(name)
+            .ok_or_else(|| refused(format!("tensor `{name}` is missing")))?;
+        let bytes = info.read_bytes()?;
+        // As the weight loader does: the file's pages are not kept in the page cache beside the
+        // codes (a hint; ignored where the file system does not take it).
+        if let Ok(file) = std::fs::File::open(&info.file) {
+            let _ = rustix::fs::fadvise(
+                &file,
+                info.offset,
+                std::num::NonZeroU64::new(info.bytes),
+                rustix::fs::Advice::DontNeed,
+            );
+        }
+        let values: Vec<Bf16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| Bf16::from_bits(u16::from_le_bytes(*b)))
+            .collect();
+        drop(bytes);
+        quant::quantize_fp8_block128(&values, n, k)
+            .map_err(|e| refused(e.in_tensor(name).to_string()))
     }
 }
