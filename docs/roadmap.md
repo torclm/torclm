@@ -26,4 +26,13 @@ M4b's receipts (`torclm bench` on `main` at `32444e2`, 11 December 2026, the rel
 
 For information: the GB10's tensor cores multiply FP8 at about twice the BF16 rate (235 against 117 TFLOP/s, [kernels](kernels.md#tensor-cores-on-sm_121-what-was-proven)). Using it for prompts means quantizing the activations to FP8 too (W8A8), as vLLM does by default for FP8 checkpoints. 0.4.0 does it for any FP8 checkpoint the loader accepts (both scale layouts), on the rows the tensor-core GEMM takes (prompts), since decode is bound by the weight bytes that FP8 weights already halve. It is a lossy mode with references of its own; it passed them on both checkpoints (on NVIDIA's with `qkv` kept on BF16 activations) and made prompts 15 to 30 % faster, so it is the default for FP8 checkpoints (receipts above). `--exact` turns it off, keeping 0.3.0's bit-for-bit match with the checkpoint's dequantized BF16 copy.
 
+Releases after 0.7.0, in order (a release takes a minor version for its features; none has a date):
+
+- **0.8.0**: follow-ups to 0.7.0's speculation and small batches. W4A4 decode rows on the tensor-core kernel, EAGLE-3 draft passes that stage their indices, and an opt-in FP8 drafter (`"draft_weights": "fp8"`). Looked at and not shipped: a BF16 tensor-core kernel (it read at 60 to 70 % of the ceiling against the GEMV's 88 to 97 %), drafts drawn from the head's distribution for sampled requests, and a graphed draft chain on by default (all in the [changelog](../CHANGELOG.md)). Its figures are added to [measuring speed](bench.md) with the release.
+- **0.9.0**: long prompts and the first token (an FP4 and FP8 prompt pipeline, tensor-core decode attention, GPU sampling).
+- **0.10.0**: the API release: structured output, `/metrics`, Anthropic Messages, OpenAI Responses (a stateless subset), embeddings and reranking on Qwen3 models.
+- **0.11.0**: an architecture family (a descriptor over shared blocks) and tiered verification, proven on Qwen3 MoE.
+
+This is a plan, not a promise; each release gets its own design before work starts.
+
 After 1.0: vision (1.1), an SSD prefix cache behind a flag (off by default), further models, and two nodes.

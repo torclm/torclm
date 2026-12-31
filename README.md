@@ -183,6 +183,8 @@ Released:
 - **0.6.0**: NVFP4 weights, `nvidia/Qwen3-8B-NVFP4` checked, the 14B and 32B ones running; W4A16 by default and W4A4 behind `--gemm-a fp4`.
 - **0.7.0**: faster decode for small batches on NVFP4 and FP8 weights (a tensor-core kernel for 1 to 16 rows; BF16 keeps its GEMV), and speculative decoding, n-gram and EAGLE-3 (`--speculative-config`, [serving](docs/serving.md#speculative-decoding)).
 
+- **0.8.0** (next, on `main`, not released): W4A4 decode rows on the tensor-core kernel, faster EAGLE-3 draft passes, and an opt-in FP8 drafter (`"draft_weights": "fp8"`); BF16 keeps its GEMV ([changelog](CHANGELOG.md)).
+
 Next: Qwen3.8-27B (M5), drafters and the agent APIs (M6) and Inkling 2 Mini (M7) on the way to 1.0. The [roadmap](docs/roadmap.md) says when each step counts as done.
 
 ## What it will be
