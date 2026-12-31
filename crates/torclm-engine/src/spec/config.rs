@@ -3,7 +3,9 @@
 //! `{"method": "ngram", "num_speculative_tokens": 8, "prompt_lookup_min": 2,
 //! "prompt_lookup_max": 4}` or `{"method": "eagle3", "model": "<path or hub id>",
 //! "num_speculative_tokens": 3}`. `method` and `num_speculative_tokens` are required, as are
-//! `model` for `eagle3` (no default drafter: nothing is downloaded unless named). Unknown keys,
+//! `model` for `eagle3` (no default drafter: nothing is downloaded unless named). `eagle3` also
+//! takes `"draft_weights"`: `"bf16"` (the default) or `"fp8"` (the drafter's projections
+//! quantized at load, 0.8.0 W6). Unknown keys,
 //! a key of the other method, values out of range or of the wrong type are refused with the key
 //! named.
 
@@ -32,13 +34,35 @@ pub enum SpecConfig {
         /// `prompt_lookup_max`.
         max: usize,
     },
-    /// An EAGLE-3 draft head (a later task: refused by the engine until then).
+    /// An EAGLE-3 draft head.
     Eagle3 {
         /// The head's folder or hub id, as given.
         model: String,
         /// `num_speculative_tokens`.
         k: usize,
+        /// `draft_weights`: how the head's projections are held on the device.
+        draft_weights: DraftWeights,
     },
+}
+
+/// How an EAGLE-3 head's projections are held on the device (`"draft_weights"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DraftWeights {
+    /// As the checkpoint gives them (0.7.0's behaviour, the default).
+    #[default]
+    Bf16,
+    /// Quantized to FP8 E4M3 at load (0.8.0 W6, opt-in).
+    Fp8,
+}
+
+impl DraftWeights {
+    /// The value `"draft_weights"` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            DraftWeights::Bf16 => "bf16",
+            DraftWeights::Fp8 => "fp8",
+        }
+    }
 }
 
 /// Why a `--speculative-config` is refused.
@@ -53,7 +77,7 @@ pub enum SpecConfigError {
     /// A key this engine does not know.
     #[error(
         "--speculative-config: unknown key `{0}` (known: method, num_speculative_tokens, \
-         prompt_lookup_min, prompt_lookup_max, model)"
+         prompt_lookup_min, prompt_lookup_max, model, draft_weights)"
     )]
     UnknownKey(String),
     /// A key the chosen method does not take.
@@ -100,12 +124,13 @@ pub enum SpecConfigError {
     },
 }
 
-const KNOWN: [&str; 5] = [
+const KNOWN: [&str; 6] = [
     "method",
     "num_speculative_tokens",
     "prompt_lookup_min",
     "prompt_lookup_max",
     "model",
+    "draft_weights",
 ];
 
 /// A whole number of `key`, at least 0.
@@ -171,8 +196,10 @@ impl SpecConfig {
         };
         match method {
             "ngram" => {
-                if let Some(e) = refuse("model", "ngram") {
-                    return Err(e);
+                for key in ["model", "draft_weights"] {
+                    if let Some(e) = refuse(key, "ngram") {
+                        return Err(e);
+                    }
                 }
                 let min = count(&map, "prompt_lookup_min")?.unwrap_or(DEFAULT_LOOKUP_MIN as u64);
                 let max = count(&map, "prompt_lookup_max")?.unwrap_or(DEFAULT_LOOKUP_MAX as u64);
@@ -207,7 +234,29 @@ impl SpecConfig {
                         });
                     }
                 };
-                Ok(SpecConfig::Eagle3 { model, k })
+                let draft_weights = match map.get("draft_weights") {
+                    None => DraftWeights::Bf16,
+                    Some(Value::String(w)) if w == "bf16" => DraftWeights::Bf16,
+                    Some(Value::String(w)) if w == "fp8" => DraftWeights::Fp8,
+                    Some(Value::String(w)) => {
+                        return Err(SpecConfigError::OutOfRange {
+                            key: "draft_weights",
+                            value: format!("{w:?}"),
+                            allowed: "\"bf16\" or \"fp8\"".to_string(),
+                        });
+                    }
+                    Some(_) => {
+                        return Err(SpecConfigError::WrongType {
+                            key: "draft_weights",
+                            expected: "a string (\"bf16\" or \"fp8\")",
+                        });
+                    }
+                };
+                Ok(SpecConfig::Eagle3 {
+                    model,
+                    k,
+                    draft_weights,
+                })
             }
             other => Err(SpecConfigError::UnknownMethod(other.to_string())),
         }
@@ -232,7 +281,19 @@ impl SpecConfig {
     pub fn line(&self) -> String {
         match self {
             SpecConfig::Ngram { k, min, max } => format!("speculative: ngram k={k} ({min}-{max})"),
-            SpecConfig::Eagle3 { model, k } => format!("speculative: eagle3 k={k} ({model})"),
+            SpecConfig::Eagle3 {
+                model,
+                k,
+                draft_weights: DraftWeights::Bf16,
+            } => format!("speculative: eagle3 k={k} ({model})"),
+            SpecConfig::Eagle3 {
+                model,
+                k,
+                draft_weights,
+            } => format!(
+                "speculative: eagle3 k={k} ({model}, {} drafter)",
+                draft_weights.name()
+            ),
         }
     }
 }
@@ -277,7 +338,8 @@ mod tests {
             c,
             SpecConfig::Eagle3 {
                 model: "org/head".to_string(),
-                k: 3
+                k: 3,
+                draft_weights: DraftWeights::Bf16,
             }
         );
         assert_eq!(c.method(), "eagle3");
@@ -342,5 +404,60 @@ mod tests {
             err(r#"{"method":"eagle3","num_speculative_tokens":3,"model":"x","prompt_lookup_max":4}"#)
                 .contains("`prompt_lookup_max` does not apply to method `eagle3`")
         );
+    }
+
+    const EAGLE: &str = r#""method":"eagle3","model":"org/head","num_speculative_tokens":3"#;
+
+    fn draft_weights(text: &str) -> DraftWeights {
+        match parse(text).unwrap() {
+            SpecConfig::Eagle3 { draft_weights, .. } => draft_weights,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn spec_config_draft_weights_bf16_default() {
+        assert_eq!(draft_weights(&format!("{{{EAGLE}}}")), DraftWeights::Bf16);
+        let c = format!(r#"{{{EAGLE},"draft_weights":"bf16"}}"#);
+        assert_eq!(draft_weights(&c), DraftWeights::Bf16);
+        assert_eq!(
+            parse(&c).unwrap().line(),
+            "speculative: eagle3 k=3 (org/head)"
+        );
+    }
+
+    #[test]
+    fn spec_config_draft_weights_fp8() {
+        let c = format!(r#"{{{EAGLE},"draft_weights":"fp8"}}"#);
+        assert_eq!(draft_weights(&c), DraftWeights::Fp8);
+        assert_eq!(
+            parse(&c).unwrap().line(),
+            "speculative: eagle3 k=3 (org/head, fp8 drafter)"
+        );
+    }
+
+    #[test]
+    fn spec_config_draft_weights_refused_on_ngram() {
+        for w in ["bf16", "fp8"] {
+            let e = parse(&format!(
+                r#"{{"method":"ngram","num_speculative_tokens":3,"draft_weights":"{w}"}}"#
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                e.contains("`draft_weights` does not apply to method `ngram`"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec_config_draft_weights_refused_unknown() {
+        for v in [r#""fp4""#, r#""FP8""#, r#""""#, "8", "null", "true"] {
+            let e = parse(&format!(r#"{{{EAGLE},"draft_weights":{v}}}"#))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("`draft_weights`"), "{v}: {e}");
+        }
     }
 }
