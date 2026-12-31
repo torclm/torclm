@@ -115,7 +115,7 @@ pub struct DraftHead {
     inputs: DraftInputs,
     /// The graphed chain's own step inputs and decode scratch (0.8.0 W5): its passes are staged
     /// here, never in the target's workspace.
-    chain_batch: DeviceBatch,
+    chain_batch: Option<DeviceBatch>,
     /// The host's seconds in the last graphed chain (staging, all), for the timing check.
     chain_host: (f64, f64),
     load: LoadStats,
@@ -130,30 +130,37 @@ impl DraftHead {
     /// The device bytes [`DraftHead::bind`] allocates beside the weights and the draft KV pool
     /// (counted as state), for a target of `target` with steps of `step_rows` rows and `slots`
     /// requests: the target's aux planes ([`Workspace::aux_bytes`]), the pass's buffers, its
-    /// index inputs and the chain's id tables, the chain's step inputs and decode scratch
-    /// (0.8.0 W5), the RoPE table. Saturates on an overflow (a size no plan accepts).
+    /// index inputs and the chain's id tables, with `chain` (graphed chain passes, 0.8.0 W5) the
+    /// chain's step inputs and decode scratch, the RoPE table. Saturates on an overflow (a size
+    /// no plan accepts).
     pub fn workspace_bytes(
         layout: &Eagle3Layout,
         target: &ModelShape,
         step_rows: usize,
         slots: usize,
+        chain: bool,
     ) -> u64 {
         let chunk = Self::chunk(step_rows);
         let (values, words) = Dims::of(layout, chunk, slots).values();
         let index_words = inputs::words(chunk, slots, layout.head[0] as usize);
-        let scratch = scratch_len(target.heads, target.head_dim, target.max_positions)
-            .map_or(u64::MAX, |v| (v as u64).saturating_mul(4));
+        let chain_bytes = if chain {
+            scratch_len(target.heads, target.head_dim, target.max_positions)
+                .map_or(u64::MAX, |v| (v as u64).saturating_mul(4))
+                .saturating_add(StepInputs::bytes(Self::chain_geometry(target, slots)))
+        } else {
+            0
+        };
         Workspace::aux_bytes(target, step_rows)
             .saturating_add((values as u64).saturating_mul(2))
             .saturating_add((words as u64).saturating_mul(4))
             .saturating_add((index_words as u64).saturating_mul(4))
-            .saturating_add(StepInputs::bytes(Self::chain_geometry(target, slots)))
-            .saturating_add(scratch)
+            .saturating_add(chain_bytes)
             .saturating_add(rope_table_bytes(layout.head_dim, target.max_positions))
     }
 
     /// Loads `drafter`'s weights and binds them for a target of `target` whose KV pool holds
-    /// `kv_tokens` slots, steps of `step_rows` rows and `slots` running requests. Refused when
+    /// `kv_tokens` slots, steps of `step_rows` rows and `slots` running requests, with the
+    /// chain's own step inputs when `chain` (graphed chain passes, 0.8.0 W5). Refused when
     /// the drafter's attention is not the target's shape (the decode attention's scratch is the
     /// target's).
     pub fn bind(
@@ -163,6 +170,7 @@ impl DraftHead {
         kv_tokens: usize,
         step_rows: usize,
         slots: usize,
+        chain: bool,
     ) -> Result<DraftHead, ModelError> {
         let layout = drafter.layout.clone();
         if (layout.heads, layout.kv_heads, layout.head_dim)
@@ -241,9 +249,17 @@ impl DraftHead {
         let dims = Dims::of(&layout, Self::chunk(step_rows), slots.max(1));
         let buffers = Buffers::new(gpu, dims)?;
         let inputs = DraftInputs::new(gpu, dims.chunk, dims.slots, &inputs::target_ids(&d2t))?;
-        let scratch = scratch_len(target.heads, target.head_dim, target.max_positions)
-            .ok_or_else(|| shape_error("the chain's decode scratch overflows".to_string()))?;
-        let chain_batch = DeviceBatch::new(gpu, scratch, Self::chain_geometry(target, dims.slots))?;
+        let chain_batch = if chain {
+            let scratch = scratch_len(target.heads, target.head_dim, target.max_positions)
+                .ok_or_else(|| shape_error("the chain's decode scratch overflows".to_string()))?;
+            Some(DeviceBatch::new(
+                gpu,
+                scratch,
+                Self::chain_geometry(target, dims.slots),
+            )?)
+        } else {
+            None
+        };
         Ok(DraftHead {
             eps: layout.rms_norm_eps as f32,
             layout,

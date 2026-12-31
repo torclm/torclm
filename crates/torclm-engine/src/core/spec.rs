@@ -297,7 +297,7 @@ impl<S: Step> EngineCore<S> {
             }
         }
         let longest = chains.iter().map(|c| c.3).max().unwrap_or(0);
-        if longest > 1 && self.chain_graphed(&chains)? {
+        if longest > 1 && self.model.draft_chain_on() && self.chain_graphed(&chains)? {
             return Ok(());
         }
         let mut stopped: Vec<RequestId> = Vec::new();

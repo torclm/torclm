@@ -41,6 +41,7 @@ impl Drafter {
             options.kv_tokens,
             options.step_rows,
             options.max_running,
+            options.launch.draft_chain_graphs,
         )?;
         let shared_embed = match head.embedding() {
             Embedding::Own => None,

@@ -184,6 +184,7 @@ impl<'g> Session<'g> {
                 family.shape(),
                 options.step_rows,
                 options.max_running,
+                options.launch.draft_chain_graphs,
             ));
         }
         request.graphs = Graphs::planned(
@@ -567,6 +568,10 @@ impl Step for Session<'_> {
         rows: &[torclm_model::draft::ChainRow],
     ) -> Result<Option<Vec<Vec<Option<u32>>>>, EngineError> {
         self.draft_chain_graphed(rows)
+    }
+
+    fn draft_chain_on(&self) -> bool {
+        self.graphs.chain.is_some() && !self.graphs.chain_off
     }
 
     fn capacity(&self) -> usize {

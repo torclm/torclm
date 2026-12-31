@@ -76,6 +76,10 @@ impl Step for Borrowed<'_, '_> {
         self.session.draft_chain(rows)
     }
 
+    fn draft_chain_on(&self) -> bool {
+        self.session.draft_chain_on()
+    }
+
     fn capacity(&self) -> usize {
         self.session.capacity()
     }
@@ -510,6 +514,10 @@ impl Step for &mut Timed<'_, '_> {
         rows: &[torclm_model::draft::ChainRow],
     ) -> Result<Option<Vec<Vec<Option<u32>>>>, EngineError> {
         self.session.draft_chain(rows)
+    }
+
+    fn draft_chain_on(&self) -> bool {
+        self.session.draft_chain_on()
     }
 
     fn capacity(&self) -> usize {

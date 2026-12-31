@@ -88,7 +88,7 @@ impl Graphs {
         let max_splits = max_splits(shape.heads, scratch);
         let keys = DecodeGraphs::keys(options.max_running, options.step_rows, max_splits, weights);
         let chain_keys = if drafter && options.launch.draft_chain_graphs {
-            ChainKey::keys(options.max_running, max_splits)
+            ChainKey::keys(options.max_running)
         } else {
             Vec::new()
         };

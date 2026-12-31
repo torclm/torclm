@@ -124,6 +124,12 @@ pub trait Step {
     ) -> Result<Option<Vec<Vec<Option<u32>>>>, EngineError> {
         Ok(None)
     }
+
+    /// Whether [`draft_chain`](Step::draft_chain) may run a chain on the device (graphs captured
+    /// and on): the caller builds the chain's rows only then. False by default.
+    fn draft_chain_on(&self) -> bool {
+        false
+    }
 }
 
 /// What [`Step::step_argmax`] returns: the greedy id of each logit row, and their logits when

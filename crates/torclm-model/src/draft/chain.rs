@@ -67,25 +67,17 @@ pub struct ChainKey {
     pub rows: usize,
     /// Where its ids come from.
     pub ids: PassIds,
-    /// Splits of the decode attention's grid (a split bucket, as the decode graphs').
-    pub splits: usize,
 }
 
 impl ChainKey {
-    /// Every key a session of `max_running` requests and a decode scratch of `max_splits`
-    /// splits a row can need: each row bucket, both ids, the widest grid. (Keyed by every split
-    /// bucket, 0.8.0 W5's bounded try, the chain was no faster and took 56 more graphs.)
-    pub fn keys(max_running: usize, max_splits: usize) -> Vec<ChainKey> {
-        let splits = [max_splits];
-        let mut keys = Vec::new();
-        for rows in row_buckets(max_running) {
-            for ids in [PassIds::Staged, PassIds::Mapped] {
-                for &splits in &splits {
-                    keys.push(ChainKey { rows, ids, splits });
-                }
-            }
-        }
-        keys
+    /// Every key a session of `max_running` requests can need: each row bucket, both ids. Every
+    /// pass launches the widest grid, so the grid is no part of the key (keyed by every split
+    /// bucket, 0.8.0 W5's bounded try, the chain was no faster).
+    pub fn keys(max_running: usize) -> Vec<ChainKey> {
+        row_buckets(max_running)
+            .into_iter()
+            .flat_map(|rows| [PassIds::Staged, PassIds::Mapped].map(|ids| ChainKey { rows, ids }))
+            .collect()
     }
 }
 
@@ -130,13 +122,13 @@ impl ChainGraphs {
         self.graphs.keys().copied()
     }
 
-    /// The row bucket a chain of `rows` requests replays under with a grid of `splits`, if both
+    /// The row bucket a chain of `rows` requests replays under, if both
     /// its graphs were captured.
-    pub fn bucket(&self, rows: usize, max_running: usize, splits: usize) -> Option<usize> {
+    pub fn bucket(&self, rows: usize, max_running: usize) -> Option<usize> {
         let rows = crate::row_bucket(rows, max_running)?;
         [PassIds::Staged, PassIds::Mapped]
             .iter()
-            .all(|&ids| self.graphs.contains_key(&ChainKey { rows, ids, splits }))
+            .all(|&ids| self.graphs.contains_key(&ChainKey { rows, ids }))
             .then_some(rows)
     }
 }
@@ -148,9 +140,16 @@ impl DraftHead {
         self.chain_host
     }
 
+    /// The chain's own step inputs, held when the head was bound for graphed chains.
+    fn chain_inputs(&self) -> Result<&crate::DeviceBatch, ModelError> {
+        self.chain_batch
+            .as_ref()
+            .ok_or_else(|| shape_error("the head holds no chain inputs".to_string()))
+    }
+
     /// The widest decode grid the chain's scratch holds.
     fn chain_max_splits(&self) -> Result<usize, ModelError> {
-        let scratch = self.chain_batch.decode_scratch()?.len();
+        let scratch = self.chain_inputs()?.decode_scratch()?.len();
         Ok(max_splits(self.shape.heads, scratch))
     }
 
@@ -182,6 +181,8 @@ impl DraftHead {
             return Err(shape_error(format!("slot {x} of {}", self.dims.slots)));
         }
         self.chain_batch
+            .as_mut()
+            .ok_or_else(|| shape_error("the head holds no chain inputs".to_string()))?
             .replace(gpu, batch, pool, (self.shape.max_positions, Some(splits)))?;
         let rows: Vec<u32> = (0..batch.rows().len() as u32).collect();
         self.inputs.stage(gpu, false, slots, &rows, scatter)
@@ -201,7 +202,9 @@ impl DraftHead {
         }
         self.kv.fingerprint(&mut fp);
         self.buffers.fingerprint(&mut fp);
-        self.chain_batch.fingerprint(&mut fp);
+        if let Some(b) = &self.chain_batch {
+            b.fingerprint(&mut fp);
+        }
         self.inputs.fingerprint(&mut fp);
         fp.buffer(&self.rope);
         fp
@@ -256,7 +259,7 @@ impl DraftHead {
                 &batch,
                 &vec![0; key.rows],
                 &vec![KEEP; self.dims.slots],
-                key.splits,
+                self.chain_max_splits()?,
             )?;
             let rows = (key.rows, key.rows);
             // The warm-up, then the recording of the same launches.
@@ -283,10 +286,7 @@ impl DraftHead {
             })?;
             graphs.insert(
                 key,
-                graph.named(format!(
-                    "draft chain rows {} ids {:?} splits {}",
-                    key.rows, key.ids, key.splits
-                )),
+                graph.named(format!("draft chain rows {} ids {:?}", key.rows, key.ids)),
             );
         }
         Ok(ChainGraphs { choice, graphs })
@@ -308,6 +308,9 @@ impl DraftHead {
         target_embed: Option<&DeviceBuffer<Bf16>>,
         rows: &[ChainRow],
     ) -> Result<Option<Vec<Vec<Option<u32>>>>, ModelError> {
+        if self.chain_batch.is_none() {
+            return Ok(None);
+        }
         let started = std::time::Instant::now();
         let mut staging = std::time::Duration::ZERO;
         let longest = rows.iter().map(|r| r.drafts).max().unwrap_or(0);
@@ -315,7 +318,7 @@ impl DraftHead {
         let slots = self.dims.slots;
         // The widest grid for every pass: wider than a row needs is bit-neutral (`split_bucket`).
         let splits = self.chain_max_splits()?;
-        let Some(bucket) = graphs.bucket(rows.len(), slots, splits) else {
+        let Some(bucket) = graphs.bucket(rows.len(), slots) else {
             return Ok(None);
         };
         if passes == 0 || passes > MAX_CHAIN_PASSES {
@@ -347,7 +350,6 @@ impl DraftHead {
             self.stage_chain_pass(gpu, &batch, &source, &scatter, splits)?;
             staging += staged.elapsed();
             let key = ChainKey {
-                splits,
                 rows: bucket,
                 ids: if j == 1 {
                     PassIds::Staged

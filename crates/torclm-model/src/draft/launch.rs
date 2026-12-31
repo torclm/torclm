@@ -46,7 +46,9 @@ impl DraftHead {
         } = self;
         let batch = match batch {
             PassBatch::Of(b) => b,
-            PassBatch::Chain => &*chain_batch,
+            PassBatch::Chain => chain_batch
+                .as_ref()
+                .ok_or_else(|| shape_error("the head holds no chain inputs".to_string()))?,
         };
         let view = |r: &Region| arena.view_as::<Bf16>(gpu, r);
         let own_embed = regions.embed.as_ref().map(view).transpose()?;
