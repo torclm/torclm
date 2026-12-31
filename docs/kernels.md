@@ -603,18 +603,22 @@ Since 0.7.0, a projection call of 1 to 16 rows (a step of 16 rows or fewer: deco
 | Weights | Default mode | `--exact` | `--reproducible` |
 | --- | --- | --- | --- |
 | NVFP4 (W4A16) | `gemv_tc_nvfp4` | 0.6.0's GEMV (`gemv_nvfp4_reference`, `gemv_nvfp4_rows`) | the GEMM |
-| NVFP4 with `--gemm-a fp4` (W4A4, opt-in) | 0.6.0's GEMV | 0.6.0's GEMV | the GEMM |
+| NVFP4 with `--gemm-a fp4` (W4A4, opt-in) | `gemv_tc_nvfp4` (0.8.0; 0.7.0: 0.6.0's GEMV) | refused (`--exact` keeps W4A16) | the GEMM |
 | FP8, the checkpoint's own default configuration (`auto`) | `gemv_tc_fp8` | 0.6.0's FP8 GEMV | the GEMM |
 | FP8, any other configuration (an opt-in) | 0.6.0's FP8 GEMV | 0.6.0's FP8 GEMV | the GEMM |
 | BF16, and `lm_head` of every checkpoint | the BF16 GEMV | the BF16 GEMV | the GEMM |
 
 The bits rule, as the checks hold it:
 - **Each row gets the bits it gets alone.** The tc kernels pad the batch to the MMA's width with zero columns and never store them, and the order of the additions is a property of the weight's shape (never of the number of rows), so a row's result does not depend on the rows beside it (`gemv_tc_*_rows_invariant`, `engine_batch_rows_equal_alone`). A verify step's rows are therefore the rows a plain decode step would compute, which is what makes a speculating greedy reply equal the plain one id for id.
-- **Default mode: outputs change, within the bound, on NVFP4 and FP8 decode rows only.** The tc kernels add in another order than the GEMV, so their bits differ from 0.6.0's; they are held to references made on this route before their first forward pass (`-tc` tolerances, [checks](checks.md)), the bound of each precision. BF16 is unchanged: a BF16 tensor-core kernel was built and measured 1.6 to 2 times the GEMV's time, so it stayed off the route in 0.7.0 (the owner's decision of 28 December 2026).
+- **Default mode: outputs change, within the bound, on NVFP4 and FP8 decode rows only.** The tc kernels add in another order than the GEMV, so their bits differ from 0.6.0's; they are held to references made on this route before their first forward pass (`-tc` tolerances, [checks](checks.md)), the bound of each precision. BF16 is unchanged: a BF16 tensor-core kernel was built and measured 1.6 to 2 times the GEMV's time, so it stayed off the route in 0.7.0 (the owner's decision of 28 December 2026), and a second kernel with a per-warp `cp.async` ring (0.8.0) did no better; see below.
 - **`--exact` is unchanged.** It keeps 0.6.0's GEMV for every format, `lm_head` included, and gives 0.6.0's bits.
-- **Only a route with references runs.** FP8's opt-in configurations and W4A4 keep the GEMV because their references were made on its order; a route is never moved without new references.
+- **Only a route with references runs.** FP8's opt-in configurations keep the GEMV because their references were made on its order; W4A4's decode rows moved to the tc kernel in 0.8.0 only after references were made on that order (`-bf16p-kv8a4-tc`, before the route's first forward pass); a route is never moved without new references.
 - **One format a checkpoint.** The route is chosen from one weight format per checkpoint, so a checkpoint that mixes formats across projections must be refused, and is: `check_weights` expects every projection tensor with the dtype and the scales of the format `config.json` names, and refuses any other, before any GPU allocation, naming the tensor (`fp8_layout_mismatches_are_refused`: a BF16 projection in an FP8 checkpoint).
 - **The name of the route** in the start-up line (`decode rows: tc (nvfp4)`, `tc (fp8)`, `gemv`, `gemm (reproducible)`) and in the prefix cache's root names only the tc formats the checkpoint can use: a BF16 checkpoint says `gemv` (`route_label`).
+
+### BF16 stays on the GEMV (0.8.0)
+
+A BF16 tensor-core decode kernel in the shared order (so that BF16 would follow the tc route's rule that a row's bits are its own at any batch size) was built a second time in 0.8.0 with a per-warp `cp.async` ring and 80 registers. It passed its kit bit for bit (equal to the NVFP4 and FP8 tc kernels on dequantized weights) but read at 60 to 70 % of the memory ceiling and took 1.32 to 1.60 times the current route's time on every served BF16 shape at 1 to 16 rows and on `lm_head` (151,936 × 4,096). The GEMV (`gemv_reference`, `gemv_rows`) reads at 88 to 97 % of the ceiling up to 16 rows, so even a kernel at the ceiling would gain a few percent, and the shared order, which fixes the split count, is what held both tries near 60 %. The design's rule was frozen before the work: a shape ships only where the tc kernel is no slower than the GEMV, and none was. BF16 projections and `lm_head` keep the GEMV, and BF16's default-mode bits are 0.7.0's.
 
 ### FP8 KV cache: store and decode
 
