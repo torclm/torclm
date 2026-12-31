@@ -1,5 +1,5 @@
 //! Checks of the tensor-core decode kernel (0.7.0 V2): `gemv_tc_nvfp4`; `gemv_tc_fp8` (V9) in
-//! [`fp8`].
+//! [`fp8`]; `gemv_tc_bf16` (V12) in [`bf16`].
 //!
 //! **The bound** (written before the kernel first ran in the kit). Every weight is dequantized by
 //! ModelOpt's rule, exactly as `gemv_nvfp4` does; then the products are exact (BF16 × BF16 in an
@@ -22,6 +22,7 @@
 //!   `gemv_tc_nvfp4_bench` (in `bench`).
 
 mod bench;
+mod bf16;
 mod faults;
 mod fp8;
 mod fused;
@@ -73,7 +74,11 @@ pub fn all() -> Vec<Check> {
         ),
         ("gemv_tc_nvfp4_bench", bench::gemv_tc_nvfp4_bench),
     ];
-    nvfp4.into_iter().chain(fp8::all()).collect()
+    nvfp4
+        .into_iter()
+        .chain(fp8::all())
+        .chain(bf16::all())
+        .collect()
 }
 
 /// Edges as `(n, k)`: one block at the smallest `k` (one super-chunk a warp); 65 blocks at `k`

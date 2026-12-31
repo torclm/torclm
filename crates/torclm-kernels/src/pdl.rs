@@ -48,6 +48,9 @@ pub const PDL_KERNELS: &[&str] = &[
     "gemv_tc_fp8",
     "gemv_tc_fp8_split2",
     "gemv_tc_fp8_split4",
+    "gemv_tc_bf16",
+    "gemv_tc_bf16_split2",
+    "gemv_tc_bf16_split4",
     "qk_norm_rope_store",
     "qk_norm_rope_store_fp8",
     "attention_decode_split",
@@ -169,6 +172,6 @@ mod tests {
     #[test]
     fn the_twin_is_named_after_its_kernel() {
         assert_eq!(twin("gemv_rows"), "gemv_rows_pdl");
-        assert_eq!(PDL_KERNELS.len(), 26);
+        assert_eq!(PDL_KERNELS.len(), 29);
     }
 }
