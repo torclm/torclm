@@ -19,7 +19,13 @@
 //! then checked from a float64 forward that rounds nowhere (`out_ref`, from the aux rows and the
 //! embeddings only): it must be the device's wherever the reference's two best draft logits are
 //! more than [`MARGIN`] apart. The end-to-end drift of `out` is printed with its channel, for
-//! information.
+//! information. The keys the pass stored in the draft cache are RoPE of its keys, bit for bit,
+//! and the values its values (0.8.0 W5: K after RoPE, the V11 review's informative item).
+//!
+//! Then one chained pass after it (0.8.0 W5), eager and graphed: one row at the next position
+//! with the catch-up's draft, its input the frontier slot, compared stage by stage the same way
+//! (its attention over the catch-up's stored keys and values), and the graphed pass's every
+//! buffer, logits and stored key and value equal to the eager pass's, bit for bit.
 
 use torclm_engine::spec::{DraftPass, DraftSource};
 use torclm_engine::{Session, Step};
@@ -30,6 +36,10 @@ use torclm_model::{RequestId, Row, RowKind, StepBatch};
 use torclm_reference::compare::bounds::dot_mma_output;
 
 use crate::eagle3::{CPU_REF, argmax, batch, text};
+
+mod chained;
+
+use chained::chained;
 
 /// Prompt rows of the reference.
 const REF_ROWS: usize = 24;
@@ -243,8 +253,36 @@ fn rope(x: &mut [f64], heads: usize, hd: usize, position: usize, theta: f64) {
     }
 }
 
-/// The check on `session` (a drafter open, its embedding shared).
+/// What the catch-up pass left for the chained pass's check: its pass (run again to restore the
+/// frontier), its rows, its draft and the device's pre-norm output of its last row.
+struct CatchUpOut {
+    pass: DraftPass,
+    n: usize,
+    draft: Option<u32>,
+    last_out: Vec<f64>,
+}
+
+/// The check on `session` (a drafter open, its embedding shared): the catch-up pass, then one
+/// chained pass after it, eager and graphed (0.8.0 W5).
 pub fn check(gpu: &Gpu, session: &mut Session<'_>, prompt: &[u32]) -> Result<(), String> {
+    let (mut failures, c) = catch_up(gpu, session, prompt)?;
+    match c.draft {
+        Some(d) => failures.extend(chained(gpu, session, &c, d)?),
+        None => failures.push("the catch-up draft is not finite".to_string()),
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// The catch-up pass's check: its failures and what the chained pass needs.
+fn catch_up(
+    gpu: &Gpu,
+    session: &mut Session<'_>,
+    prompt: &[u32],
+) -> Result<(Vec<String>, CatchUpOut), String> {
     let prompt = &prompt[..prompt.len().min(REF_ROWS)];
     let n = prompt.len();
     let next = argmax(
@@ -413,6 +451,24 @@ pub fn check(gpu: &Gpu, session: &mut Session<'_>, prompt: &[u32]) -> Result<(),
     let want: Vec<f64> = x_dev.iter().zip(&down_dev).map(|(a, b)| a + b).collect();
     let bound: Vec<f64> = want.iter().map(|w| ulp(*w)).collect();
     v.push(compare("out", &out_gpu, &want, &bound, h));
+    // K after RoPE (0.8.0 W5, the V11 review's informative item): the keys the kernel stored
+    // in the draft cache are RoPE of the device's keys, bit for bit (RoPE's bound is zero), and
+    // the values are the device's values.
+    let (k_cache, v_cache) = head.kv_prefix_to_host(gpu, n).map_err(text)?;
+    v.push(compare(
+        "k after rope (cache)",
+        &k_cache,
+        &k_rot,
+        &vec![0.0; k_rot.len()],
+        kv_w,
+    ));
+    v.push(compare(
+        "v (cache)",
+        &v_cache,
+        &v_dev,
+        &vec![0.0; v_dev.len()],
+        kv_w,
+    ));
     // The head on the device's own last row: one product, bounded (the normed row is BF16 on
     // the device: each value within half an ulp, 2^-9 relative).
     let normed = rms_norm(&out_gpu[(n - 1) * h..n * h], &w("norm.weight")?, eps);
@@ -497,9 +553,14 @@ pub fn check(gpu: &Gpu, session: &mut Session<'_>, prompt: &[u32]) -> Result<(),
             "draft {draft:?}, float64 reference {want_id} (margin {margin:.3})"
         ));
     }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
+    let last_out = out_gpu[(n - 1) * h..n * h].to_vec();
+    Ok((
+        failures,
+        CatchUpOut {
+            pass,
+            n,
+            draft,
+            last_out,
+        },
+    ))
 }

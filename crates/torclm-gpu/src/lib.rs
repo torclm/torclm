@@ -42,7 +42,7 @@ pub use memory::{
     mem_total_bytes, parse_mem_available, parse_mem_total, plan, plan_with_device,
 };
 pub use pinned::PinnedBuffer;
-pub use prefix::{Prefix, PrefixMut, prefix, prefix_mut, range, range_mut};
+pub use prefix::{Prefix, PrefixMut, cast, cast_mut, prefix, prefix_mut, range, range_mut};
 pub use probe_alloc::{probe_allocatable, probe_allocatable_then};
 pub use resources::{KernelResources, kernel_resources};
 pub use segments::{Segment, Stager};

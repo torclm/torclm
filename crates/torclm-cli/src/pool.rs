@@ -377,7 +377,7 @@ fn layout_cost(
     (step_rows, sequences): (usize, usize),
 ) -> DrafterCost {
     let buffers =
-        torclm_model::draft::DraftHead::workspace_bytes(layout, shape, step_rows, sequences);
+        torclm_model::draft::DraftHead::workspace_bytes(layout, shape, step_rows, sequences, false);
     DrafterCost {
         fixed: weights.saturating_add(buffers),
         bytes_per_token: spec.clone().with_draft_layer(layout).bytes_per_token(),
@@ -421,7 +421,7 @@ mod drafter_tests {
             assert!(c.fixed > 799_303_680 + 3 * 8192 * 4096 * 2);
             assert_eq!(
                 c.fixed - 799_303_680,
-                torclm_model::draft::DraftHead::workspace_bytes(&layout, &shape, 8192, 8)
+                torclm_model::draft::DraftHead::workspace_bytes(&layout, &shape, 8192, 8, false)
             );
         }
     }

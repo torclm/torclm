@@ -79,6 +79,37 @@ impl Dims {
 }
 
 impl Buffers {
+    /// Lists every buffer (what a captured chain pass bakes in).
+    pub(super) fn fingerprint<'a>(&'a self, fp: &mut torclm_gpu::Fingerprint<'a>) {
+        for b in [
+            &self.emb,
+            &self.h,
+            &self.planes,
+            &self.cat,
+            &self.fc_in,
+            &self.q,
+            &self.k,
+            &self.v,
+            &self.q_rot,
+            &self.att,
+            &self.o,
+            &self.x,
+            &self.n,
+            &self.mlp_planes,
+            &self.gate_up,
+            &self.act,
+            &self.down,
+            &self.out,
+            &self.frontier,
+            &self.last,
+            &self.last_n,
+            &self.logits,
+        ] {
+            fp.buffer(b);
+        }
+        fp.buffer(&self.words);
+    }
+
     pub(super) fn new(gpu: &Gpu, d: Dims) -> Result<Buffers, ModelError> {
         let z = |n: usize| torclm_gpu::alloc::zeroed::<Bf16>(gpu.stream(), n.max(1));
         let (h, c, i, s) = (d.hidden, d.chunk, d.inter, d.slots);

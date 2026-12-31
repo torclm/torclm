@@ -112,6 +112,24 @@ pub trait Step {
             "this model has no EAGLE-3 draft head".to_string(),
         ))
     }
+
+    /// Runs a step's EAGLE-3 chain ([`crate::spec::eagle3`]) on the device as one sequence of
+    /// captured passes (0.8.0 W5), when the model has it graphed for this chain: for each of
+    /// `rows`, its drafts after the first, in order (`None` where one is not finite; the
+    /// caller stops that request's drafts there). `Ok(None)`, the default, when it does not:
+    /// the caller then runs the chain pass by pass with [`draft`](Step::draft).
+    fn draft_chain(
+        &mut self,
+        _rows: &[torclm_model::draft::ChainRow],
+    ) -> Result<Option<Vec<Vec<Option<u32>>>>, EngineError> {
+        Ok(None)
+    }
+
+    /// Whether [`draft_chain`](Step::draft_chain) may run a chain on the device (graphs captured
+    /// and on): the caller builds the chain's rows only then. False by default.
+    fn draft_chain_on(&self) -> bool {
+        false
+    }
 }
 
 /// What [`Step::step_argmax`] returns: the greedy id of each logit row, and their logits when

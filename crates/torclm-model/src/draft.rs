@@ -24,31 +24,48 @@
 //! The draft KV cache is a pool of its own, BF16 (the drafter's keys take no per-head norm, so
 //! the fused FP8 store does not apply), with the target pool's slots: a request's block table
 //! names its draft slots too, and a rejected draft's slots are overwritten by the next pass, as
-//! the target's are. Everything is eager (no graph), on the GPU's one stream; one host sync a
-//! pass, for the draft ids.
+//! the target's are. A pass runs on the GPU's one stream with one host sync, for the draft ids;
+//! the chain's passes of a step replay captured graphs instead and sync once, at the end
+//! ([`chain`], 0.8.0 W5).
 
 use cuda_core::DeviceBuffer;
-use torclm_gpu::{Arena, Gpu, Region, range, range_mut};
+use torclm_gpu::{Arena, Gpu, Region};
+use torclm_kernels::Bf16;
 use torclm_kernels::registry::Kernels;
-use torclm_kernels::{Bf16, Strided};
 
-use crate::blocks::{add, attention, embed, linear_bf16, rms_norm, swiglu};
 use crate::eagle3::{Eagle3Checkpoint, Eagle3Layout, Eagle3Weights, Embedding};
 use crate::rope::{rope_table_bytes, upload_rope_table};
+use torclm_kernels::attention_decode::scratch_len;
 
 mod buffers;
+mod chain;
 mod host;
+mod inputs;
+mod launch;
 
+pub use chain::{ChainGraphs, ChainKey, ChainRow, PassIds};
 pub use host::Stage;
+pub use inputs::MAX_CHAIN_PASSES;
 
 use crate::{
-    AUX_PLANES, KvCache, LoadStats, ModelError, ModelShape, StateSpec, StepBatch, Workspace,
+    AUX_PLANES, DeviceBatch, KvCache, LoadStats, ModelError, ModelShape, StateSpec, StepBatch,
+    StepGeometry, StepInputs, Workspace,
 };
 use buffers::{Buffers, Dims};
+use inputs::DraftInputs;
 
 /// The most rows one draft pass computes: a longer catch-up (a prompt chunk) runs in passes of
 /// this many, so the drafter's buffers stay small whatever the step's rows.
 pub const DRAFT_CHUNK: usize = 512;
+
+/// The step inputs a pass is staged in: the target workspace's (an eager pass) or the chain's
+/// own (a graphed chain pass).
+pub(crate) enum PassBatch<'a> {
+    /// The target's (or any other) device batch.
+    Of(&'a DeviceBatch),
+    /// The head's chain batch.
+    Chain,
+}
 
 /// Where a pass's input rows `h` come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +111,13 @@ pub struct DraftHead {
     kv: KvCache,
     dims: Dims,
     buffers: Buffers,
+    /// The passes' index inputs and the chain's id tables (0.8.0 W5).
+    inputs: DraftInputs,
+    /// The graphed chain's own step inputs and decode scratch (0.8.0 W5): its passes are staged
+    /// here, never in the target's workspace.
+    chain_batch: Option<DeviceBatch>,
+    /// The host's seconds in the last graphed chain (staging, all), for the timing check.
+    chain_host: (f64, f64),
     load: LoadStats,
 }
 
@@ -105,23 +129,38 @@ impl DraftHead {
 
     /// The device bytes [`DraftHead::bind`] allocates beside the weights and the draft KV pool
     /// (counted as state), for a target of `target` with steps of `step_rows` rows and `slots`
-    /// requests: the target's aux planes ([`Workspace::aux_bytes`]), the pass's buffers, the
-    /// RoPE table. Saturates on an overflow (a size no plan accepts).
+    /// requests: the target's aux planes ([`Workspace::aux_bytes`]), the pass's buffers, its
+    /// index inputs and the chain's id tables, with `chain` (graphed chain passes, 0.8.0 W5) the
+    /// chain's step inputs and decode scratch, the RoPE table. Saturates on an overflow (a size
+    /// no plan accepts).
     pub fn workspace_bytes(
         layout: &Eagle3Layout,
         target: &ModelShape,
         step_rows: usize,
         slots: usize,
+        chain: bool,
     ) -> u64 {
-        let (values, words) = Dims::of(layout, Self::chunk(step_rows), slots).values();
+        let chunk = Self::chunk(step_rows);
+        let (values, words) = Dims::of(layout, chunk, slots).values();
+        let index_words = inputs::words(chunk, slots, layout.head[0] as usize);
+        let chain_bytes = if chain {
+            scratch_len(target.heads, target.head_dim, target.max_positions)
+                .map_or(u64::MAX, |v| (v as u64).saturating_mul(4))
+                .saturating_add(StepInputs::bytes(Self::chain_geometry(target, slots)))
+        } else {
+            0
+        };
         Workspace::aux_bytes(target, step_rows)
             .saturating_add((values as u64).saturating_mul(2))
             .saturating_add((words as u64).saturating_mul(4))
+            .saturating_add((index_words as u64).saturating_mul(4))
+            .saturating_add(chain_bytes)
             .saturating_add(rope_table_bytes(layout.head_dim, target.max_positions))
     }
 
     /// Loads `drafter`'s weights and binds them for a target of `target` whose KV pool holds
-    /// `kv_tokens` slots, steps of `step_rows` rows and `slots` running requests. Refused when
+    /// `kv_tokens` slots, steps of `step_rows` rows and `slots` running requests, with the
+    /// chain's own step inputs when `chain` (graphed chain passes, 0.8.0 W5). Refused when
     /// the drafter's attention is not the target's shape (the decode attention's scratch is the
     /// target's).
     pub fn bind(
@@ -131,6 +170,7 @@ impl DraftHead {
         kv_tokens: usize,
         step_rows: usize,
         slots: usize,
+        chain: bool,
     ) -> Result<DraftHead, ModelError> {
         let layout = drafter.layout.clone();
         if (layout.heads, layout.kv_heads, layout.head_dim)
@@ -147,7 +187,7 @@ impl DraftHead {
                 target.head_dim
             )));
         }
-        let d2t = drafter
+        let d2t: Vec<i64> = drafter
             .ckpt
             .read_tensor_bytes("d2t")?
             .as_chunks::<8>()
@@ -208,6 +248,18 @@ impl DraftHead {
         )?;
         let dims = Dims::of(&layout, Self::chunk(step_rows), slots.max(1));
         let buffers = Buffers::new(gpu, dims)?;
+        let inputs = DraftInputs::new(gpu, dims.chunk, dims.slots, &inputs::target_ids(&d2t))?;
+        let chain_batch = if chain {
+            let scratch = scratch_len(target.heads, target.head_dim, target.max_positions)
+                .ok_or_else(|| shape_error("the chain's decode scratch overflows".to_string()))?;
+            Some(DeviceBatch::new(
+                gpu,
+                scratch,
+                Self::chain_geometry(target, dims.slots),
+            )?)
+        } else {
+            None
+        };
         Ok(DraftHead {
             eps: layout.rms_norm_eps as f32,
             layout,
@@ -219,8 +271,21 @@ impl DraftHead {
             kv,
             dims,
             buffers,
+            inputs,
+            chain_batch,
+            chain_host: (0.0, 0.0),
             load: loaded.stats,
         })
+    }
+
+    /// What the graphed chain's step inputs hold: a pass of up to `slots` rows (one a
+    /// speculating request, filled to a row bucket), a table each, contexts up to the model's.
+    fn chain_geometry(target: &ModelShape, slots: usize) -> StepGeometry {
+        StepGeometry {
+            rows: slots.max(1),
+            sequences: slots.max(1),
+            max_model_len: target.max_positions,
+        }
     }
 
     /// The drafter's layout.
@@ -258,6 +323,30 @@ impl DraftHead {
         u32::try_from(i64::from(id).checked_add(offset)?).ok()
     }
 
+    /// The checks of a pass of `n` rows with `sources` input rows and `outs`, before anything
+    /// is staged.
+    fn check_pass(
+        &self,
+        n: usize,
+        sources: usize,
+        outs: &[(usize, usize)],
+    ) -> Result<(), ModelError> {
+        let d = self.dims;
+        if n == 0 || n > d.chunk || sources != n {
+            return Err(shape_error(format!(
+                "a pass of {n} rows ({sources} sources); it holds 1 to {}",
+                d.chunk
+            )));
+        }
+        if outs.len() > d.slots || outs.iter().any(|&(row, slot)| row >= n || slot >= d.slots) {
+            return Err(shape_error(format!(
+                "outputs {outs:?} of a pass of {n} rows and {} slots",
+                d.slots
+            )));
+        }
+        Ok(())
+    }
+
     /// One pass over `batch` (rows of up to [`rows`](DraftHead::rows), each a position and the
     /// id that follows it, with their requests' tables), its rows `h` from `source`. For each
     /// `(row, slot)` of `outs` (rows of the batch, slots below [`slots`](DraftHead::slots)), the
@@ -277,57 +366,18 @@ impl DraftHead {
         outs: &[(usize, usize)],
     ) -> Result<Vec<Option<u32>>, ModelError> {
         let n = batch.rows().len();
-        let d = self.dims;
-        let (h, c, eps) = (d.hidden, d.chunk, self.eps);
         let sources = match source {
             DraftSource::Aux(r) | DraftSource::Slots(r) => r.len(),
         };
-        if n == 0 || n > c || sources != n {
-            return Err(shape_error(format!(
-                "a pass of {n} rows ({sources} sources); it holds 1 to {c}"
-            )));
-        }
-        if outs.len() > d.slots || outs.iter().any(|&(row, slot)| row >= n || slot >= d.slots) {
-            return Err(shape_error(format!(
-                "outputs {outs:?} of a pass of {n} rows and {} slots",
-                d.slots
-            )));
-        }
-        // The target workspace's device batch is replaced: safe because every target step
-        // uploads its own batch before its forward (graphed or not). An optimization that skips
-        // an unchanged upload must re-upload after a draft pass.
-        ws.upload_batch(gpu, batch, self.kv.slots())?;
-        let s = gpu.stream();
-        let up = |v: &[u32]| torclm_gpu::alloc::from_host(s, v).map_err(ModelError::from);
-        let view = |r: &Region| self.arena.view_as::<Bf16>(gpu, r);
-        let b = &mut self.buffers;
-        let own_embed = self.regions.embed.as_ref().map(view).transpose()?;
-        let table = match (&own_embed, target_embed) {
-            (Some(t), _) => &**t,
-            (None, Some(t)) => t,
-            (None, None) => {
-                return Err(ModelError::Drafter(
-                    "the drafter shares the target's embedding table, and none was given".into(),
-                ));
-            }
-        };
-        embed(
-            gpu,
-            kernels,
-            table,
-            self.shape.vocab,
-            h,
-            n,
-            ws.batch.ids(),
-            &mut b.emb,
-        )?;
-        match source {
+        self.check_pass(n, sources, outs)?;
+        let d = self.dims;
+        // The source's indices, checked before anything is staged.
+        let (aux, indices) = match source {
             DraftSource::Aux(rows) => {
-                let aux = ws
-                    .aux
-                    .as_ref()
-                    .ok_or_else(|| shape_error("the target captures no aux rows".to_string()))?;
                 let step = ws.rows();
+                if ws.aux.is_none() {
+                    return Err(shape_error("the target captures no aux rows".to_string()));
+                }
                 if let Some(r) = rows.iter().find(|&&r| r as usize >= step) {
                     return Err(shape_error(format!("aux row {r} of a step of {step} rows")));
                 }
@@ -336,171 +386,51 @@ impl DraftHead {
                     .iter()
                     .flat_map(|&r| (0..AUX_PLANES).map(move |j| (j * step) as u32 + r))
                     .collect();
-                let fc = view(&self.regions.fc)?;
-                kernels.embed.gather_rows(
-                    s,
-                    &aux.planes,
-                    h,
-                    AUX_PLANES * step,
-                    &up(&idx)?,
-                    &mut b.fc_in,
-                )?;
-                linear_bf16(gpu, kernels, &b.fc_in, &fc, n, h, AUX_PLANES * h, &mut b.h)?;
+                (Some(step), idx)
             }
             DraftSource::Slots(slots) => {
                 if let Some(x) = slots.iter().find(|&&x| x as usize >= d.slots) {
                     return Err(shape_error(format!("slot {x} of {}", d.slots)));
                 }
-                kernels
-                    .embed
-                    .gather_rows(s, &b.frontier, h, d.slots, &up(slots)?, &mut b.h)?;
+                (None, slots.clone())
             }
-        }
-        // [en | hn]: en in plane 0, hn (also the residual) in plane 1, interleaved by rows.
-        let interleave: Vec<u32> = (0..n as u32).flat_map(|i| [i, c as u32 + i]).collect();
-        let interleave = up(&interleave)?;
-        let (input_norm, hidden_norm) = (
-            view(&self.regions.input_norm)?,
-            view(&self.regions.hidden_norm)?,
-        );
-        rms_norm(
+        };
+        // The target workspace's device batch is replaced: safe because every target step
+        // uploads its own batch before its forward (graphed or not). An optimization that skips
+        // an unchanged upload must re-upload after a draft pass.
+        ws.upload_batch(gpu, batch, self.kv.slots())?;
+        let rows: Vec<u32> = outs.iter().map(|&(row, _)| row as u32).collect();
+        self.inputs.stage(
+            gpu,
+            aux.is_some(),
+            &indices,
+            &rows,
+            &inputs::scatter(outs, d.slots),
+        )?;
+        let planes = match aux {
+            Some(step) => ws.aux.as_ref().map(|a| (&a.planes, step)),
+            None => None,
+        };
+        self.launch(
             gpu,
             kernels,
-            &b.emb,
-            &input_norm,
-            n,
-            h,
-            eps,
-            &mut *range_mut(&mut b.planes, 0, n * h)?,
+            PassBatch::Of(&ws.batch),
+            planes,
+            PassIds::Staged,
+            target_embed,
+            (n, outs.len()),
         )?;
-        rms_norm(
-            gpu,
-            kernels,
-            &b.h,
-            &hidden_norm,
-            n,
-            h,
-            eps,
-            &mut *range_mut(&mut b.planes, c * h, n * h)?,
-        )?;
-        kernels
-            .embed
-            .gather_rows(s, &b.planes, h, 2 * c, &interleave, &mut b.cat)?;
-        let [wq, wk, wv] = &self.regions.qkv;
-        linear_bf16(gpu, kernels, &b.cat, &*view(wq)?, n, d.q, 2 * h, &mut b.q)?;
-        linear_bf16(gpu, kernels, &b.cat, &*view(wk)?, n, d.kv, 2 * h, &mut b.k)?;
-        linear_bf16(gpu, kernels, &b.cat, &*view(wv)?, n, d.kv, 2 * h, &mut b.v)?;
-        {
-            let crate::LayerKvMut { view: cache, .. } = self.kv.layer_mut(0);
-            let crate::state::KvViewMut::Bf16 { k, v } = cache else {
-                return Err(shape_error("the draft cache is not BF16".to_string()));
-            };
-            let l = &self.layout;
-            kernels.rope.apply_and_store(
-                s,
-                &b.q,
-                &b.k,
-                (&b.v, Strided::contiguous(d.kv)),
-                ws.batch.rope_rows()?,
-                &self.rope,
-                n,
-                l.heads,
-                l.kv_heads,
-                l.head_dim,
-                &mut b.q_rot,
-                k,
-                v,
-            )?;
-        }
-        attention(
-            gpu,
-            kernels,
-            &self.shape,
-            n,
-            &b.q_rot,
-            self.kv.layer(0),
-            &ws.batch,
-            &mut b.att,
-        )?;
-        linear_bf16(
-            gpu,
-            kernels,
-            &b.att,
-            &*view(&self.regions.o)?,
-            n,
-            h,
-            d.q,
-            &mut b.o,
-        )?;
-        add(
-            gpu,
-            kernels,
-            &*range(&b.planes, c * h, n * h)?,
-            &b.o,
-            n * h,
-            &mut b.x,
-        )?;
-        let post_norm = view(&self.regions.post_norm)?;
-        rms_norm(gpu, kernels, &b.x, &post_norm, n, h, eps, &mut b.n)?;
-        let [wg, wu, wd] = &self.regions.mlp;
-        let i = d.inter;
-        linear_bf16(
-            gpu,
-            kernels,
-            &b.n,
-            &*view(wg)?,
-            n,
-            i,
-            h,
-            &mut *range_mut(&mut b.mlp_planes, 0, n * i)?,
-        )?;
-        linear_bf16(
-            gpu,
-            kernels,
-            &b.n,
-            &*view(wu)?,
-            n,
-            i,
-            h,
-            &mut *range_mut(&mut b.mlp_planes, c * i, n * i)?,
-        )?;
-        kernels
-            .embed
-            .gather_rows(s, &b.mlp_planes, i, 2 * c, &interleave, &mut b.gate_up)?;
-        swiglu(gpu, kernels, &b.gate_up, n, i, &mut b.act)?;
-        linear_bf16(gpu, kernels, &b.act, &*view(wd)?, n, h, i, &mut b.down)?;
-        add(gpu, kernels, &b.x, &b.down, n * h, &mut b.out)?;
         if outs.is_empty() {
             return Ok(Vec::new());
         }
-        // The rows asked: kept in their slots, and through the head.
-        let m = outs.len();
-        let rows: Vec<u32> = outs.iter().map(|&(row, _)| row as u32).collect();
-        kernels
-            .embed
-            .gather_rows(s, &b.out, h, n, &up(&rows)?, &mut b.last)?;
-        for (at, &(_, slot)) in outs.iter().enumerate() {
-            let one = up(&[at as u32])?;
-            let mut dst = range_mut(&mut b.frontier, slot * h, h)?;
-            kernels
-                .embed
-                .gather_rows(s, &b.last, h, m, &one, &mut dst)?;
-        }
-        let norm = view(&self.regions.norm)?;
-        rms_norm(gpu, kernels, &b.last, &norm, m, h, eps, &mut b.last_n)?;
-        let head = view(&self.regions.head)?;
-        linear_bf16(gpu, kernels, &b.last_n, &head, m, d.vocab, h, &mut b.logits)?;
-        kernels
-            .argmax
-            .argmax_rows(s, &b.logits, m, d.vocab, &mut b.words)?;
-        let words = torclm_gpu::copy::buffer_prefix_to_host(gpu, &b.words, m)?;
-        Ok(words
-            .into_iter()
-            .map(|w| {
-                torclm_kernels::argmax::decode(w)
-                    .ok()
-                    .and_then(|id| self.target_id(id))
-            })
-            .collect())
+        let words = torclm_gpu::copy::buffer_prefix_to_host(gpu, &self.buffers.words, outs.len())?;
+        Ok(words.into_iter().map(|w| self.draft_of(w)).collect())
+    }
+
+    /// The target id of an argmax word, `None` when its row was not finite.
+    pub(crate) fn draft_of(&self, word: u32) -> Option<u32> {
+        torclm_kernels::argmax::decode(word)
+            .ok()
+            .and_then(|id| self.target_id(id))
     }
 }

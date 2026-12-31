@@ -4,6 +4,7 @@
 mod args;
 mod checks;
 mod eagle3;
+mod eagle3_chain;
 mod eagle3_reference;
 mod engine_equality;
 mod engine_smoke;

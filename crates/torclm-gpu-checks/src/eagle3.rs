@@ -15,6 +15,7 @@
 //!   speculation and with EAGLE-3 at k 1 and 3, then 4 and 8 together at each k: the same ids
 //!   (bound zero). Acceptance per k is printed, and again with the drafter's own embedding table
 //!   at k 3 (the V10 ruling: the shared table is kept unless acceptance drops beyond noise).
+//! - The graphed chain's checks (0.8.0 W5): [`crate::eagle3_chain`].
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -41,8 +42,17 @@ pub const AUX_NO_BIT: &str = "aux_capture_changes_no_bit";
 pub const CPU_REF: &str = "eagle3_draft_matches_cpu_reference";
 /// The greedy speculation check's name.
 pub const GREEDY: &str = "spec_greedy_identical_eagle3";
-/// Every check here.
-pub const NAMES: [&str; 4] = [AUX_EQUALS, AUX_NO_BIT, CPU_REF, GREEDY];
+/// Every check here, the graphed chain's (0.8.0 W5) included.
+pub const NAMES: [&str; 8] = [
+    AUX_EQUALS,
+    AUX_NO_BIT,
+    CPU_REF,
+    GREEDY,
+    crate::eagle3_chain::CHAIN_EQ,
+    crate::eagle3_chain::MIXED,
+    crate::eagle3_chain::OFF,
+    crate::eagle3_chain::TIMING,
+];
 
 /// `max_running`: `serve`'s default.
 const MAX_RUNNING: usize = 8;
@@ -417,13 +427,40 @@ fn checks(
             crate::eagle3_reference::check(gpu, &mut session, prompt),
         );
     }
+    let request = RequestOptions {
+        max_tokens: Some(manifest.new_tokens),
+        stop_ids: manifest.eos_token_ids.clone(),
+        ..RequestOptions::default()
+    };
+    let name = drafter_dir.to_string_lossy();
+    {
+        use crate::eagle3_chain::{CHAIN_EQ, MIXED, OFF, TIMING};
+        if selected(TIMING) {
+            report(
+                TIMING,
+                crate::eagle3_chain::timing(gpu, &mut session, prompt),
+            );
+        }
+        if selected(CHAIN_EQ) {
+            report(
+                CHAIN_EQ,
+                crate::eagle3_chain::identity(&mut session, &name, &references, &request),
+            );
+        }
+        if selected(MIXED) {
+            report(
+                MIXED,
+                crate::eagle3_chain::mixed(&mut session, &name, &references, &request),
+            );
+        }
+        if selected(OFF) {
+            report(
+                OFF,
+                crate::eagle3_chain::off(&mut session, &references, &request),
+            );
+        }
+    }
     if selected(GREEDY) {
-        let request = RequestOptions {
-            max_tokens: Some(manifest.new_tokens),
-            stop_ids: manifest.eos_token_ids.clone(),
-            ..RequestOptions::default()
-        };
-        let name = drafter_dir.to_string_lossy();
         let (failures, totals) = greedy(&mut session, &name, &references, &request)?;
         println!(
             "INFO {GREEDY}: {} prompts alone, shared embedding: {}",
