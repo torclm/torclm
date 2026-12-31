@@ -14,11 +14,13 @@
 //! graph a ([`ChainKey`]) pair: 2 × the row buckets (8 at `max_running` 8), whatever k. The
 //! chain is these graphs replayed in turn, each after its pass's inputs are staged (positions,
 //! tables and slots change from pass to pass; the staging is stream-ordered and does not wait).
-//! The decode attention's grid is part of the key too, as for the decode graphs: every pass of
-//! a chain launches the split bucket of the chain's longest context (its last pass's last row);
-//! a grid wider than a row's context is bit-neutral (`attention_decode::split_bucket`), so the
-//! earlier passes' rows get their eager bits. Before 0.8.0 W5's bounded try every pass ran the
-//! scratch's widest grid.
+//! Every pass launches the scratch's widest decode-attention grid: a grid wider than a row's
+//! context is bit-neutral (`attention_decode::split_bucket`). Keyed by split bucket instead (0.8.0
+//! W5's bounded try), the chain was no faster.
+//!
+//! **Off in serving** (`LaunchOptions::draft_chain_graphs`): measured, a graphed chain of two
+//! passes was not faster than the eager one, so serving runs the chain pass by pass. The checks
+//! turn it on and keep it equal to the eager chain.
 //!
 //! **Rows.** Row `i` of every pass is the same request, so pass `j + 1`'s row `i` reads pass
 //! `j`'s word `i`. A request whose chain is shorter than the longest (the budget gave it fewer
@@ -38,7 +40,7 @@ use std::collections::BTreeMap;
 use cuda_core::DeviceBuffer;
 use torclm_gpu::{BakedGraph, Fingerprint, Gpu, capture_baked, cast, cast_mut, prefix, range_mut};
 use torclm_kernels::Bf16;
-use torclm_kernels::attention_decode::{SPLIT, check_decode_grid, max_splits, split_bucket};
+use torclm_kernels::attention_decode::{check_decode_grid, max_splits};
 use torclm_kernels::registry::Kernels;
 
 use super::inputs::{KEEP, MAX_CHAIN_PASSES};
@@ -71,9 +73,10 @@ pub struct ChainKey {
 
 impl ChainKey {
     /// Every key a session of `max_running` requests and a decode scratch of `max_splits`
-    /// splits a row can need: each row bucket, both ids, each split bucket.
+    /// splits a row can need: each row bucket, both ids, the widest grid. (Keyed by every split
+    /// bucket, 0.8.0 W5's bounded try, the chain was no faster and took 56 more graphs.)
     pub fn keys(max_running: usize, max_splits: usize) -> Vec<ChainKey> {
-        let splits = crate::graphs::DecodeGraphs::split_buckets(max_splits);
+        let splits = [max_splits];
         let mut keys = Vec::new();
         for rows in row_buckets(max_running) {
             for ids in [PassIds::Staged, PassIds::Mapped] {
@@ -310,14 +313,8 @@ impl DraftHead {
         let longest = rows.iter().map(|r| r.drafts).max().unwrap_or(0);
         let passes = longest.saturating_sub(1);
         let slots = self.dims.slots;
-        // The grid of the chain's longest context (its last pass's last row), for every pass:
-        // a grid wider than a row needs is bit-neutral (`split_bucket`).
-        let end = rows
-            .iter()
-            .map(|r| r.start + r.drafts.saturating_sub(1))
-            .max()
-            .unwrap_or(0);
-        let splits = split_bucket(end.div_ceil(SPLIT), self.chain_max_splits()?);
+        // The widest grid for every pass: wider than a row needs is bit-neutral (`split_bucket`).
+        let splits = self.chain_max_splits()?;
         let Some(bucket) = graphs.bucket(rows.len(), slots, splits) else {
             return Ok(None);
         };

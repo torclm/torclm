@@ -44,6 +44,13 @@ pub struct LaunchOptions {
     /// 3 MiB a graph of the 8B outside it).
     #[doc(hidden)]
     pub unchecked_graph_memory_for_test: bool,
+    /// The EAGLE-3 chain's passes replay captured graphs (0.8.0 W5). Off by default: measured,
+    /// the graphed chain of two passes was not faster than the eager one (2 to 5 % slower on one
+    /// FP8 checkpoint, level on NVFP4), so serving runs the chain pass by pass and reserves
+    /// nothing for its graphs. On for the checks, which keep the graphed path equal to the eager
+    /// one, bit for bit.
+    #[doc(hidden)]
+    pub draft_chain_graphs: bool,
 }
 
 impl Default for LaunchOptions {
@@ -54,6 +61,7 @@ impl Default for LaunchOptions {
             pdl: true,
             fail_capture_for_test: false,
             unchecked_graph_memory_for_test: false,
+            draft_chain_graphs: false,
         }
     }
 }
@@ -65,6 +73,7 @@ impl LaunchOptions {
         pdl: false,
         fail_capture_for_test: false,
         unchecked_graph_memory_for_test: false,
+        draft_chain_graphs: false,
     };
 }
 
@@ -217,6 +226,7 @@ mod tests {
             pdl: false,
             fail_capture_for_test: false,
             unchecked_graph_memory_for_test: false,
+            draft_chain_graphs: false,
         };
         assert_eq!(LaunchOptions::PLAIN, plain);
     }

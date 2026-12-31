@@ -39,6 +39,9 @@ pub(crate) fn launch_options() -> LaunchOptions {
         pdl: !given("--no-pdl"),
         // Under compute-sanitizer its own allocations land in the graphs' measured memory.
         unchecked_graph_memory_for_test: under_sanitizer(),
+        // 0.8.0 W5: the graphed EAGLE-3 chain is off in serving; the checks keep it equal to
+        // the eager chain.
+        draft_chain_graphs: true,
         ..LaunchOptions::default()
     }
 }
