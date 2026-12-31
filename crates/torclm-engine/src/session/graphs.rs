@@ -26,6 +26,7 @@ use std::time::Instant;
 use torclm_gpu::mem_available_bytes;
 use torclm_kernels::attention_decode::{max_splits, scratch_len};
 use torclm_model::draft::{ChainGraphs, ChainKey};
+use torclm_model::eagle3::DraftWeights;
 use torclm_model::graphs::{DecodeGraphs, GraphKey, ReplayLimits, check_replay, padding_batch};
 use torclm_model::plan::graph_bytes;
 use torclm_model::{
@@ -82,15 +83,16 @@ impl Graphs {
         options: &SessionOptions,
         shape: &ModelShape,
         weights: WeightFormat,
-        drafter: bool,
+        drafter: Option<DraftWeights>,
     ) -> Graphs {
         let scratch = scratch_len(shape.heads, shape.head_dim, shape.max_positions).unwrap_or(0);
         let max_splits = max_splits(shape.heads, scratch);
         let keys = DecodeGraphs::keys(options.max_running, options.step_rows, max_splits, weights);
-        let chain_keys = if drafter && options.launch.draft_chain_graphs {
-            ChainKey::keys(options.max_running)
-        } else {
-            Vec::new()
+        let chain_keys = match drafter {
+            Some(weights) if options.launch.draft_chain_graphs => {
+                ChainKey::keys(options.max_running, weights)
+            }
+            _ => Vec::new(),
         };
         let wanted = options.launch.graphs;
         Graphs {
@@ -427,7 +429,7 @@ mod tests {
         };
         let mut options = SessionOptions::single_request(4096, 0);
         options.max_running = 8;
-        let planned = Graphs::planned(&options, &shape, WeightFormat::Bf16, false);
+        let planned = Graphs::planned(&options, &shape, WeightFormat::Bf16, None);
         // The row buckets 1-8 and the verify bucket 16 (0.7.0), 8 split buckets each.
         assert_eq!(planned.keys.len(), 40);
         let reserved = planned.reserved();
@@ -437,7 +439,7 @@ mod tests {
             ..options.launch
         };
         assert_eq!(
-            Graphs::planned(&options, &shape, WeightFormat::Bf16, false).reserved(),
+            Graphs::planned(&options, &shape, WeightFormat::Bf16, None).reserved(),
             0
         );
         assert!(check_graph_memory(reserved, reserved).is_ok());
@@ -468,7 +470,7 @@ mod tests {
         };
         let mut options = SessionOptions::single_request(4096, 0);
         options.launch.graphs = false;
-        let mut graphs = Graphs::planned(&options, &shape, WeightFormat::Bf16, false);
+        let mut graphs = Graphs::planned(&options, &shape, WeightFormat::Bf16, None);
         assert_eq!(graphs.reserved(), 0);
         graphs.want(true);
         assert_eq!(graphs.reserved(), 8 * GRAPH_BYTES_EACH);
@@ -494,18 +496,34 @@ mod tests {
         let mut options = SessionOptions::single_request(4096, 0);
         options.max_running = 8;
         assert_eq!(
-            Graphs::planned(&options, &shape, WeightFormat::Bf16, true).reserved(),
+            Graphs::planned(
+                &options,
+                &shape,
+                WeightFormat::Bf16,
+                Some(DraftWeights::Bf16)
+            )
+            .reserved(),
             40 * GRAPH_BYTES_EACH
         );
         options.launch.draft_chain_graphs = true;
-        let plain = Graphs::planned(&options, &shape, WeightFormat::Bf16, false);
-        let drafting = Graphs::planned(&options, &shape, WeightFormat::Bf16, true);
+        let plain = Graphs::planned(&options, &shape, WeightFormat::Bf16, None);
+        let drafting = Graphs::planned(
+            &options,
+            &shape,
+            WeightFormat::Bf16,
+            Some(DraftWeights::Bf16),
+        );
         assert_eq!(drafting.chain_keys.len(), 8);
         assert_eq!(drafting.reserved(), (40 + 8) * GRAPH_BYTES_EACH);
         assert_eq!(plain.reserved(), 40 * GRAPH_BYTES_EACH);
         // Turned on later (a check), they are held to the same reserve.
         options.launch.graphs = false;
-        let mut later = Graphs::planned(&options, &shape, WeightFormat::Bf16, true);
+        let mut later = Graphs::planned(
+            &options,
+            &shape,
+            WeightFormat::Bf16,
+            Some(DraftWeights::Bf16),
+        );
         assert_eq!(later.reserved(), 0);
         later.want(true);
         assert_eq!(later.reserved(), (40 + 8) * GRAPH_BYTES_EACH);

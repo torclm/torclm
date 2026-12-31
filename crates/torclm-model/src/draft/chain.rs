@@ -45,6 +45,7 @@ use torclm_kernels::registry::Kernels;
 
 use super::inputs::{KEEP, MAX_CHAIN_PASSES};
 use super::{DraftHead, PassBatch, shape_error};
+use crate::eagle3::DraftWeights;
 use crate::graphs::KernelChoice;
 use crate::{
     KvDtype, ModelError, PADDING_REQUEST, RequestId, Row, RowKind, SeqBlocks, StepBatch,
@@ -60,23 +61,28 @@ pub enum PassIds {
     Mapped,
 }
 
-/// The shape of a captured chain pass: its rows (a row bucket) and where its ids come from.
+/// The shape of a captured chain pass: its rows (a row bucket), where its ids come from, and
+/// how the head's projections are held (their launches differ: BF16 or FP8 kernels, 0.8.0 W6).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct ChainKey {
     /// Rows, padding rows included.
     pub rows: usize,
     /// Where its ids come from.
     pub ids: PassIds,
+    /// The head's projections.
+    pub weights: DraftWeights,
 }
 
 impl ChainKey {
     /// Every key a session of `max_running` requests can need: each row bucket, both ids. Every
     /// pass launches the widest grid, so the grid is no part of the key (keyed by every split
     /// bucket, 0.8.0 W5's bounded try, the chain was no faster).
-    pub fn keys(max_running: usize) -> Vec<ChainKey> {
+    pub fn keys(max_running: usize, weights: DraftWeights) -> Vec<ChainKey> {
         row_buckets(max_running)
             .into_iter()
-            .flat_map(|rows| [PassIds::Staged, PassIds::Mapped].map(|ids| ChainKey { rows, ids }))
+            .flat_map(|rows| {
+                [PassIds::Staged, PassIds::Mapped].map(|ids| ChainKey { rows, ids, weights })
+            })
             .collect()
     }
 }
@@ -103,6 +109,7 @@ pub struct ChainRow {
 /// The captured chain passes of a draft head, for one [`KernelChoice`].
 pub struct ChainGraphs {
     choice: KernelChoice,
+    weights: DraftWeights,
     graphs: BTreeMap<ChainKey, BakedGraph>,
 }
 
@@ -128,7 +135,13 @@ impl ChainGraphs {
         let rows = crate::row_bucket(rows, max_running)?;
         [PassIds::Staged, PassIds::Mapped]
             .iter()
-            .all(|&ids| self.graphs.contains_key(&ChainKey { rows, ids }))
+            .all(|&ids| {
+                self.graphs.contains_key(&ChainKey {
+                    rows,
+                    ids,
+                    weights: self.weights,
+                })
+            })
             .then_some(rows)
     }
 }
@@ -247,6 +260,13 @@ impl DraftHead {
         let choice = KernelChoice::of(kernels, KvDtype::Bf16);
         let mut graphs = BTreeMap::new();
         for &key in keys {
+            if key.weights != self.weights {
+                return Err(shape_error(format!(
+                    "a chain key for {} drafter weights; the head holds {}",
+                    key.weights.name(),
+                    self.weights.name()
+                )));
+            }
             if key.rows == 0 || key.rows > self.dims.slots {
                 return Err(shape_error(format!(
                     "a chain key of {} rows; the head holds {}",
@@ -289,7 +309,11 @@ impl DraftHead {
                 graph.named(format!("draft chain rows {} ids {:?}", key.rows, key.ids)),
             );
         }
-        Ok(ChainGraphs { choice, graphs })
+        Ok(ChainGraphs {
+            choice,
+            weights: self.weights,
+            graphs,
+        })
     }
 
     /// The chain of `rows` (one a speculating request, in a fixed order) on `graphs`: each
@@ -356,6 +380,7 @@ impl DraftHead {
                 } else {
                     PassIds::Mapped
                 },
+                weights: self.weights,
             };
             let graph = graphs
                 .graphs

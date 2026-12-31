@@ -3,8 +3,8 @@
 //! given.
 
 use clap::Args;
-use torclm_engine::SpecConfig;
 use torclm_engine::launch::{LaunchMode, LaunchOptions};
+use torclm_engine::{DraftWeights, SpecConfig};
 
 use crate::error::CliError;
 
@@ -33,12 +33,16 @@ impl SpecArgs {
         Ok(self.speculative_config.clone())
     }
 
-    /// For `torclm load`: the `model` of an `eagle3` configuration (`None` without one); an
-    /// `ngram` one is refused, having no drafter to load.
-    pub fn drafter_model(&self) -> Result<Option<&str>, CliError> {
+    /// For `torclm load`: the `model` and `draft_weights` of an `eagle3` configuration (`None`
+    /// without one); an `ngram` one is refused, having no drafter to load.
+    pub fn drafter_model(&self) -> Result<Option<(&str, DraftWeights)>, CliError> {
         match &self.speculative_config {
             None => Ok(None),
-            Some(SpecConfig::Eagle3 { model, .. }) => Ok(Some(model)),
+            Some(SpecConfig::Eagle3 {
+                model,
+                draft_weights,
+                ..
+            }) => Ok(Some((model, *draft_weights))),
             Some(other) => Err(CliError::Usage(format!(
                 "--speculative-config: method `{}` has no drafter to load; `torclm load` takes \
                  `eagle3`",
@@ -136,7 +140,10 @@ mod tests {
             Ok(Some(SpecConfig::Eagle3 { k: 3, .. }))
         ));
         // `torclm load` takes the drafter's model, and refuses n-gram (nothing to load).
-        assert_eq!(eagle.drafter_model().unwrap(), Some("a/b"));
+        assert_eq!(
+            eagle.drafter_model().unwrap(),
+            Some(("a/b", DraftWeights::Bf16))
+        );
         assert_eq!(off.drafter_model().unwrap(), None);
         let ngram = Cli::try_parse_from([
             "torclm",

@@ -371,9 +371,10 @@ fn run(command: Command) -> Result<(), CliError> {
             let drafter = spec.drafter_model()?;
             let config = Config::from_env()?;
             let model = model(&value, &hub, &config.hub)?;
-            let drafter = drafter.map(|value| load::DrafterArg {
+            let drafter = drafter.map(|(value, weights)| load::DrafterArg {
                 value,
                 offline: hub.offline,
+                weights,
             });
             load::run(&model.dir, drafter, &config)
         }

@@ -11,6 +11,8 @@
 
 use serde_json::{Map, Value};
 
+pub use torclm_model::eagle3::DraftWeights;
+
 /// The most drafts a verify step checks: `k + 1` rows of one request in a step of at most 16
 /// decode rows (`gemv::MAX_ROWS`, the row-invariant decode path).
 pub const MAX_SPECULATIVE_TOKENS: usize = torclm_model::MAX_REQUEST_LOGIT_ROWS - 1;
@@ -43,26 +45,6 @@ pub enum SpecConfig {
         /// `draft_weights`: how the head's projections are held on the device.
         draft_weights: DraftWeights,
     },
-}
-
-/// How an EAGLE-3 head's projections are held on the device (`"draft_weights"`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum DraftWeights {
-    /// As the checkpoint gives them (0.7.0's behaviour, the default).
-    #[default]
-    Bf16,
-    /// Quantized to FP8 E4M3 at load (0.8.0 W6, opt-in).
-    Fp8,
-}
-
-impl DraftWeights {
-    /// The value `"draft_weights"` takes.
-    pub fn name(self) -> &'static str {
-        match self {
-            DraftWeights::Bf16 => "bf16",
-            DraftWeights::Fp8 => "fp8",
-        }
-    }
 }
 
 /// Why a `--speculative-config` is refused.

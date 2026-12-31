@@ -46,7 +46,7 @@ fn eagle(model: &str, k: usize) -> SpecConfig {
     SpecConfig::Eagle3 {
         model: model.to_string(),
         k,
-        draft_weights: Default::default(),
+        draft_weights: crate::args::draft_weights(),
     }
 }
 

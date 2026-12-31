@@ -302,7 +302,7 @@ fn reply(spec: Option<SpecStats>, k: usize) -> Line {
         workload: Workload::Reply {
             batch: 1,
             prompt: PromptSize::CodeEdit,
-            sampled: false,
+            sampled: None,
         },
         prompt_tokens: 512,
         measured: Measured::Reply {

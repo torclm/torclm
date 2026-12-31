@@ -11,7 +11,8 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 use torclm_model::eagle3::{
-    Eagle3Checkpoint, Eagle3Layout, Embedding, Pin, PinnedDrafter, aux_layers,
+    DraftWeights, Eagle3Checkpoint, Eagle3Layout, Embedding, PROJECTIONS, Pin, PinnedDrafter,
+    aux_layers,
 };
 use torclm_model::plan::{count_drafter, serve_request};
 use torclm_model::{
@@ -424,4 +425,43 @@ fn eagle3_refuses_overflowing_head_sizes() {
         assert!(matches!(error, ModelError::Drafter(_)), "{text}");
         assert!(text.contains(key) && text.contains("overflows"), "{text}");
     }
+}
+
+#[test]
+fn memory_plan_fp8_drafter() {
+    let dir = tempfile::tempdir().unwrap();
+    write_drafter(dir.path(), HEADER, CONFIG);
+    let bf16 = open(dir.path(), &QWEN3_8B).unwrap();
+    assert_eq!(bf16.weights, DraftWeights::Bf16);
+    let fp8 = bf16.clone().with_weights(DraftWeights::Fp8);
+    // The nine projections: 399,507,456 weights, one byte each, and 24,384 blocks of 128 × 128,
+    // one FP32 scale each; their BF16 values are not loaded.
+    let shapes = fp8.fp8_shapes();
+    assert_eq!(shapes.len(), 9);
+    let values: u64 = shapes.iter().map(|&(_, n, k)| (n * k) as u64).sum();
+    assert_eq!(values, 399_507_456);
+    let arena = fp8.arena_checkpoint();
+    assert_eq!(arena.tensors.len(), 5);
+    for name in PROJECTIONS {
+        assert!(!arena.tensors.contains_key(name), "{name}");
+    }
+    // Norms (4 × 4,096 BF16) and `d2t` (32,000 I64) are what the arena holds.
+    assert_eq!(arena.device_bytes(), 288_768);
+    assert_eq!(fp8.device_bytes(), 288_768 + 399_507_456 + 24_384 * 4);
+    assert_eq!(fp8.device_bytes(), 399_893_760);
+    // The plan counts it in place of the BF16 drafter's 799,303,680.
+    let spec = StateSpec {
+        layers: vec![
+            LayerState::FullAttentionKv {
+                kv_heads: 8,
+                head_dim: 128,
+                dtype: KvDtype::Bf16,
+            };
+            36
+        ],
+    };
+    let (w_bf16, s_bf16) = count_drafter(8_000_000_000, &spec, &bf16);
+    let (w_fp8, s_fp8) = count_drafter(8_000_000_000, &spec, &fp8);
+    assert_eq!(w_bf16 - w_fp8, 799_303_680 - 399_893_760);
+    assert_eq!(s_bf16, s_fp8);
 }

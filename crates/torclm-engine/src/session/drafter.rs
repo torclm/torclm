@@ -58,6 +58,12 @@ impl Drafter {
                 Some(*region)
             }
         };
+        if head.weights() == torclm_model::eagle3::DraftWeights::Fp8 {
+            observe(OpenEvent::Stage {
+                name: "eagle3 drafter projections quantized to fp8",
+                seconds: head.quantize_seconds(),
+            });
+        }
         observe(OpenEvent::Stage {
             name: "eagle3 drafter loaded",
             seconds: binding.elapsed().as_secs_f64(),

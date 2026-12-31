@@ -64,6 +64,20 @@ pub(crate) fn launch_mode() -> LaunchMode {
     }
 }
 
+/// The EAGLE-3 checks' drafter weights: `--draft-weights fp8` (0.8.0 W6) or `bf16` (the
+/// default). Any other value stops the run (exit 2) before a check runs.
+pub(crate) fn draft_weights() -> torclm_model::eagle3::DraftWeights {
+    use torclm_model::eagle3::DraftWeights;
+    match arg_value("--draft-weights").as_deref() {
+        None | Some("bf16") => DraftWeights::Bf16,
+        Some("fp8") => DraftWeights::Fp8,
+        Some(other) => {
+            eprintln!("--draft-weights: `{other}` is not one of bf16, fp8");
+            std::process::exit(2);
+        }
+    }
+}
+
 /// The value after `flag` on the command line, if the flag is there.
 pub(crate) fn arg_value(flag: &str) -> Option<String> {
     let mut args = std::env::args().skip(1);

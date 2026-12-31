@@ -98,7 +98,11 @@ fn drafter(model_dir: &Path, drafter_dir: &Path, shared: bool) -> Result<Eagle3C
     } else {
         None
     };
-    Eagle3Checkpoint::open(drafter_dir, family.shape(), embed, Pin::Logged).map_err(text)
+    Ok(
+        Eagle3Checkpoint::open(drafter_dir, family.shape(), embed, Pin::Logged)
+            .map_err(text)?
+            .with_weights(crate::args::draft_weights()),
+    )
 }
 
 /// A session over the model, with `drafter` beside it when given; waits for memory a dropped
@@ -301,7 +305,7 @@ fn eagle(model: &str, k: usize) -> SpecConfig {
     SpecConfig::Eagle3 {
         model: model.to_string(),
         k,
-        draft_weights: Default::default(),
+        draft_weights: crate::args::draft_weights(),
     }
 }
 
@@ -403,8 +407,11 @@ fn checks(
     }
     let shared = drafter(model, drafter_dir, true)?;
     println!(
-        "INFO eagle3: drafter sha256 {}, embedding {:?}, aux layers {:?}",
-        shared.sha256, shared.embedding, shared.layout.aux_layers
+        "INFO eagle3: drafter sha256 {}, embedding {:?}, aux layers {:?}, weights {}",
+        shared.sha256,
+        shared.embedding,
+        shared.layout.aux_layers,
+        shared.weights.name()
     );
     let mut session = open(gpu, model, Some(&shared))?;
     if let Some(want) = plain_logits {

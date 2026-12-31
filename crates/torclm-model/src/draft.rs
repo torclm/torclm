@@ -33,7 +33,10 @@ use torclm_gpu::{Arena, Gpu, Region};
 use torclm_kernels::Bf16;
 use torclm_kernels::registry::Kernels;
 
-use crate::eagle3::{Eagle3Checkpoint, Eagle3Layout, Eagle3Weights, Embedding};
+use crate::blocks::LinearWeight;
+use crate::eagle3::{
+    DraftWeights, Eagle3Checkpoint, Eagle3Layout, Eagle3Weights, Embedding, Fp8Projection,
+};
 use crate::rope::{rope_table_bytes, upload_rope_table};
 use torclm_kernels::attention_decode::scratch_len;
 
@@ -84,17 +87,57 @@ fn shape_error(detail: String) -> ModelError {
     }
 }
 
-/// The drafter's weights' regions in its arena (the embedding table aside).
+/// A projection of the drafter: BF16 in its arena, or FP8 codes and grid of its own (0.8.0 W6).
+enum Proj {
+    Bf16(Region),
+    Fp8(Fp8Projection),
+}
+
+/// `y = x . wᵀ` over a drafter projection: the route `linear` takes for the weight's format
+/// with BF16 activations (on FP8, the tc kernel for decode rows, never W8A8).
+#[allow(clippy::too_many_arguments)]
+fn proj_linear(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    arena: &Arena,
+    p: &Proj,
+    x: &DeviceBuffer<Bf16>,
+    rows: usize,
+    n: usize,
+    k: usize,
+    y: &mut DeviceBuffer<Bf16>,
+) -> Result<(), ModelError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let linear = crate::blocks::linear_with;
+    match p {
+        Proj::Bf16(r) => {
+            let w = arena.view_as::<Bf16>(gpu, r)?;
+            linear(gpu, kernels, x, LinearWeight::Bf16(&w), None, rows, n, k, y)
+        }
+        Proj::Fp8(f) => {
+            let w = LinearWeight::Fp8 {
+                w: &f.w,
+                scales: &f.scales,
+            };
+            linear(gpu, kernels, x, w, None, rows, n, k, y)
+        }
+    }
+}
+
+/// The drafter's weights: norms in its arena, projections as [`Proj`] (the embedding table
+/// aside).
 struct Regions {
-    fc: Region,
+    fc: Proj,
     hidden_norm: Region,
     input_norm: Region,
     post_norm: Region,
-    qkv: [Region; 3],
-    o: Region,
-    mlp: [Region; 3],
+    qkv: [Proj; 3],
+    o: Proj,
+    mlp: [Proj; 3],
     norm: Region,
-    head: Region,
+    head: Proj,
     embed: Option<Region>,
 }
 
@@ -106,6 +149,8 @@ pub struct DraftHead {
     eps: f32,
     arena: Arena,
     regions: Regions,
+    /// How the projections are held.
+    weights: DraftWeights,
     d2t: Vec<i64>,
     rope: DeviceBuffer<Bf16>,
     kv: KvCache,
@@ -119,6 +164,7 @@ pub struct DraftHead {
     /// The host's seconds in the last graphed chain (staging, all), for the timing check.
     chain_host: (f64, f64),
     load: LoadStats,
+    quantize_seconds: f64,
 }
 
 impl DraftHead {
@@ -195,7 +241,8 @@ impl DraftHead {
             .iter()
             .map(|w| i64::from_le_bytes(*w))
             .collect();
-        let loaded = Eagle3Weights::load(gpu, drafter)?;
+        let mut loaded = Eagle3Weights::load(gpu, drafter)?;
+        let mut fp8: Vec<(&str, Fp8Projection)> = std::mem::take(&mut loaded.fp8);
         let region = |name: &str| {
             loaded
                 .weights
@@ -207,24 +254,30 @@ impl DraftHead {
                 })
         };
         let layer = |n: &str| region(&format!("layers.0.{n}.weight"));
+        let mut proj = |name: &str| -> Result<Proj, ModelError> {
+            match fp8.iter().position(|(n, _)| *n == name) {
+                Some(i) => Ok(Proj::Fp8(fp8.swap_remove(i).1)),
+                None => region(name).map(Proj::Bf16),
+            }
+        };
         let regions = Regions {
-            fc: region("fc.weight")?,
+            fc: proj("fc.weight")?,
+            qkv: [
+                proj("layers.0.self_attn.q_proj.weight")?,
+                proj("layers.0.self_attn.k_proj.weight")?,
+                proj("layers.0.self_attn.v_proj.weight")?,
+            ],
+            o: proj("layers.0.self_attn.o_proj.weight")?,
+            mlp: [
+                proj("layers.0.mlp.gate_proj.weight")?,
+                proj("layers.0.mlp.up_proj.weight")?,
+                proj("layers.0.mlp.down_proj.weight")?,
+            ],
+            head: proj("lm_head.weight")?,
             hidden_norm: layer("hidden_norm")?,
             input_norm: layer("input_layernorm")?,
             post_norm: layer("post_attention_layernorm")?,
-            qkv: [
-                layer("self_attn.q_proj")?,
-                layer("self_attn.k_proj")?,
-                layer("self_attn.v_proj")?,
-            ],
-            o: layer("self_attn.o_proj")?,
-            mlp: [
-                layer("mlp.gate_proj")?,
-                layer("mlp.up_proj")?,
-                layer("mlp.down_proj")?,
-            ],
             norm: region("norm.weight")?,
-            head: region("lm_head.weight")?,
             embed: match loaded.embedding {
                 Embedding::Shared => None,
                 Embedding::Own => Some(region("embed_tokens.weight")?),
@@ -266,6 +319,7 @@ impl DraftHead {
             shape,
             arena: loaded.arena,
             regions,
+            weights: drafter.weights,
             d2t,
             rope,
             kv,
@@ -275,6 +329,7 @@ impl DraftHead {
             chain_batch,
             chain_host: (0.0, 0.0),
             load: loaded.stats,
+            quantize_seconds: loaded.quantize_seconds,
         })
     }
 
@@ -296,6 +351,16 @@ impl DraftHead {
     /// How its weights were loaded.
     pub fn load_stats(&self) -> &LoadStats {
         &self.load
+    }
+
+    /// How its projections are held (0.8.0 W6).
+    pub fn weights(&self) -> DraftWeights {
+        self.weights
+    }
+
+    /// Seconds spent quantizing its projections at load (0 for BF16).
+    pub fn quantize_seconds(&self) -> f64 {
+        self.quantize_seconds
     }
 
     /// Whether it reads the target's embedding table ([`Embedding::Shared`]) or its own.
