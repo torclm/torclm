@@ -388,44 +388,44 @@ local_bytes = 0
 shared_bytes = 9216
 
 [gemv_tc_bf16]
-registers = 124
+registers = 80
 local_bytes = 0
-shared_bytes = 8192
+shared_bytes = 0
 
 [gemv_tc_bf16_pdl]
-registers = 124
+registers = 80
 local_bytes = 0
-shared_bytes = 8192
+shared_bytes = 0
 
 [gemv_tc_bf16_split2]
-registers = 124
+registers = 80
 local_bytes = 0
-shared_bytes = 9216
+shared_bytes = 0
 
 [gemv_tc_bf16_split2_pdl]
-registers = 124
+registers = 80
 local_bytes = 0
-shared_bytes = 9216
+shared_bytes = 0
 
 [gemv_tc_bf16_split4]
-registers = 124
+registers = 80
 local_bytes = 0
-shared_bytes = 9216
+shared_bytes = 0
 
 [gemv_tc_bf16_split4_pdl]
-registers = 124
+registers = 80
 local_bytes = 0
-shared_bytes = 9216
+shared_bytes = 0
 
 [gemv_tc_bf16_planted]
-registers = 124
+registers = 80
 local_bytes = 0
-shared_bytes = 8192
+shared_bytes = 0
 
 [gemv_tc_bf16_planted_split4]
-registers = 124
+registers = 80
 local_bytes = 0
-shared_bytes = 9216
+shared_bytes = 0
 
 [gemm_w4a4_quantize]
 registers = 34
