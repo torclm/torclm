@@ -361,6 +361,8 @@ pub fn timing(gpu: &Gpu, session: &mut Session<'_>, prompt: &[u32]) -> Result<()
     let h = l.fc[0];
     let (q, kv) = (l.qkv[0][0], l.qkv[1][0]);
     let (inter, vocab) = (l.mlp[0][0], l.head[0]);
+    // The timed passes are chained ones (`DraftSource::Slots`): their rows come from the slots,
+    // so `fc` is not read and not counted (a catch-up pass reads it).
     // q, k, v over [en | hn], o, gate, up, down, the head: two bytes a weight in BF16; in FP8
     // (0.8.0 W6) one byte a weight and four a 128 x 128 block of its grid.
     let weights = (q + 2 * kv) * 2 * h + h * q + 3 * inter * h + vocab * h;

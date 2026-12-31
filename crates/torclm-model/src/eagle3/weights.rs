@@ -92,11 +92,14 @@ impl Eagle3Weights {
                 staging.as_mut_slice()?.copy_from_slice(&codes);
                 drop(codes);
                 staging.copy_to_device(s, &mut w)?;
-                let scales = torclm_gpu::alloc::from_host(s, &grid)?;
+                let mut scales = torclm_gpu::alloc::zeroed::<f32>(s, grid.len())?;
+                let mut grid_staging = PinnedBuffer::<f32>::new(gpu.context(), grid.len())?;
+                grid_staging.as_mut_slice()?.copy_from_slice(&grid);
+                grid_staging.copy_to_device(s, &mut scales)?;
                 s.synchronize().map_err(torclm_gpu::GpuError::driver(
                     "waiting for the drafter's codes",
                 ))?;
-                drop(staging);
+                drop((staging, grid_staging));
                 fp8.push((name, Fp8Projection { w, scales }));
             }
         }
@@ -130,6 +133,14 @@ impl Eagle3Checkpoint {
             .tensors
             .get(name)
             .ok_or_else(|| refused(format!("tensor `{name}` is missing")))?;
+        // `open` checked the layout; checked again here, before any byte is read, so the
+        // quantizer is never handed another type or shape.
+        if info.dtype != crate::Dtype::BF16 || info.shape != [n as u64, k as u64] {
+            return Err(refused(format!(
+                "tensor `{name}` is {:?} {:?}; quantizing needs BF16 [{n}, {k}]",
+                info.dtype, info.shape
+            )));
+        }
         let bytes = info.read_bytes()?;
         // As the weight loader does: the file's pages are not kept in the page cache beside the
         // codes (a hint; ignored where the file system does not take it).

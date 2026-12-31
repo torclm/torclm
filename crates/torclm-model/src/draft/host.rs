@@ -4,6 +4,9 @@ use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
 
 use super::{DraftHead, Proj};
+
+/// An FP8 projection on the host: its e4m3 codes and its FP32 grid.
+pub type Fp8Host = (Vec<u8>, Vec<f32>);
 use crate::ModelError;
 
 /// A buffer of the last pass, for the checks' stage-by-stage reference.
@@ -135,6 +138,34 @@ impl DraftHead {
                 .map(|b| f64::from(Bf16::from_bits(u16::from_le_bytes(*b)).to_f32()))
                 .collect(),
         ))
+    }
+
+    /// Projection `name`'s FP8 codes and grid as the device holds them (0.8.0 W6), for the
+    /// checks; `None` when it is not an FP8 projection.
+    pub fn fp8_to_host(
+        &self,
+        gpu: &Gpu,
+        name: &str,
+    ) -> Result<Option<Fp8Host>, ModelError> {
+        let r = &self.regions;
+        let proj = match name {
+            "fc.weight" => &r.fc,
+            "layers.0.self_attn.q_proj.weight" => &r.qkv[0],
+            "layers.0.self_attn.k_proj.weight" => &r.qkv[1],
+            "layers.0.self_attn.v_proj.weight" => &r.qkv[2],
+            "layers.0.self_attn.o_proj.weight" => &r.o,
+            "layers.0.mlp.gate_proj.weight" => &r.mlp[0],
+            "layers.0.mlp.up_proj.weight" => &r.mlp[1],
+            "layers.0.mlp.down_proj.weight" => &r.mlp[2],
+            "lm_head.weight" => &r.head,
+            _ => return Ok(None),
+        };
+        let Proj::Fp8(p) = proj else {
+            return Ok(None);
+        };
+        let codes = torclm_gpu::copy::buffer_prefix_to_host(gpu, &p.w, p.w.len())?;
+        let grid = torclm_gpu::copy::buffer_prefix_to_host(gpu, &p.scales, p.scales.len())?;
+        Ok(Some((codes, grid)))
     }
 
     /// The `[n][k]` shape of projection `name` (from the layout).
