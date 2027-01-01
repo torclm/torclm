@@ -4,8 +4,8 @@
 //! "prompt_lookup_max": 4}` or `{"method": "eagle3", "model": "<path or hub id>",
 //! "num_speculative_tokens": 3}`. `method` and `num_speculative_tokens` are required, as are
 //! `model` for `eagle3` (no default drafter: nothing is downloaded unless named). `eagle3` also
-//! takes `"draft_weights"`: `"bf16"` (the default) or `"fp8"` (the drafter's projections
-//! quantized at load, 0.8.0 W6). Unknown keys,
+//! takes `"draft_weights"`: `"fp8"` (the default since 0.8.0: the drafter's projections
+//! quantized at load) or `"bf16"` (as the checkpoint gives them, 0.7.0's drafter). Unknown keys,
 //! a key of the other method, values out of range or of the wrong type are refused with the key
 //! named.
 
@@ -42,7 +42,7 @@ pub enum SpecConfig {
         model: String,
         /// `num_speculative_tokens`.
         k: usize,
-        /// `draft_weights`: how the head's projections are held on the device.
+        /// `draft_weights`: how the head's projections are held on the device (absent: `Fp8`).
         draft_weights: DraftWeights,
     },
 }
@@ -217,7 +217,7 @@ impl SpecConfig {
                     }
                 };
                 let draft_weights = match map.get("draft_weights") {
-                    None => DraftWeights::Bf16,
+                    None => DraftWeights::Fp8,
                     Some(Value::String(w)) if w == "bf16" => DraftWeights::Bf16,
                     Some(Value::String(w)) if w == "fp8" => DraftWeights::Fp8,
                     Some(Value::String(w)) => {
@@ -263,11 +263,6 @@ impl SpecConfig {
     pub fn line(&self) -> String {
         match self {
             SpecConfig::Ngram { k, min, max } => format!("speculative: ngram k={k} ({min}-{max})"),
-            SpecConfig::Eagle3 {
-                model,
-                k,
-                draft_weights: DraftWeights::Bf16,
-            } => format!("speculative: eagle3 k={k} ({model})"),
             SpecConfig::Eagle3 {
                 model,
                 k,
@@ -321,7 +316,7 @@ mod tests {
             SpecConfig::Eagle3 {
                 model: "org/head".to_string(),
                 k: 3,
-                draft_weights: DraftWeights::Bf16,
+                draft_weights: DraftWeights::Fp8,
             }
         );
         assert_eq!(c.method(), "eagle3");
@@ -398,13 +393,17 @@ mod tests {
     }
 
     #[test]
-    fn spec_config_draft_weights_bf16_default() {
-        assert_eq!(draft_weights(&format!("{{{EAGLE}}}")), DraftWeights::Bf16);
+    fn spec_config_draft_weights_fp8_default_bf16_opt_out() {
+        assert_eq!(draft_weights(&format!("{{{EAGLE}}}")), DraftWeights::Fp8);
+        assert_eq!(
+            parse(&format!("{{{EAGLE}}}")).unwrap().line(),
+            "speculative: eagle3 k=3 (org/head, fp8 drafter)"
+        );
         let c = format!(r#"{{{EAGLE},"draft_weights":"bf16"}}"#);
         assert_eq!(draft_weights(&c), DraftWeights::Bf16);
         assert_eq!(
             parse(&c).unwrap().line(),
-            "speculative: eagle3 k=3 (org/head)"
+            "speculative: eagle3 k=3 (org/head, bf16 drafter)"
         );
     }
 
