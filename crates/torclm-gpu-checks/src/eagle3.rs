@@ -14,7 +14,7 @@
 //! - `eagle3_fp8_codes_equal_host` (0.8.0 W6, `--draft-weights fp8`): every projection's codes
 //!   and scale grid on the device, read back, equal the host quantizer's for the same file.
 //! - `spec_greedy_identical_eagle3`: every standard reference prompt alone and greedy, without
-//!   speculation and with EAGLE-3 at k 1 and 3, then 4 and 8 together at each k: the same ids
+//!   speculation and with EAGLE-3 at k 1, 3 and 8, then 4 and 8 together at each k: the same ids
 //!   (bound zero). Acceptance per k is printed, and again with the drafter's own embedding table
 //!   at k 3 (the V10 ruling: the shared table is kept unless acceptance drops beyond noise).
 //! - The graphed chain's checks (0.8.0 W5): [`crate::eagle3_chain`].
@@ -62,7 +62,7 @@ pub const NAMES: [&str; 9] = [
 /// `max_running`: `serve`'s default.
 const MAX_RUNNING: usize = 8;
 /// The drafts a step checks.
-const KS: [usize; 2] = [1, 3];
+const KS: [usize; 3] = [1, 3, 8];
 /// The concurrent requests of the batched runs.
 const BATCHES: [usize; 2] = [4, 8];
 /// Decode steps of the no-bit check.

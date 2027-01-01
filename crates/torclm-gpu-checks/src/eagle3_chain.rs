@@ -1,9 +1,10 @@
 //! The graphed EAGLE-3 chain's checks (0.8.0 W5), on the session of [`crate::eagle3`]:
 //!
 //! - `eagle3_chain_graphed_equals_eager`: the same requests run with the chain's graphs and
-//!   with the chain eager (`Session::set_chain_graphs_off`), k 1 and 3, 1, 4, 5 and 8 requests
+//!   with the chain eager (`Session::set_chain_graphs_off`), k 1, 3 and 8, 1, 4, 5 and 8 requests
 //!   together: every step's token ids (each verify step's drafts among them) and every reply
-//!   identical, bound zero. The graphed runs at k 3 must replay the chain; the eager ones never.
+//!   identical, bound zero. The graphed runs at k 3 and 8 must replay the chain; the eager ones
+//!   never.
 //! - `spec_mixed_greedy_sampled_greedy_identical`: four requests together with EAGLE-3 at k 3,
 //!   greedy and sampled in turn (temperature 0.6, top-k 20, top-p 0.95): each greedy reply is
 //!   its reply alone without speculation.
@@ -35,7 +36,7 @@ pub const OFF: &str = "speculation_off_steps_launch_no_chain_graph";
 pub const TIMING: &str = "eagle3_chain_timing";
 
 /// The drafts a step checks.
-const KS: [usize; 2] = [1, 3];
+const KS: [usize; 3] = [1, 3, 8];
 /// Requests together. Five at k 3 share the 16-row budget unevenly (drafts 3, 2, 2, 2, 2: one
 /// chain ends a pass before the others), the uneven chain's padding rows.
 const ROWS: [usize; 4] = [1, 4, 5, 8];
