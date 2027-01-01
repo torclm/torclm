@@ -318,7 +318,35 @@ NVIDIA FP8 and BF16, n-gram k 8 / EAGLE-3 k 3: `code-edit` 4.21× / 2.58× and 4
 
 ### 0.8.0's code
 
-0.8.0's figures are measured on one commit at the end of the version and added here with the release. Until then, each change's own A-B-B-A against 0.7.0's build is in the [changelog](../CHANGELOG.md): W4A4 decode rows on the tensor-core kernel (`--gemm-a fp4`), EAGLE-3 draft passes that stage their indices, and the opt-in FP8 drafter (`"draft_weights": "fp8"`). `torclm bench` takes `--speculative-config` as before; nothing else about the command changed.
+`torclm bench` on `main` at `6b1a5b5` (every 0.8.0 task merged), on a DGX Spark on 31 December 2026 and 1 January 2027, CI idle and nothing else on the GPU, every checkpoint at the engine's defaults. Each line is an A-B-B-A against the 0.7.0 build (`00d431a`).
+
+**Speculation off: 0.8.0 against 0.7.0** (A → B). Nothing is slower beyond its noise (the larger of the two spreads, at least 1 %) on any of the 56 lines: 0.8.0 changes nothing on this path.
+
+| Workload | `nvidia/Qwen3-8B-NVFP4` | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` | `Qwen/Qwen3-8B`, BF16 |
+| --- | --- | --- | --- | --- |
+| First token, 4K cold (s) | 1.151 → 1.154 | 0.726 → 0.729 | 0.763 → 0.767 | 0.928 → 0.939 |
+| First token, 32K cold (s) | 15.07 → 15.08 | 11.59 → 11.61 | 11.89 → 11.93 | 13.05 → 13.19 |
+| One request, short (tokens/s) | 40.33 → 40.28 | 28.12 → 28.13 | 28.16 → 28.12 | 14.70 → 14.69 |
+| One request, 32K | 25.23 → 25.15 | 19.71 → 19.80 | 19.74 → 19.72 | 10.83 → 10.92 |
+| Four requests, short | 158.5 → 158.4 | 110.8 → 110.7 | 110.9 → 110.6 | 58.34 → 58.31 |
+| Eight requests, short | 306.9 → 306.5 | 212.5 → 212.3 | 212.6 → 212.0 | 113.2 → 113.0 |
+| Eight requests, 4K | 203.1 → 202.7 | 158.1 → 158.4 | 158.1 → 157.0 | 86.60 → 86.47 |
+
+**W4A4** (`--gemm-a fp4`, NVFP4), 0.7.0 → 0.8.0: one request 38.85 → 40.41 tokens/s (+4.0 %), four 118.5 → 158.9 (+34 %), eight 189.8 → 307.4 (+62 %), the same as the default W4A16 at those rows; 4K first token cold 0.567 → 0.569 s, warm 0.065 → 0.037 s. Its decode rows now run on the tensor-core kernel.
+
+**EAGLE-3 k 3** (greedy unless named; tokens/s, 0.7.0 → 0.8.0 with the BF16 drafter → 0.8.0 with the FP8 drafter, `"draft_weights": "fp8"`):
+
+| Workload | NVFP4 | Qwen FP8 | NVIDIA FP8 | BF16 |
+| --- | --- | --- | --- | --- |
+| `chat` | 53.7 → 54.5 → 63.8 (+19 %) | 43.3 → 43.9 → 50.2 (+16 %) | 42.5 → 43.0 → 48.6 (+14 %) | 25.8 → 26.2 → 28.8 (+11 %) |
+| `code-edit` | 91.7 → 93.5 → 109.8 (+20 %) | 71.9 → 72.8 → 82.6 (+15 %) | 71.2 → 72.1 → 82.2 (+15 %) | 42.9 → 43.3 → 46.5 (+8 %) |
+| `json-extract` | 91.3 → 92.7 → 108.0 (+18 %) | 56.0 → 56.6 → 64.2 (+15 %) | 56.4 → 57.1 → 64.3 (+14 %) | 41.6 → 41.9 → 45.2 (+9 %) |
+| `free-text` | 57.2 → 58.3 → 66.5 (+16 %) | 44.6 → 45.1 → 51.3 (+15 %) | 41.5 → 42.0 → 49.7 (+20 %) | 26.7 → 26.8 → 28.9 (+8 %) |
+| `chat-sampled` | 52.7 → 53.3 → 62.8 (+19 %) | 40.9 → 41.2 → 48.1 (+18 %) | 40.5 → 41.3 → 47.5 (+17 %) | 23.8 → 24.0 → 26.1 (+10 %) |
+
+The percentages are the FP8 drafter against 0.7.0. The BF16 drafter's 1-2 % comes from staging the draft pass's indices. The FP8 drafter reads half the bytes in each draft pass (128 × 128 block scales on the same tensor-core kernel); it keeps as many tokens a step as the BF16 drafter, within 0.1 on every line (from 0.06 fewer to 0.07 more). Sampled replies with other prompts and seeds, against speculation off, Qwen FP8 / NVFP4: `chat` seed 1 1.53× / 1.37× with the BF16 drafter and 1.76× / 1.63× with the FP8 one; `code-edit` 2.66× / 2.37× and 3.01× / 2.77×; `json-extract` 2.52× / 2.33× and 2.85× / 2.72×; `free-text` 1.59× / 1.43× and 1.83× / 1.69×. n-gram k 8 (`code-edit`, `json-extract`, `free-text`, four code edits together, sampled chat) is unchanged from 0.7.0 on all four checkpoints (−0.5 % to +0.2 %).
+
+**Checks on the same commit**, each run twice (the second pass with `CUDA_DISABLE_PTX_JIT=1`), lines identical between the passes. With the BF16 drafter: BF16 330 PASS, Qwen FP8 332, NVIDIA FP8 333, NVFP4 331, none failing. The EAGLE-3 checks with the FP8 drafter (device codes equal the host quantizer's, the CPU reference, greedy identity at k 1 and 3, alone, 4 and 8 together, mixed greedy and sampled): 9 PASS on each checkpoint. `--exact` on the four: all pass. W4A4: 322 PASS. The NVFP4 long sets (information, against the BF16 references): pass. The opt-in configurations: all pass but the documented exceptions, at the same values as 0.7.0 (BF16 weights with an FP8 KV cache, `03-three-turns`, NLL 0.134 against 0.089; NVIDIA FP8 with BF16 activations and KV, E1 one every 3 steps, 0.0169 against 0.0150). Compute-sanitizer: `memcheck`, `racecheck`, `synccheck` on the NVFP4 and FP8 tensor-core decode kernels, the staging area, the fused FP4 quantizer and the device argmax, and `memcheck`, `synccheck` on the EAGLE-3 draft path (BF16 and FP8 drafter) and W4A4's decode route: 0 errors.
 
 ## vLLM on the same machine, for information
 
