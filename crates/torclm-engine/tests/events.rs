@@ -150,7 +150,7 @@ fn check(events: &[Stamped], first: u64, replies: &[Reply]) {
 
 #[test]
 fn events_off_unless_flag() {
-    let core = common::core(config(4, 64, 16), 256, 64);
+    let mut core = common::core(config(4, 64, 16), 256, 64);
     assert!(core.subscribe_events().is_none(), "no tap without `events`");
 }
 
@@ -359,52 +359,66 @@ fn events_reasons() {
     assert_eq!(reasons, [(0, EndReason::Length), (1, EndReason::Cancelled)]);
 }
 
-/// The tap's cost a step (run with `--release --ignored`): the same run with no tap, a tap and
-/// no reader, and a tap with two readers. Budget: 1 µs a step with no reader, 5 µs with readers.
+/// The tap's cost a step (run with `--release --ignored`), at 8 and at 64 running requests (the
+/// most a step holds): the same run with no tap, a tap and no reader, and a tap with two readers.
+/// Budget: 1 µs a step with no reader, 5 µs with readers.
 #[test]
 #[ignore = "a timing: run with --release -- --ignored events_tap_cost"]
 fn events_tap_cost() {
-    fn per_step(events: Option<usize>, readers: usize) -> f64 {
-        let mut best = f64::MAX;
-        for _ in 0..7 {
-            let cfg = EngineConfig {
-                events,
-                ..config(8, 256, 64)
-            };
-            let mut core = common::core(cfg, 1024, 512);
-            let subs: Vec<_> = (0..readers)
-                .map(|_| core.subscribe_events().unwrap())
-                .collect();
-            let requests: Vec<_> = (0..8)
-                .map(|i| (prompt(16, i as u32), greedy(Some(400))))
-                .collect();
-            let mut rxs = Vec::new();
-            for (i, (p, o)) in requests.iter().enumerate() {
-                let (tx, rx) = mpsc::unbounded_channel();
-                core.submit(RequestId(i as u64), p.clone(), o.clone(), tx)
-                    .unwrap();
-                rxs.push(rx);
-            }
-            let started = Instant::now();
-            let mut steps = 0u32;
-            while !core.is_idle() {
-                core.step().unwrap();
-                steps += 1;
-            }
-            best = best.min(started.elapsed().as_secs_f64() * 1e6 / f64::from(steps));
-            drop(subs);
+    /// One run's time a step.
+    fn per_step(running: usize, events: Option<usize>, readers: usize) -> f64 {
+        let cfg = EngineConfig {
+            events,
+            ..config(running, 256, 64)
+        };
+        let mut core = common::core(cfg, 1024, 4096);
+        let subs: Vec<_> = (0..readers)
+            .map(|_| core.subscribe_events().unwrap())
+            .collect();
+        let mut rxs = Vec::new();
+        for i in 0..running {
+            let (tx, rx) = mpsc::unbounded_channel();
+            core.submit(
+                RequestId(i as u64),
+                prompt(16, i as u32),
+                greedy(Some(400)),
+                tx,
+            )
+            .unwrap();
+            rxs.push(rx);
         }
-        best
+        let started = Instant::now();
+        let mut steps = 0u32;
+        while !core.is_idle() {
+            core.step().unwrap();
+            steps += 1;
+        }
+        drop(subs);
+        started.elapsed().as_secs_f64() * 1e6 / f64::from(steps)
     }
-    let off = per_step(None, 0);
-    let idle = per_step(Some(4096), 0);
-    let read = per_step(Some(4096), 2);
-    println!(
-        "events_tap_cost: {off:.2} µs/step without a tap, +{:.3} µs with no reader, +{:.3} µs \
-         with 2 readers",
-        idle - off,
-        read - off
-    );
-    assert!(idle - off <= 1.0, "no reader: {:.3} µs a step", idle - off);
-    assert!(read - off <= 5.0, "2 readers: {:.3} µs a step", read - off);
+    for running in [8, 64] {
+        // Interleaved, the best of 15 each: the three configurations see the same machine.
+        let (mut off, mut idle, mut read) = (f64::MAX, f64::MAX, f64::MAX);
+        for _ in 0..15 {
+            off = off.min(per_step(running, None, 0));
+            idle = idle.min(per_step(running, Some(4096), 0));
+            read = read.min(per_step(running, Some(4096), 2));
+        }
+        println!(
+            "events_tap_cost at {running} running: {off:.2} µs/step without a tap, +{:.3} µs with \
+             no reader, +{:.3} µs with 2 readers",
+            idle - off,
+            read - off
+        );
+        assert!(
+            idle - off <= 1.0,
+            "{running} running, no reader: {:.3} µs",
+            idle - off
+        );
+        assert!(
+            read - off <= 5.0,
+            "{running} running, 2 readers: {:.3} µs",
+            read - off
+        );
+    }
 }

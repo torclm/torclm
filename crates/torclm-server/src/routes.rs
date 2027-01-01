@@ -452,6 +452,11 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response 
     if let Some(events) = &state.events {
         let t = &state.telemetry;
         t.events_readers().set(events.readers.open() as i64);
+        // One scrape at a time adds the delta, so concurrent scrapes never count it twice.
+        let _one = events
+            .scrape
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dropped = events.readers.dropped();
         t.events_dropped()
             .inc_by(dropped.saturating_sub(t.events_dropped().get()));

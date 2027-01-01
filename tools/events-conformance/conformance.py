@@ -109,7 +109,7 @@ def check(events, envelope, types, all_types):
         else:
             if d["seq"] != nxt:
                 errors.append(f"event {i}: seq {d['seq']} where {nxt} was next")
-            if sse_id != doc["id"]:
+            if not sse_id.endswith(":" + str(doc["id"])):
                 errors.append(f"event {i}: SSE id {sse_id!r} is not the event's id")
             nxt = d["seq"] + 1
     return errors

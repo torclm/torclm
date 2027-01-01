@@ -29,7 +29,8 @@ data: {"specversion":"1.0","id":"118734","source":"torclm/4f0c…","type":"dev.t
 ```
 
 - `event:` is the event's short type (so a browser's `EventSource` can listen per type).
-- `id:` is the position a reconnecting reader resumes after (section 7).
+- `id:` is `<instance>:<seq>`, the producer instance (the random id of `source`) and the
+  position a reconnecting reader resumes after (section 7).
 - `data:` is one line of JSON: the envelope (section 2).
 - A comment line (`: keepalive`) every 15 seconds while nothing else is sent, so idle proxies
   keep the connection. Readers MUST ignore comments.
@@ -65,7 +66,9 @@ attribute means, it carries that attribute's name (`gen_ai.request.model`,
 `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons`).
 
 `req` is the request's public id: the `id` of its API response (OpenTelemetry's
-`gen_ai.response.id`). Readers MUST treat it as opaque.
+`gen_ai.response.id`). Readers MUST treat it as opaque. (TorcLM keeps a finished request's name
+for as many later endings as its ring holds events; a reader lagging further may see an
+engine-internal `engine-<n>` instead.)
 
 | Type | When | `data` besides `seq` |
 | --- | --- | --- |
@@ -124,7 +127,10 @@ default.
   (TorcLM: 4,096 events), and a reader that falls behind loses the oldest ones. It then receives
   `stream.gap` with `reason: "lagged"` and the exact count, and goes on from the oldest event still
   held.
-- A producer sends a pending gap before the next event it delivers to that reader.
+- A producer sends a pending gap before the next frame it sends (a lagged gap included), and a
+  pending `rate` gap after at most 500 ms of quiet, so gaps, as every frame, come in `seq` order.
+- For `reason: "rate"`, `missed` counts the thinned events; with a `types` filter it may be
+  smaller than `to_seq - from_seq + 1` (filtered-out types inside the range are not counted).
 - Nothing is stored: there is no replay.
 - Sequence numbers advance only while at least one reader is connected (a producer with no reader
   emits nothing). A reader that reconnects after everyone left therefore gets no gap for that
@@ -161,10 +167,17 @@ would be listed in `granted` in a later minor.
 
 ## 7. Reconnecting
 
-A reader that reconnects with `Last-Event-ID: <seq>` (browsers' `EventSource` does it by itself)
-receives `hello`, then, if events were sent between that number and `hello.seq`, a `stream.gap`
-with `reason: "reconnect"` covering them, then live events. `hello`'s SSE `id:` is its `seq`, a
-gap's its `to_seq`, so the last id a reader saw is always where it stands.
+A reader that reconnects with `Last-Event-ID: <instance>:<seq>` (browsers' `EventSource` does it
+by itself) receives `hello`, then, if events were sent between that number and `hello.seq`, a
+`stream.gap` with `reason: "reconnect"` covering them, then live events. `hello`'s SSE `id:`
+carries its `seq`, a gap's its `to_seq`, so the last id a reader saw is always where it stands.
+
+`hello`'s snapshot is the source of truth, not gap detection:
+
+- Sequence numbers advance only while a reader is connected, so a reconnect after a time with no
+  reader gets no gap for that time.
+- An id from another instance (the producer restarted: its numbers start again) resumes nothing:
+  the reader gets `hello` alone.
 
 ## 8. Bounds and access (TorcLM)
 
@@ -175,9 +188,16 @@ gap's its `to_seq`, so the last id a reader saw is always where it stands.
   `Retry-After`. A connection lasts until the reader leaves or the server shuts down.
 - Each reader has a buffer of 256 frames between the ring and its socket; a reader slower than
   that lags in the ring, never in the engine.
-- Cost on the engine thread: with no reader, one relaxed atomic load a step; with readers, one
-  non-blocking ring send per event, fixed-size values, no allocation, no serialization. Measured:
-  under 1 µs a step with no reader and under 5 µs with readers (`events_tap_cost`).
+- Cost on the engine thread: with no reader, a relaxed atomic load and a few counter additions a
+  step (no per-request work; the first reader's subscription rebuilds what it needs); with
+  readers, the events built from the step's own data and one non-blocking ring send each,
+  fixed-size values, no allocation, no serialization. Measured with the paged fake at 8 and 64
+  running requests (`events_tap_cost`): under 1 µs a step with no reader, under 5 µs with two.
+- A reader that stops reading without closing its connection keeps its place until the
+  connection drops (it loses events meanwhile; the engine does not wait).
+- Browsers' `EventSource` cannot send an `Authorization` header: against a server with a key, a
+  browser reader uses a `fetch`-based SSE reader with the header (TorcLM's console authenticates
+  its own way).
 
 ## 9. Conformance
 

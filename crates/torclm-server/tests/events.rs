@@ -283,10 +283,11 @@ async fn events_validate_against_schemas() {
                 Some(first + 1 + i as u64),
                 "{name}"
             );
-            assert_eq!(
-                f.id,
-                f.data["id"].as_str().unwrap(),
-                "SSE id is the CloudEvents id"
+            let ce_id = f.data["id"].as_str().unwrap();
+            assert!(
+                f.id.ends_with(&format!(":{ce_id}")),
+                "SSE id {} names {ce_id}",
+                f.id
             );
         }
         if name != "plain" {
@@ -516,15 +517,18 @@ async fn events_resume_after_last_event_id_is_a_gap() {
     let mut first = Stream::open(&app, events_request("")).await;
     assert_eq!(chat(&app, body.clone()).await.0, StatusCode::OK);
     let seen = first.read(Duration::from_millis(200)).await;
-    let last: u64 = seen.last().unwrap().id.parse().unwrap();
+    let last_id = seen.last().unwrap().id.clone();
+    let (instance, last) = last_id.rsplit_once(':').unwrap();
+    let last: u64 = last.parse().unwrap();
     drop(first);
     // Another reader keeps the engine emitting while the first is away.
     let mut other = Stream::open(&app, events_request("")).await;
     assert_eq!(chat(&app, body).await.0, StatusCode::OK);
     other.read(Duration::from_millis(100)).await;
+    drop(other);
     let request = Request::get("/v1/engine/events")
         .header("host", "127.0.0.1:8000")
-        .header("last-event-id", last.to_string())
+        .header("last-event-id", last_id.clone())
         .body(Body::empty())
         .unwrap();
     let mut again = Stream::open(&app, request).await;
@@ -535,6 +539,19 @@ async fn events_resume_after_last_event_id_is_a_gap() {
     assert_eq!(gap["reason"], "reconnect");
     assert_eq!(gap["from_seq"].as_u64(), Some(last + 1));
     assert_eq!(gap["to_seq"].as_u64(), Some(hello_seq));
+    drop(again);
+    // An id from another instance (a restarted producer) resumes nothing: hello alone.
+    let stale = Request::get("/v1/engine/events")
+        .header("host", "127.0.0.1:8000")
+        .header("last-event-id", format!("0000{instance}:{last}"))
+        .body(Body::empty())
+        .unwrap();
+    let mut fresh = Stream::open(&app, stale).await;
+    let only = fresh.read(Duration::from_millis(150)).await;
+    assert!(
+        only.iter().all(|f| f.event != "stream.gap"),
+        "no gap for a stale id"
+    );
 }
 
 /// A reader whose filter matches nothing gives its place back as soon as its client leaves,
@@ -608,4 +625,47 @@ async fn events_names_retired_on_cancel() {
         "live names left: {}",
         state.event_names_live()
     );
+}
+
+/// Review I2: a reader thinned by its rate and then lagging in the ring gets its gaps in order
+/// (the pending rate gap before the lagged one), and every number received or counted once.
+#[tokio::test]
+async fn events_gaps_in_order_under_thinning_and_lag() {
+    let checker = torclm_events::conformance::Checker::load(&spec_dir()).unwrap();
+    let app = app_with(engine_with(fake(512), 16, None), 2, None);
+    let response = app
+        .clone()
+        .oneshot(events_request("?max_rate=3"))
+        .await
+        .unwrap();
+    let mut body = response.into_body();
+    let mut text = String::new();
+    for i in 0..6 {
+        let body = json!({"model": "m", "messages": [user(&format!("t{i}"))], "max_tokens": 30,
+                          "temperature": 0});
+        assert_eq!(chat(&app, body).await.0, StatusCode::OK);
+    }
+    while let Ok(Some(Ok(frame))) =
+        tokio::time::timeout(Duration::from_millis(900), body.frame()).await
+    {
+        if let Ok(bytes) = frame.into_data() {
+            text.push_str(std::str::from_utf8(&bytes).unwrap());
+        }
+    }
+    let end = text.rfind("\n\n").map_or(0, |i| i + 2);
+    let frames = torclm_events::conformance::parse_sse(&text[..end]);
+    let errors = checker.check_stream(&frames, true);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let reasons: Vec<_> = frames
+        .iter()
+        .filter(|f| f.event == "stream.gap")
+        .map(|f| f.data["data"]["reason"].as_str().unwrap().to_string())
+        .collect();
+    assert!(reasons.iter().any(|r| r == "rate"), "{reasons:?}");
+    // SSE ids only increase.
+    let seqs: Vec<u64> = frames
+        .iter()
+        .map(|f| f.id.rsplit_once(':').unwrap().1.parse().unwrap())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
 }

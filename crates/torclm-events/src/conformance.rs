@@ -154,7 +154,8 @@ impl Checker {
                 if seq(f) != next {
                     errors.push(format!("event {i}: seq {} where {next} was next", seq(f)));
                 }
-                if f.id != f.data["id"].as_str().unwrap_or_default() {
+                let ce_id = f.data["id"].as_str().unwrap_or_default();
+                if !f.id.ends_with(&format!(":{ce_id}")) {
                     errors.push(format!(
                         "event {i}: SSE id {:?} is not the event's id",
                         f.id

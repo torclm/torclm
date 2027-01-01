@@ -7,8 +7,8 @@
 //!   number (the server maps it to the public id), per-request lists in fixed inline arrays
 //!   ([`Inline`], sized to the most requests a step can hold). No text, no token id, no
 //!   allocation, no serialization on the engine thread.
-//! - With no reader, [`EventTap::on`] is one relaxed atomic load, and nothing else runs (not
-//!   even a clock read).
+//! - With no reader, [`EventTap::on`] is one relaxed atomic load, a few counts are added, and
+//!   nothing per request runs (not even a clock read, but a request's first token's).
 //! - With readers, each event is one `tokio::sync::broadcast::Sender::send` into a ring of
 //!   [`EngineConfig::events`](crate::EngineConfig::events) events: it never blocks and never
 //!   fails for a slow reader (the ring overwrites its oldest event; that reader is told how many

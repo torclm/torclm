@@ -37,6 +37,8 @@ pub(crate) struct EventsState {
     /// The CloudEvents `source`: a random instance id.
     source: Arc<str>,
     max_readers: usize,
+    /// Held while a scrape brings `torclm_events_dropped_total` up to the readers' count.
+    pub(crate) scrape: std::sync::Mutex<()>,
 }
 
 impl EventsState {
@@ -46,6 +48,7 @@ impl EventsState {
             names: Arc::new(Names::default()),
             source: Arc::from(torclm_events::instance_source()),
             max_readers,
+            scrape: std::sync::Mutex::new(()),
         }
     }
 }

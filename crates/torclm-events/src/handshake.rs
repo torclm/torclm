@@ -25,8 +25,8 @@ pub struct Grant {
     pub types: Vec<&'static str>,
     /// Events a second at most.
     pub max_rate: u32,
-    /// The sequence number the reader saw last, when it resumes.
-    pub last_event_id: Option<u64>,
+    /// The SSE id the reader saw last (`<instance>:<seq>`), when it resumes.
+    pub last_event_id: Option<String>,
 }
 
 impl Grant {
@@ -125,7 +125,8 @@ pub fn negotiate(query: Option<&str>, headers: &HeaderMap, ceiling: u32) -> Resu
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .or_else(|| param("last_event_id"))
-        .and_then(|v| v.trim().parse::<u64>().ok());
+        .map(|v| v.trim().replace("%3A", ":").replace("%3a", ":"))
+        .filter(|v| !v.is_empty() && v.len() <= 64);
 
     Ok(Grant {
         version: (major, SPEC_MINOR),
@@ -251,7 +252,8 @@ mod tests {
     #[test]
     fn last_event_id_from_the_header() {
         let mut h = HeaderMap::new();
-        h.insert("last-event-id", HeaderValue::from_static("42"));
-        assert_eq!(negotiate(None, &h, 5).unwrap().last_event_id, Some(42));
+        h.insert("last-event-id", HeaderValue::from_static("ab12:42"));
+        let id = negotiate(None, &h, 5).unwrap().last_event_id;
+        assert_eq!(id.as_deref(), Some("ab12:42"));
     }
 }

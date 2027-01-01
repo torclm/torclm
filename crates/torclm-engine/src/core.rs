@@ -156,7 +156,7 @@ impl<S: Step> EngineCore<S> {
             Some(root) => BlockAllocator::with_prefix_cache(blocks, root),
             None => BlockAllocator::new(blocks),
         };
-        let core = EngineCore {
+        let mut core = EngineCore {
             model,
             config,
             alloc,
@@ -423,22 +423,24 @@ impl<S: Step> EngineCore<S> {
             let Some(seq) = self.queue.running.iter_mut().find(|s| s.id == entry.id) else {
                 continue;
             };
-            let request = self.requests.get_mut(&entry.id);
+            let mut request = self.requests.get_mut(&entry.id);
             let (before, context) = (
                 request.as_ref().map_or(0, |r| r.generated),
                 seq.tokens.len(),
             );
             if entry.drafts > 0 {
-                let ending = verify(seq, request, entry.start, taken, bound, &mut self.alloc);
+                let r = request.as_deref_mut();
+                let ending = verify(seq, r, entry.start, taken, bound, &mut self.alloc);
                 if let Some(ending) = ending {
                     endings.push((entry.id, ending));
                 }
+                first_token(request, before);
                 self.on_entry(&mut watch, entry, context, before);
                 continue;
             }
             seq.computed += entry.rows;
             publish(seq, &mut self.alloc);
-            if let (Some(row), Some(request)) = (taken.pop(), request) {
+            if let (Some(row), Some(request)) = (taken.pop(), request.as_deref_mut()) {
                 if entry.start >= seq.prompt_len
                     && let Some(spec) = &mut request.spec
                 {
@@ -448,6 +450,7 @@ impl<S: Step> EngineCore<S> {
                     endings.push((entry.id, ending));
                 }
             }
+            first_token(request, before);
             self.on_entry(&mut watch, entry, context, before);
         }
         self.on_step(watch, self.model.last_replayed());
@@ -585,5 +588,12 @@ fn publish(seq: &mut Seq, alloc: &mut BlockAllocator) {
     if let Err(err) = seq.publish(alloc) {
         // A table and the pool disagree: a bug, as for a refused release.
         panic!("request {}'s blocks cannot be published: {err}", seq.id.0);
+    }
+}
+
+/// Stamps a request's first token when this step gave it (O(1), with or without a reader).
+fn first_token(request: Option<&mut Request>, before: usize) {
+    if let Some(r) = request.filter(|r| before == 0 && r.generated > 0) {
+        r.first_token_at = Some(Instant::now());
     }
 }

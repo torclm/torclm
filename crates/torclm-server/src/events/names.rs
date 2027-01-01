@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use torclm_model::RequestId;
 
 /// Names kept after their request ended.
-pub(crate) const RETIRED: usize = 1024;
+pub(crate) const RETIRED: usize = torclm_events::RING_CAPACITY;
 
 #[derive(Default)]
 struct Inner {

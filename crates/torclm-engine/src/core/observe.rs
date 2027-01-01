@@ -40,7 +40,21 @@ fn narrow(n: usize) -> u32 {
 
 impl<S: Step> EngineCore<S> {
     /// A new reader, as of now; `None` when the engine runs without events.
-    pub fn subscribe_events(&self) -> Option<Subscription> {
+    ///
+    /// With no reader, the engine keeps no per-request event state (only O(1) counts a step):
+    /// the first reader's subscription rebuilds it here. A request that was ever admitted
+    /// (`cached_tokens` is set at admission) counts as started, so it gets no second
+    /// `request.started`.
+    pub fn subscribe_events(&mut self) -> Option<Subscription> {
+        self.tap.as_ref()?;
+        if !self.tap.as_ref().is_some_and(EventTap::on) {
+            for seq in self.queue.running.iter().chain(self.queue.waiting.iter()) {
+                if let Some(r) = self.requests.get_mut(&seq.id) {
+                    r.started = seq.cached_tokens.is_some();
+                }
+            }
+        }
+        let live: u64 = self.requests.values().map(|r| r.generated as u64).sum();
         let tap = self.tap.as_ref()?;
         let setting = |id: &RequestId| {
             self.requests
@@ -67,7 +81,10 @@ impl<S: Step> EngineCore<S> {
             spec: setting(&s.id),
         });
         let requests = running.chain(waiting).collect();
-        Some(tap.subscribe(requests, kv_counts(&self.queue.running, &self.alloc).0))
+        let mut sub = tap.subscribe(requests, kv_counts(&self.queue.running, &self.alloc).0);
+        // Tokens of the ended requests, counted at their end, and of the live ones.
+        sub.snapshot.counters.output_tokens += live;
+        Some(sub)
     }
 
     /// A step's watch, when a reader is there.
@@ -107,6 +124,10 @@ impl<S: Step> EngineCore<S> {
         let Some(tap) = &mut self.tap else { return };
         tap.counters.steps += 1;
         tap.counters.preemptions += plan.preempted.len() as u64;
+        // With no reader, nothing per request (the first subscription rebuilds `started`).
+        if !tap.on() {
+            return;
+        }
         for &req in &plan.preempted {
             tap.emit(EngineEvent::Preempted { req });
         }
@@ -131,7 +152,8 @@ impl<S: Step> EngineCore<S> {
         }
     }
 
-    /// One plan entry's outcome: `context` tokens and `before` ids generated before the step.
+    /// One plan entry's outcome (called only while a reader is there; the core keeps
+    /// `first_token_at` itself): `context` tokens and `before` ids generated before the step.
     /// An entry that computes the last token (and its drafts) is a decode entry; any other is a
     /// prefill chunk (of the prompt, or of the whole context after a preemption).
     pub(super) fn on_entry(
@@ -141,22 +163,21 @@ impl<S: Step> EngineCore<S> {
         context: usize,
         before: usize,
     ) {
+        if watch.is_none() {
+            return;
+        }
         let Some(request) = self.requests.get_mut(&entry.id) else {
             return;
         };
         let now = request.generated;
-        if before == 0 && now > 0 {
-            let at = Instant::now();
-            request.first_token_at = Some(at);
-            if let Some(tap) = &mut self.tap {
-                tap.counters.output_tokens += now as u64;
-                tap.emit(EngineEvent::FirstToken {
-                    req: entry.id,
-                    ttft_us: micros(at - request.admitted_at),
-                });
-            }
-        } else if let Some(tap) = &mut self.tap {
-            tap.counters.output_tokens += now.saturating_sub(before) as u64;
+        if before == 0
+            && now > 0
+            && let (Some(at), Some(tap)) = (request.first_token_at, &mut self.tap)
+        {
+            tap.emit(EngineEvent::FirstToken {
+                req: entry.id,
+                ttft_us: micros(at - request.admitted_at),
+            });
         }
         let (Some(w), Some(tap)) = (watch.as_mut(), self.tap.as_mut()) else {
             return;
@@ -246,6 +267,7 @@ impl<S: Step> EngineCore<S> {
     pub(super) fn on_end(&mut self, id: RequestId, request: &Request, reason: EndReason) {
         let Some(tap) = &mut self.tap else { return };
         tap.counters.requests_finished += 1;
+        tap.counters.output_tokens += request.generated as u64;
         tap.emit(EngineEvent::Finished {
             req: id,
             reason,

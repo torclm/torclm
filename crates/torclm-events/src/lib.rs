@@ -47,6 +47,9 @@ pub const DEFAULT_MAX_READERS: usize = 8;
 /// A reader's rate cap, by default and at most: events a second.
 pub const DEFAULT_MAX_RATE: u32 = 2000;
 
+/// A reader's pending rate gap is sent after this long without another event to carry it.
+pub const RATE_GAP_AFTER: Duration = Duration::from_millis(500);
+
 /// A comment line while nothing else is sent, so idle proxies keep the connection.
 pub const KEEPALIVE: Duration = Duration::from_secs(15);
 

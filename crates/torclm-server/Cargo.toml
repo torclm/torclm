@@ -25,6 +25,7 @@ tracing.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 jsonschema.workspace = true
+torclm-events = { path = "../torclm-events", features = ["conformance"] }
 tower = { workspace = true, features = ["util"] }
 tracing-subscriber.workspace = true
 torclm-engine = { path = "../torclm-engine", features = ["testing"] }

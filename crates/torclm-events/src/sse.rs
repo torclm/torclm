@@ -27,7 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use crate::data::{EventData, StreamGap};
 use crate::envelope::{Frame, frame};
 use crate::handshake::{Grant, Refusal};
-use crate::{KEEPALIVE, SSE_BUFFER, THINNED};
+use crate::{KEEPALIVE, RATE_GAP_AFTER, SSE_BUFFER, THINNED};
 
 /// The readers of one producer: at most `max` at once, and the counts a metrics page shows.
 #[derive(Debug, Clone)]
@@ -155,8 +155,10 @@ async fn feed<T, F>(
     F: Fn(&T) -> (EventData, u64),
 {
     let _slot = c.slot;
+    let instance = c.source.rsplit('/').next().unwrap_or_default().to_string();
     let mut out = Out {
         tx,
+        instance,
         source: c.source,
         conn: c.id,
         n: 0,
@@ -165,7 +167,15 @@ async fn feed<T, F>(
     if !out.send(&c.hello, c.hello_us, None).await {
         return;
     }
-    if let Some(seen) = c.grant.last_event_id.filter(|&seen| seen < last) {
+    // `Last-Event-ID` is `<instance>:<seq>`; one from another instance (a restarted producer)
+    // or not of that form resumes nothing: `hello`'s snapshot is the state.
+    let seen = c.grant.last_event_id.as_deref().and_then(|id| {
+        let (instance, seq) = id.rsplit_once(':')?;
+        (instance == out.instance)
+            .then(|| seq.parse::<u64>().ok())
+            .flatten()
+    });
+    if let Some(seen) = seen.filter(|&seen| seen < last) {
         let gap = gap(seen + 1, last, "reconnect");
         if !out.send(&gap, c.hello_us, None).await {
             return;
@@ -176,14 +186,27 @@ async fn feed<T, F>(
     loop {
         // A reader whose filter matches nothing still leaves when its client does: the ring
         // is raced against the client's going, so its place is freed at once.
+        // A pending rate gap is also sent when the stream goes quiet, so a thinned reader is
+        // never left believing it is current.
         let received = tokio::select! {
             () = out.tx.closed() => return,
-            r = ring.recv() => r,
+            r = ring.recv() => Some(r),
+            () = tokio::time::sleep(RATE_GAP_AFTER), if thinned.is_some() => None,
+        };
+        let Some(received) = received else {
+            if !out.rate_gap(thinned.take(), now_us()).await {
+                return;
+            }
+            continue;
         };
         let item = match received {
             Ok(item) => item,
             Err(RecvError::Lagged(n)) => {
                 dropped.fetch_add(n, Ordering::Relaxed);
+                // The pending rate gap first: gaps, as every frame, go in `seq` order.
+                if !out.rate_gap(thinned.take(), now_us()).await {
+                    return;
+                }
                 let lost = gap(last + 1, last + n, "lagged");
                 last += n;
                 if !out.send(&lost, now_us(), None).await {
@@ -206,16 +229,7 @@ async fn feed<T, F>(
             t.2 = last;
             continue;
         }
-        let pending = thinned.take().map(|(missed, from, to)| {
-            let mut g = gap(from, to, "rate");
-            if let EventData::StreamGap(s) = &mut g {
-                s.missed = missed;
-            }
-            g
-        });
-        if let Some(g) = pending
-            && !out.send(&g, at, None).await
-        {
+        if !out.rate_gap(thinned.take(), at).await {
             return;
         }
         if !out.send(&data, at, Some(last)).await {
@@ -238,11 +252,25 @@ fn gap(from: u64, to: u64, reason: &'static str) -> EventData {
 struct Out {
     tx: mpsc::Sender<SseEvent>,
     source: Arc<str>,
+    /// The instance id: `source` after its last `/`.
+    instance: String,
     conn: String,
     n: u64,
 }
 
 impl Out {
+    /// Sends a pending rate gap (`(missed, from, to)`), if any; `false` once the client is gone.
+    async fn rate_gap(&mut self, pending: Option<(u64, u64, u64)>, at_us: u64) -> bool {
+        let Some((missed, from, to)) = pending else {
+            return true;
+        };
+        let mut g = gap(from, to, "rate");
+        if let EventData::StreamGap(s) = &mut g {
+            s.missed = missed;
+        }
+        self.send(&g, at_us, None).await
+    }
+
     /// Sends one frame; `false` once the client is gone. `engine_seq` is the CloudEvents id of
     /// an engine event; a connection event (`None`) gets a connection-scoped one.
     async fn send(&mut self, data: &EventData, at_us: u64, engine_seq: Option<u64>) -> bool {
@@ -254,6 +282,9 @@ impl Out {
             }
         };
         let Frame { event, id, data } = frame(data, &ce_id, &self.source, at_us);
+        // The SSE id names the producer instance, so a resume id from another process (a
+        // restart) is told apart from this one's numbers.
+        let id = format!("{}:{id}", self.instance);
         let event = SseEvent::default().event(event).id(id).data(data);
         self.tx.send(event).await.is_ok()
     }
@@ -285,7 +316,9 @@ impl Bucket {
         if self.tokens < 1.0 && thinnable {
             return false;
         }
-        self.tokens -= 1.0;
+        // Never below one second's worth of debt, so a burst of never-thinned events cannot
+        // starve the thinned families for long.
+        self.tokens = (self.tokens - 1.0).max(-self.rate);
         true
     }
 }
