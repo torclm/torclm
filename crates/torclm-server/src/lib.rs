@@ -285,7 +285,7 @@ impl AppState {
 }
 
 impl AppState {
-    /// This state, with `torclm:build_info` naming the commit built from and the precision
+    /// This state, with `torclm_build_info` naming the commit built from and the precision
     /// served (both `unknown` otherwise). Call before serving: the metrics start again empty.
     pub fn with_build_info(mut self, commit: Option<&str>, precision: &str) -> AppState {
         let build = BuildInfo {

@@ -21,38 +21,38 @@ use torclm_server::router;
 /// counter with its `_total`): the 0.10.0 design §5 list (vLLM's names with `torclm:`, and vLLM's
 /// `e2e_request_latency_seconds`), our own, and the three of the 0.9.0 observability addendum.
 const FAMILIES: [(&str, &str); 25] = [
-    ("torclm:build_info", "gauge"),
-    ("torclm:e2e_request_latency_seconds", "histogram"),
-    ("torclm:events_dropped_total", "counter"),
-    ("torclm:events_readers", "gauge"),
-    ("torclm:generation_tokens_total", "counter"),
-    ("torclm:inter_token_latency_seconds", "histogram"),
-    ("torclm:iteration_tokens_total", "histogram"),
-    ("torclm:kv_cache_usage_perc", "gauge"),
-    ("torclm:num_preemptions_total", "counter"),
-    ("torclm:num_requests_running", "gauge"),
-    ("torclm:num_requests_waiting", "gauge"),
-    ("torclm:otlp_dropped_total", "counter"),
-    ("torclm:prefix_cache_hits_total", "counter"),
-    ("torclm:prefix_cache_queries_total", "counter"),
-    ("torclm:prompt_tokens_total", "counter"),
-    ("torclm:request_decode_time_seconds", "histogram"),
-    ("torclm:request_generation_tokens", "histogram"),
-    ("torclm:request_inference_time_seconds", "histogram"),
-    ("torclm:request_prefill_time_seconds", "histogram"),
-    ("torclm:request_prompt_tokens", "histogram"),
-    ("torclm:request_queue_time_seconds", "histogram"),
-    ("torclm:request_success_total", "counter"),
-    ("torclm:spec_accepted_tokens_total", "counter"),
-    ("torclm:spec_draft_tokens_total", "counter"),
-    ("torclm:time_to_first_token_seconds", "histogram"),
+    ("torclm_build_info", "gauge"),
+    ("torclm_e2e_request_latency_seconds", "histogram"),
+    ("torclm_events_dropped_total", "counter"),
+    ("torclm_events_readers", "gauge"),
+    ("torclm_generation_tokens_total", "counter"),
+    ("torclm_inter_token_latency_seconds", "histogram"),
+    ("torclm_iteration_tokens", "histogram"),
+    ("torclm_kv_cache_usage_perc", "gauge"),
+    ("torclm_num_preemptions_total", "counter"),
+    ("torclm_num_requests_running", "gauge"),
+    ("torclm_num_requests_waiting", "gauge"),
+    ("torclm_otlp_dropped_total", "counter"),
+    ("torclm_prefix_cache_hits_total", "counter"),
+    ("torclm_prefix_cache_queries_total", "counter"),
+    ("torclm_prompt_tokens_total", "counter"),
+    ("torclm_request_decode_time_seconds", "histogram"),
+    ("torclm_request_generation_tokens", "histogram"),
+    ("torclm_request_inference_time_seconds", "histogram"),
+    ("torclm_request_prefill_time_seconds", "histogram"),
+    ("torclm_request_prompt_tokens", "histogram"),
+    ("torclm_request_queue_time_seconds", "histogram"),
+    ("torclm_request_success_total", "counter"),
+    ("torclm_spec_accepted_tokens_total", "counter"),
+    ("torclm_spec_draft_tokens_total", "counter"),
+    ("torclm_time_to_first_token_seconds", "histogram"),
 ];
 
 /// The 0.10.0 and 0.11.0 routes' metrics: not in 0.9.0.
 const LATER: [&str; 3] = [
-    "torclm:structured_requests",
-    "torclm:grammar_compile_seconds",
-    "torclm:requests_total",
+    "torclm_structured_requests",
+    "torclm_grammar_compile_seconds",
+    "torclm_requests_total",
 ];
 
 fn scrape_request(accept: Option<&str>, host: &str) -> Request<Body> {
@@ -151,7 +151,7 @@ async fn metrics_counters_match_scripted_run() {
     let app = router(state(engine.clone(), |_| {}));
     let before = scrape(&app).await;
     for reason in ["stop", "length", "tool_calls", "error", "abort"] {
-        let series = format!("torclm:request_success_total{{finished_reason=\"{reason}\"}}");
+        let series = format!("torclm_request_success_total{{finished_reason=\"{reason}\"}}");
         assert_eq!(value(&before, &series), 0.0);
     }
 
@@ -196,16 +196,16 @@ async fn metrics_counters_match_scripted_run() {
 
     let text = scrape(&app).await;
     let v = |series: &str| value(&text, series);
-    assert_eq!(v("torclm:prompt_tokens_total"), prompt_total as f64);
-    assert_eq!(v("torclm:generation_tokens_total"), generated as f64);
-    assert_eq!(v("torclm:prefix_cache_queries_total"), prompt_total as f64);
-    assert_eq!(v("torclm:prefix_cache_hits_total"), cached as f64);
+    assert_eq!(v("torclm_prompt_tokens_total"), prompt_total as f64);
+    assert_eq!(v("torclm_generation_tokens_total"), generated as f64);
+    assert_eq!(v("torclm_prefix_cache_queries_total"), prompt_total as f64);
+    assert_eq!(v("torclm_prefix_cache_hits_total"), cached as f64);
     assert_eq!(
-        v("torclm:request_success_total{finished_reason=\"length\"}"),
+        v("torclm_request_success_total{finished_reason=\"length\"}"),
         3.0
     );
     for reason in ["stop", "tool_calls", "error", "abort"] {
-        let series = format!("torclm:request_success_total{{finished_reason=\"{reason}\"}}");
+        let series = format!("torclm_request_success_total{{finished_reason=\"{reason}\"}}");
         assert_eq!(v(&series), 0.0, "{reason}");
     }
     for family in [
@@ -218,29 +218,29 @@ async fn metrics_counters_match_scripted_run() {
         "request_prompt_tokens",
         "request_generation_tokens",
     ] {
-        assert_eq!(v(&format!("torclm:{family}_count")), 3.0, "{family}");
+        assert_eq!(v(&format!("torclm_{family}_count")), 3.0, "{family}");
     }
-    assert_eq!(v("torclm:request_prompt_tokens_sum"), prompt_total as f64);
-    assert_eq!(v("torclm:request_generation_tokens_sum"), generated as f64);
+    assert_eq!(v("torclm_request_prompt_tokens_sum"), prompt_total as f64);
+    assert_eq!(v("torclm_request_generation_tokens_sum"), generated as f64);
     // One gap a token after each reply's first.
     assert_eq!(
-        v("torclm:inter_token_latency_seconds_count"),
+        v("torclm_inter_token_latency_seconds_count"),
         (generated - 3) as f64
     );
-    assert_eq!(v("torclm:num_requests_running"), 0.0);
-    assert_eq!(v("torclm:num_requests_waiting"), 0.0);
-    assert_eq!(v("torclm:kv_cache_usage_perc"), 0.0);
-    assert_eq!(v("torclm:num_preemptions_total"), 0.0);
+    assert_eq!(v("torclm_num_requests_running"), 0.0);
+    assert_eq!(v("torclm_num_requests_waiting"), 0.0);
+    assert_eq!(v("torclm_kv_cache_usage_perc"), 0.0);
+    assert_eq!(v("torclm_num_preemptions_total"), 0.0);
     // The engine's steps and rows, as `EngineStats` counts them.
     let stats = engine.stats();
-    assert_eq!(v("torclm:iteration_tokens_total_count"), stats.steps as f64);
-    assert_eq!(v("torclm:iteration_tokens_total_sum"), stats.rows as f64);
+    assert_eq!(v("torclm_iteration_tokens_count"), stats.steps as f64);
+    assert_eq!(v("torclm_iteration_tokens_sum"), stats.rows as f64);
     assert_eq!(
-        v("torclm:iteration_tokens_total_bucket{le=\"+Inf\"}"),
+        v("torclm_iteration_tokens_bucket{le=\"+Inf\"}"),
         stats.steps as f64
     );
-    assert_eq!(v("torclm:spec_draft_tokens_total"), 0.0);
-    assert_eq!(v("torclm:events_readers"), 0.0);
+    assert_eq!(v("torclm_spec_draft_tokens_total"), 0.0);
+    assert_eq!(v("torclm_events_readers"), 0.0);
 
     if let Some(dir) = std::env::var_os("TORCLM_METRICS_SAMPLE_DIR") {
         let dir = std::path::PathBuf::from(dir);
@@ -268,8 +268,8 @@ async fn metrics_gauges_follow_the_engine_while_a_reply_runs() {
     assert!(within(PATIENCE, || engine.stats().running == 1).await);
     let text = scrape(&app).await;
     let stats = engine.stats();
-    assert_eq!(value(&text, "torclm:num_requests_running"), 1.0);
-    let usage = value(&text, "torclm:kv_cache_usage_perc");
+    assert_eq!(value(&text, "torclm_num_requests_running"), 1.0);
+    let usage = value(&text, "torclm_kv_cache_usage_perc");
     assert!(usage > 0.0 && usage <= 1.0, "{usage}");
     assert!(stats.referenced_blocks > 0);
     // The client goes away: the request is aborted and counted so.
@@ -279,11 +279,11 @@ async fn metrics_gauges_follow_the_engine_while_a_reply_runs() {
     assert_eq!(
         value(
             &text,
-            "torclm:request_success_total{finished_reason=\"abort\"}"
+            "torclm_request_success_total{finished_reason=\"abort\"}"
         ),
         1.0
     );
-    assert_eq!(value(&text, "torclm:num_requests_running"), 0.0);
+    assert_eq!(value(&text, "torclm_num_requests_running"), 0.0);
 }
 
 #[tokio::test]
@@ -318,8 +318,8 @@ async fn metrics_accept_openmetrics() {
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert!(text.ends_with("# EOF\n"));
     // OpenMetrics names a counter's family without `_total`, its sample with it.
-    assert!(text.contains("# TYPE torclm:generation_tokens counter\n"));
-    assert!(text.contains("\ntorclm:generation_tokens_total 0\n"));
+    assert!(text.contains("# TYPE torclm_generation_tokens counter\n"));
+    assert!(text.contains("\ntorclm_generation_tokens_total 0\n"));
     let plain = scrape(&app).await;
     assert!(!plain.contains("# EOF"));
 }
@@ -351,7 +351,7 @@ async fn metrics_labels_typed_no_string_labels() {
         for series in samples(&text).keys() {
             let name = series.split('{').next().unwrap();
             for (key, value) in labels(series) {
-                if name == "torclm:build_info" {
+                if name == "torclm_build_info" {
                     assert!(["version", "commit", "model", "precision"].contains(&key.as_str()));
                     continue;
                 }
@@ -368,7 +368,7 @@ async fn metrics_labels_typed_no_string_labels() {
         }
         // The one string-valued series: the operator's values, not a request's.
         assert!(text.contains(&format!(
-            "torclm:build_info{{version=\"{}\",commit=\"unknown\",model=\"{SERVED}\",precision=\"unknown\"}} 1",
+            "torclm_build_info{{version=\"{}\",commit=\"unknown\",model=\"{SERVED}\",precision=\"unknown\"}} 1",
             env!("CARGO_PKG_VERSION")
         )));
     }

@@ -130,7 +130,7 @@ pub struct FinishLabel {
     pub finished_reason: FinishedReason,
 }
 
-/// What `torclm:build_info` says: the operator's values, fixed at start-up.
+/// What `torclm_build_info` says: the operator's values, fixed at start-up.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
 pub struct BuildInfo {
     /// The release (`0.9.0`).
@@ -207,42 +207,42 @@ pub(crate) fn registry(
     r.register_collector(Box::new(EngineCollector { engine, build }));
     let counters: [(&str, &str, &Counter); 8] = [
         (
-            "torclm:prompt_tokens",
+            "torclm_prompt_tokens",
             "Prefill tokens processed",
             &f.prompt_tokens,
         ),
         (
-            "torclm:generation_tokens",
+            "torclm_generation_tokens",
             "Generation tokens processed",
             &f.generation_tokens,
         ),
         (
-            "torclm:prefix_cache_queries",
+            "torclm_prefix_cache_queries",
             "Prefix cache queries, in terms of number of queried tokens",
             &f.prefix_cache_queries,
         ),
         (
-            "torclm:prefix_cache_hits",
+            "torclm_prefix_cache_hits",
             "Prefix cache hits, in terms of number of cached tokens",
             &f.prefix_cache_hits,
         ),
         (
-            "torclm:spec_draft_tokens",
+            "torclm_spec_draft_tokens",
             "Draft tokens proposed by speculative decoding",
             &f.spec_draft_tokens,
         ),
         (
-            "torclm:spec_accepted_tokens",
+            "torclm_spec_accepted_tokens",
             "Draft tokens accepted by speculative decoding",
             &f.spec_accepted_tokens,
         ),
         (
-            "torclm:events_dropped",
+            "torclm_events_dropped",
             "Engine events a lagging reader missed",
             &f.events_dropped,
         ),
         (
-            "torclm:otlp_dropped",
+            "torclm_otlp_dropped",
             "OpenTelemetry spans dropped because the export queue was full",
             &f.otlp_dropped,
         ),
@@ -251,53 +251,53 @@ pub(crate) fn registry(
         r.register(name, help, counter.clone());
     }
     r.register(
-        "torclm:request_success",
+        "torclm_request_success",
         "Count of successfully processed requests",
         f.request_success.clone(),
     );
     let histograms: [(&str, &str, &Histogram); 9] = [
         (
-            "torclm:time_to_first_token_seconds",
+            "torclm_time_to_first_token_seconds",
             "Histogram of time to first token in seconds",
             &f.time_to_first_token,
         ),
         (
-            "torclm:inter_token_latency_seconds",
+            "torclm_inter_token_latency_seconds",
             "Histogram of inter-token latency in seconds",
             &f.inter_token_latency,
         ),
         (
-            "torclm:e2e_request_latency_seconds",
+            "torclm_e2e_request_latency_seconds",
             "Histogram of e2e request latency in seconds",
             &f.e2e_request_latency,
         ),
         (
-            "torclm:request_queue_time_seconds",
+            "torclm_request_queue_time_seconds",
             "Histogram of time spent in WAITING phase for request",
             &f.request_queue_time,
         ),
         (
-            "torclm:request_prefill_time_seconds",
+            "torclm_request_prefill_time_seconds",
             "Histogram of time spent in PREFILL phase for request",
             &f.request_prefill_time,
         ),
         (
-            "torclm:request_decode_time_seconds",
+            "torclm_request_decode_time_seconds",
             "Histogram of time spent in DECODE phase for request",
             &f.request_decode_time,
         ),
         (
-            "torclm:request_inference_time_seconds",
+            "torclm_request_inference_time_seconds",
             "Histogram of time spent in RUNNING phase for request",
             &f.request_inference_time,
         ),
         (
-            "torclm:request_prompt_tokens",
+            "torclm_request_prompt_tokens",
             "Number of prefill tokens processed",
             &f.request_prompt_tokens,
         ),
         (
-            "torclm:request_generation_tokens",
+            "torclm_request_generation_tokens",
             "Number of generation tokens processed",
             &f.request_generation_tokens,
         ),
@@ -306,7 +306,7 @@ pub(crate) fn registry(
         r.register(name, help, histogram.clone());
     }
     r.register(
-        "torclm:events_readers",
+        "torclm_events_readers",
         "Readers of the engine event stream",
         f.events_readers.clone(),
     );
@@ -337,13 +337,13 @@ impl Collector for EngineCollector {
         };
         gauge(
             &mut encoder,
-            "torclm:num_requests_running",
+            "torclm_num_requests_running",
             "Number of requests in model execution batches",
             stats.running as f64,
         )?;
         gauge(
             &mut encoder,
-            "torclm:num_requests_waiting",
+            "torclm_num_requests_waiting",
             "Number of requests waiting to be processed",
             stats.waiting as f64,
         )?;
@@ -354,13 +354,13 @@ impl Collector for EngineCollector {
         };
         gauge(
             &mut encoder,
-            "torclm:kv_cache_usage_perc",
+            "torclm_kv_cache_usage_perc",
             "KV-cache usage. 1 means 100 percent usage",
             usage,
         )?;
         encoder
             .encode_descriptor(
-                "torclm:num_preemptions",
+                "torclm_num_preemptions",
                 "Cumulative number of preemption from the engine",
                 None,
                 MetricType::Counter,
@@ -374,14 +374,14 @@ impl Collector for EngineCollector {
             .collect();
         encoder
             .encode_descriptor(
-                "torclm:iteration_tokens_total",
+                "torclm_iteration_tokens",
                 "Histogram of number of tokens per engine_step",
                 None,
                 MetricType::Histogram,
             )?
             .encode_histogram::<NoLabelSet>(stats.rows as f64, stats.steps, &buckets, None)?;
         let mut info = encoder.encode_descriptor(
-            "torclm:build_info",
+            "torclm_build_info",
             "The engine's release, commit, served model and precision (value 1)",
             None,
             MetricType::Gauge,

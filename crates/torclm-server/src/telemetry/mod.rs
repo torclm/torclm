@@ -54,7 +54,7 @@ pub(crate) struct RequestEnd {
 }
 
 impl Telemetry {
-    /// The metrics of a server over `engine`; `build` is stated by `torclm:build_info`, and
+    /// The metrics of a server over `engine`; `build` is stated by `torclm_build_info`, and
     /// `max_model_len` bounds the token-count histograms (as vLLM's).
     pub fn new(engine: EngineHandle, build: BuildInfo, max_model_len: usize) -> Telemetry {
         let (registry, families) = prometheus::registry(engine, build, max_model_len);

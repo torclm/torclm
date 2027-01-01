@@ -233,7 +233,7 @@ pub struct EngineStats {
     pub waiting: usize,
     /// Steps by the rows they computed: `step_row_counts[i]` counts the steps with at most
     /// [`STEP_ROW_BOUNDS`]`[i]` rows and more than the bound before it; the last slot, the steps
-    /// above every bound. Read as a histogram (`torclm:iteration_tokens_total`).
+    /// above every bound. Read as a histogram (`torclm_iteration_tokens`).
     pub step_row_counts: [u64; STEP_ROW_BOUNDS.len() + 1],
 }
 

@@ -70,9 +70,9 @@ jobs:
       - name: CPU tests
         run: toolchain/run.sh cargo test --workspace --exclude torclm-kernels
 
-      # `/metrics` after a scripted run, in both formats, through Prometheus's own linter. Two notes
-      # are expected by design (docs/serving.md, "Metrics"): vLLM's `:` in the names, and vLLM's
-      # `iteration_tokens_total` histogram name. Anything else fails, a parse error included.
+      # `/metrics` after a scripted run through Prometheus's own linter, no warning allowed. promtool
+      # reads the Prometheus text format (it looks up an OpenMetrics counter's HELP under its `_total`
+      # sample name, so it cannot lint OpenMetrics text); the OpenMetrics answer is checked by the tests.
       - name: Metrics exposition (promtool check metrics)
         env:
           PROMTOOL_VERSION: "3.5.0"
@@ -86,27 +86,8 @@ jobs:
             "prometheus-${PROMTOOL_VERSION}.linux-arm64/promtool"
           toolchain/run.sh env TORCLM_METRICS_SAMPLE_DIR=/work/target/metrics-sample \
             cargo test -p torclm-server --test metrics metrics_counters_match_scripted_run
-          for file in target/metrics-sample/metrics.prom target/metrics-sample/metrics.om; do
-            test -s "${file}"
-            status=0
-            "${RUNNER_TEMP}/promtool" check metrics < "${file}" > "${RUNNER_TEMP}/lint.txt" 2>&1 || status=$?
-            cat "${RUNNER_TEMP}/lint.txt"
-            if [[ "${status}" -ne 0 && "${status}" -ne 3 ]]; then
-              echo "::error::promtool could not read ${file} (exit ${status})"
-              exit 1
-            fi
-            # On OpenMetrics input, promtool looks for a counter's HELP under its sample name
-            # (`_total`), where OpenMetrics puts it under the family name: a linter quirk there.
-            extra='^$'
-            if [[ "${file}" == *.om ]]; then extra='^torclm:[a-z_]*_total no help text$'; fi
-            unexpected="$(grep -v -e "metric names should not contain ':'" \
-              -e '^torclm:iteration_tokens_total non-counter metrics should not have "_total" suffix$' \
-              -e "${extra}" "${RUNNER_TEMP}/lint.txt" || true)"
-            if [[ -n "${unexpected}" ]]; then
-              echo "::error::promtool found problems in ${file} beyond the two documented notes"
-              exit 1
-            fi
-          done
+          test -s target/metrics-sample/metrics.prom
+          "${RUNNER_TEMP}/promtool" check metrics < target/metrics-sample/metrics.prom
 
       # The kernels' host-side launch arithmetic (tile visits, launch sizing, alignment, depth):
       # plain CPU unit tests, which build without `cargo oxide`.
