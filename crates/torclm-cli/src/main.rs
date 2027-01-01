@@ -292,6 +292,10 @@ enum Command {
         launch: LaunchArgs,
         #[command(flatten)]
         spec: SpecArgs,
+        /// Measurement of the event stream's cost: the engine keeps its event tap with this many
+        /// in-process readers (0: the tap, no reader). Off when absent.
+        #[arg(long, hide = true, value_parser = clap::value_parser!(u16).range(0..=64))]
+        events_readers: Option<u16>,
         /// The workloads, comma separated: names such as `decode-b1-short` or `ttft-32k-warm`,
         /// or the groups `all` (the default), `decode`, `ttft`. `ttft-120k-cold` needs YaRN
         /// (`--hf-overrides`); `all` holds it when YaRN is on.
@@ -446,10 +450,12 @@ fn run(command: Command) -> Result<(), CliError> {
             precision,
             launch,
             spec,
+            events_readers,
             workloads,
             csv,
             note,
         } => {
+            torclm_engine::tap::set_harness_readers(events_readers.map(usize::from));
             let precision = precision.request()?;
             let spec = spec.config()?;
             let config = Config::from_env()?;

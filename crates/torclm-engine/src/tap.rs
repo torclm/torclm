@@ -437,6 +437,41 @@ impl EventTap {
     }
 }
 
+/// The ring of a tap the harness attaches ([`set_harness_readers`]), as `torclm serve` sizes it.
+pub const HARNESS_RING: usize = 4096;
+
+/// `usize::MAX`: no harness readers.
+static HARNESS_READERS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// For the measurement harness only (`torclm bench --events-readers`, the GPU checks'
+/// `--events-readers`): every engine core made after this call keeps a tap of
+/// [`HARNESS_RING`] events with `n` readers, each a thread that drains its ring until the core is
+/// dropped (`n` = 0: the tap with no reader). `None` turns it off. A server never calls it.
+#[doc(hidden)]
+pub fn set_harness_readers(n: Option<usize>) {
+    HARNESS_READERS.store(n.unwrap_or(usize::MAX), Ordering::Relaxed);
+}
+
+/// The harness readers asked for, if any.
+pub(crate) fn harness_readers() -> Option<usize> {
+    let n = HARNESS_READERS.load(Ordering::Relaxed);
+    (n != usize::MAX).then_some(n)
+}
+
+/// A harness reader: drains `sub`'s ring on its own thread until the engine's tap is gone.
+pub(crate) fn drain(sub: Subscription) {
+    std::thread::spawn(move || {
+        let Subscription {
+            mut ring, guard, ..
+        } = sub;
+        while !matches!(
+            ring.blocking_recv(),
+            Err(broadcast::error::RecvError::Closed)
+        ) {}
+        drop(guard);
+    });
+}
+
 /// Now, Unix microseconds.
 pub fn unix_us() -> u64 {
     SystemTime::now()

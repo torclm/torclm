@@ -82,6 +82,20 @@ attribute means, it carries that attribute's name (`gen_ai.request.model`,
 | `kv.blocks` | The KV pool, at most every 250 ms | `total`, `used`, `shared`, `free`, `cached`, `block_tokens`, `reqs` [{`req`, `blocks`, `shared`}] |
 | `stream.gap` | This reader did not receive some events | `missed`, `from_seq`, `to_seq`, `reason` (`lagged`, `rate`, `reconnect`); its `seq` is `to_seq` |
 
+Choices in 1.0 (each differs from a first draft, for a reason):
+
+- `cached_tokens` is on `request.started`, not `request.admitted`: a prefix cache knows the hit only
+  when the scheduler admits the request.
+- A prefill chunk is `start`, `rows` and `context_tokens`, not "chunk i of n": the number of chunks
+  is not known in advance (the chunk size depends on what else runs), and after a preemption the
+  recomputed context includes the output so far.
+- `gen_ai.response.finish_reasons` holds `stop`, `length`, `cancelled` or `error`: an engine sees
+  token ids, not whether the text is a tool call (`tool_calls` is the API layer's).
+- `stream.gap` carries a `reason` (`lagged`, `rate`, `reconnect`), so a reader can tell a slow
+  socket from its own rate cap from a reconnection.
+- Thinning above `max_rate` applies to the per-step families only (`step.*`, `draft.*`), listed in
+  `hello.granted.thinned`; TorcLM's default rate equals its ceiling, 2,000 events a second.
+
 Notes on the step events:
 
 - A step with both prefill and decode rows sends both events with the same `step` and `dur_us`
@@ -112,6 +126,9 @@ default.
   held.
 - A producer sends a pending gap before the next event it delivers to that reader.
 - Nothing is stored: there is no replay.
+- Sequence numbers advance only while at least one reader is connected (a producer with no reader
+  emits nothing). A reader that reconnects after everyone left therefore gets no gap for that
+  time; it relies on `hello`'s snapshot for the state, not on gap detection.
 
 ## 5. Versioning and compatibility
 

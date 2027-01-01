@@ -149,12 +149,14 @@ impl<S: Step> EngineCore<S> {
             max_running: config.max_running,
             step_rows: config.step_rows,
         };
-        let tap = config.events.map(EventTap::new);
+        let harness = crate::tap::harness_readers();
+        let events = config.events.or(harness.map(|_| crate::tap::HARNESS_RING));
+        let tap = events.map(EventTap::new);
         let alloc = match config.prefix_cache {
             Some(root) => BlockAllocator::with_prefix_cache(blocks, root),
             None => BlockAllocator::new(blocks),
         };
-        Ok(EngineCore {
+        let core = EngineCore {
             model,
             config,
             alloc,
@@ -167,7 +169,11 @@ impl<S: Step> EngineCore<S> {
             eagle,
             tap,
             last_kv: None,
-        })
+        };
+        for _ in 0..harness.unwrap_or(0) {
+            crate::tap::drain(core.subscribe_events().expect("the harness tap is on"));
+        }
+        Ok(core)
     }
 
     /// Switches the host phase times on (reset to zero) or off ([`PhaseTimes`]; the bench's

@@ -84,6 +84,7 @@ fn main() -> ExitCode {
             }
         };
     }
+    args::events_readers();
     // The first line names the precision of the checks that open the model, or refuses it. A
     // refusal (a bad `--model-dir` among them) fails the run and skips the checks that open the
     // model, but the checks that need none still run.
