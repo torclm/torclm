@@ -436,3 +436,39 @@ fn describe_planted_faults_fail() {
     doc["future_field"] = "x".into();
     assert_valid(&v, &doc, "unknown role and field");
 }
+
+#[tokio::test]
+async fn describe_if_none_match_weak_list_and_star() {
+    let app = described_app(None);
+    let (_, headers, _) = call(&app, get("/v1/engine/describe")).await;
+    let tag = headers[header::ETAG].to_str().unwrap().to_string();
+    let ask = |value: String| {
+        Request::get("/v1/engine/describe")
+            .header("host", "127.0.0.1:8000")
+            .header(header::IF_NONE_MATCH, value)
+            .body(Body::empty())
+            .unwrap()
+    };
+    for value in [
+        format!("W/{tag}"),
+        format!("\"a\", {tag}"),
+        format!("\"a\",W/{tag}"),
+        "*".to_string(),
+    ] {
+        assert_eq!(
+            call(&app, ask(value.clone())).await.0,
+            StatusCode::NOT_MODIFIED,
+            "{value}"
+        );
+    }
+    for value in [
+        "\"a\", W/\"b\"".to_string(),
+        tag.trim_matches('"').to_string(),
+    ] {
+        assert_eq!(
+            call(&app, ask(value.clone())).await.0,
+            StatusCode::OK,
+            "{value}"
+        );
+    }
+}

@@ -97,3 +97,17 @@ fn families_open_with_overrides_turns_yarn_on() {
     assert!(yarn.position_note().unwrap().contains("YaRN"));
     assert_eq!(yarn.context_hint(200_000), None);
 }
+
+/// 0.9.0 W16 guard: the engine self-description (`torclm-server`'s `describe.rs`) still writes
+/// `model.kind: "dense-decoder"`, `tasks: ["chat"]` and `mlp.kind: "swiglu"` as constants, true
+/// of the dense decoder families registered today. A new family (MoE, hybrid attention, an
+/// embedder or a reranker, 0.11.0) fails here until the description derives those fields from it.
+#[test]
+fn describe_constants_match_the_registered_families() {
+    assert_eq!(
+        torclm_families::supported(),
+        vec!["Qwen3ForCausalLM".to_string()],
+        "a family was added: derive model.kind, tasks and mlp.kind in the engine description \
+         (crates/torclm-server/src/describe.rs) before updating this list"
+    );
+}

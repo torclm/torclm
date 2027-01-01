@@ -464,13 +464,17 @@ impl Described {
 
     /// 200 with the JSON and its `ETag`, or 304 when `If-None-Match` names it (or is `*`).
     pub(crate) fn respond(&self, headers: &HeaderMap) -> Response {
+        // RFC 9110 §13.1.2: If-None-Match uses the weak comparison (a `W/` prefix on either side
+        // is ignored), over a comma-separated list, or `*`.
+        let weak = |tag: &str| tag.strip_prefix("W/").unwrap_or(tag).to_string();
+        let ours = weak(self.etag.to_str().unwrap_or_default());
         let matches = headers
             .get_all(header::IF_NONE_MATCH)
             .iter()
             .filter_map(|v| v.to_str().ok())
             .flat_map(|v| v.split(','))
             .map(str::trim)
-            .any(|tag| tag == "*" || tag.as_bytes() == self.etag.as_bytes());
+            .any(|tag| tag == "*" || weak(tag) == ours);
         let etag = (header::ETAG, self.etag.clone());
         if matches {
             return (StatusCode::NOT_MODIFIED, [etag]).into_response();

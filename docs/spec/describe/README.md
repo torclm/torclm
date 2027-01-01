@@ -10,9 +10,12 @@ served.
   field `schema_version` (`"1.0"`). Schema: [`v1.schema.json`](v1.schema.json) (JSON Schema
   draft 2020-12).
 - **Access:** behind the API key like every `/v1/` route (`Authorization: Bearer <key>` when
-  the server has one).
+  the server has one, `--api-key`); without a key it is as open as `/v1/models`. It exposes the
+  machine's total and available memory, the memory plan and the device's name: set a key on a
+  server others can reach.
 - **Caching:** a strong `ETag` (a digest of the bytes). The document changes only when a restart
-  changes it; `If-None-Match` with the current tag answers `304 Not Modified`.
+  changes it; `If-None-Match` with the current tag (weak comparison, RFC 9110: `W/` ignored; a list or `*`)
+  answers `304 Not Modified`.
 
 ## Shape
 
