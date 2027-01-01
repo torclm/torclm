@@ -72,7 +72,7 @@ engine-internal `engine-<n>` instead.)
 
 | Type | When | `data` besides `seq` |
 | --- | --- | --- |
-| `hello` | First event of every connection | `spec_version`, `server` {`name`, `version`, `commit`?, `spec_majors`}, `granted` {`types`, `max_rate`, `thinned`}, `describe_etag`?, `snapshot` {`requests` [{`req`, `phase` (`waiting`, `prefill`, `decode`), `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `spec`?}], `kv`, `counters` {`requests_admitted`, `requests_finished`, `steps`, `preemptions`, `output_tokens`}}. Its `seq` is the last engine event the snapshot includes. |
+| `hello` | First event of every connection | `spec_version`, `server` {`name`, `version`, `commit`?, `spec_majors`}, `granted` {`types`, `max_rate`, `thinned`}, `describe_etag`?, `resumed`? {`missed`, `from_seq`, `to_seq`}, `snapshot` {`requests` [{`req`, `phase` (`waiting`, `prefill`, `decode`), `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `spec`?}], `kv`, `counters` {`requests_admitted`, `requests_finished`, `steps`, `preemptions`, `output_tokens`}}. Its `seq` is the last engine event the snapshot includes. |
 | `request.admitted` | A request entered the engine's queue | `req`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `spec`? {`kind`, `k`} |
 | `request.started` | Its first rows were scheduled | `req`, `queue_ms`, `cached_tokens` (prompt tokens a prefix cache held) |
 | `request.first_token` | Its first output token | `req`, `ttft_ms` (from admission) |
@@ -83,7 +83,7 @@ engine-internal `engine-<n>` instead.)
 | `draft.proposed` | A drafter proposed tokens for a request | `req`, `step`, `source` (`ngram`, `eagle3`, …), `tokens` |
 | `draft.verified` | The target model checked them | `req`, `step`, `proposed`, `accepted`, `out_pos` (index in the reply of the step's first token) |
 | `kv.blocks` | The KV pool, at most every 250 ms | `total`, `used`, `shared`, `free`, `cached`, `block_tokens`, `reqs` [{`req`, `blocks`, `shared`}] |
-| `stream.gap` | This reader did not receive some events | `missed`, `from_seq`, `to_seq`, `reason` (`lagged`, `rate`, `reconnect`); its `seq` is `to_seq` |
+| `stream.gap` | This reader did not receive some events | `missed`, `from_seq`, `to_seq`, `reason` (`lagged`, `rate`); its `seq` is `to_seq` |
 
 Choices in 1.0 (each differs from a first draft, for a reason):
 
@@ -94,8 +94,9 @@ Choices in 1.0 (each differs from a first draft, for a reason):
   recomputed context includes the output so far.
 - `gen_ai.response.finish_reasons` holds `stop`, `length`, `cancelled` or `error`: an engine sees
   token ids, not whether the text is a tool call (`tool_calls` is the API layer's).
-- `stream.gap` carries a `reason` (`lagged`, `rate`, `reconnect`), so a reader can tell a slow
-  socket from its own rate cap from a reconnection.
+- `stream.gap` carries a `reason` (`lagged`, `rate`), so a reader can tell a slow socket from its
+  own rate cap; what a reconnecting reader missed is in `hello.resumed`, so SSE ids strictly
+  increase along a connection.
 - Thinning above `max_rate` applies to the per-step families only (`step.*`, `draft.*`), listed in
   `hello.granted.thinned`; TorcLM's default rate equals its ceiling, 2,000 events a second.
 
@@ -129,6 +130,8 @@ default.
   held.
 - A producer sends a pending gap before the next frame it sends (a lagged gap included), and a
   pending `rate` gap after at most 500 ms of quiet, so gaps, as every frame, come in `seq` order.
+  (TorcLM counts the 500 ms from the last event received, delivered or not: while events the
+  reader filters out keep arriving, the gap waits for the next delivered frame.)
 - For `reason: "rate"`, `missed` counts the thinned events; with a `types` filter it may be
   smaller than `to_seq - from_seq + 1` (filtered-out types inside the range are not counted).
 - Nothing is stored: there is no replay.
@@ -168,14 +171,15 @@ would be listed in `granted` in a later minor.
 ## 7. Reconnecting
 
 A reader that reconnects with `Last-Event-ID: <instance>:<seq>` (browsers' `EventSource` does it
-by itself) receives `hello`, then, if events were sent between that number and `hello.seq`, a
-`stream.gap` with `reason: "reconnect"` covering them, then live events. `hello`'s SSE `id:`
-carries its `seq`, a gap's its `to_seq`, so the last id a reader saw is always where it stands.
+by itself) receives `hello`, whose `resumed` says how many engine events were sent between that
+number and `hello.seq` (the snapshot stands for them), then live events. `hello`'s SSE `id:`
+carries its `seq`, a gap's its `to_seq`, so ids strictly increase and the last id a reader saw is
+always where it stands.
 
 `hello`'s snapshot is the source of truth, not gap detection:
 
 - Sequence numbers advance only while a reader is connected, so a reconnect after a time with no
-  reader gets no gap for that time.
+  reader gets no `resumed` count for that time.
 - An id from another instance (the producer restarted: its numbers start again) resumes nothing:
   the reader gets `hello` alone.
 
@@ -196,8 +200,7 @@ carries its `seq`, a gap's its `to_seq`, so the last id a reader saw is always w
 - A reader that stops reading without closing its connection keeps its place until the
   connection drops (it loses events meanwhile; the engine does not wait).
 - Browsers' `EventSource` cannot send an `Authorization` header: against a server with a key, a
-  browser reader uses a `fetch`-based SSE reader with the header (TorcLM's console authenticates
-  its own way).
+  browser reader uses a `fetch`-based SSE reader with the header.
 
 ## 9. Conformance
 

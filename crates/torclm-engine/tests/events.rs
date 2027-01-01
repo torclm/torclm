@@ -422,3 +422,73 @@ fn events_tap_cost() {
         );
     }
 }
+
+/// Review N1: requests run with no reader (no per-request event state is kept), a reader joins
+/// mid-flight: its snapshot lists them with their tokens so far, and it then sees no second
+/// `request.started` nor `request.first_token` for a request already past them, one
+/// `request.finished` each, and counts that add up.
+#[test]
+fn events_subscribe_mid_flight_rebuilds_state() {
+    let mut core = common::core(with_events(config(2, 64, 16), 4096), 256, 64);
+    let mut rxs = Vec::new();
+    for i in 0..3u64 {
+        let (tx, rx) = mpsc::unbounded_channel();
+        core.submit(RequestId(i), prompt(30, i as u32), greedy(Some(12)), tx)
+            .unwrap();
+        rxs.push(rx);
+    }
+    for _ in 0..4 {
+        core.step().unwrap();
+    }
+    let mut sub = core.subscribe_events().unwrap();
+    let snap = sub.snapshot.clone();
+    assert_eq!(snap.seq, 0, "nothing was emitted without a reader");
+    assert_eq!(snap.requests.len(), 3);
+    let before: u64 = snap
+        .requests
+        .iter()
+        .map(|r| u64::from(r.output_tokens))
+        .sum();
+    assert!(before > 0, "the running requests generated already");
+    assert_eq!(snap.counters.output_tokens, before);
+    while !core.is_idle() {
+        core.step().unwrap();
+    }
+    let events = take(&mut sub);
+    for r in &snap.requests {
+        let count = |name: &str| {
+            events
+                .iter()
+                .filter(|s| req_of(&s.event) == Some(r.req))
+                .filter(|s| {
+                    matches!(
+                        (name, &s.event),
+                        ("started", EngineEvent::Started { .. })
+                            | ("first", EngineEvent::FirstToken { .. })
+                            | ("finished", EngineEvent::Finished { .. })
+                    )
+                })
+                .count()
+        };
+        let waiting = r.phase == torclm_engine::tap::Phase::Waiting;
+        assert_eq!(count("started"), usize::from(waiting), "{:?}", r.req);
+        assert_eq!(
+            count("first"),
+            usize::from(r.output_tokens == 0),
+            "{:?}",
+            r.req
+        );
+        assert_eq!(count("finished"), 1, "{:?}", r.req);
+    }
+    let later = core.subscribe_events().unwrap();
+    let total: usize = rxs
+        .iter_mut()
+        .map(|rx| {
+            let mut reply = Reply::default();
+            drain(rx, &mut reply);
+            reply.ids.len()
+        })
+        .sum();
+    assert_eq!(later.snapshot.counters.output_tokens, total as u64);
+    assert_eq!(later.snapshot.counters.requests_finished, 3);
+}

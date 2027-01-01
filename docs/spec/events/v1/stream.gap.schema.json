@@ -28,7 +28,7 @@
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_.-]*$",
       "maxLength": 64,
-      "description": "lagged, rate or reconnect; open."
+      "description": "lagged or rate; open."
     }
   },
   "required": [

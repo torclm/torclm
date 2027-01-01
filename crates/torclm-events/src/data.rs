@@ -14,7 +14,7 @@ use serde::Serialize;
 #[serde(untagged)]
 pub enum EventData {
     /// `hello`: the first event of every connection.
-    Hello(Hello),
+    Hello(Box<Hello>),
     /// `request.admitted`: a request entered the engine's queue.
     RequestAdmitted(RequestAdmitted),
     /// `request.started`: a request's first prompt rows were scheduled.
@@ -112,6 +112,21 @@ pub struct Hello {
     pub describe_etag: Option<String>,
     /// The engine's state as of `seq`.
     pub snapshot: Snapshot,
+    /// On a resume (`Last-Event-ID` of this instance): the engine events sent between the
+    /// reader's last id and `seq`, which the snapshot stands for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumed: Option<Resumed>,
+}
+
+/// The events a resuming reader did not receive, before its `hello`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Resumed {
+    /// Events sent meanwhile.
+    pub missed: u64,
+    /// The first of them.
+    pub from_seq: u64,
+    /// The last: `hello.seq`.
+    pub to_seq: u64,
 }
 
 /// The producer.
@@ -425,7 +440,6 @@ pub struct StreamGap {
     pub from_seq: u64,
     /// The last missed sequence number.
     pub to_seq: u64,
-    /// `lagged` (the reader fell behind), `rate` (thinned above `max_rate`) or `reconnect`
-    /// (events between `Last-Event-ID` and `hello`).
+    /// `lagged` (the reader fell behind) or `rate` (thinned above `max_rate`).
     pub reason: &'static str,
 }

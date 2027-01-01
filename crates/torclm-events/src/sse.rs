@@ -24,7 +24,7 @@ use serde_json::json;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
-use crate::data::{EventData, StreamGap};
+use crate::data::{EventData, Resumed, StreamGap};
 use crate::envelope::{Frame, frame};
 use crate::handshake::{Grant, Refusal};
 use crate::{KEEPALIVE, RATE_GAP_AFTER, SSE_BUFFER, THINNED};
@@ -163,23 +163,27 @@ async fn feed<T, F>(
         conn: c.id,
         n: 0,
     };
-    let mut last = c.hello.seq();
-    if !out.send(&c.hello, c.hello_us, None).await {
-        return;
-    }
+    let mut hello = c.hello;
+    let last = hello.seq();
     // `Last-Event-ID` is `<instance>:<seq>`; one from another instance (a restarted producer)
-    // or not of that form resumes nothing: `hello`'s snapshot is the state.
+    // or not of that form resumes nothing: `hello`'s snapshot is the state. Events sent between
+    // the two are said in `hello.resumed` (no separate frame, so ids strictly increase).
     let seen = c.grant.last_event_id.as_deref().and_then(|id| {
         let (instance, seq) = id.rsplit_once(':')?;
         (instance == out.instance)
             .then(|| seq.parse::<u64>().ok())
             .flatten()
     });
-    if let Some(seen) = seen.filter(|&seen| seen < last) {
-        let gap = gap(seen + 1, last, "reconnect");
-        if !out.send(&gap, c.hello_us, None).await {
-            return;
-        }
+    if let (Some(seen), EventData::Hello(h)) = (seen.filter(|&seen| seen < last), &mut hello) {
+        h.resumed = Some(Resumed {
+            missed: last - seen,
+            from_seq: seen + 1,
+            to_seq: last,
+        });
+    }
+    let mut last = last;
+    if !out.send(&hello, c.hello_us, None).await {
+        return;
     }
     let mut bucket = Bucket::new(c.grant.max_rate);
     let mut thinned: Option<(u64, u64, u64)> = None;

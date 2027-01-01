@@ -129,7 +129,7 @@ async fn events(State(mock): State<Mock>, uri: Uri, headers: HeaderMap) -> Respo
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .subscribe();
-    let hello = EventData::Hello(Hello {
+    let hello = EventData::Hello(Box::new(Hello {
         seq,
         spec_version: grant.version_string(),
         server: Server {
@@ -145,7 +145,8 @@ async fn events(State(mock): State<Mock>, uri: Uri, headers: HeaderMap) -> Respo
         },
         describe_etag: Some(mock.describe.1.clone()),
         snapshot,
-    });
+        resumed: None,
+    }));
     let connection = Connection {
         grant,
         source: Arc::clone(&mock.source),

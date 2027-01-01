@@ -79,7 +79,7 @@ pub(crate) async fn events(
         |d| d.server.clone(),
     );
     let names = Arc::clone(&events.names);
-    let hello = EventData::Hello(Hello {
+    let hello = EventData::Hello(Box::new(Hello {
         seq: sub.snapshot.seq,
         spec_version: grant.version_string(),
         server: Server {
@@ -95,7 +95,8 @@ pub(crate) async fn events(
         },
         describe_etag: described.map(crate::describe::Described::etag),
         snapshot: convert::snapshot(&sub.snapshot, &names),
-    });
+        resumed: None,
+    }));
     let connection = Connection {
         grant,
         source: Arc::clone(&events.source),

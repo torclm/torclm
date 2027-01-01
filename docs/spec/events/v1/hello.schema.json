@@ -227,6 +227,30 @@
         "kv",
         "counters"
       ]
+    },
+    "resumed": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "missed": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "from_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "to_seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "missed",
+        "from_seq",
+        "to_seq"
+      ],
+      "description": "On a resume of this instance: the engine events sent between the reader's Last-Event-ID and seq."
     }
   },
   "required": [

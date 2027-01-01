@@ -511,7 +511,7 @@ async fn events_handshake_grants_types_and_rate() {
 }
 
 #[tokio::test]
-async fn events_resume_after_last_event_id_is_a_gap() {
+async fn events_resume_after_last_event_id_in_hello() {
     let app = app_with(engine_with(fake(256), 4096, None), 2, None);
     let body = json!({"model": "m", "messages": [user("hi")], "max_tokens": 4, "temperature": 0});
     let mut first = Stream::open(&app, events_request("")).await;
@@ -533,12 +533,12 @@ async fn events_resume_after_last_event_id_is_a_gap() {
         .unwrap();
     let mut again = Stream::open(&app, request).await;
     let frames = again.read(Duration::from_millis(200)).await;
-    let hello_seq = frames[0].data["data"]["seq"].as_u64().unwrap();
-    assert_eq!(frames[1].event, "stream.gap");
-    let gap = &frames[1].data["data"];
-    assert_eq!(gap["reason"], "reconnect");
-    assert_eq!(gap["from_seq"].as_u64(), Some(last + 1));
-    assert_eq!(gap["to_seq"].as_u64(), Some(hello_seq));
+    let hello = &frames[0].data["data"];
+    let hello_seq = hello["seq"].as_u64().unwrap();
+    assert!(frames.iter().all(|f| f.event != "stream.gap"));
+    assert_eq!(hello["resumed"]["from_seq"].as_u64(), Some(last + 1));
+    assert_eq!(hello["resumed"]["to_seq"].as_u64(), Some(hello_seq));
+    assert_eq!(hello["resumed"]["missed"].as_u64(), Some(hello_seq - last));
     drop(again);
     // An id from another instance (a restarted producer) resumes nothing: hello alone.
     let stale = Request::get("/v1/engine/events")
@@ -549,8 +549,8 @@ async fn events_resume_after_last_event_id_is_a_gap() {
     let mut fresh = Stream::open(&app, stale).await;
     let only = fresh.read(Duration::from_millis(150)).await;
     assert!(
-        only.iter().all(|f| f.event != "stream.gap"),
-        "no gap for a stale id"
+        only[0].data["data"].get("resumed").is_none(),
+        "nothing resumed from a stale id"
     );
 }
 
