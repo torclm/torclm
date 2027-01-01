@@ -31,7 +31,7 @@
 use cuda_core::DeviceBuffer;
 use torclm_gpu::Gpu;
 use torclm_kernels::Bf16;
-use torclm_kernels::registry::Kernels;
+use torclm_kernels::registry::{Kernels, LinearRoute};
 
 use crate::{MAX_LOGIT_ROWS, ModelError};
 
@@ -233,16 +233,21 @@ pub fn takes_gate_up_swiglu(
     inter: usize,
     k: usize,
 ) -> bool {
-    matches!(w, LinearWeight::Bf16(_))
+    gate_up_swiglu_fits(kernels.linear_route, w.format(), rows, inter, k)
+}
+
+/// [`takes_gate_up_swiglu`]'s answer from the route and format alone (no kernels loaded).
+pub fn gate_up_swiglu_fits(
+    route: LinearRoute,
+    format: LinearFormat,
+    rows: usize,
+    inter: usize,
+    k: usize,
+) -> bool {
+    format == LinearFormat::Bf16
         && inter.is_multiple_of(torclm_kernels::gemm_mma::SWIGLU_TILE_N)
         && k.is_multiple_of(torclm_kernels::gemm_mma::K_TILE)
-        && linear_launch(
-            rows,
-            (2 * inter, k),
-            kernels.linear_route,
-            LinearFormat::Bf16,
-            false,
-        ) == LinearLaunch::GemmMma
+        && linear_launch(rows, (2 * inter, k), route, format, false) == LinearLaunch::GemmMma
 }
 
 /// `act = swiglu(x . w^T)` in one launch (`gemm_mma_large_swiglu`): the bits of [`linear`] for

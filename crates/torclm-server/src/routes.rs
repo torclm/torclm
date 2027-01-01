@@ -36,7 +36,8 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         // The rest of the path is the id: a hub id (`owner/name`) holds a `/`.
-        .route("/v1/models/{*model}", get(model));
+        .route("/v1/models/{*model}", get(model))
+        .route("/v1/engine/describe", get(describe));
     if let Some(key) = state.config.api_key.as_deref() {
         v1 = v1.route_layer(from_fn_with_state(KeyDigest::of(key), require_key));
     }
@@ -52,6 +53,14 @@ pub(crate) fn router(state: AppState) -> Router {
         // Outside that: the line of every request the routes do not log themselves.
         .layer(from_fn(access_log))
         .with_state(state)
+}
+
+/// `GET /v1/engine/describe`: the description given at start-up, 404 without one.
+async fn describe(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match &state.description {
+        Some(described) => described.respond(&headers),
+        None => not_found().await,
+    }
 }
 
 /// What a request keeps once its prompt is made: the conversation and the tools are gone, so a

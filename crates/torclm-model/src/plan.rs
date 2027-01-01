@@ -5,10 +5,14 @@
 use torclm_cache::{BLOCK_SIZE, blocks_for};
 use torclm_gpu::MemoryRequest;
 
+use torclm_kernels::registry::{AttentionP, LinearRoute, Projection};
+
+use crate::blocks::{self, LinearLaunch, linear_launch};
 use crate::eagle3::Eagle3Checkpoint;
 use crate::rope::rope_table_bytes;
 use crate::{
-    MAX_LOGIT_ROWS, ModelError, ModelShape, PADDING_BLOCKS, StateSpec, StepGeometry, Workspace,
+    KvDtype, MAX_LOGIT_ROWS, ModelError, ModelShape, PADDING_BLOCKS, PrecisionConfig, StateSpec,
+    StepGeometry, WeightFormat, Workspace,
 };
 
 /// What a run of `context` tokens needs beside the `weights` bytes: [`serve_request`] with a
@@ -111,4 +115,116 @@ pub fn check_context(shape: &ModelShape, context: usize) -> Result<(), ModelErro
         });
     }
     Ok(())
+}
+
+/// One projection as the engine runs it (the self-description's `parts`, 0.9.0 W16): its
+/// weights, the kernel and activations of a prompt step (more than 16 rows), and of a decode
+/// step of one row and of 2 to 16 rows. Read from [`blocks::linear_launch`], the function the
+/// steps launch by, so the view cannot drift from what runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartPlan {
+    /// `qkv`, `o`, `gate_up`, `down` or `lm_head`.
+    pub name: &'static str,
+    /// The weights' format ([`WeightFormat::name`]).
+    pub weights: &'static str,
+    /// The kernel of a prompt step.
+    pub prompt_kernel: &'static str,
+    /// The activations it multiplies: `bf16`, `fp8` (W8A8) or `fp4` (W4A4).
+    pub prompt_activations: &'static str,
+    /// The kernel of a one-row decode step.
+    pub decode_kernel: &'static str,
+    /// The kernel of a decode step of 2 to 16 rows.
+    pub decode_rows_kernel: &'static str,
+    /// The activations a decode step multiplies.
+    pub decode_activations: &'static str,
+}
+
+/// The rows of a step that takes the GEMM route: one past the decode kernels' largest batch.
+const PROMPT_ROWS: usize = torclm_kernels::gemv::MAX_ROWS + 1;
+
+/// The activations a launch multiplies.
+fn activations(launch: LinearLaunch) -> &'static str {
+    match launch {
+        LinearLaunch::GemmW8a8 => "fp8",
+        LinearLaunch::GemmW4a4 => "fp4",
+        _ => "bf16",
+    }
+}
+
+fn part(
+    name: &'static str,
+    weights: WeightFormat,
+    (n, k): (usize, usize),
+    route: LinearRoute,
+    quantized: bool,
+) -> PartPlan {
+    let format = weights.linear_format();
+    let launch = |rows| linear_launch(rows, (n, k), route, format, quantized);
+    let (prompt, decode, rows) = (launch(PROMPT_ROWS), launch(1), launch(2));
+    PartPlan {
+        name,
+        weights: weights.name(),
+        prompt_kernel: prompt.kernel_name(),
+        prompt_activations: activations(prompt),
+        decode_kernel: decode.kernel_name(),
+        decode_rows_kernel: rows.kernel_name(),
+        decode_activations: activations(decode),
+    }
+}
+
+/// The four projections of a layer, in the order a layer runs them, for a checkpoint of
+/// `weights` served under `precision` on `route` ([`PrecisionConfig::route`]). `gate_up` on BF16
+/// weights names the fused GEMM-SwiGLU kernel where the prompt step takes it
+/// ([`blocks::gate_up_swiglu_fits`]).
+pub fn part_plans(
+    shape: &ModelShape,
+    weights: WeightFormat,
+    precision: &PrecisionConfig,
+    route: LinearRoute,
+) -> [PartPlan; 4] {
+    let (h, hd, inter) = (shape.hidden, shape.head_dim, shape.intermediate);
+    let q = |p| precision.gemm_a.applies_to(p);
+    let mut gate_up = part(
+        "gate_up",
+        weights,
+        (2 * inter, h),
+        route,
+        q(Projection::GateUp),
+    );
+    if blocks::gate_up_swiglu_fits(route, weights.linear_format(), PROMPT_ROWS, inter, h) {
+        gate_up.prompt_kernel = "gemm_mma_large_swiglu";
+    }
+    [
+        part(
+            "qkv",
+            weights,
+            ((shape.heads + 2 * shape.kv_heads) * hd, h),
+            route,
+            q(Projection::Qkv),
+        ),
+        part("o", weights, (h, shape.heads * hd), route, q(Projection::O)),
+        gate_up,
+        part("down", weights, (h, inter), route, q(Projection::Down)),
+    ]
+}
+
+/// `lm_head`: BF16 in every checkpoint this engine reads, never on quantized activations.
+pub fn head_plan(shape: &ModelShape, route: LinearRoute) -> PartPlan {
+    part(
+        "lm_head",
+        WeightFormat::Bf16,
+        (shape.vocab, shape.hidden),
+        route,
+        false,
+    )
+}
+
+/// The attention kernels `(prompt, decode)` under `precision`: the tensor-core prompt kernel
+/// (BF16 weights `p`) or the FP32 one (`--exact`), on a BF16 or an FP8 KV cache.
+pub fn attention_kernels(precision: &PrecisionConfig) -> (&'static str, &'static str) {
+    match (precision.kv, precision.attention_p) {
+        (KvDtype::Fp8E4m3, _) => ("attention_prefill_mma_fp8", "attention_decode_fp8"),
+        (KvDtype::Bf16, AttentionP::Bf16) => ("attention_prefill_mma", "attention_decode"),
+        (KvDtype::Bf16, AttentionP::F32) => ("attention_prefill", "attention_decode"),
+    }
 }

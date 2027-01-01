@@ -1,0 +1,22 @@
+{
+  "type": "torclm.engine.describe",
+  "schema_version": "1.0",
+  "server": {"name": "example-engine", "version": "1.2.0"},
+  "model": {"id": "example/hybrid-9b", "kind": "dense-decoder", "context_max": 131072, "tasks": ["chat"]},
+  "modules": [
+    {"role": "embedding", "shape": [262144, 3584], "format": "bf16"},
+    {"role": "backbone", "layers": 42,
+     "layer_groups": [
+       {"layers": [0, 41], "every": 6,
+        "attention": {"kind": "gqa", "q_heads": 16, "kv_heads": 8, "head_dim": 256, "rope": "rope"},
+        "mlp": {"kind": "gelu", "intermediate": 14336}},
+       {"layers": [1, 41],
+        "attention": {"kind": "sliding", "window": 4096, "q_heads": 16, "kv_heads": 8, "head_dim": 256},
+        "mlp": {"kind": "gelu", "intermediate": 14336}},
+       {"layers": [5, 41], "every": 6,
+        "attention": {"kind": "linear", "state": "gated-delta"},
+        "mlp": {"kind": "gelu", "intermediate": 14336}}
+     ]},
+    {"role": "head", "format": "bf16"}
+  ]
+}

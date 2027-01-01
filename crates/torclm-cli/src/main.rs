@@ -19,6 +19,7 @@ mod bench;
 mod chat;
 mod check;
 mod config;
+mod describe;
 mod error;
 mod fmt;
 mod hub;
