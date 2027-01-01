@@ -8,6 +8,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -257,7 +258,8 @@ async fn metrics_counters_match_scripted_run() {
 
 #[tokio::test]
 async fn metrics_gauges_follow_the_engine_while_a_reply_runs() {
-    let engine = engine(fake(256), 64);
+    // 10 ms a step: the 200-token reply runs for about 2 s, long enough to be seen running.
+    let engine = engine(fake(256).with_delay(Duration::from_millis(10)), 64);
     let app = router(state(engine.clone(), |_| {}));
     let body = json!({"messages": [user("hello")], "max_tokens": 200, "temperature": 0,
         "stream": true});
@@ -371,5 +373,114 @@ async fn metrics_labels_typed_no_string_labels() {
             "torclm_build_info{{version=\"{}\",commit=\"unknown\",model=\"{SERVED}\",precision=\"unknown\"}} 1",
             env!("CARGO_PKG_VERSION")
         )));
+    }
+}
+
+/// The paged fake, whose first step blocks for [`BLOCK`] (a long prefill).
+struct BlocksFirst {
+    inner: torclm_engine::testing::PagedFake,
+    blocked: bool,
+}
+
+const BLOCK: std::time::Duration = std::time::Duration::from_millis(600);
+
+impl BlocksFirst {
+    fn wait(&mut self) {
+        if !self.blocked {
+            self.blocked = true;
+            std::thread::sleep(BLOCK);
+        }
+    }
+}
+
+impl torclm_engine::Step for BlocksFirst {
+    fn step(
+        &mut self,
+        batch: &torclm_model::StepBatch,
+    ) -> Result<Vec<Vec<f32>>, torclm_engine::EngineError> {
+        self.wait();
+        self.inner.step(batch)
+    }
+    fn step_choices(
+        &mut self,
+        batch: &torclm_model::StepBatch,
+    ) -> Result<torclm_engine::StepChoices, torclm_engine::EngineError> {
+        self.wait();
+        self.inner.step_choices(batch)
+    }
+    fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+    fn max_rows(&self) -> usize {
+        self.inner.max_rows()
+    }
+    fn pool_blocks(&self) -> usize {
+        self.inner.pool_blocks()
+    }
+    fn vocab(&self) -> usize {
+        self.inner.vocab()
+    }
+}
+
+/// Sum of a histogram and its count of observations at or under `le`.
+fn histogram(text: &str, family: &str, le: &str) -> (f64, f64) {
+    (
+        value(text, &format!("torclm_{family}_sum")),
+        value(text, &format!("torclm_{family}_bucket{{le=\"{le}\"}}")),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_queue_counts_the_wait_behind_a_blocking_step() {
+    let engine = engine(
+        BlocksFirst {
+            inner: fake(256),
+            blocked: false,
+        },
+        64,
+    );
+    let app = router(state(engine.clone(), |_| {}));
+    let body =
+        |content: &str| json!({"messages": [user(content)], "max_tokens": 2, "temperature": 0});
+    // A's first step blocks; B is submitted while it does and waits in the channel, then runs.
+    let first = tokio::spawn({
+        let app = app.clone();
+        let b = body("first");
+        async move { call(&app, post(&b)).await.0 }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let (status, _, _) = call(&app, post(&body("second"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first.await.unwrap(), StatusCode::OK);
+    idle(&engine).await;
+    let text = scrape(&app).await;
+    // B waited about 450 ms of A's block (above 0.3 s); A did not wait.
+    let (queue_sum, queue_fast) = histogram(&text, "request_queue_time_seconds", "0.3");
+    assert_eq!(queue_fast, 1.0, "only A's queue under 0.3 s:\n{text}");
+    assert!(queue_sum >= 0.3, "{queue_sum}");
+    // B's prefill is short (its wait is queue time); A's holds the block.
+    let (prefill_sum, prefill_fast) = histogram(&text, "request_prefill_time_seconds", "0.3");
+    assert_eq!(prefill_fast, 1.0, "only B's prefill under 0.3 s:\n{text}");
+    assert!(prefill_sum >= BLOCK.as_secs_f64() * 0.9, "{prefill_sum}");
+}
+
+#[tokio::test]
+async fn metrics_count_a_failed_request_as_error() {
+    let engine = engine(fake(256).failing_at(2), 64);
+    let app = router(state(engine.clone(), |_| {}));
+    let body = json!({"messages": [user("hello")], "max_tokens": 8, "temperature": 0});
+    let (status, _, _) = call(&app, post(&body)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let text = scrape(&app).await;
+    assert_eq!(
+        value(
+            &text,
+            "torclm_request_success_total{finished_reason=\"error\"}"
+        ),
+        1.0
+    );
+    for reason in ["stop", "length", "tool_calls", "abort"] {
+        let series = format!("torclm_request_success_total{{finished_reason=\"{reason}\"}}");
+        assert_eq!(value(&text, &series), 0.0, "{reason}");
     }
 }

@@ -87,9 +87,11 @@ impl Telemetry {
     /// A request the engine accepted ended.
     pub(crate) fn request_ended(&self, end: &RequestEnd) {
         let f = &self.families;
-        f.prompt_tokens.inc_by(end.prompt_tokens as u64);
-        f.prefix_cache_queries.inc_by(end.prompt_tokens as u64);
+        // The engine says what the cache held once it admitted the request: before that, its
+        // prompt was neither looked up nor processed (a request aborted while it waited).
         if let Some(cached) = end.cached_tokens {
+            f.prompt_tokens.inc_by(end.prompt_tokens as u64);
+            f.prefix_cache_queries.inc_by(end.prompt_tokens as u64);
             f.prefix_cache_hits.inc_by(cached as u64);
         }
         if let Some(reason) = end.reason {

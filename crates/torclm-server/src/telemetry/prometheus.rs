@@ -2,8 +2,8 @@
 //! project's Rust client): the registry, the names, the bucket bounds, and the collector that
 //! reads the engine's counts at each scrape.
 //!
-//! Names are vLLM's (`vllm/v1/metrics/loggers.py`) with `torclm:` in place of `vllm:` where the
-//! meaning is shared, so a dashboard made for vLLM reads ours; the bucket bounds are vLLM's for
+//! Names are vLLM's (`vllm/v1/metrics/loggers.py`) with `torclm_` in place of `vllm:` where the
+//! meaning is shared, so a dashboard made for vLLM ports by a rename; the bucket bounds are vLLM's for
 //! those names. Our own names (`spec_*`, `events_*`, `otlp_*`, `build_info`) keep the prefix.
 //!
 //! Every label is a Rust type with a closed set of values ([`FinishedReason`]), except the one

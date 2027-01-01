@@ -221,7 +221,8 @@ pub(crate) struct RequestLog {
     started: Instant,
     written: bool,
     telemetry: Arc<Telemetry>,
-    /// When the engine accepted it; `None` for a request refused before.
+    /// When it was submitted to the engine (which accepted it); `None` for a request refused
+    /// before.
     admitted: Option<Instant>,
     /// Its wait in the engine's queue, once the engine said (with the first token).
     queued: Option<Duration>,
@@ -255,9 +256,10 @@ impl RequestLog {
         }
     }
 
-    /// The engine accepted the request: its end is recorded in the metrics.
-    pub fn admitted(&mut self) {
-        self.admitted.get_or_insert_with(Instant::now);
+    /// The engine accepted the request, submitted at `submitted`: its end is recorded in the
+    /// metrics.
+    pub fn admitted(&mut self, submitted: Instant) {
+        self.admitted.get_or_insert(submitted);
     }
 
     /// Its wait in the engine's queue, when known (the engine sends it with the first token).
@@ -356,13 +358,14 @@ impl RequestLog {
     }
 
     /// What the metrics record of this request's end. The phases follow vLLM's: the queue
-    /// (submission to first step, the engine's clock), the prefill (first step to first token),
-    /// the decode (first token to last).
-    fn end(&self, admitted: Instant) -> RequestEnd {
+    /// (submission to first step, both read by the engine handle and thread, so the control
+    /// channel's wait counts), the prefill (first step to first token), the decode (first token
+    /// to last).
+    fn end(&self, submitted: Instant) -> RequestEnd {
         let r = &self.record;
         let prefill = self.first_token.map(|first| {
             first
-                .duration_since(admitted)
+                .duration_since(submitted)
                 .saturating_sub(self.queued.unwrap_or_default())
         });
         let decode = self

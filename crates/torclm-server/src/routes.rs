@@ -89,6 +89,8 @@ struct Admitted {
     prompt_tokens: usize,
     request: RequestId,
     events: UnboundedReceiver<Event>,
+    /// Just before the engine was asked (the start of its queue clock, within microseconds).
+    submitted: std::time::Instant,
 }
 
 async fn chat_completions(
@@ -111,8 +113,9 @@ async fn chat_completions(
         prompt_tokens,
         request,
         events,
+        submitted,
     } = admitted;
-    log.admitted();
+    log.admitted(submitted);
     log.counts(prompt_tokens, 0);
     log.stream(kept.stream);
     let guard = CancelOnDrop::new(state.engine.clone(), request);
@@ -203,12 +206,14 @@ async fn admit(
         capture_logits: false,
         cache_salt: kept.cache_salt.clone(),
     };
+    let submitted = std::time::Instant::now();
     let (request, events) = state.engine.submit(prompt, options).await?;
     Ok(Admitted {
         kept,
         prompt_tokens,
         request,
         events,
+        submitted,
     })
 }
 

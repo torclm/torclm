@@ -3,8 +3,12 @@
 
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc::UnboundedSender;
+use torclm_model::RequestId;
+
 use super::EngineCore;
 use crate::Step;
+use crate::events::{Event, RequestOptions, SubmitError};
 use crate::scheduler::Plan;
 
 /// A request's wait in the queue: from its submission to its first step.
@@ -15,10 +19,10 @@ pub(super) struct QueueClock {
 }
 
 impl QueueClock {
-    /// A request submitted now.
-    pub(super) fn new() -> QueueClock {
+    /// A request submitted at `submitted` (by the caller, before the control channel).
+    pub(super) fn new(submitted: Instant) -> QueueClock {
         QueueClock {
-            submitted: Instant::now(),
+            submitted,
             queued: None,
         }
     }
@@ -30,7 +34,20 @@ impl QueueClock {
 }
 
 impl<S: Step> EngineCore<S> {
-    /// Stops the clock of each request at its first step: one clock read a request.
+    /// [`EngineCore::submit_at`], submitted now.
+    pub fn submit(
+        &mut self,
+        id: RequestId,
+        prompt: Vec<u32>,
+        options: RequestOptions,
+        events: UnboundedSender<Event>,
+    ) -> Result<(), SubmitError> {
+        self.submit_at(id, prompt, options, events, Instant::now())
+    }
+
+    /// Stops the clock of each request at its first step: a map lookup per plan entry each
+    /// step, and one clock read per request. A preempted request's wait to be readmitted is not
+    /// queue time (it falls in its prefill or decode time).
     pub(super) fn stamp_queued(&mut self, plan: &Plan) {
         for entry in &plan.entries {
             if let Some(request) = self.requests.get_mut(&entry.id) {

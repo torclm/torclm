@@ -55,6 +55,8 @@ enum Control {
         options: RequestOptions,
         events: UnboundedSender<Event>,
         reply: oneshot::Sender<Result<(), SubmitError>>,
+        /// When the caller submitted it: the wait in this channel is queue time too.
+        submitted: std::time::Instant,
     },
     Cancel(RequestId),
     Shutdown,
@@ -282,6 +284,7 @@ impl EngineHandle {
             options,
             events: events_tx,
             reply: reply_tx,
+            submitted: std::time::Instant::now(),
         };
         Ok((id, control, reply_rx, events_rx))
     }
@@ -483,8 +486,9 @@ fn apply<S: Step>(core: &mut EngineCore<S>, message: Control) -> bool {
             options,
             events,
             reply,
+            submitted,
         } => {
-            let _ = reply.send(core.submit(id, prompt, options, events));
+            let _ = reply.send(core.submit_at(id, prompt, options, events, submitted));
             false
         }
         Control::Cancel(id) => {

@@ -357,7 +357,7 @@ With a key, add `-H "Authorization: Bearer $TORCLM_API_KEY"`. Any OpenAI client 
 | `torclm_num_requests_running`, `torclm_num_requests_waiting` | gauge | requests in the engine's batch, and waiting (or preempted), after its last step |
 | `torclm_kv_cache_usage_perc` | gauge | the KV pool's blocks held by requests, 0 to 1 (cached blocks no request holds count as free) |
 | `torclm_num_preemptions_total` | counter | preemptions |
-| `torclm_prompt_tokens_total`, `torclm_generation_tokens_total` | counter | prompt tokens of ended requests; reply tokens as they arrive |
+| `torclm_prompt_tokens_total`, `torclm_generation_tokens_total` | counter | prompt tokens of ended requests the engine admitted; reply tokens as they arrive |
 | `torclm_prefix_cache_queries_total`, `torclm_prefix_cache_hits_total` | counter | prompt tokens looked up in the [prefix cache](#the-prefix-cache), and found |
 | `torclm_request_success_total{finished_reason}` | counter | requests ended, by `stop`, `length`, `tool_calls`, `error`, `abort` (the client went away) |
 | `torclm_time_to_first_token_seconds` | histogram | arrival to first token |
@@ -393,11 +393,12 @@ scrape_configs:
 
 **Porting a vLLM dashboard.** Replace `vllm:` with `torclm_` in the queries, and `vllm:iteration_tokens_total` with `torclm_iteration_tokens` (a histogram, so its name does not end in `_total`). vLLM's per-engine and model-name labels do not exist here: one server serves one model, named in `torclm_build_info`.
 
-**How the timings are measured.** The engine reads the clock once per request, at the request's first step, and sends that queue wait with the first token. Everything else is measured by the server:
+**How the timings are measured.** The engine handle reads the clock when a request is submitted and the engine thread reads it again at the request's first step; that queue wait (the control channel's wait included) comes with the first token. Everything else is measured by the server:
 - prefill time is the time from submission to first token, minus that queue wait;
 - decode time is the time from the first token to the last;
+- a preempted request's wait to be readmitted is not queue time: it falls in its prefill or decode time;
 - inter-token latency is observed once per token event, not once per engine step, so a burst of accepted speculative tokens shows near-zero gaps;
-- generation tokens are counted as they arrive; prompt tokens and the prefix-cache counters are counted when the request ends (vLLM counts them per step).
+- generation tokens are counted as they arrive; prompt tokens and the prefix-cache counters are counted when the request ends, and only for requests the engine admitted (one aborted while it waited counts in neither; vLLM counts them per step).
 
 `promtool check metrics` runs on the Prometheus text output in CI and must pass with no warnings.
 

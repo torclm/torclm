@@ -175,13 +175,14 @@ impl<S: Step> EngineCore<S> {
     /// numbers when the prompt is empty or leaves no position in the context or the pool
     /// ([`Limits::check_prompt`]), when an id (prompt or forced) is outside the vocabulary, the
     /// sampling settings are out of range, `id` is in use, or the engine failed. `max_tokens` 0
-    /// finishes at once.
-    pub fn submit(
+    /// finishes at once. `submitted` starts its queue clock ([`EngineCore::submit`]: now).
+    pub fn submit_at(
         &mut self,
         id: RequestId,
         prompt: Vec<u32>,
         mut options: RequestOptions,
         events: UnboundedSender<Event>,
+        submitted: std::time::Instant,
     ) -> Result<(), SubmitError> {
         if self.failed {
             return Err(SubmitError::Failed);
@@ -244,7 +245,7 @@ impl<S: Step> EngineCore<S> {
             generated: 0,
             counts: HashMap::new(),
             spec: None,
-            clock: QueueClock::new(),
+            clock: QueueClock::new(submitted),
         };
         request.spec = Speculation::for_request(self.config.spec.as_ref(), &request);
         seq.speculates = request.spec.is_some();
