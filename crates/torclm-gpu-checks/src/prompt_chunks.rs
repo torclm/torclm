@@ -6,7 +6,8 @@
 //! 2,048-row run, bound zero: the ids; the rows of logits of every id (the prompt's last
 //! position and [`IDS`] - 1 decode rows); and the whole KV pool of every layer (the drafter's
 //! included), bit for bit, which holds the K and V of every prompt position (each run is a new
-//! core over the same pool, so the same blocks). Each size runs in the default mode, then with
+//! core over the same pool, so the same blocks; the pool is filled with a sentinel before each
+//! run, so a slot one run leaves unwritten differs). Each size runs in the default mode, then with
 //! the session reproducible. With `--drafter-dir`, the request also speculates with EAGLE-3
 //! (the drafter's prefill runs at the chunk size): ids and pool compared, logits not captured
 //! (a captured row is chosen on the host, which does not speculate). The GEMM tile grid and the
@@ -113,6 +114,9 @@ fn run_alone(
         ..EngineConfig::default()
     };
     config.check().map_err(text)?;
+    // A sentinel in every slot first: a slot this run does not write keeps it, and the pool's
+    // digest then differs from a run that wrote it.
+    session.kv_fill_for_checks(SENTINEL).map_err(text)?;
     // The core checks its `model_rows` against the session's step: a session of
     // `MAX_PROMPT_ROWS_ALONE` rows serves each size through a core of that many rows, with the
     // request's chunk capped by `alone` ([`Limited`]).
@@ -243,6 +247,9 @@ pub fn run(gpu: &Gpu, model_dir: Option<&str>, selected: &dyn Fn(&str) -> bool) 
         }
     }
 }
+
+/// The byte every KV slot holds before a run (BF16 0xA5A5, FP8 code 0xA5, scale 0xA5A5A5A5).
+const SENTINEL: u8 = 0xA5;
 
 /// The drafter's `k` when the request speculates.
 const K: usize = 3;

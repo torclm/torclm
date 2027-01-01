@@ -399,6 +399,13 @@ impl Session<'_> {
         Ok(self.kv.layer_to_host(self.gpu, i)?)
     }
 
+    /// For checks only: every KV layer's pool set to `byte` repeated
+    /// ([`KvCache::fill_for_checks`](torclm_model::KvCache::fill_for_checks)).
+    #[doc(hidden)]
+    pub fn kv_fill_for_checks(&mut self, byte: u8) -> Result<(), EngineError> {
+        Ok(self.kv.fill_for_checks(self.gpu, byte)?)
+    }
+
     /// For checks only: the first padding block (the planned pool's block count).
     #[doc(hidden)]
     pub fn padding_first_block(&self) -> u32 {
