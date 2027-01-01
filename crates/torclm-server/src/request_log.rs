@@ -11,6 +11,7 @@
 //! the request ends or is dropped (its client went away).
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::Request;
@@ -20,6 +21,7 @@ use axum::response::Response;
 use tracing::{Level, debug, info};
 
 use crate::error::HttpError;
+use crate::telemetry::{FinishedReason, RequestEnd, Telemetry};
 
 /// What one request's log line says. Absent fields are left out of the line.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -141,6 +143,7 @@ pub(crate) fn method_word(method: &Method) -> &'static str {
 pub(crate) fn path_word(uri: &Uri) -> &'static str {
     match uri.path() {
         CHAT => CHAT,
+        METRICS => METRICS,
         MODELS => MODELS,
         HEALTH => HEALTH,
         // The name asked for is the client's: never repeated.
@@ -157,10 +160,12 @@ pub(crate) const MODELS: &str = "/v1/models";
 pub(crate) const MODEL: &str = "/v1/models/{model}";
 /// The health route.
 pub(crate) const HEALTH: &str = "/health";
+/// The metrics route.
+pub(crate) const METRICS: &str = "/metrics";
 
-/// The level of a route's line: `/health` is polled, so only `debug`.
+/// The level of a route's line: `/health` and `/metrics` are polled, so only `debug`.
 pub(crate) fn level_of(path: &str) -> Level {
-    if path == HEALTH {
+    if path == HEALTH || path == METRICS {
         Level::DEBUG
     } else {
         Level::INFO
@@ -208,17 +213,28 @@ pub(crate) async fn access_log(request: Request, next: Next) -> Response {
     response
 }
 
-/// A chat completion's log line, from its start to its end.
+/// A chat completion's log line, from its start to its end, and what it records in the metrics
+/// (once the engine accepted it: [`RequestLog::admitted`]).
 pub(crate) struct RequestLog {
     id: String,
     record: RequestRecord,
     started: Instant,
     written: bool,
+    telemetry: Arc<Telemetry>,
+    /// When the engine accepted it; `None` for a request refused before.
+    admitted: Option<Instant>,
+    /// Its wait in the engine's queue, once the engine said (with the first token).
+    queued: Option<Duration>,
+    /// When its first and its latest tokens arrived.
+    first_token: Option<Instant>,
+    last_token: Option<Instant>,
+    /// Tokens already counted in the metrics.
+    tokens_counted: usize,
 }
 
 impl RequestLog {
     /// A request just received. `id` is the `chatcmpl-` id its reply will carry.
-    pub fn new(id: String, method: &Method, uri: &Uri) -> RequestLog {
+    pub fn new(id: String, method: &Method, uri: &Uri, telemetry: Arc<Telemetry>) -> RequestLog {
         let record = RequestRecord {
             id: Some(short_id(&id)),
             method: method_word(method),
@@ -230,6 +246,24 @@ impl RequestLog {
             record,
             started: Instant::now(),
             written: false,
+            telemetry,
+            admitted: None,
+            queued: None,
+            first_token: None,
+            last_token: None,
+            tokens_counted: 0,
+        }
+    }
+
+    /// The engine accepted the request: its end is recorded in the metrics.
+    pub fn admitted(&mut self) {
+        self.admitted.get_or_insert_with(Instant::now);
+    }
+
+    /// Its wait in the engine's queue, when known (the engine sends it with the first token).
+    pub fn queued(&mut self, queued: Option<Duration>) {
+        if queued.is_some() {
+            self.queued = queued;
         }
     }
 
@@ -256,6 +290,15 @@ impl RequestLog {
         self.record.completion_tokens = Some(completion_tokens);
         if completion_tokens > 0 && self.record.ttft.is_none() {
             self.record.ttft = Some(self.started.elapsed());
+        }
+        if self.admitted.is_some() && !self.written && completion_tokens > self.tokens_counted {
+            let now = Instant::now();
+            let gap = self.last_token.map(|last| now.duration_since(last));
+            self.telemetry
+                .tokens(completion_tokens - self.tokens_counted, gap);
+            self.tokens_counted = completion_tokens;
+            self.first_token.get_or_insert(now);
+            self.last_token = Some(now);
         }
     }
 
@@ -307,6 +350,37 @@ impl RequestLog {
         self.written = true;
         self.record.duration = self.started.elapsed();
         self.record.emit(Level::INFO);
+        if let Some(admitted) = self.admitted {
+            self.telemetry.request_ended(&self.end(admitted));
+        }
+    }
+
+    /// What the metrics record of this request's end. The phases follow vLLM's: the queue
+    /// (submission to first step, the engine's clock), the prefill (first step to first token),
+    /// the decode (first token to last).
+    fn end(&self, admitted: Instant) -> RequestEnd {
+        let r = &self.record;
+        let prefill = self.first_token.map(|first| {
+            first
+                .duration_since(admitted)
+                .saturating_sub(self.queued.unwrap_or_default())
+        });
+        let decode = self
+            .first_token
+            .zip(self.last_token)
+            .map(|(first, last)| last.duration_since(first));
+        RequestEnd {
+            reason: r.finish.map(FinishedReason::of_log_word),
+            prompt_tokens: r.prompt_tokens.unwrap_or(0),
+            completion_tokens: r.completion_tokens.unwrap_or(0),
+            cached_tokens: r.cached_tokens,
+            e2e: r.duration,
+            ttft: r.ttft,
+            queued: self.queued,
+            prefill,
+            decode,
+            spec: r.spec.clone(),
+        }
     }
 }
 

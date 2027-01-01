@@ -460,6 +460,7 @@ impl EngineInbox {
             stats.steps += 1;
             stats.rows += report.rows as u64;
             stats.peak_rows = stats.peak_rows.max(report.rows);
+            stats.count_step_rows(report.rows);
             stats.preemptions += report.preempted.len() as u64;
             stats.cached_tokens += report.cached.iter().map(|&(_, n)| n as u64).sum::<u64>();
         }
@@ -468,6 +469,8 @@ impl EngineInbox {
         stats.referenced_blocks = core.referenced_blocks();
         stats.evictions = core.evictions();
         stats.total_blocks = core.total_blocks();
+        stats.running = core.running();
+        stats.waiting = core.waiting();
     }
 }
 

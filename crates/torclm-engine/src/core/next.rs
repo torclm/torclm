@@ -111,6 +111,11 @@ fn emit(
         top_logprobs,
         logits,
         cached_tokens,
+        queued: if index == 0 {
+            request.clock.queued()
+        } else {
+            None
+        },
     });
     if sent.is_err() {
         // Nobody listens: a cancel.

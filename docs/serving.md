@@ -135,6 +135,7 @@ OpenAI's Chat Completions, as published in OpenAI's API reference (`crates/torcl
 - `GET /v1/models/{model}`: OpenAI's "retrieve model": the same model object when `{model}` is the served name (a name with a `/`, such as `Qwen/Qwen3-8B`, is the rest of the path), else a 404 with `code` `model_not_found` and `param` `model`.
 - `GET /v1/engine/describe`: what the engine runs, as built at start-up: the model, its modules with their roles (embedding, backbone, head, drafter), each projection's weight format, activations and kernels, the precision, how decode steps launch, the memory plan and the limits. It exposes the machine's memory figures (total, `MemAvailable`, usable, the plan's bytes) and the device's name: it sits behind `--api-key` (`TORCLM_API_KEY`) like every `/v1/` route, and without a key it is as open as `/v1/models`. A strong `ETag` (`If-None-Match` answers 304). Format and JSON Schema: [engine description, version 1](spec/describe/README.md).
 - `GET /health`: 200, or 503 once the engine failed.
+- `GET /metrics`: counts and timings for Prometheus ([Metrics](#metrics)).
 
 **Honoured**: `messages` (system, user, assistant, tool; content as a string or an array of text parts), `model` (echoed), `max_tokens` and `max_completion_tokens`, `stop` (up to 4 strings of at most 256 bytes; found on the text, wherever the tokens cut it, and never shown even in part), `stream`, `stream_options.include_usage`, `temperature`, `top_p`, `top_k`, `presence_penalty` and `frequency_penalty` (in [−2, 2]), `seed`, `cache_salt` ([prefix cache](#the-prefix-cache)), `tools` and `tool_choice` `auto` or `none` (passed to the chat template; the reply's reasoning and calls are parsed, see [below](#reasoning-and-tool-calls)), `chat_template_kwargs.enable_thinking`. **Accepted because they change nothing**: `n: 1`, `logprobs: false`, `top_logprobs: 0`, `response_format` of type `text`, `user`, `metadata`, `store`, `parallel_tool_calls`, an empty `logit_bias`. **Refused with a 400 naming the field**: anything else, including an unknown field, `n: 2`, `logprobs: true`, a non-empty `logit_bias`, a JSON schema, a forced tool, an image part, a duplicated key. A body over 2 MiB is a 413, a POST that is not `Content-Type: application/json` a 415.
 
@@ -163,7 +164,7 @@ Qwen3 writes its reasoning between `<think>` and `</think>` and each function ca
 The calibration's hard rule: a local engine is not a public service by accident.
 
 - **Loopback by default.** `torclm serve` listens on `127.0.0.1:8000` unless `--host` and `--port` say otherwise. The socket is bound before the model loads, so a busy port is refused at once.
-- **An optional key.** With `TORCLM_API_KEY` set (better than `--api-key`, which shows in the process list), every `/v1/` route needs `Authorization: Bearer <key>` (RFC 6750), else 401; `/health` stays open. The server keeps only the SHA-256 digest of its key and compares digests in constant time. Use a long random key.
+- **An optional key.** With `TORCLM_API_KEY` set (better than `--api-key`, which shows in the process list), every `/v1/` route needs `Authorization: Bearer <key>` (RFC 6750), else 401; `/health` and `/metrics` stay open ([Metrics](#metrics)). The server keeps only the SHA-256 digest of its key and compares digests in constant time. Use a long random key.
 - **The `Host` header is checked on every route**, against DNS rebinding (a web page whose name is made to resolve to this machine is same-origin with the server, so CORS does not protect it, but its requests still carry its own name): only loopback names and addresses, the `--host` address (any IP literal when listening on all addresses) and names given with `--allowed-host` pass; anything else is a 403.
 - **No CORS**, and a POST must be `Content-Type: application/json`, so a web page cannot post to the server without the browser asking first, a question nothing here answers.
 - **Limits**: bodies of at most 2 MiB; at most 128 connections open at once (more wait to be accepted until one closes); parsing, rendering and tokenizing for at most one request per CPU thread at once (more wait for a turn); at most 4 stop strings of 256 bytes; the context cap per request; `max_tokens` is clamped to the context and nothing is allocated from it.
@@ -341,9 +342,56 @@ With a key, add `-H "Authorization: Bearer $TORCLM_API_KEY"`. Any OpenAI client 
 
 - **Start-up**: `opening model`, the memory plan (weights, KV pool, workspace, the memory kept for the system, what is usable), a line at each tenth of the weights, `weights loaded` with its speed, each later step that takes 0.1 s or more (the device memory probe, the kernel modules, the KV pool and workspace), then `ready in` the seconds since the model opened.
 - **A model from the hub**, before start-up: `model <id> at <commit> (cache)`, or for a download `looking up <id> at <revision> on <endpoint>`, `<id> at <commit>: <n> files, <size> (<size> to download)`, `downloading <file> (<size>)` (or `<file>: in the cache`), `<file> 30% (1.2 / 3.9 GB)` at each tenth of a file over 100 MiB, then `model <id> at <commit> (downloaded)`, each with the snapshot `folder`.
-- **One `request` line when a request ends**: finished, failed, refused or cancelled (its client went away). `id` is the first eight hex digits of the `chatcmpl-` id the reply carries; `status` is the HTTP status (`-` when no response was sent: a client that left a JSON request); `stream` says whether the reply is streamed; `prompt_tokens` and `completion_tokens` count tokens, and `cached` the prompt tokens taken from the [prefix cache](#the-prefix-cache) (absent when the request ended before the engine said); `ttft_ms` is the time from the request's arrival to its first token; `duration_ms` is its whole time; `tok_s` is the tokens after the first per second of decoding (the time after the first token); `finish` is the reply's own `finish_reason` (`stop`, `length`, `tool_calls`), or `cancelled` or `error`. A refused request (400, 401, 403, 404, 413, 415, 503) has no token fields, and a 400 names the field at fault in `param`. A streamed reply's status is the 200 it began with, so one that fails midway says `finish=error`. `/v1/models` is logged like any request, and a retrieve as `path=/v1/models/{model}` (never the name asked for); `/health` only at `debug`.
+- **One `request` line when a request ends**: finished, failed, refused or cancelled (its client went away). `id` is the first eight hex digits of the `chatcmpl-` id the reply carries; `status` is the HTTP status (`-` when no response was sent: a client that left a JSON request); `stream` says whether the reply is streamed; `prompt_tokens` and `completion_tokens` count tokens, and `cached` the prompt tokens taken from the [prefix cache](#the-prefix-cache) (absent when the request ended before the engine said); `ttft_ms` is the time from the request's arrival to its first token; `duration_ms` is its whole time; `tok_s` is the tokens after the first per second of decoding (the time after the first token); `finish` is the reply's own `finish_reason` (`stop`, `length`, `tool_calls`), or `cancelled` or `error`. A refused request (400, 401, 403, 404, 413, 415, 503) has no token fields, and a 400 names the field at fault in `param`. A streamed reply's status is the 200 it began with, so one that fails midway says `finish=error`. `/v1/models` is logged like any request, and a retrieve as `path=/v1/models/{model}` (never the name asked for); `/health` and `/metrics` only at `debug`.
 - **Never logged**: a prompt, a reply, an error message (it can quote the client's values), a header (so never the key or the `Host`), a query string, or a path or method that is not one of this server's own (those are `other`).
 - **Level**: `--log-level error|warn|info|debug|trace` (default `info`), before or after the command. The `RUST_LOG` environment variable, in the standard `tracing` filter syntax (for example `RUST_LOG=torclm_server=debug,info`), wins over the flag when it is set. A filter that names only one crate (`RUST_LOG=torclm_server=debug`) hides every other crate's lines, the start-up ones included: write `RUST_LOG=info,torclm_server=debug` to keep them. Colour is used only when standard error is a terminal.
+
+## Metrics
+
+`GET /metrics` serves the server's counts and timings in the Prometheus text format (`text/plain; version=0.0.4`), or in OpenMetrics text (`application/openmetrics-text; version=1.0.0`) when the scraper's `Accept` prefers it, as Prometheus's does. It is written with `prometheus-client`, the Prometheus project's Rust client (`crates/torclm-server/src/telemetry/`).
+
+**Names.** vLLM's, with `torclm:` in place of `vllm:` where the meaning is the same, and vLLM's bucket bounds, so a dashboard made for vLLM reads ours after a rename:
+
+| Family | Type | What |
+| --- | --- | --- |
+| `torclm:num_requests_running`, `torclm:num_requests_waiting` | gauge | requests in the engine's batch, and waiting (or preempted), after its last step |
+| `torclm:kv_cache_usage_perc` | gauge | the KV pool's blocks held by requests, 0 to 1 (cached blocks no request holds count as free) |
+| `torclm:num_preemptions_total` | counter | preemptions |
+| `torclm:prompt_tokens_total`, `torclm:generation_tokens_total` | counter | prompt tokens of ended requests; reply tokens as they arrive |
+| `torclm:prefix_cache_queries_total`, `torclm:prefix_cache_hits_total` | counter | prompt tokens looked up in the [prefix cache](#the-prefix-cache), and found |
+| `torclm:request_success_total{finished_reason}` | counter | requests ended, by `stop`, `length`, `tool_calls`, `error`, `abort` (the client went away) |
+| `torclm:time_to_first_token_seconds` | histogram | arrival to first token |
+| `torclm:inter_token_latency_seconds` | histogram | between a reply's successive token events |
+| `torclm:e2e_request_latency_seconds` | histogram | arrival to end |
+| `torclm:request_queue_time_seconds` | histogram | submission to the engine's first step of the request |
+| `torclm:request_prefill_time_seconds` | histogram | first step to first token |
+| `torclm:request_decode_time_seconds` | histogram | first token to last |
+| `torclm:request_inference_time_seconds` | histogram | prefill and decode |
+| `torclm:request_prompt_tokens`, `torclm:request_generation_tokens` | histogram | tokens of each request (1-2-5 bounds up to the context) |
+| `torclm:iteration_tokens_total` | histogram | rows computed by each engine step |
+| `torclm:spec_draft_tokens_total`, `torclm:spec_accepted_tokens_total` | counter | drafts checked and kept ([speculative decoding](#speculative-decoding)) |
+| `torclm:events_readers`, `torclm:events_dropped_total`, `torclm:otlp_dropped_total` | gauge, counter | the event stream and the OpenTelemetry export (0 until they exist) |
+| `torclm:build_info{version,commit,model,precision}` | gauge | 1; the release, the commit built from, the served name and the precision |
+
+Requests refused before the engine took them (a 400, 401, 413, ...) are in none of them. The engine's own counts are read when Prometheus scrapes; the engine thread records nothing for the metrics but one clock read a request, at its first step.
+
+**Open, as vLLM's.** `/metrics` needs no key, even when `TORCLM_API_KEY` is set, and answers only requests that pass the `Host` check. It holds counts and timings only: no label or value carries a prompt, a reply, a key, a client's address or the name a client asked for (the labels are Rust types with a fixed set of values; `build_info`'s are the operator's own). Load and timing still say something about use, so **when the server is reachable beyond your machine, block `/metrics` at the reverse proxy or firewall** and let Prometheus reach it another way. With nginx, for example:
+
+```nginx
+location = /metrics { deny all; }
+location / { proxy_pass http://127.0.0.1:8000; }
+```
+
+If the proxy in front asks for a token, Prometheus can send one (`authorization: {credentials: ...}` in its scrape config).
+
+```yaml
+scrape_configs:
+  - job_name: torclm
+    static_configs:
+      - targets: ["127.0.0.1:8000"]
+```
+
+`promtool check metrics` runs on the output in CI. It reports two naming notes by design: the names contain `:` (vLLM's convention, kept so dashboards carry over), and `iteration_tokens_total` is a histogram whose name ends in `_total` (vLLM's name); CI fails on anything else.
 
 ## Precision
 

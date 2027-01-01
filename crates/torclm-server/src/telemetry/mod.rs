@@ -1,0 +1,204 @@
+//! The server's telemetry: one recording point ([`Telemetry`]) that the request log feeds when a
+//! request's tokens arrive and when it ends, and `GET /metrics`, which encodes it.
+//!
+//! Only counts and timings are recorded, never a request's text: the recording methods take
+//! numbers, durations and a closed set of reasons ([`FinishedReason`]). The engine's own counts
+//! (running, waiting, KV cache use, preemptions, rows a step) are read at each scrape from
+//! [`torclm_engine::EngineHandle::stats`]; the engine thread records nothing for the metrics.
+
+mod prometheus;
+
+use std::time::Duration;
+
+use axum::http::HeaderMap;
+use axum::http::header::ACCEPT;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::registry::Registry;
+use torclm_engine::{EngineHandle, SpecStats};
+
+pub use prometheus::{BuildInfo, FinishedReason, OPENMETRICS_TEXT, PROMETHEUS_TEXT};
+use prometheus::{Families, FinishLabel};
+
+/// The server's metrics: the registry `/metrics` encodes and the families the server records
+/// into. Shared by every request ([`crate::AppState`] holds it in an `Arc`).
+#[derive(Debug)]
+pub struct Telemetry {
+    registry: Registry,
+    families: Families,
+}
+
+/// What a request's end records: its counts, why it ended, and its phases' times.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct RequestEnd {
+    /// Why it ended (`None`: the server never answered it, not counted as a success).
+    pub reason: Option<FinishedReason>,
+    /// Tokens of its prompt.
+    pub prompt_tokens: usize,
+    /// Tokens generated.
+    pub completion_tokens: usize,
+    /// Prompt tokens the prefix cache held, once the engine said.
+    pub cached_tokens: Option<usize>,
+    /// From its arrival to its end.
+    pub e2e: Duration,
+    /// From its arrival to its first token, when one came.
+    pub ttft: Option<Duration>,
+    /// Its wait in the engine's queue (submission to first step), once the engine said.
+    pub queued: Option<Duration>,
+    /// From its first step to its first token, when one came.
+    pub prefill: Option<Duration>,
+    /// From its first token to its last, when one came.
+    pub decode: Option<Duration>,
+    /// Speculative decoding's counts, for a request that speculated.
+    pub spec: Option<SpecStats>,
+}
+
+impl Telemetry {
+    /// The metrics of a server over `engine`; `build` is stated by `torclm:build_info`, and
+    /// `max_model_len` bounds the token-count histograms (as vLLM's).
+    pub fn new(engine: EngineHandle, build: BuildInfo, max_model_len: usize) -> Telemetry {
+        let (registry, families) = prometheus::registry(engine, build, max_model_len);
+        Telemetry { registry, families }
+    }
+
+    /// The exposition, and its `Content-Type`: OpenMetrics text when the request's `Accept`
+    /// prefers it, else the Prometheus text format (0.0.4).
+    pub fn encode(&self, headers: &HeaderMap) -> (String, &'static str) {
+        let mut out = String::new();
+        if prefers_openmetrics(headers) {
+            // Writing to a `String` cannot fail; our collector returns only the writer's errors.
+            let _ = prometheus_client::encoding::text::encode(&mut out, &self.registry);
+            (out, OPENMETRICS_TEXT)
+        } else {
+            let _ = prometheus_client::encoding::prometheus_text::encode(&mut out, &self.registry);
+            (out, PROMETHEUS_TEXT)
+        }
+    }
+
+    /// `n` new tokens of a reply arrived, `gap` after the reply's previous ones (`None` for the
+    /// first).
+    pub(crate) fn tokens(&self, n: usize, gap: Option<Duration>) {
+        self.families.generation_tokens.inc_by(n as u64);
+        if let Some(gap) = gap {
+            self.families.inter_token_latency.observe(gap.as_secs_f64());
+        }
+    }
+
+    /// A request the engine accepted ended.
+    pub(crate) fn request_ended(&self, end: &RequestEnd) {
+        let f = &self.families;
+        f.prompt_tokens.inc_by(end.prompt_tokens as u64);
+        f.prefix_cache_queries.inc_by(end.prompt_tokens as u64);
+        if let Some(cached) = end.cached_tokens {
+            f.prefix_cache_hits.inc_by(cached as u64);
+        }
+        if let Some(reason) = end.reason {
+            f.request_success
+                .get_or_create(&FinishLabel {
+                    finished_reason: reason,
+                })
+                .inc();
+        }
+        if let Some(spec) = &end.spec {
+            f.spec_draft_tokens.inc_by(spec.drafted as u64);
+            f.spec_accepted_tokens.inc_by(spec.accepted as u64);
+        }
+        f.request_prompt_tokens.observe(end.prompt_tokens as f64);
+        f.request_generation_tokens
+            .observe(end.completion_tokens as f64);
+        f.e2e_request_latency.observe(end.e2e.as_secs_f64());
+        if let Some(ttft) = end.ttft {
+            f.time_to_first_token.observe(ttft.as_secs_f64());
+        }
+        if let Some(queued) = end.queued {
+            f.request_queue_time.observe(queued.as_secs_f64());
+        }
+        if let Some(prefill) = end.prefill {
+            f.request_prefill_time.observe(prefill.as_secs_f64());
+        }
+        if let Some(decode) = end.decode {
+            f.request_decode_time.observe(decode.as_secs_f64());
+        }
+        if let (Some(prefill), Some(decode)) = (end.prefill, end.decode) {
+            f.request_inference_time
+                .observe((prefill + decode).as_secs_f64());
+        }
+    }
+
+    /// Readers of the engine event stream (set by the event stream, 0 until it exists).
+    pub fn events_readers(&self) -> &Gauge {
+        &self.families.events_readers
+    }
+
+    /// Engine events lagging readers missed.
+    pub fn events_dropped(&self) -> &Counter {
+        &self.families.events_dropped
+    }
+
+    /// OpenTelemetry spans dropped for a full export queue.
+    pub fn otlp_dropped(&self) -> &Counter {
+        &self.families.otlp_dropped
+    }
+}
+
+/// Whether `Accept` prefers OpenMetrics text to the Prometheus text format: its `q` is above 0
+/// and at least that of `text/plain` (or of `*/*` when `text/plain` is not named). Prometheus
+/// sends both with weights; a client that names neither gets the Prometheus text format.
+///
+/// Written here (a few lines) rather than taken from a crate: the server's dependencies have no
+/// content negotiation, and only these two media types are chosen between.
+fn prefers_openmetrics(headers: &HeaderMap) -> bool {
+    let (mut openmetrics, mut text, mut any) = (0.0f32, None, 0.0f32);
+    for value in headers.get_all(ACCEPT) {
+        let Ok(value) = value.to_str() else { continue };
+        for range in value.split(',') {
+            let mut parts = range.split(';');
+            let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            let q = parts
+                .filter_map(|p| p.trim().strip_prefix("q="))
+                .find_map(|q| q.trim().parse::<f32>().ok())
+                .unwrap_or(1.0);
+            match media.as_str() {
+                "application/openmetrics-text" => openmetrics = openmetrics.max(q),
+                "text/plain" => text = Some(text.unwrap_or(0.0f32).max(q)),
+                "*/*" => any = any.max(q),
+                _ => {}
+            }
+        }
+    }
+    openmetrics > 0.0 && openmetrics >= text.unwrap_or(any)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    fn accept(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn accept_picks_openmetrics_only_when_preferred() {
+        assert!(!prefers_openmetrics(&HeaderMap::new()));
+        assert!(!prefers_openmetrics(&accept("text/plain")));
+        assert!(!prefers_openmetrics(&accept("*/*")));
+        assert!(prefers_openmetrics(&accept("application/openmetrics-text")));
+        // Prometheus 3's scrape header.
+        assert!(prefers_openmetrics(&accept(
+            "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.5,\
+             application/openmetrics-text;version=0.0.1;q=0.4,\
+             text/plain;version=1.0.0;escaping=allow-utf-8;q=0.3,\
+             text/plain;version=0.0.4;q=0.2,*/*;q=0.1"
+        )));
+        assert!(!prefers_openmetrics(&accept(
+            "application/openmetrics-text;q=0.2,text/plain;q=0.9"
+        )));
+        assert!(!prefers_openmetrics(&accept(
+            "application/openmetrics-text;q=0"
+        )));
+    }
+}

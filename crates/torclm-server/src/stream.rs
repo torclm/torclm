@@ -173,6 +173,7 @@ impl ReplyStream {
                 completion_tokens,
                 cached_tokens,
             } => {
+                self.log.queued(self.reply.queued());
                 self.log.cached(Some(cached_tokens));
                 self.log.spec(self.reply.spec());
                 self.guard.ended(ending);
@@ -273,6 +274,7 @@ impl Stream for ReplyStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(event) => {
                     this.on_event(event);
+                    this.log.queued(this.reply.queued());
                     let (prompt, completion) =
                         (this.reply.prompt_tokens(), this.reply.completion_tokens());
                     this.log.counts(prompt, completion);

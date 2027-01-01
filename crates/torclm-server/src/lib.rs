@@ -22,6 +22,8 @@
 //! still carry its own name): only loopback names and addresses, the configured address, any
 //! IP literal when listening on all addresses, and the names given in
 //! [`ServerConfig::allowed_hosts`] pass; anything else is a 403.
+//! `GET /metrics` serves counts and timings in the Prometheus text format (OpenMetrics text when
+//! asked): open, without the key (as vLLM's), behind the same `Host` check; never a request's text.
 //! Each request writes one line to standard error: its id, the token counts, the finish reason
 //! and the seconds, or the status and the field at fault. Never a prompt, a completion, a key,
 //! or an error message (a message can quote the client's values).
@@ -40,6 +42,7 @@ mod reply_limit;
 mod request_log;
 mod routes;
 mod stream;
+mod telemetry;
 
 use std::fmt;
 use std::future::{Future, IntoFuture};
@@ -60,6 +63,7 @@ pub use describe::{
     DOCUMENT_TYPE, DescribeFacts, DeviceFacts, EngineDescription, MemoryFacts, SCHEMA_VERSION,
 };
 pub use reply::{Ending, Outcome, Reply};
+pub use telemetry::{BuildInfo, FinishedReason, Telemetry};
 
 /// The default body limit: 2 MiB. A prompt at the 32,768-token context cap is about 130 to 200 KB
 /// of text, so this leaves ample room for a long conversation and its tool schemas, while a body
@@ -234,6 +238,8 @@ pub struct AppState {
     started: u64,
     /// `GET /v1/engine/describe`'s document (`None`: the route answers 404).
     description: Option<Arc<describe::Described>>,
+    /// The metrics `GET /metrics` serves, recorded as requests end.
+    pub telemetry: Arc<Telemetry>,
 }
 
 impl AppState {
@@ -246,7 +252,19 @@ impl AppState {
         eos: Vec<u32>,
     ) -> AppState {
         let prompt_permits = Arc::new(tokio::sync::Semaphore::new(config.prompt_workers.max(1)));
+        let build = BuildInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            commit: "unknown".to_string(),
+            model: config.served_model_name.clone(),
+            precision: "unknown".to_string(),
+        };
+        let telemetry = Arc::new(Telemetry::new(
+            engine.clone(),
+            build,
+            engine.limits().bound(),
+        ));
         AppState {
+            telemetry,
             engine,
             text,
             config: Arc::new(config),
@@ -262,6 +280,25 @@ impl AppState {
     /// The state with the engine's description, served at `GET /v1/engine/describe`.
     pub fn with_description(mut self, description: &EngineDescription) -> AppState {
         self.description = Some(Arc::new(describe::Described::new(description)));
+        self
+    }
+}
+
+impl AppState {
+    /// This state, with `torclm:build_info` naming the commit built from and the precision
+    /// served (both `unknown` otherwise). Call before serving: the metrics start again empty.
+    pub fn with_build_info(mut self, commit: Option<&str>, precision: &str) -> AppState {
+        let build = BuildInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            commit: commit.unwrap_or("unknown").to_string(),
+            model: self.config.served_model_name.clone(),
+            precision: precision.to_string(),
+        };
+        self.telemetry = Arc::new(Telemetry::new(
+            self.engine.clone(),
+            build,
+            self.engine.limits().bound(),
+        ));
         self
     }
 }
