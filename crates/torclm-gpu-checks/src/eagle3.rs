@@ -95,7 +95,11 @@ fn options() -> SessionOptions {
 
 /// The drafter in `drafter_dir` checked against the model, its embedding the target's when
 /// `shared` (and the target's is BF16 of its shape), its own otherwise.
-fn drafter(model_dir: &Path, drafter_dir: &Path, shared: bool) -> Result<Eagle3Checkpoint, String> {
+pub(crate) fn drafter(
+    model_dir: &Path,
+    drafter_dir: &Path,
+    shared: bool,
+) -> Result<Eagle3Checkpoint, String> {
     let family = torclm_families::open(model_dir).map_err(text)?;
     let ckpt = Checkpoint::open(model_dir).map_err(text)?;
     let embed = if shared {

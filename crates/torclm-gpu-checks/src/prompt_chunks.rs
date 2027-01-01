@@ -1,12 +1,17 @@
 //! `prompt_chunk_sizes_equal_bits` (0.9.0 W2, Review Focus 1): a request alone computes the same
 //! bits whatever the prompt chunk it gets. One session whose step holds
-//! [`MAX_PROMPT_ROWS_ALONE`] rows, in the run's mode; one greedy request of a 32,000-token prompt
-//! alone on an [`EngineCore`] whose `prompt_rows_alone` is 2,048 (0.8.0's chunks), 4,096 and
-//! 8,192 (`step_rows` 2,048 each time), [`IDS`] ids each, every row of logits captured. Every
-//! logit of every position must have the bits of the 2,048-row run (bound zero), and the ids
-//! with them. The GEMM tile grid and the deep-K choice depend on a step's rows; prompt attention
-//! must not depend on how the prompt was cut. Runs only when `--only` names it (a 32K prompt
-//! three times, about a minute and a half).
+//! [`MAX_PROMPT_ROWS_ALONE`] rows, in the run's precision (`--exact` included); one greedy
+//! request of a 32,000-token prompt alone on an [`EngineCore`] whose `prompt_rows_alone` is
+//! 2,048 (0.8.0's chunks), 4,096 and 8,192 (`step_rows` 2,048 each time). Compared with the
+//! 2,048-row run, bound zero: the ids; the rows of logits of every id (the prompt's last
+//! position and [`IDS`] - 1 decode rows); and the whole KV pool of every layer (the drafter's
+//! included), bit for bit, which holds the K and V of every prompt position (each run is a new
+//! core over the same pool, so the same blocks). Each size runs in the default mode, then with
+//! the session reproducible. With `--drafter-dir`, the request also speculates with EAGLE-3
+//! (the drafter's prefill runs at the chunk size): ids and pool compared, logits not captured
+//! (a captured row is chosen on the host, which does not speculate). The GEMM tile grid and the
+//! deep-K choice depend on a step's rows; nothing the request computes may. Runs only when
+//! `--only` names it.
 
 use std::path::Path;
 use std::time::Instant;
@@ -14,9 +19,11 @@ use std::time::Instant;
 use tokio::sync::mpsc::unbounded_channel;
 use torclm_engine::bench::Borrowed;
 use torclm_engine::{
-    EngineConfig, EngineCore, Event, MAX_PROMPT_ROWS_ALONE, RequestOptions, Session, SessionOptions,
+    EngineConfig, EngineCore, Event, MAX_PROMPT_ROWS_ALONE, RequestOptions, Session,
+    SessionOptions, SpecConfig,
 };
 use torclm_gpu::{DEFAULT_HOST_RESERVE_BYTES, Gpu};
+use torclm_model::KvHost;
 use torclm_model::RequestId;
 
 use crate::kit::splitmix;
@@ -52,13 +59,57 @@ struct Run {
     ids: Vec<u32>,
     logits: Vec<Vec<f32>>,
     steps: usize,
+    /// A digest of each KV layer's pool after the run.
+    kv: Vec<u64>,
+}
+
+/// FNV-1a over `bytes`, from `h`.
+fn fnv(h: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(h, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// A digest of every KV layer of `session`'s pool (the drafter's layer last, when there is one).
+fn kv_digests(session: &Session<'_>) -> Result<Vec<u64>, String> {
+    let layers =
+        session.shape().layers + usize::from(torclm_engine::Step::draft_head(session).is_some());
+    (0..layers)
+        .map(|i| {
+            let h = 0xcbf2_9ce4_8422_2325;
+            Ok(match session.kv_layer_to_host(i).map_err(text)? {
+                KvHost::Bf16 { k, v } => {
+                    let h = k.iter().fold(h, |h, x| fnv(h, &x.to_le_bytes()));
+                    v.iter().fold(h, |h, x| fnv(h, &x.to_le_bytes()))
+                }
+                KvHost::Fp8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                } => {
+                    let h = fnv(fnv(h, &k), &v);
+                    k_scales
+                        .iter()
+                        .chain(&v_scales)
+                        .fold(h, |h, x| fnv(h, &x.to_bits().to_le_bytes()))
+                }
+            })
+        })
+        .collect()
 }
 
 /// `prompt` alone, greedy, on a core whose request alone gets `alone` rows.
-fn run_alone(session: &mut Session<'_>, prompt: &[u32], alone: usize) -> Result<Run, String> {
+fn run_alone(
+    session: &mut Session<'_>,
+    prompt: &[u32],
+    alone: usize,
+    spec: Option<&SpecConfig>,
+) -> Result<Run, String> {
     let config = EngineConfig {
         max_running: 1,
         prompt_rows_alone: alone,
+        spec: spec.cloned(),
         ..EngineConfig::default()
     };
     config.check().map_err(text)?;
@@ -69,7 +120,7 @@ fn run_alone(session: &mut Session<'_>, prompt: &[u32], alone: usize) -> Result<
     let (tx, mut rx) = unbounded_channel();
     let options = RequestOptions {
         max_tokens: Some(IDS),
-        capture_logits: true,
+        capture_logits: spec.is_none(),
         ..RequestOptions::default()
     };
     core.submit(RequestId(1), prompt.to_vec(), options, tx)
@@ -78,6 +129,7 @@ fn run_alone(session: &mut Session<'_>, prompt: &[u32], alone: usize) -> Result<
         ids: Vec::new(),
         logits: Vec::new(),
         steps: 0,
+        kv: Vec::new(),
     };
     while !core.is_idle() {
         if out.steps == 1000 {
@@ -89,8 +141,10 @@ fn run_alone(session: &mut Session<'_>, prompt: &[u32], alone: usize) -> Result<
             match event {
                 Event::Token { id, logits, .. } => {
                     out.ids.push(id);
-                    out.logits
-                        .push(logits.ok_or("a token came without its logits")?);
+                    if spec.is_none() {
+                        out.logits
+                            .push(logits.ok_or("a token came without its logits")?);
+                    }
                 }
                 Event::Finished { .. } => {}
                 Event::Error(e) => return Err(e.to_string()),
@@ -100,6 +154,8 @@ fn run_alone(session: &mut Session<'_>, prompt: &[u32], alone: usize) -> Result<
     if out.ids.len() != IDS {
         return Err(format!("{} ids, {IDS} asked", out.ids.len()));
     }
+    drop(core);
+    out.kv = kv_digests(session)?;
     Ok(out)
 }
 
@@ -142,6 +198,28 @@ impl torclm_engine::Step for Limited<'_, '_> {
     fn vocab(&self) -> usize {
         self.0.vocab()
     }
+
+    fn draft_head(&self) -> Option<torclm_engine::spec::DraftLimits> {
+        self.0.draft_head()
+    }
+
+    fn draft(
+        &mut self,
+        pass: &torclm_engine::spec::DraftPass,
+    ) -> Result<Vec<Option<u32>>, torclm_engine::EngineError> {
+        self.0.draft(pass)
+    }
+
+    fn draft_chain(
+        &mut self,
+        rows: &[torclm_model::draft::ChainRow],
+    ) -> Result<Option<Vec<Vec<Option<u32>>>>, torclm_engine::EngineError> {
+        self.0.draft_chain(rows)
+    }
+
+    fn draft_chain_on(&self) -> bool {
+        self.0.draft_chain_on()
+    }
 }
 
 /// Runs the check when `--only` names it (`selected`), on `--model-dir`'s checkpoint (refused
@@ -166,7 +244,11 @@ pub fn run(gpu: &Gpu, model_dir: Option<&str>, selected: &dyn Fn(&str) -> bool) 
     }
 }
 
-/// Runs the check on the checkpoint in `model_dir`.
+/// The drafter's `k` when the request speculates.
+const K: usize = 3;
+
+/// Runs the check on the checkpoint in `model_dir`, with the EAGLE-3 drafter of `--drafter-dir`
+/// when given.
 pub fn check(gpu: &Gpu, model_dir: &Path) -> Result<(), String> {
     let options = SessionOptions {
         context: PROMPT + 64,
@@ -178,44 +260,94 @@ pub fn check(gpu: &Gpu, model_dir: &Path) -> Result<(), String> {
         precision: crate::precision(),
         launch: crate::launch_options(),
     };
+    let drafter_dir = crate::args::arg_value("--drafter-dir");
+    let drafter = match &drafter_dir {
+        Some(d) => Some(crate::eagle3::drafter(model_dir, Path::new(d), true)?),
+        None => None,
+    };
+    let spec = drafter_dir.as_ref().map(|d| SpecConfig::Eagle3 {
+        model: d.clone(),
+        k: K,
+        draft_weights: crate::args::draft_weights(),
+    });
     let family = torclm_families::open(model_dir).map_err(text)?;
-    let mut session = Session::open(gpu, model_dir, family, &options).map_err(text)?;
+    let mut session = Session::open_with_drafter(
+        gpu,
+        model_dir,
+        family,
+        &options,
+        drafter.as_ref(),
+        &mut |_| {},
+    )
+    .map_err(text)?;
     let prompt = prompt();
     let mut lines = Vec::new();
-    let mut reference: Option<Run> = None;
-    for alone in SIZES {
-        let started = Instant::now();
-        let got = run_alone(&mut session, &prompt, alone)?;
-        let seconds = started.elapsed().as_secs_f64();
-        if let Some(r) = &reference {
-            for (i, (x, y)) in r.logits.iter().zip(&got.logits).enumerate() {
-                let differing = x
-                    .iter()
-                    .zip(y)
-                    .filter(|(p, q)| p.to_bits() != q.to_bits())
-                    .count();
-                if differing > 0 || x.len() != y.len() {
-                    return Err(format!(
-                        "chunks of {alone} rows: id {i}'s logits differ from 2,048-row chunks' \
-                         in {differing} of {} values",
-                        x.len()
-                    ));
-                }
+    for reproducible in [false, true] {
+        session.set_reproducible(reproducible);
+        let mode = if reproducible {
+            "reproducible"
+        } else {
+            "default"
+        };
+        let mut reference: Option<Run> = None;
+        for alone in SIZES {
+            let started = Instant::now();
+            let got = run_alone(&mut session, &prompt, alone, spec.as_ref())?;
+            let seconds = started.elapsed().as_secs_f64();
+            if let Some(r) = &reference {
+                compare(r, &got).map_err(|e| format!("{mode}, chunks of {alone} rows: {e}"))?;
             }
-            if r.ids != got.ids {
-                return Err(format!("chunks of {alone} rows: other ids"));
+            lines.push(format!(
+                "{mode} {alone} rows: {} steps, {seconds:.2} s",
+                got.steps
+            ));
+            if reference.is_none() {
+                reference = Some(got);
             }
-        }
-        lines.push(format!("{alone} rows: {} steps, {seconds:.2} s", got.steps));
-        if reference.is_none() {
-            reference = Some(got);
         }
     }
     println!(
-        "INFO {NAME}: {}, {PROMPT}-token prompt alone, {IDS} ids, every logit equal bit for bit \
-         ({})",
+        "INFO {NAME}: {}{}, {PROMPT}-token prompt alone, {IDS} ids; equal bit for bit to 2,048-row \
+         chunks: ids, {}every KV layer's whole pool ({})",
         session.precision().line(),
+        if spec.is_some() {
+            format!(", EAGLE-3 k {K}")
+        } else {
+            String::new()
+        },
+        if spec.is_some() {
+            ""
+        } else {
+            "every id's row of logits, "
+        },
         lines.join("; ")
     );
+    Ok(())
+}
+
+/// `got` against the 2,048-row `reference`: ids, logits rows, KV layers.
+fn compare(reference: &Run, got: &Run) -> Result<(), String> {
+    if reference.ids != got.ids {
+        return Err("other ids".to_string());
+    }
+    for (i, (x, y)) in reference.logits.iter().zip(&got.logits).enumerate() {
+        let differing = x
+            .iter()
+            .zip(y)
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count();
+        if differing > 0 || x.len() != y.len() {
+            return Err(format!(
+                "id {i}'s logits differ in {differing} of {} values",
+                x.len()
+            ));
+        }
+    }
+    if let Some(layer) = (0..reference.kv.len()).find(|&l| reference.kv.get(l) != got.kv.get(l)) {
+        return Err(format!("KV layer {layer}'s pool differs"));
+    }
+    if reference.kv.len() != got.kv.len() {
+        return Err("another number of KV layers".to_string());
+    }
     Ok(())
 }

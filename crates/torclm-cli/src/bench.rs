@@ -229,7 +229,8 @@ fn method_lines() -> [String; 5] {
          attention FLOP) / time / tensor-core peak"
             .to_string(),
         "mixed-load: four short-prompt requests decode, then the 32K prompt arrives: its submit \
-         to its first id beside them, median of 3 after 1 (named only, not in all)"
+         to its first id beside them (512-row chunks: never a request alone), median of 3 \
+         after 1 (named only, not in all)"
             .to_string(),
         "sampling: the checkpoint's defaults, one seed a request, no stop id".to_string(),
         format!(

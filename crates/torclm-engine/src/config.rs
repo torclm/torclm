@@ -95,11 +95,15 @@ pub enum ConfigError {
         /// The running limit.
         max_running: usize,
     },
-    /// A step budget ([`EngineConfig::model_rows`]) other than the model's: the model's workspace
-    /// holds `model_rows` rows, and one number sizes both ([`EngineCore::new`](crate::EngineCore::new) refuses it).
-    #[error("step_rows ({step_rows}) differs from the model's step of {model_rows} rows")]
+    /// The engine's step ([`EngineConfig::model_rows`]) other than the model's: the model's
+    /// workspace holds `model_rows` rows, and one number sizes both
+    /// ([`EngineCore::new`](crate::EngineCore::new) refuses it).
+    #[error(
+        "the engine's step of {step_rows} rows (step_rows or prompt_rows_alone) differs from the \
+         model's step of {model_rows} rows"
+    )]
     StepRowsDiffer {
-        /// The engine's step budget.
+        /// The engine's step ([`EngineConfig::model_rows`]).
         step_rows: usize,
         /// The rows the model's step holds.
         model_rows: usize,

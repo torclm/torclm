@@ -219,7 +219,7 @@ At 120,000 tokens, a turn adding 6,500 to 7,100 tokens (prompts of 126,400 to 12
 | `--hf-overrides` | none | vLLM's option, a JSON object changing the model's configuration; TorcLM implements YaRN only ([long contexts](#long-contexts-yarn)), and any other key is refused, naming it |
 | `--override-generation-config` | none | vLLM's option, a JSON object of six keys: `max_new_tokens` (the [output cap](#the-output-cap)), and `temperature`, `top_p`, `top_k`, `presence_penalty`, `frequency_penalty` (in [−2, 2]), which replace the sampling defaults of `generation_config.json` (a request's own values still win). Any other key is refused, naming it; for example `'{"max_new_tokens": 4096, "temperature": 0.7}'` |
 | `--max-num-seqs` | 8 | requests running at once |
-| `--max-num-batched-tokens` | 2,048 | rows one step computes at most |
+| `--max-num-batched-tokens` | 2,048 | rows one step computes at most while more than one request runs or waits; a request alone may take a larger chunk (`prompt_rows_alone`, the default when it is a multiple of this value, else this value), and the workspace and memory plan are sized for that chunk |
 | `--long-prefill-token-threshold` | 512 | rows of a prompt chunk while another request runs; alone, a prompt is not cut (vLLM's default is off) |
 | `--reproducible` | off | every projection on the tensor-core GEMM |
 | `--exact` | off | every lossy [precision](#precision) choice off: `attention_p=f32 kv=bf16 gemm_a=bf16` |
