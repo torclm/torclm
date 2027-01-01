@@ -27,7 +27,7 @@ use torclm_model::{
 use torclm_server::{AppState, ServerConfig, TextSide, served_name};
 use tracing::{info, warn};
 
-use crate::config::{API_KEY_VARIABLE, Config};
+use crate::config::{API_KEY_VARIABLE, Config, build_commit};
 use crate::error::CliError;
 use crate::fmt::size;
 use crate::inspect::check_model_len;
@@ -367,6 +367,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     };
     let kv_tokens = kv_pool_tokens(pool.bytes, bytes_per_token, max_model_len, pool.source)?;
     drop(family);
+    let precision_word = precision.config.to_string();
     let session = SessionOptions {
         context: max_model_len,
         kv_tokens,
@@ -483,8 +484,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     }
     .describe(&started, &options);
     let engine = started.engine.clone();
-    let state =
-        AppState::new(started.engine, text, server, defaults, eos).with_description(&described);
+    let state = AppState::new(started.engine, text, server, defaults, eos)
+        .with_description(&described)
+        .with_build_info(build_commit(), &precision_word);
     serve_until_stopped(listener, state, engine)
 }
 

@@ -91,6 +91,7 @@ pub struct Reply {
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_tokens: Option<usize>,
+    queued: Option<std::time::Duration>,
     spec: Option<SpecStats>,
     ended: bool,
 }
@@ -105,6 +106,7 @@ impl Reply {
             prompt_tokens,
             completion_tokens: 0,
             cached_tokens: None,
+            queued: None,
             spec: None,
             ended: false,
         }
@@ -125,6 +127,11 @@ impl Reply {
         self.cached_tokens
     }
 
+    /// The request's wait in the engine's queue, once the engine said (its first token).
+    pub fn queued(&self) -> Option<std::time::Duration> {
+        self.queued
+    }
+
     /// The request's speculative decoding counts, once it finished having speculated.
     pub fn spec(&self) -> Option<SpecStats> {
         self.spec.clone()
@@ -138,10 +145,16 @@ impl Reply {
         }
         match event {
             Some(Event::Token {
-                id, cached_tokens, ..
+                id,
+                cached_tokens,
+                queued,
+                ..
             }) => {
                 if cached_tokens.is_some() {
                     self.cached_tokens = cached_tokens;
+                }
+                if queued.is_some() {
+                    self.queued = queued;
                 }
                 self.completion_tokens += 1;
                 let piece = match self.text.push(id) {
@@ -238,6 +251,7 @@ mod tests {
             top_logprobs: Vec::new(),
             logits: None,
             cached_tokens: None,
+            queued: None,
         }
     }
 

@@ -1,6 +1,8 @@
 //! What a request asks the engine for, what the engine sends back, and why it can refuse: the
 //! types both sides of the engine thread share (design §3.1, §3.2, §3.6).
 
+use std::time::Duration;
+
 use torclm_cache::CacheSalt;
 
 use crate::{Sampling, SpecStats};
@@ -87,6 +89,9 @@ pub enum Event {
         /// request was first admitted (0 for a miss, or with the cache off); `None` on every
         /// later token. A reply a stop string ends early still has its count.
         cached_tokens: Option<usize>,
+        /// On the reply's first token only: the time from the request's submission to its first
+        /// step (its wait in the queue, for the server's metrics); `None` on every later token.
+        queued: Option<Duration>,
     },
     /// The reply is complete.
     Finished {
@@ -222,4 +227,30 @@ pub struct EngineStats {
     pub control_waits: u64,
     /// Cancels and shutdowns that found the control channel full and took the fallback.
     pub fallbacks: u64,
+    /// Requests running after the last step (admitted, not finished).
+    pub running: usize,
+    /// Requests waiting after the last step (not admitted yet, or preempted).
+    pub waiting: usize,
+    /// Steps by the rows they computed: `step_row_counts[i]` counts the steps with at most
+    /// [`STEP_ROW_BOUNDS`]`[i]` rows and more than the bound before it; the last slot, the steps
+    /// above every bound. Read as a histogram (`torclm_iteration_tokens`).
+    pub step_row_counts: [u64; STEP_ROW_BOUNDS.len() + 1],
+}
+
+/// The upper bounds of [`EngineStats::step_row_counts`]: vLLM's for `iteration_tokens_total`
+/// (`vllm/v1/metrics/loggers.py`), so a dashboard made for vLLM reads ours.
+pub const STEP_ROW_BOUNDS: [u64; 13] = [
+    1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
+];
+
+impl EngineStats {
+    /// Counts one step of `rows` rows in [`EngineStats::step_row_counts`].
+    pub fn count_step_rows(&mut self, rows: usize) {
+        let rows = rows as u64;
+        let slot = STEP_ROW_BOUNDS
+            .iter()
+            .position(|&bound| rows <= bound)
+            .unwrap_or(STEP_ROW_BOUNDS.len());
+        self.step_row_counts[slot] += 1;
+    }
 }

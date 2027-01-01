@@ -36,7 +36,9 @@ mod thread;
 pub use self::core::{EngineCore, PhaseTimes, StepReport};
 pub use config::{ConfigError, EngineConfig};
 pub use error::EngineError;
-pub use events::{EngineStats, Event, FinishReason, Health, Limits, RequestOptions, SubmitError};
+pub use events::{
+    EngineStats, Event, FinishReason, Health, Limits, RequestOptions, STEP_ROW_BOUNDS, SubmitError,
+};
 pub use generate::{
     GenerateOptions, Generated, SCORED_TOP, Step, StepChoices, StepOut, StepPhases, StopReason,
     generate, position_scores, score,

@@ -76,6 +76,11 @@ const fn is_commit_id(text: &str) -> bool {
     true
 }
 
+/// The commit this program was built from (`TORCLM_COMMIT` at build time), if it was given.
+pub fn build_commit() -> Option<&'static str> {
+    BUILD_COMMIT
+}
+
 /// The version line's text after the program's name: the release and the commit, for example
 /// `0.1.0 (commit 0123456789abcdef0123456789abcdef01234567)`.
 pub fn version() -> &'static str {

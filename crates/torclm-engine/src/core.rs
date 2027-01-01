@@ -33,10 +33,12 @@ use crate::scheduler::{Plan, build_batch, schedule};
 use crate::thread::HealthCell;
 use crate::{EngineError, Step};
 
+mod counts;
 mod next;
 mod phases;
 mod spec;
 
+use counts::QueueClock;
 use next::{Choice, next_id};
 use phases::Lap;
 pub use phases::PhaseTimes;
@@ -70,6 +72,8 @@ struct Request {
     counts: HashMap<u32, u32>,
     /// Its drafter and counts, when it speculates.
     spec: Option<Speculation>,
+    /// Its wait in the queue, sent with its first token.
+    clock: QueueClock,
 }
 
 /// How a request ends.
@@ -171,13 +175,14 @@ impl<S: Step> EngineCore<S> {
     /// numbers when the prompt is empty or leaves no position in the context or the pool
     /// ([`Limits::check_prompt`]), when an id (prompt or forced) is outside the vocabulary, the
     /// sampling settings are out of range, `id` is in use, or the engine failed. `max_tokens` 0
-    /// finishes at once.
-    pub fn submit(
+    /// finishes at once. `submitted` starts its queue clock ([`EngineCore::submit`]: now).
+    pub fn submit_at(
         &mut self,
         id: RequestId,
         prompt: Vec<u32>,
         mut options: RequestOptions,
         events: UnboundedSender<Event>,
+        submitted: std::time::Instant,
     ) -> Result<(), SubmitError> {
         if self.failed {
             return Err(SubmitError::Failed);
@@ -240,6 +245,7 @@ impl<S: Step> EngineCore<S> {
             generated: 0,
             counts: HashMap::new(),
             spec: None,
+            clock: QueueClock::new(submitted),
         };
         request.spec = Speculation::for_request(self.config.spec.as_ref(), &request);
         seq.speculates = request.spec.is_some();
@@ -286,6 +292,7 @@ impl<S: Step> EngineCore<S> {
         }
         self.draft();
         let plan = schedule(&mut self.queue, &mut self.alloc, &self.config);
+        self.stamp_queued(&plan);
         report.preempted.clone_from(&plan.preempted);
         self.release_preempted(&plan.preempted);
         report.cached.clone_from(&plan.cached);
@@ -436,13 +443,6 @@ impl<S: Step> EngineCore<S> {
         self.queue.is_empty()
     }
 
-    /// Blocks free in the allocator (with the prefix cache on, not counting the cached ones).
-    /// Idle, the pool is whole when [`referenced_blocks`](EngineCore::referenced_blocks) is 0:
-    /// `free + cached == total`.
-    pub fn free_blocks(&self) -> usize {
-        self.alloc.free_blocks() as usize
-    }
-
     /// The pool's invariants ([`BlockAllocator::check`]): every block free, cached or held,
     /// never two of them, the index and the names agreeing; the first one broken, described.
     pub fn check_pool(&self) -> Result<(), String> {
@@ -452,11 +452,6 @@ impl<S: Step> EngineCore<S> {
     /// Whether the prefix cache is on ([`EngineConfig::prefix_cache`]).
     pub fn prefix_cache(&self) -> bool {
         self.alloc.chain_root().is_some()
-    }
-
-    /// Cached blocks evicted to make room since the core was made.
-    pub fn evictions(&self) -> u64 {
-        self.alloc.evictions()
     }
 
     /// Empties the prefix cache: every cached block becomes free, and the pool is as a new
@@ -477,21 +472,6 @@ impl<S: Step> EngineCore<S> {
         self.alloc
             .clear_prefix_cache()
             .map_err(|e| EngineError::CacheBusy(e.to_string()))
-    }
-
-    /// Blocks cached and unreferenced (prefix cache on): findable by a later request, evictable.
-    pub fn cached_blocks(&self) -> usize {
-        self.alloc.cached_blocks() as usize
-    }
-
-    /// Blocks held by at least one request.
-    pub fn referenced_blocks(&self) -> usize {
-        self.alloc.referenced_blocks() as usize
-    }
-
-    /// Blocks the allocator holds.
-    pub fn total_blocks(&self) -> usize {
-        self.alloc.total_blocks() as usize
     }
 
     /// The model (a check reaches the session through it, between steps). With the prefix cache

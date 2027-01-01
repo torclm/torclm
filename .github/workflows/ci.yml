@@ -70,6 +70,25 @@ jobs:
       - name: CPU tests
         run: toolchain/run.sh cargo test --workspace --exclude torclm-kernels
 
+      # `/metrics` after a scripted run through Prometheus's own linter, no warning allowed. promtool
+      # reads the Prometheus text format (it looks up an OpenMetrics counter's HELP under its `_total`
+      # sample name, so it cannot lint OpenMetrics text); the OpenMetrics answer is checked by the tests.
+      - name: Metrics exposition (promtool check metrics)
+        env:
+          PROMTOOL_VERSION: "3.5.0"
+          PROMTOOL_SHA256: "173389cc42bf09c4e6e54cb53fa07a5a835d7c261e14775d2183181d6e385d1c"
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/prometheus.tar.gz" \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMTOOL_VERSION}/prometheus-${PROMTOOL_VERSION}.linux-arm64.tar.gz"
+          echo "${PROMTOOL_SHA256}  ${RUNNER_TEMP}/prometheus.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/prometheus.tar.gz" -C "${RUNNER_TEMP}" --strip-components=1 \
+            "prometheus-${PROMTOOL_VERSION}.linux-arm64/promtool"
+          toolchain/run.sh env TORCLM_METRICS_SAMPLE_DIR=/work/target/metrics-sample \
+            cargo test -p torclm-server --test metrics metrics_counters_match_scripted_run
+          test -s target/metrics-sample/metrics.prom
+          "${RUNNER_TEMP}/promtool" check metrics < target/metrics-sample/metrics.prom
+
       # The kernels' host-side launch arithmetic (tile visits, launch sizing, alignment, depth):
       # plain CPU unit tests, which build without `cargo oxide`.
       - name: CPU tests of the kernels' host side

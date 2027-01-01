@@ -1,4 +1,5 @@
-//! The routes: chat completions (JSON or SSE), the model list and the served model, health.
+//! The routes: chat completions (JSON or SSE), the model list and the served model, health,
+//! metrics.
 
 use std::sync::atomic::Ordering;
 
@@ -46,6 +47,9 @@ pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .merge(v1)
         .route("/health", get(health))
+        // Open, as vLLM's: counts and timings only (decision of 1 January 2027); the docs say to
+        // block it at the proxy. Still behind the `Host` check.
+        .route("/metrics", get(metrics))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(limit))
         // Outermost: every route, the fallback included, checks the Host first.
@@ -85,6 +89,8 @@ struct Admitted {
     prompt_tokens: usize,
     request: RequestId,
     events: UnboundedReceiver<Event>,
+    /// Just before the engine was asked (the start of its queue clock, within microseconds).
+    submitted: std::time::Instant,
 }
 
 async fn chat_completions(
@@ -94,7 +100,7 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let mut log = RequestLog::new(new_chat_id(), &method, &uri);
+    let mut log = RequestLog::new(new_chat_id(), &method, &uri, state.telemetry.clone());
     let admitted = match admit(&state, &headers, body).await {
         Ok(admitted) => admitted,
         Err(error) => {
@@ -107,7 +113,9 @@ async fn chat_completions(
         prompt_tokens,
         request,
         events,
+        submitted,
     } = admitted;
+    log.admitted(submitted);
     log.counts(prompt_tokens, 0);
     log.stream(kept.stream);
     let guard = CancelOnDrop::new(state.engine.clone(), request);
@@ -198,12 +206,14 @@ async fn admit(
         capture_logits: false,
         cache_salt: kept.cache_salt.clone(),
     };
+    let submitted = std::time::Instant::now();
     let (request, events) = state.engine.submit(prompt, options).await?;
     Ok(Admitted {
         kept,
         prompt_tokens,
         request,
         events,
+        submitted,
     })
 }
 
@@ -281,6 +291,7 @@ async fn whole(
         match reply.on_event(event) {
             Outcome::Text(text) => {
                 message.add(parser.push(&text));
+                log.queued(reply.queued());
                 log.counts(reply.prompt_tokens(), reply.completion_tokens());
                 log.cached(reply.cached_tokens());
             }
@@ -291,6 +302,7 @@ async fn whole(
                 completion_tokens,
                 cached_tokens,
             } => {
+                log.queued(reply.queued());
                 log.cached(Some(cached_tokens));
                 log.spec(reply.spec());
                 guard.ended(ending);
@@ -412,6 +424,12 @@ async fn health(State(state): State<AppState>) -> Response {
     } else {
         json(StatusCode::OK, &json!({"status": "ok"}))
     }
+}
+
+/// The metrics, in the format `Accept` prefers (Prometheus text by default).
+async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (body, content_type) = state.telemetry.encode(&headers);
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
 async fn not_found() -> Response {
