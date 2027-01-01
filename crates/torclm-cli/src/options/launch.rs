@@ -142,7 +142,7 @@ mod tests {
         // `torclm load` takes the drafter's model, and refuses n-gram (nothing to load).
         assert_eq!(
             eagle.drafter_model().unwrap(),
-            Some(("a/b", DraftWeights::Bf16))
+            Some(("a/b", DraftWeights::Fp8))
         );
         assert_eq!(off.drafter_model().unwrap(), None);
         let ngram = Cli::try_parse_from([

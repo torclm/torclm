@@ -28,7 +28,7 @@ For information: the GB10's tensor cores multiply FP8 at about twice the BF16 ra
 
 Releases after 0.7.0, in order (a release takes a minor version for its features; none has a date):
 
-- **0.8.0**: follow-ups to 0.7.0's speculation and small batches. W4A4 decode rows on the tensor-core kernel, EAGLE-3 draft passes that stage their indices, and an opt-in FP8 drafter (`"draft_weights": "fp8"`). Looked at and not shipped: a BF16 tensor-core kernel (it read at 60 to 70 % of the ceiling against the GEMV's 88 to 97 %), drafts drawn from the head's distribution for sampled requests, and a graphed draft chain on by default (all in the [changelog](../CHANGELOG.md)). Its figures are added to [measuring speed](bench.md) with the release.
+- **0.8.0**: follow-ups to 0.7.0's speculation and small batches. W4A4 decode rows on the tensor-core kernel, EAGLE-3 draft passes that stage their indices, and an FP8 drafter, the default for EAGLE-3 (`"draft_weights": "bf16"` restores 0.7.0's). Looked at and not shipped: a BF16 tensor-core kernel (it read at 60 to 70 % of the ceiling against the GEMV's 88 to 97 %), drafts drawn from the head's distribution for sampled requests, and a graphed draft chain on by default (all in the [changelog](../CHANGELOG.md)). Its figures are added to [measuring speed](bench.md) with the release.
 - **0.9.0**: long prompts and the first token (an FP4 and FP8 prompt pipeline, tensor-core decode attention, GPU sampling).
 - **0.10.0**: the API release: structured output, `/metrics`, Anthropic Messages, OpenAI Responses (a stateless subset), embeddings and reranking on Qwen3 models.
 - **0.11.0**: an architecture family (a descriptor over shared blocks) and tiered verification, proven on Qwen3 MoE.

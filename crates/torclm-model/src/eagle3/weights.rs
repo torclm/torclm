@@ -26,11 +26,11 @@ pub const PROJECTIONS: [&str; 9] = [
 /// `"draft_weights"`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DraftWeights {
-    /// As the checkpoint gives them, BF16 (0.7.0's behaviour, the default).
-    #[default]
+    /// As the checkpoint gives them, BF16 (0.7.0's behaviour; `"draft_weights": "bf16"`).
     Bf16,
     /// Quantized to FP8 E4M3 at load, one scale per 128 × 128 block ([`quant`]), run on the FP8
-    /// kernels (0.8.0 W6, opt-in).
+    /// kernels (0.8.0 W6; the default since the 0.8.0 measurement).
+    #[default]
     Fp8,
 }
 
