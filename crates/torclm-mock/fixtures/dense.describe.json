@@ -1,0 +1,37 @@
+{
+  "type": "torclm.engine.describe",
+  "schema_version": "1.0",
+  "server": {"name": "torclm-mock", "version": "0.9.0", "commit": null},
+  "device": {"name": "mock device", "sm": "sm_121", "memory_bytes": 128526278656},
+  "model": {"id": "Qwen/Qwen3-8B-FP8", "architecture": "qwen3", "kind": "dense-decoder",
+            "context_max": 40960, "vocab": 151936, "tasks": ["chat"]},
+  "modules": [
+    {"role": "embedding", "shape": [151936, 4096], "format": "bf16"},
+    {"role": "backbone", "layers": 36, "layer_groups": [{
+      "layers": [0, 35],
+      "attention": {"kind": "gqa", "q_heads": 32, "kv_heads": 8, "head_dim": 128, "rope": "rope",
+                    "kv_format": "fp8", "prompt_kernel": "attention_prefill_mma_fp8",
+                    "decode_kernel": "attention_decode_fp8"},
+      "mlp": {"kind": "swiglu", "intermediate": 12288},
+      "parts": [
+        {"name": "qkv", "weights": "fp8-e4m3-block128", "activations": "fp8", "decode_activations": "bf16",
+         "prompt_kernel": "gemm_w8a8", "decode_kernel": "gemv_tc_fp8", "decode_rows_kernel": "gemv_tc_fp8"},
+        {"name": "o", "weights": "fp8-e4m3-block128", "activations": "fp8", "decode_activations": "bf16",
+         "prompt_kernel": "gemm_w8a8", "decode_kernel": "gemv_tc_fp8", "decode_rows_kernel": "gemv_tc_fp8"},
+        {"name": "gate_up", "weights": "fp8-e4m3-block128", "activations": "fp8", "decode_activations": "bf16",
+         "prompt_kernel": "gemm_w8a8", "decode_kernel": "gemv_tc_fp8", "decode_rows_kernel": "gemv_tc_fp8"},
+        {"name": "down", "weights": "fp8-e4m3-block128", "activations": "fp8", "decode_activations": "bf16",
+         "prompt_kernel": "gemm_w8a8", "decode_kernel": "gemv_tc_fp8", "decode_rows_kernel": "gemv_tc_fp8"}
+      ]}]},
+    {"role": "head", "format": "bf16", "shape": [151936, 4096], "prompt_kernel": "gemm_mma",
+     "decode_kernel": "gemv_reference", "decode_rows_kernel": "gemv_rows"}
+  ],
+  "precision": {"exact": false, "reproducible": false, "default_for_weights": true,
+                "prompt_attention": "bf16", "kv": "fp8", "gemm_a": "fp8"},
+  "decode_step": {"route": "tc (fp8)", "graphs": true, "pdl": true, "weight_bytes_read": 9400000000},
+  "memory_plan": {"weights_bytes": 9700000000, "kv_pool_bytes": 18000000000, "workspace_bytes": 900000000,
+                  "graphs_bytes": 200000000, "kv_tokens": 254192, "kv_block_tokens": 16,
+                  "available_bytes": 110000000000, "reserve_bytes": 8000000000, "usable_bytes": 102000000000,
+                  "source": "MemAvailable"},
+  "scheduler": {"step_rows": 2048, "prefill_cap": 512, "max_running": 8, "prefix_cache": true}
+}

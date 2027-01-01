@@ -41,8 +41,9 @@ use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
 use crate::options::{
-    AUTO_LEN, HfOverridesArg, LaunchArgs, ModelArg, PrecisionArgs, PrefixCaching, SpecArgs,
-    VllmOnly, fraction_arg, generation_override_arg, kv_bytes_arg, max_model_len_arg, positive_arg,
+    AUTO_LEN, EventsArgs, HfOverridesArg, LaunchArgs, ModelArg, PrecisionArgs, PrefixCaching,
+    SpecArgs, VllmOnly, fraction_arg, generation_override_arg, kv_bytes_arg, max_model_len_arg,
+    positive_arg,
 };
 use torclm_model::generation::GenerationOverride;
 
@@ -261,6 +262,8 @@ enum Command {
         spec: SpecArgs,
         #[command(flatten)]
         prefix_caching: PrefixCaching,
+        #[command(flatten)]
+        events: EventsArgs,
         #[command(flatten)]
         vllm: Box<VllmOnly>,
     },
@@ -491,6 +494,7 @@ fn run(command: Command) -> Result<(), CliError> {
             launch,
             spec,
             prefix_caching,
+            events,
             vllm,
         } => {
             let precision = precision.request()?;
@@ -523,6 +527,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     spec,
                     drafter,
                     prefix_caching: prefix_caching.on(),
+                    events: events.max_readers(),
                     vllm_note: vllm.note(),
                 },
                 &config,

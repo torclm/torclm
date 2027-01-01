@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/stream.gap.schema.json",
+  "title": "TorcLM engine events v1: stream.gap",
+  "description": "This reader did not receive some events.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "to_seq."
+    },
+    "missed": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Events not received, every type counted."
+    },
+    "from_seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "to_seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+      "maxLength": 64,
+      "description": "lagged, rate or reconnect; open."
+    }
+  },
+  "required": [
+    "seq",
+    "missed",
+    "from_seq",
+    "to_seq",
+    "reason"
+  ]
+}

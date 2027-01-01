@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/request.admitted.schema.json",
+  "title": "TorcLM engine events v1: request.admitted",
+  "description": "A request entered the engine's queue.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The event's sequence number: one counter per producer process, +1 each engine event."
+    },
+    "req": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "The request's public id: the id of its response (gen_ai.response.id). Opaque."
+    },
+    "gen_ai.request.model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "gen_ai.usage.input_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Tokens of its prompt."
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+          "maxLength": 64,
+          "description": "The drafter: ngram, eagle3 (open: mtp, draft-model, ...)."
+        },
+        "k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "kind",
+        "k"
+      ],
+      "description": "The request's speculative decoding setting."
+    }
+  },
+  "required": [
+    "seq",
+    "req",
+    "gen_ai.request.model",
+    "gen_ai.usage.input_tokens"
+  ]
+}

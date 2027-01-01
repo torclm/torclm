@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/request.first_token.schema.json",
+  "title": "TorcLM engine events v1: request.first_token",
+  "description": "A request's first output token.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The event's sequence number: one counter per producer process, +1 each engine event."
+    },
+    "req": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "The request's public id: the id of its response (gen_ai.response.id). Opaque."
+    },
+    "ttft_ms": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Time from admission to the first output token."
+    }
+  },
+  "required": [
+    "seq",
+    "req",
+    "ttft_ms"
+  ]
+}

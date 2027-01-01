@@ -78,6 +78,8 @@ pub struct Options {
     pub drafter: Option<torclm_model::eagle3::Eagle3Checkpoint>,
     /// The prefix cache (`--enable-prefix-caching`, the default).
     pub prefix_caching: bool,
+    /// The event stream's reader cap (`--events`; `None`: off).
+    pub events: Option<usize>,
     /// The start-up line naming the vLLM-only options given, if any.
     pub vllm_note: Option<String>,
 }
@@ -396,6 +398,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
             session.reproducible,
         )?,
         spec: options.spec.clone(),
+        events: options.events.map(|_| torclm_server::EVENTS_RING),
         ..EngineConfig::default()
     };
     // The text side first: a folder without a tokenizer or template fails before the load.
@@ -431,6 +434,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         }
     );
     println!("{}", prefix_cache_line(options.prefix_caching));
+    println!("{}", crate::options::events_line(options.events));
     println!("{}", spec_line(options.spec.as_ref()));
     if let Some(note) = &pool.note {
         println!("{note}");
@@ -471,6 +475,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         served_model_name: name,
         allowed_hosts: options.allowed_hosts.clone(),
         max_new_tokens: options.generation_override.max_new_tokens,
+        events_max_readers: options.events,
         ..ServerConfig::new(String::new())
     };
     let described = crate::describe::Resolved {

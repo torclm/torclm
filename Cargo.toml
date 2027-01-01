@@ -12,6 +12,8 @@ members = [
     "crates/torclm-oracle",
     "crates/torclm-engine",
     "crates/torclm-server",
+    "crates/torclm-events",
+    "crates/torclm-mock",
     "models/qwen3",
     "models/families",
     "xtask",

@@ -1,0 +1,27 @@
+[package]
+name = "torclm-mock"
+description = "TorcLM: a CPU-only mock engine serving /metrics, /v1/engine/describe and /v1/engine/events from scenario fixtures (the event spec's reference emitter; no model, no GPU)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
+torclm-events = { path = "../torclm-events" }
+
+[dev-dependencies]
+http-body-util.workspace = true
+torclm-events = { path = "../torclm-events", features = ["conformance"] }
+jsonschema.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

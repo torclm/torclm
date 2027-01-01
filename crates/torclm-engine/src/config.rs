@@ -37,6 +37,9 @@ pub struct EngineConfig {
     /// id a step. With n-gram drafts, a greedy request whose choice the device makes, running
     /// alone, verifies its drafts in one step; its reply is the plain decoder's, id for id.
     pub spec: Option<SpecConfig>,
+    /// The live event stream (`--events`, 0.9.0): `Some(n)` keeps an event tap with a ring of `n`
+    /// events ([`crate::tap`]); `None` (the default) has none, and the engine runs as without.
+    pub events: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -49,6 +52,7 @@ impl Default for EngineConfig {
             block_limit: None,
             prefix_cache: None,
             spec: None,
+            events: None,
         }
     }
 }

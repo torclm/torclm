@@ -68,6 +68,16 @@ impl Speculation {
         })
     }
 
+    /// Its setting, as the event stream names it.
+    pub(super) fn setting(&self) -> crate::tap::SpecSetting {
+        let kind = match self.source {
+            Source::Host(_) => crate::tap::DrafterKind::Ngram,
+            Source::Eagle3 { .. } => crate::tap::DrafterKind::Eagle3,
+        };
+        let k = u16::try_from(self.k).unwrap_or(u16::MAX);
+        crate::tap::SpecSetting { kind, k }
+    }
+
     /// The EAGLE-3 slot it holds, if any.
     pub(super) fn slot(&self) -> Option<usize> {
         match self.source {

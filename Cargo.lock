@@ -2496,6 +2496,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "torclm-events"
+version = "0.8.0"
+dependencies = [
+ "axum",
+ "futures-core",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+]
+
+[[package]]
 name = "torclm-families"
 version = "0.8.0"
 dependencies = [
@@ -2552,6 +2565,22 @@ dependencies = [
  "cuda-device",
  "cuda-host",
  "torclm-gpu",
+]
+
+[[package]]
+name = "torclm-mock"
+version = "0.8.0"
+dependencies = [
+ "axum",
+ "clap",
+ "http-body-util",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "torclm-events",
+ "tower",
 ]
 
 [[package]]
@@ -2621,6 +2650,7 @@ dependencies = [
  "tokio",
  "torclm-api",
  "torclm-engine",
+ "torclm-events",
  "torclm-model",
  "tower",
  "tracing",

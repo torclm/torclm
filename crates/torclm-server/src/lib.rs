@@ -7,6 +7,7 @@
 //!   content deltas, a last chunk with the finish reason, a usage chunk when asked, `[DONE]`.
 //! - `GET /v1/models`: the one served model. `GET /health`: 200, or 503 once the engine failed.
 //! - `GET /v1/engine/describe`: what the engine runs ([`EngineDescription`]).
+//! - `GET /v1/engine/events`: the live engine event stream, when started with one (`events`).
 //!
 //! Exposure (the calibration's hard rule): the server listens where its caller binds it (`torclm
 //! serve` binds `127.0.0.1` unless `--host` says otherwise); with a key, every `/v1/` route needs
@@ -35,6 +36,7 @@
 mod auth;
 mod describe;
 mod error;
+mod events;
 mod ids;
 mod limit;
 mod reply;
@@ -74,6 +76,13 @@ pub const DEFAULT_BODY_LIMIT: usize = 2 << 20;
 /// with [`DEFAULT_BODY_LIMIT`] a bound of 256 MiB on the bodies waiting for a turn.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
+/// Events the engine's ring holds for the event stream's readers (seconds of history at decode
+/// rates; [`torclm_engine::EngineConfig::events`]).
+pub const EVENTS_RING: usize = torclm_events::RING_CAPACITY;
+
+/// Readers of the event stream at once, by default (`--events-max-readers`).
+pub const EVENTS_MAX_READERS: usize = torclm_events::DEFAULT_MAX_READERS;
+
 /// The default port.
 pub const DEFAULT_PORT: u16 = 8000;
 
@@ -106,6 +115,10 @@ pub struct ServerConfig {
     /// The output cap (`--override-generation-config`'s `max_new_tokens`): the reply limit of a
     /// request that sets none, and the most any request gets. `None`: no cap.
     pub max_new_tokens: Option<usize>,
+    /// The live event stream, `GET /v1/engine/events` (`--events`): `Some(n)` serves it to at most
+    /// `n` readers at once (`--events-max-readers`; the engine must run with its tap,
+    /// [`torclm_engine::EngineConfig::events`]); `None` (the default) answers 404.
+    pub events_max_readers: Option<usize>,
 }
 
 impl ServerConfig {
@@ -123,6 +136,7 @@ impl ServerConfig {
             prompt_workers: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
             allowed_hosts: Vec::new(),
             max_new_tokens: None,
+            events_max_readers: None,
         }
     }
 }
@@ -140,6 +154,7 @@ impl fmt::Debug for ServerConfig {
             .field("prompt_workers", &self.prompt_workers)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("max_new_tokens", &self.max_new_tokens)
+            .field("events_max_readers", &self.events_max_readers)
             .finish()
     }
 }
@@ -240,6 +255,8 @@ pub struct AppState {
     description: Option<Arc<describe::Described>>,
     /// The metrics `GET /metrics` serves, recorded as requests end.
     pub telemetry: Arc<Telemetry>,
+    /// The event stream (`None`: the route answers 404).
+    events: Option<Arc<events::EventsState>>,
 }
 
 impl AppState {
@@ -263,6 +280,10 @@ impl AppState {
             build,
             engine.limits().bound(),
         ));
+        let events = config
+            .events_max_readers
+            .filter(|_| engine.events_on())
+            .map(|max| Arc::new(events::EventsState::new(max)));
         AppState {
             telemetry,
             engine,
@@ -274,6 +295,7 @@ impl AppState {
             broken: Arc::new(AtomicBool::new(false)),
             started: unix_seconds(),
             description: None,
+            events,
         }
     }
 

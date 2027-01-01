@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/draft.verified.schema.json",
+  "title": "TorcLM engine events v1: draft.verified",
+  "description": "The target model checked a request's drafts.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The event's sequence number: one counter per producer process, +1 each engine event."
+    },
+    "req": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "The request's public id: the id of its response (gen_ai.response.id). Opaque."
+    },
+    "step": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "proposed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "accepted": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "out_pos": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Index in the reply of the first token this step emitted."
+    }
+  },
+  "required": [
+    "seq",
+    "req",
+    "step",
+    "proposed",
+    "accepted",
+    "out_pos"
+  ]
+}

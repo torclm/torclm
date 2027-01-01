@@ -1,0 +1,10 @@
+{
+  "name": "eagle3",
+  "summary": "EAGLE-3 speculation, k 3, about 70 % of drafts accepted, two requests at a time.",
+  "describe": "dense-eagle3",
+  "engine": {"max_running": 8, "step_rows": 2048, "prefill_cap": 512, "kv_blocks": 15200, "ring": 4096,
+             "decode_step_us": 29000, "prefill_row_us": 90},
+  "arrivals": {"every_ms": 700, "prompt_tokens": [300, 2000], "output_tokens": [150, 500]},
+  "spec": {"kind": "eagle3", "k": 3, "accept": 0.7},
+  "seed": 3
+}

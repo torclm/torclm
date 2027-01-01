@@ -6,6 +6,7 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- **`GET /v1/engine/events`** (0.9.0 W17, `torclm serve --events`): a live, versioned stream of what the engine does (requests admitted, started, first token, preempted, finished; each step's rows and time; drafts proposed and verified; the KV pool), as Server-Sent Events carrying CloudEvents 1.0, with OpenTelemetry GenAI names where they overlap. No text, token id, address or key. Behind the API key, at most 8 readers (`--events-max-readers`), a version and capability handshake (types, rate), and `stream.gap` for what a slow reader missed: the engine never waits for a reader (under 1 µs a step with none). The spec, engine-neutral, with a JSON Schema per event type and a conformance reader: [`docs/spec/events/`](docs/spec/events/README.md). `torclm-mock`, a CPU-only mock engine, serves `/metrics`, `/v1/engine/describe` and the event stream from scenarios (quiet, busy, EAGLE-3, MoE, slow reader) as the spec's reference emitter.
 - **`GET /v1/engine/describe`** (0.9.0 W16): the engine's description of what it runs, built at start-up from what it resolved (model, modules with roles, each projection's formats and kernels, precision, decode launch, memory plan, limits, drafter), behind the API key, with a strong `ETag`. JSON Schema (draft 2020-12) and examples for future model kinds (MoE, hybrid attention, embedder, reranker) in [`docs/spec/describe/`](docs/spec/describe/README.md).
 
 ## [0.8.0] - 2027-01-01

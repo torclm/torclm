@@ -49,6 +49,7 @@ pub fn config(step_rows: usize) -> EngineConfig {
             false,
         )),
         spec: None,
+        events: None,
     }
 }
 

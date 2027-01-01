@@ -24,6 +24,7 @@ use torclm_model::generation::SamplingDefaults;
 
 use crate::auth::{AllowedHosts, KeyDigest, require_host, require_key};
 use crate::error::{HttpError, json, sampling_refused};
+use crate::events::NameGuard;
 use crate::ids::{new_call_id, new_chat_id};
 use crate::limit::with_permit;
 use crate::reply::{Ending, Outcome, Reply, await_spec_after_stop, finish_word};
@@ -38,7 +39,8 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/models", get(models))
         // The rest of the path is the id: a hub id (`owner/name`) holds a `/`.
         .route("/v1/models/{*model}", get(model))
-        .route("/v1/engine/describe", get(describe));
+        .route("/v1/engine/describe", get(describe))
+        .route("/v1/engine/events", get(crate::events::events));
     if let Some(key) = state.config.api_key.as_deref() {
         v1 = v1.route_layer(from_fn_with_state(KeyDigest::of(key), require_key));
     }
@@ -101,7 +103,7 @@ async fn chat_completions(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let mut log = RequestLog::new(new_chat_id(), &method, &uri, state.telemetry.clone());
-    let admitted = match admit(&state, &headers, body).await {
+    let admitted = match admit(&state, &headers, body, log.id()).await {
         Ok(admitted) => admitted,
         Err(error) => {
             log.refused(&error);
@@ -118,7 +120,10 @@ async fn chat_completions(
     log.admitted(submitted);
     log.counts(prompt_tokens, 0);
     log.stream(kept.stream);
-    let guard = CancelOnDrop::new(state.engine.clone(), request);
+    let mut guard = CancelOnDrop::new(state.engine.clone(), request);
+    if let Some(events) = &state.events {
+        guard.name(NameGuard::new(events.names.clone(), request));
+    }
     let reply = Reply::new(&state.text.tokenizer, kept.stops, prompt_tokens);
     let parser = ReplyParser::new(kept.reasoning_open, kept.tools);
     let header = ChunkHeader {
@@ -155,6 +160,7 @@ async fn admit(
     state: &AppState,
     headers: &HeaderMap,
     body: Result<Bytes, BytesRejection>,
+    public_id: &str,
 ) -> Result<Admitted, HttpError> {
     let body = body.map_err(|rejection| {
         if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -207,7 +213,14 @@ async fn admit(
         cache_salt: kept.cache_salt.clone(),
     };
     let submitted = std::time::Instant::now();
-    let (request, events) = state.engine.submit(prompt, options).await?;
+    // With the event stream on, the request's public id is named before the engine sees it.
+    let names = state.events.as_ref().map(|e| e.names.clone());
+    let named = |id| {
+        if let Some(names) = names {
+            names.insert(id, public_id);
+        }
+    };
+    let (request, events) = state.engine.submit_with(prompt, options, named).await?;
     Ok(Admitted {
         kept,
         prompt_tokens,
@@ -428,10 +441,17 @@ async fn health(State(state): State<AppState>) -> Response {
 
 /// The metrics, in the format `Accept` prefers (Prometheus text by default).
 async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    // The event stream's counts, read at the scrape (they live with its readers).
+    if let Some(events) = &state.events {
+        let t = &state.telemetry;
+        t.events_readers().set(events.readers.open() as i64);
+        let dropped = events.readers.dropped();
+        t.events_dropped().inc_by(dropped.saturating_sub(t.events_dropped().get()));
+    }
     let (body, content_type) = state.telemetry.encode(&headers);
     ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
-async fn not_found() -> Response {
+pub(crate) async fn not_found() -> Response {
     HttpError::with_status(StatusCode::NOT_FOUND, "no such route").into_response()
 }

@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/step.decode.schema.json",
+  "title": "TorcLM engine events v1: step.decode",
+  "description": "A step computed decode or verify rows.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The event's sequence number: one counter per producer process, +1 each engine event."
+    },
+    "step": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The step's number; a step with prompt and decode rows has both events with the same number."
+    },
+    "dur_us": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The step's wall time, prompt and decode rows together."
+    },
+    "rows": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "step_rows": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "All rows of the step."
+    },
+    "graph": {
+      "enum": [
+        "replayed",
+        "eager"
+      ]
+    },
+    "reqs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "req": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$",
+            "description": "The request's public id: the id of its response (gen_ai.response.id). Opaque."
+          },
+          "tokens": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "Tokens it emitted this step."
+          }
+        },
+        "required": [
+          "req",
+          "tokens"
+        ]
+      }
+    },
+    "weight_bytes_read": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Weight bytes one decode step reads, as stored."
+    }
+  },
+  "required": [
+    "seq",
+    "step",
+    "dur_us",
+    "rows",
+    "step_rows",
+    "reqs"
+  ]
+}

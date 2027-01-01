@@ -106,21 +106,21 @@ pub struct Session<'g> {
     max_running: usize,
     plan: MemoryPlan,
     load: LoadStats,
-    /// Whether each step records its phases (the bench asks).
+    /// Whether each step records its phases (the bench asks); whether the last one replayed a
+    /// graph (the event stream's `step.decode`).
     phase_timing: bool,
     last_phases: Option<StepPhases>,
+    last_replayed: Option<bool>,
     /// The EAGLE-3 draft head, when one was opened with the model (0.7.0 V11).
     drafter: Option<Drafter>,
-    /// For checks: the token ids of every step's rows (a verify step's drafts among them),
-    /// when recording.
+    /// For checks: the token ids of every step's rows (a verify step's drafts among them).
     token_log: Option<Vec<Vec<u32>>>,
 }
 
 impl<'g> Session<'g> {
     /// Opens the checkpoint in `dir` as `family`: checks the options (FP8 activations are refused
-    /// on BF16 weights) and the checkpoint's
-    /// tensors against the family's configuration, plans weights, KV pool and workspace (with the
-    /// W8A8 scratch under `gemm_a=fp8`) against
+    /// on BF16 weights) and the checkpoint's tensors against the family's configuration, plans
+    /// weights, KV pool and workspace (with the W8A8 scratch under `gemm_a=fp8`) against
     /// `MemAvailable` minus `options.reserve`, then asks the CUDA driver for those bytes (a probe,
     /// in chunks of [`PROBE_CHUNK_BYTES`], all freed) and plans again with the smaller of the two
     /// figures; a refusal names every figure, before anything is loaded. Then loads the weights,
@@ -347,6 +347,7 @@ impl<'g> Session<'g> {
             load,
             phase_timing: false,
             last_phases: None,
+            last_replayed: None,
             drafter,
             token_log: None,
         };
@@ -487,7 +488,7 @@ impl<'g> Session<'g> {
 impl Step for Session<'_> {
     fn step(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, EngineError> {
         if !self.phase_timing {
-            self.launch_step(batch, &mut || {}, &mut || {})?;
+            self.last_replayed = Some(self.launch_step(batch, &mut || {}, &mut || {})?);
             return Ok(self.ws.logits_to_host(self.gpu, batch.logit_rows().len())?);
         }
         // The same body (`launch_step`), a clock reading at each mark.
@@ -496,6 +497,7 @@ impl Step for Session<'_> {
         let replayed = self.launch_step(batch, &mut || staged = Instant::now(), &mut || {
             launched = Instant::now()
         })?;
+        self.last_replayed = Some(replayed);
         let logits = self.ws.logits_to_host(self.gpu, batch.logit_rows().len())?;
         self.last_phases = Some(StepPhases {
             stage: staged - started,
@@ -522,6 +524,7 @@ impl Step for Session<'_> {
         } else {
             self.launch_step(batch, &mut || {}, &mut || {})?
         };
+        self.last_replayed = Some(replayed);
         let words = self.ws.ids_to_host(self.gpu, rows)?;
         let logits = if batch.wants_logits() {
             Some(self.ws.logits_to_host(self.gpu, rows)?)
@@ -552,11 +555,12 @@ impl Step for Session<'_> {
         self.last_phases
     }
 
+    fn last_replayed(&self) -> Option<bool> {
+        self.last_replayed
+    }
+
     fn draft_head(&self) -> Option<crate::spec::DraftLimits> {
-        self.drafter.as_ref().map(|d| crate::spec::DraftLimits {
-            rows: d.head.rows(),
-            slots: d.head.slots(),
-        })
+        self.draft_limits()
     }
 
     fn draft(&mut self, pass: &crate::spec::DraftPass) -> Result<Vec<Option<u32>>, EngineError> {

@@ -22,27 +22,34 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
+
 use torclm_cache::{BLOCK_SIZE, BlockAllocator};
 use torclm_model::RequestId;
 
 use crate::config::{ConfigError, EngineConfig};
 use crate::events::{Event, FinishReason, Health, Limits, RequestOptions, SubmitError};
 use crate::request::{Queue, Seq};
-use crate::scheduler::{Plan, build_batch, schedule};
+use crate::scheduler::{build_batch, schedule};
+use crate::tap::{EndReason, EventTap};
 use crate::thread::HealthCell;
 use crate::{EngineError, Step};
 
 mod counts;
 mod next;
+mod observe;
 mod phases;
 mod spec;
+mod writes;
 
 use counts::QueueClock;
 use next::{Choice, next_id};
+use observe::end_reason;
 use phases::Lap;
 pub use phases::PhaseTimes;
 use spec::{Eagle3State, Speculation, verify};
+use writes::check_writes;
 
 /// What one step did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,6 +81,10 @@ struct Request {
     spec: Option<Speculation>,
     /// Its wait in the queue, sent with its first token.
     clock: QueueClock,
+    /// When it entered the queue, when it was first scheduled, and its first token's time.
+    admitted_at: Instant,
+    started: bool,
+    first_token_at: Option<Instant>,
 }
 
 /// How a request ends.
@@ -99,6 +110,9 @@ pub struct EngineCore<S: Step> {
     phases: Option<PhaseTimes>,
     /// The EAGLE-3 drafter's state, when the engine speculates with it.
     eagle: Option<Eagle3State>,
+    /// The event tap ([`EngineConfig::events`]) and when it last sent `kv.blocks`.
+    tap: Option<EventTap>,
+    last_kv: Option<Instant>,
 }
 
 impl<S: Step> EngineCore<S> {
@@ -135,6 +149,7 @@ impl<S: Step> EngineCore<S> {
             max_running: config.max_running,
             step_rows: config.step_rows,
         };
+        let tap = config.events.map(EventTap::new);
         let alloc = match config.prefix_cache {
             Some(root) => BlockAllocator::with_prefix_cache(blocks, root),
             None => BlockAllocator::new(blocks),
@@ -150,6 +165,8 @@ impl<S: Step> EngineCore<S> {
             health: None,
             phases: None,
             eagle,
+            tap,
+            last_kv: None,
         })
     }
 
@@ -226,8 +243,23 @@ impl<S: Step> EngineCore<S> {
         // `length` in the API).
         options.max_tokens = options.max_tokens.map(|m| m.min(self.limits.bound()));
         let prompt_len = prompt.len();
-        if options.max_tokens == Some(0) {
-            let _ = events.send(Event::Finished {
+        let mut request = Request {
+            prompt_len,
+            options,
+            events,
+            generated: 0,
+            counts: HashMap::new(),
+            spec: None,
+            clock: QueueClock::new(submitted),
+            admitted_at: submitted,
+            started: false,
+            first_token_at: None,
+        };
+        request.spec = Speculation::for_request(self.config.spec.as_ref(), &request);
+        self.on_admitted(id, &request);
+        if request.options.max_tokens == Some(0) {
+            self.on_end(id, &request, EndReason::Length);
+            let _ = request.events.send(Event::Finished {
                 reason: FinishReason::MaxTokens,
                 prompt_tokens: prompt_len,
                 completion_tokens: 0,
@@ -237,17 +269,7 @@ impl<S: Step> EngineCore<S> {
             return Ok(());
         }
         let mut seq = Seq::new(id, prompt);
-        seq.cache_salt = options.cache_salt.clone();
-        let mut request = Request {
-            prompt_len,
-            options,
-            events,
-            generated: 0,
-            counts: HashMap::new(),
-            spec: None,
-            clock: QueueClock::new(submitted),
-        };
-        request.spec = Speculation::for_request(self.config.spec.as_ref(), &request);
+        seq.cache_salt = request.options.cache_salt.clone();
         seq.speculates = request.spec.is_some();
         self.queue.push_waiting(seq);
         self.requests.insert(id, request);
@@ -273,6 +295,7 @@ impl<S: Step> EngineCore<S> {
         }
         let mut report = StepReport::default();
         let mut lap = Lap::new(self.phases.is_some());
+        let mut watch = self.watch();
         // Cancels before the plan, never between `schedule` and `build_batch`.
         let mut gone: Vec<RequestId> = self
             .requests
@@ -299,6 +322,7 @@ impl<S: Step> EngineCore<S> {
         for &id in &plan.never_fits {
             // The scheduler released its blocks and dropped its `Seq`; only the reply is left.
             if let Some(request) = self.requests.remove(&id) {
+                self.on_end(id, &request, EndReason::Error);
                 let _ = request.events.send(Event::Error(format!(
                     "request {} can never fit the KV pool of {} tokens",
                     id.0, self.limits.pool_tokens
@@ -322,6 +346,7 @@ impl<S: Step> EngineCore<S> {
             return Err(self.fail(e));
         }
 
+        self.on_plan(&plan);
         if let Err(e) = self.chain(&plan) {
             return Err(self.fail(e));
         }
@@ -393,27 +418,33 @@ impl<S: Step> EngineCore<S> {
                 continue;
             };
             let request = self.requests.get_mut(&entry.id);
+            let (before, context) = (
+                request.as_ref().map_or(0, |r| r.generated),
+                seq.tokens.len(),
+            );
             if entry.drafts > 0 {
                 let ending = verify(seq, request, entry.start, taken, bound, &mut self.alloc);
                 if let Some(ending) = ending {
                     endings.push((entry.id, ending));
                 }
+                self.on_entry(&mut watch, entry, context, before);
                 continue;
             }
             seq.computed += entry.rows;
             publish(seq, &mut self.alloc);
-            let (Some(row), Some(request)) = (taken.pop(), request) else {
-                continue;
-            };
-            if entry.start >= seq.prompt_len
-                && let Some(spec) = &mut request.spec
-            {
-                spec.stats.record_step(0, 0);
+            if let (Some(row), Some(request)) = (taken.pop(), request) {
+                if entry.start >= seq.prompt_len
+                    && let Some(spec) = &mut request.spec
+                {
+                    spec.stats.record_step(0, 0);
+                }
+                if let Some(ending) = next_id(seq, request, row, bound) {
+                    endings.push((entry.id, ending));
+                }
             }
-            if let Some(ending) = next_id(seq, request, row, bound) {
-                endings.push((entry.id, ending));
-            }
+            self.on_entry(&mut watch, entry, context, before);
         }
+        self.on_step(watch, self.model.last_replayed());
         for seq in &mut self.queue.running {
             seq.drafts.clear();
         }
@@ -421,6 +452,7 @@ impl<S: Step> EngineCore<S> {
             self.end(id, ending);
             report.finished.push(id);
         }
+        self.on_kv();
         let after_model = lap.lap();
         let inner = self
             .phases
@@ -502,6 +534,12 @@ impl<S: Step> EngineCore<S> {
         if let (Some(eagle), Some(slot)) = (&mut self.eagle, request.spec.as_ref()) {
             eagle.free.extend(slot.slot());
         }
+        let reason = match &ending {
+            Ending::Finished(reason) => end_reason(*reason),
+            Ending::Failed(_) => EndReason::Error,
+            Ending::Gone => EndReason::Cancelled,
+        };
+        self.on_end(id, &request, reason);
         let event = match ending {
             Ending::Finished(reason) => Event::Finished {
                 reason,
@@ -542,39 +580,4 @@ fn publish(seq: &mut Seq, alloc: &mut BlockAllocator) {
         // A table and the pool disagree: a bug, as for a refused release.
         panic!("request {}'s blocks cannot be published: {err}", seq.id.0);
     }
-}
-
-/// Refuses a plan that would write a block another request holds or a name covers: the rows of
-/// each entry, at positions `start .. start + rows`, must land in blocks with a count of 1 and no
-/// name. The scheduler never plans one (a hit stops at a block boundary and a request writes only
-/// at or after its `computed`); this makes the rule a checked one, before any launch.
-fn check_writes(queue: &Queue, plan: &Plan, alloc: &BlockAllocator) -> Result<(), EngineError> {
-    for entry in &plan.entries {
-        // `build_batch` refuses both cases first; a guard does not pass what it cannot see.
-        let Some(seq) = queue.running.iter().find(|s| s.id == entry.id) else {
-            return Err(EngineError::Stopped(format!(
-                "request {} is planned but not running",
-                entry.id.0
-            )));
-        };
-        let first = entry.start / BLOCK_SIZE;
-        let last = (entry.start + entry.rows).div_ceil(BLOCK_SIZE);
-        let Some(written) = seq.table.blocks().get(first..last) else {
-            return Err(EngineError::Stopped(format!(
-                "request {} would write past its table of {} blocks",
-                entry.id.0,
-                seq.table.blocks().len()
-            )));
-        };
-        for &block in written {
-            if alloc.ref_count(block) != 1 || alloc.is_published(block) {
-                return Err(EngineError::Stopped(format!(
-                    "request {} would write block {block}, which is shared or in the prefix \
-                     cache",
-                    entry.id.0
-                )));
-            }
-        }
-    }
-    Ok(())
 }

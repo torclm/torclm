@@ -1,0 +1,9 @@
+{
+  "name": "quiet",
+  "summary": "One request now and then on an idle engine: Qwen3-8B FP8, no speculation.",
+  "describe": "dense",
+  "engine": {"max_running": 8, "step_rows": 2048, "prefill_cap": 512, "kv_blocks": 15887, "ring": 4096,
+             "decode_step_us": 24000, "prefill_row_us": 90},
+  "arrivals": {"every_ms": 3000, "prompt_tokens": [200, 1200], "output_tokens": [40, 160]},
+  "seed": 1
+}

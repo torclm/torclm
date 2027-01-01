@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/request.started.schema.json",
+  "title": "TorcLM engine events v1: request.started",
+  "description": "A request's first prompt rows were scheduled.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The event's sequence number: one counter per producer process, +1 each engine event."
+    },
+    "req": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "The request's public id: the id of its response (gen_ai.response.id). Opaque."
+    },
+    "queue_ms": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Time from admission to its first scheduled step."
+    },
+    "cached_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Prompt tokens the prefix cache held, not computed again."
+    }
+  },
+  "required": [
+    "seq",
+    "req",
+    "queue_ms",
+    "cached_tokens"
+  ]
+}

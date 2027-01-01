@@ -18,6 +18,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "macros", "sync", "time"] }
 torclm-api = { path = "../torclm-api" }
 torclm-engine = { path = "../torclm-engine" }
+torclm-events = { path = "../torclm-events" }
 torclm-model = { path = "../torclm-model" }
 tracing.workspace = true
 
