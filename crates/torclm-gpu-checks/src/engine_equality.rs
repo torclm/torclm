@@ -279,6 +279,7 @@ impl Bench<'_, '_> {
     fn config(&self) -> EngineConfig {
         EngineConfig {
             step_rows: STEP_ROWS,
+            prompt_rows_alone: STEP_ROWS,
             ..EngineConfig::default()
         }
     }

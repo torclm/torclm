@@ -117,16 +117,16 @@ pub struct EngineCore<S: Step> {
 
 impl<S: Step> EngineCore<S> {
     /// An engine over `model` with the limits of `config` ([`EngineConfig::check`]), its
-    /// allocator over `min(model.pool_blocks(), block_limit)` blocks. Refuses a step budget that
-    /// differs from the model's ([`ConfigError::StepRowsDiffer`]: the model's workspace holds that
-    /// many rows, one source for both), and more running requests than the model's step holds
+    /// allocator over `min(model.pool_blocks(), block_limit)` blocks. Refuses a step budget
+    /// ([`EngineConfig::model_rows`]) other than the model's ([`ConfigError::StepRowsDiffer`]:
+    /// the model's workspace holds that many rows, one source for both), and more running requests than the model's step holds
     /// ([`ConfigError::RunningAboveModel`]).
     pub fn new(model: S, config: EngineConfig) -> Result<EngineCore<S>, EngineError> {
         config.check()?;
         let eagle = Eagle3State::for_config(&config, model.draft_head())?;
-        if config.step_rows != model.max_rows() {
+        if config.model_rows() != model.max_rows() {
             return Err(ConfigError::StepRowsDiffer {
-                step_rows: config.step_rows,
+                step_rows: config.model_rows(),
                 model_rows: model.max_rows(),
             }
             .into());

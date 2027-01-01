@@ -44,6 +44,7 @@ pub fn check(model_dir: &Path, oracle_dir: &Path) -> Result<(), String> {
         .weight_format();
     let config = EngineConfig {
         step_rows: STEP_ROWS,
+        prompt_rows_alone: STEP_ROWS,
         prefix_cache: Some(prefix_root(
             &checkpoint,
             weights,

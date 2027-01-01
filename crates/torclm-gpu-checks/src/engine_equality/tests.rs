@@ -12,6 +12,7 @@ fn core(blocks: usize, max_running: usize) -> EngineCore<PagedFake> {
     let config = EngineConfig {
         max_running,
         step_rows: 64,
+        prompt_rows_alone: 64,
         prefill_cap: 16,
         ..EngineConfig::default()
     };
@@ -209,6 +210,7 @@ fn oracle_shaped() -> Vec<torclm_oracle::OracleFile> {
 fn cached_core(block_limit: Option<u32>) -> EngineCore<PagedFake> {
     let config = EngineConfig {
         step_rows: 2048,
+        prompt_rows_alone: 2048,
         block_limit,
         prefix_cache: Some(torclm_engine::prefix_root(
             "the checks' fake",

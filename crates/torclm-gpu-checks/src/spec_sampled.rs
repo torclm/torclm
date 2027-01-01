@@ -89,6 +89,7 @@ fn sample(
     let config = EngineConfig {
         max_running: MAX_RUNNING,
         step_rows: session.max_rows(),
+        prompt_rows_alone: session.max_rows(),
         prefill_cap: session.max_rows(),
         spec,
         ..EngineConfig::default()

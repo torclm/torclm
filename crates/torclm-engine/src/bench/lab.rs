@@ -301,6 +301,30 @@ pub fn first_token<S: Step>(
     Ok(FirstToken { seconds, cached })
 }
 
+/// `mixed-load` (0.9.0 W2): `n` requests of `short` (seeds 0 to n-1) step until each has its
+/// first id, then `long` arrives (seed `n`): seconds from its submit to its first id, the others
+/// decoding all along; then every request is cancelled.
+pub fn mixed_first_token<S: Step>(
+    core: &mut EngineCore<S>,
+    options: OptionsFor<'_>,
+    short: &[u32],
+    long: &[u32],
+    n: usize,
+) -> Result<f64, String> {
+    let mut live = (0..n as u64)
+        .map(|i| submit(core, i, short, options(i)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    step_until(core, &mut live, |live| live.iter().all(|l| l.tokens > 0))?;
+    let arrived = Instant::now();
+    live.push(submit(core, n as u64, long, options(n as u64)?)?);
+    step_until(core, &mut live, |live| live[n].tokens > 0)?;
+    let seconds = live[n]
+        .last
+        .map_or(0.0, |t| t.duration_since(arrived).as_secs_f64());
+    end(core, &live)?;
+    Ok(seconds)
+}
+
 /// One greedy reply, alone, or `n` replies of the same prompt together.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplyRun {

@@ -27,7 +27,7 @@ fn with_spec(cfg: &EngineConfig, k: usize) -> EngineConfig {
 }
 
 fn engine(cfg: EngineConfig, capacity: usize, pool: usize) -> EngineCore<PagedFake> {
-    let fake = PagedFake::new(VOCAB, capacity, pool, cfg.step_rows);
+    let fake = PagedFake::new(VOCAB, capacity, pool, cfg.model_rows());
     EngineCore::new(fake, cfg).expect("a valid engine")
 }
 

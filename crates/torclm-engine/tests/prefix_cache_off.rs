@@ -43,6 +43,7 @@ fn trace(seed: u64, alloc: &mut BlockAllocator, digest: &mut Fnv, events: &mut [
     let config = EngineConfig {
         max_running,
         step_rows,
+        prompt_rows_alone: step_rows,
         prefill_cap: rng.range(1, 200).min(step_rows),
         ..EngineConfig::default()
     };

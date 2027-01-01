@@ -115,12 +115,19 @@ pub enum Workload {
         /// block are computed.
         warm: bool,
     },
+    /// `mixed-load` (0.9.0 W2): [`MIXED_DECODERS`] requests of the short prompt decode, then a
+    /// 32K prompt arrives: its submit to its first id while they keep decoding (its chunks are
+    /// capped at `prefill_cap` beside them).
+    Mixed,
 }
+
+/// The requests decoding while `mixed-load`'s 32K prompt prefills.
+pub const MIXED_DECODERS: usize = 4;
 
 /// Every workload, in the order they run (the 120K one only when the model is served with
 /// YaRN): the prompts first, so a long decode never warms the GPU before a compute-bound prompt
 /// (M4a S1 measured a 4K prompt 3 % slower right after `decode-b8-4k`).
-pub const ALL: [Workload; 28] = {
+pub const ALL: [Workload; 29] = {
     use PromptSize::{Chat, CodeEdit, FreeText, JsonExtract, K1, K4, K32, K120, Short};
     const fn d(batch: usize, prompt: PromptSize) -> Workload {
         Workload::Decode { batch, prompt }
@@ -175,6 +182,7 @@ pub const ALL: [Workload; 28] = {
         s(JsonExtract, 1),
         s(FreeText, 0),
         s(FreeText, 1),
+        Workload::Mixed,
     ]
 };
 
@@ -198,6 +206,7 @@ impl Workload {
                 Some(seed) => format!("{}-sampled-s{seed}", prompt.label()),
             },
             Workload::Reply { batch, prompt, .. } => format!("{}-b{batch}", prompt.label()),
+            Workload::Mixed => "mixed-load".to_string(),
         }
     }
 
@@ -207,7 +216,13 @@ impl Workload {
             Workload::Decode { prompt, .. }
             | Workload::Ttft { prompt, .. }
             | Workload::Reply { prompt, .. } => prompt,
+            Workload::Mixed => PromptSize::K32,
         }
+    }
+
+    /// Whether it needs the prompt of `size` made: its own, and `mixed-load`'s short one.
+    pub fn uses(&self, size: PromptSize) -> bool {
+        self.prompt() == size || (*self == Workload::Mixed && size == PromptSize::Short)
     }
 
     /// Requests at once.
@@ -215,6 +230,7 @@ impl Workload {
         match *self {
             Workload::Decode { batch, .. } | Workload::Reply { batch, .. } => batch,
             Workload::Ttft { .. } => 1,
+            Workload::Mixed => MIXED_DECODERS + 1,
         }
     }
 
@@ -241,7 +257,8 @@ impl Workload {
 
 /// The workloads a `--workloads` value selects, in the order of [`ALL`]: a comma-separated list
 /// of names ([`Workload::name`]) and groups (`all`, `decode`, `ttft`, `replies`); `None` is
-/// `all`, which holds no reply workload (they measure speculative decoding: name them). The
+/// `all`, which holds no reply workload (they measure speculative decoding: name them) and not
+/// `mixed-load` (name it). The
 /// groups hold the 120K prompt only when `long_context` (the model is served with YaRN at a
 /// context that holds it); naming it without is refused, as is an unknown name.
 pub fn parse_workloads(text: Option<&str>, long_context: bool) -> Result<Vec<Workload>, String> {
@@ -251,7 +268,7 @@ pub fn parse_workloads(text: Option<&str>, long_context: bool) -> Result<Vec<Wor
         let in_group = |w: &Workload| {
             (long_context || !long(w))
                 && match item {
-                    "all" => !matches!(w, Workload::Reply { .. }),
+                    "all" => !matches!(w, Workload::Reply { .. } | Workload::Mixed),
                     "decode" => matches!(w, Workload::Decode { .. }),
                     "ttft" => matches!(w, Workload::Ttft { .. }),
                     "replies" => matches!(
@@ -410,5 +427,17 @@ mod tests {
         // One request decoding at 32K (0.4.0 K7: where an FP8 KV cache halves the bytes read).
         assert_eq!(ALL[8].name(), "decode-b1-32k");
         assert_eq!(r(ALL[8]), (1, 3));
+    }
+
+    #[test]
+    fn mixed_load_is_named_not_grouped() {
+        let mixed = parse_workloads(Some("mixed-load"), false).unwrap();
+        assert_eq!(mixed, [Workload::Mixed]);
+        assert_eq!(mixed[0].prompt(), PromptSize::K32);
+        assert!(mixed[0].uses(PromptSize::Short) && mixed[0].uses(PromptSize::K32));
+        assert!(!mixed[0].uses(PromptSize::K4));
+        assert_eq!(mixed[0].repeats().runs, 3);
+        let all = parse_workloads(None, true).unwrap();
+        assert!(!all.contains(&Workload::Mixed));
     }
 }

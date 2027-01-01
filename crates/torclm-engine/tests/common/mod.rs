@@ -20,6 +20,7 @@ pub fn config(max_running: usize, step_rows: usize, prefill_cap: usize) -> Engin
         max_running,
         step_rows,
         prefill_cap,
+        prompt_rows_alone: step_rows,
         control_capacity: 64,
         block_limit: None,
         prefix_cache: None,
@@ -29,7 +30,7 @@ pub fn config(max_running: usize, step_rows: usize, prefill_cap: usize) -> Engin
 }
 
 pub fn core(cfg: EngineConfig, capacity: usize, pool_blocks: usize) -> EngineCore<PagedFake> {
-    let fake = PagedFake::new(VOCAB, capacity, pool_blocks, cfg.step_rows);
+    let fake = PagedFake::new(VOCAB, capacity, pool_blocks, cfg.model_rows());
     EngineCore::new(fake, cfg).expect("a valid engine")
 }
 

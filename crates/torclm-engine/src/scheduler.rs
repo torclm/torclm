@@ -7,7 +7,9 @@
 //! recomputed tokens). Then waiting requests are admitted, first come first served, while fewer
 //! than [`EngineConfig::max_running`] run. A chunk is capped at [`EngineConfig::prefill_cap`]
 //! rows while any other request runs, so a long prompt does not hold back the others' tokens;
-//! alone, it takes the whole budget.
+//! alone, it takes the whole budget. A request that is the only one running, with none waiting,
+//! takes [`EngineConfig::prompt_rows_alone`] rows instead (0.9.0 W2, the model's step rows); a
+//! request arriving brings the next step back to `step_rows`.
 //!
 //! Blocks are allocated on demand, for exactly the rows a step computes. When a running request
 //! cannot get a block, the last admitted request is preempted by recompute: its blocks go back to
@@ -181,7 +183,14 @@ fn plan_step(
     admit_ok: bool,
 ) -> Plan {
     let mut plan = Plan::default();
-    let mut budget = config.step_rows;
+    // A request alone (running or waiting, nobody else) takes the larger budget for its prompt
+    // chunk (0.9.0 W2); any second request brings the step back to `step_rows`.
+    let alone = queue.running.len() + queue.waiting.len() == 1;
+    let mut budget = if alone {
+        config.model_rows()
+    } else {
+        config.step_rows
+    };
     let order: Vec<RequestId> = queue.running.iter().map(|s| s.id).collect();
     // Decoding requests first, then the chunks, each pass in admission order.
     for decode_pass in [true, false] {

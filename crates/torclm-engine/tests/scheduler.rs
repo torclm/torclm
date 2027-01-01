@@ -3,7 +3,10 @@
 //! request by recompute, and the rows a plan turns into.
 
 use torclm_cache::{BLOCK_SIZE, BlockAllocator, BlockHash, RootParts, blocks_for};
-use torclm_engine::{EngineConfig, Plan, Queue, Seq, SessionOptions, build_batch, schedule};
+use torclm_engine::{
+    ConfigError, EngineConfig, MAX_PROMPT_ROWS_ALONE, Plan, Queue, Seq, SessionOptions,
+    build_batch, schedule,
+};
 use torclm_model::{
     BatchError, BatchLayout, PADDING_REQUEST, PaddingBlocks, PrecisionConfig, RequestId, RowKind,
     StepInputs, Tables, pad_decode_batch, row_bucket,
@@ -107,6 +110,143 @@ fn defaults_are_the_approved_ones() {
     );
 }
 
+#[test]
+fn config_prompt_rows_alone_default() {
+    let config = EngineConfig::default();
+    assert_eq!(config.prompt_rows_alone, 2048);
+    assert!(config.prompt_rows_alone >= config.step_rows);
+    assert_eq!(config.model_rows(), config.prompt_rows_alone);
+    assert!(config.check().is_ok());
+    for alone in [2048, 4096, 8192] {
+        let config = EngineConfig {
+            prompt_rows_alone: alone,
+            ..EngineConfig::default()
+        };
+        assert!(config.check().is_ok(), "{alone}");
+        assert_eq!(config.model_rows(), alone);
+    }
+    // A budget the default is a multiple of takes it; any other keeps one budget.
+    assert_eq!(EngineConfig::prompt_rows_alone_for(2048), 2048);
+    assert_eq!(EngineConfig::prompt_rows_alone_for(40_960), 40_960);
+    assert_eq!(EngineConfig::prompt_rows_alone_for(3000), 3000);
+}
+
+#[test]
+fn config_prompt_rows_alone_refuses_not_multiple() {
+    for alone in [1024, 3072, 6000] {
+        let config = EngineConfig {
+            prompt_rows_alone: alone,
+            ..EngineConfig::default()
+        };
+        assert_eq!(
+            config.check(),
+            Err(ConfigError::PromptRowsAlone {
+                prompt_rows_alone: alone,
+                step_rows: 2048,
+                max: MAX_PROMPT_ROWS_ALONE
+            }),
+            "{alone}"
+        );
+    }
+    let zero = EngineConfig {
+        prompt_rows_alone: 0,
+        ..EngineConfig::default()
+    };
+    assert!(zero.check().is_err());
+}
+
+#[test]
+fn config_prompt_rows_alone_refuses_above_8192() {
+    let config = EngineConfig {
+        prompt_rows_alone: 16_384,
+        ..EngineConfig::default()
+    };
+    assert!(matches!(
+        config.check(),
+        Err(ConfigError::PromptRowsAlone {
+            prompt_rows_alone: 16_384,
+            ..
+        })
+    ));
+    // A step budget above the bound keeps one budget (the chat's whole-context step).
+    let whole = EngineConfig {
+        max_running: 1,
+        step_rows: 40_960,
+        prefill_cap: 40_960,
+        prompt_rows_alone: 40_960,
+        ..EngineConfig::default()
+    };
+    assert!(whole.check().is_ok());
+}
+
+/// Review Focus 1: a request alone gets the large chunk; a second request arriving mid-prompt
+/// brings the next step back to `step_rows` (its chunk then 0.8.0's), and once both run, the
+/// prompt's chunks are capped at `prefill_cap`.
+#[test]
+fn scheduler_chunk_alone_vs_mixed() {
+    let large = EngineConfig {
+        prompt_rows_alone: 8192,
+        ..EngineConfig::default()
+    };
+    let old = EngineConfig::default();
+    let mut alloc = BlockAllocator::new(4096);
+    let mut queue = Queue::new();
+    queue.push_waiting(prompt(0, 32_000));
+    // Alone from admission: 8,192 rows, twice.
+    for start in [0, 8192] {
+        let plan = schedule(&mut queue, &mut alloc, &large);
+        assert_eq!(planned(&plan), vec![(0, 8192)]);
+        assert_eq!(plan.entries[0].start, start);
+        check_blocks(&queue, &alloc, &plan);
+        apply(&mut queue, &plan);
+    }
+    // A second request arrives: the next step is 0.8.0's (the same plan as with one budget).
+    queue.push_waiting(prompt(1, 100));
+    let (mut q_old, mut a_old) = (queue.clone(), alloc.clone());
+    let plan = schedule(&mut queue, &mut alloc, &large);
+    let plan_old = schedule(&mut q_old, &mut a_old, &old);
+    assert_eq!(plan, plan_old);
+    assert_eq!(planned(&plan), vec![(0, 2048)]);
+    check_blocks(&queue, &alloc, &plan);
+    apply(&mut queue, &plan);
+
+    // Two running: the short one admitted with the long one, then the long prompt's chunks are
+    // capped at 512 rows while the short one decodes.
+    let mut alloc = BlockAllocator::new(4096);
+    let mut queue = Queue::new();
+    queue.push_waiting(prompt(1, 10));
+    queue.push_waiting(prompt(0, 32_000));
+    let plan = schedule(&mut queue, &mut alloc, &large);
+    assert_eq!(planned(&plan), vec![(1, 10), (0, 512)]);
+    apply(&mut queue, &plan);
+    let plan = schedule(&mut queue, &mut alloc, &large);
+    assert_eq!(planned(&plan), vec![(1, 1), (0, 512)]);
+    apply(&mut queue, &plan);
+    // The short one leaves: alone again, the large chunk comes back.
+    let done = queue.running.iter().position(|s| s.id.0 == 1).unwrap();
+    let mut seq = queue.running.remove(done);
+    seq.release(&mut alloc).unwrap();
+    let plan = schedule(&mut queue, &mut alloc, &large);
+    assert_eq!(planned(&plan), vec![(0, 8192)]);
+    // The last chunk is the prompt's rest.
+    apply(&mut queue, &plan);
+    let left = 32_000 - 1024 - 8192;
+    let mut rows = Vec::new();
+    loop {
+        let plan = schedule(&mut queue, &mut alloc, &large);
+        let (id, n) = planned(&plan)[0];
+        assert_eq!(id, 0);
+        rows.push(n);
+        let last = plan.entries[0].wants_logits;
+        apply(&mut queue, &plan);
+        if last {
+            break;
+        }
+    }
+    assert_eq!(rows.iter().sum::<usize>(), left);
+    assert_eq!(rows, vec![8192, 8192, left - 16_384]);
+}
+
 /// The verify step's 16 rows bound one request's logit rows, not the running requests: 64 run
 /// (a step of more than 16 logit rows takes the device's choice too, one block a row).
 #[test]
@@ -114,6 +254,7 @@ fn max_running_64_is_still_accepted() {
     let config = EngineConfig {
         max_running: 64,
         step_rows: 2048,
+        prompt_rows_alone: 2048,
         ..EngineConfig::default()
     };
     assert!(config.check().is_ok());
@@ -425,6 +566,9 @@ fn random_setup(seed: u64) -> (EngineConfig, BlockAllocator, Queue, Vec<usize>) 
         step_rows,
         // A cap above the budget is refused by `EngineConfig::check`; the same draws, clamped.
         prefill_cap: rng.range(1, 200).min(step_rows),
+        // 0.9.0 W2: one, two or three budgets for a request alone, from the seed (the draws
+        // stay those of 0.8.0's setups).
+        prompt_rows_alone: step_rows * (1 + (seed % 3) as usize),
         ..EngineConfig::default()
     };
     let blocks = rng.range(1, 40);
@@ -449,9 +593,16 @@ fn drain(seed: u64) -> Vec<Plan> {
     let mut plans = Vec::new();
     while !(queue.running.is_empty() && queue.waiting.is_empty()) {
         let before: Vec<RequestId> = queue.running.iter().map(|s| s.id).collect();
+        let alone = queue.running.len() + queue.waiting.len() == 1;
         let plan = schedule(&mut queue, &mut alloc, &config);
         let rows: usize = plan.entries.iter().map(|e| e.rows).sum();
-        assert!(rows <= config.step_rows, "seed {seed}: {rows} rows");
+        // The larger budget only for a request alone (0.9.0 W2).
+        let budget = if alone {
+            config.model_rows()
+        } else {
+            config.step_rows
+        };
+        assert!(rows <= budget, "seed {seed}: {rows} rows");
         // Every victim was the last admitted at the time: they come off the end, in order.
         assert!(
             plan.never_fits.is_empty(),
@@ -590,7 +741,7 @@ fn padding_blocks_are_outside_the_allocator() {
         let session = SessionOptions {
             context: pool_tokens,
             kv_tokens: pool_tokens,
-            step_rows: config.step_rows,
+            step_rows: config.model_rows(),
             max_running: config.max_running,
             reserve: 0,
             reproducible: false,
