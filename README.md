@@ -26,9 +26,9 @@
 
 ## What it is
 
-TorcLM runs a language model on one NVIDIA DGX Spark (or another GB10 machine), kernels included, and serves it to one person and a few coding agents through OpenAI's Chat Completions API. It is written in Rust, GPU kernels too, and it is pre-alpha: release 0.7.0 serves the Qwen3 family, tuned on Qwen3-8B.
+TorcLM runs a language model on one NVIDIA DGX Spark (or another GB10 machine), kernels included, and serves it to one person and a few coding agents through OpenAI's Chat Completions API. It is written in Rust, GPU kernels too, and it is pre-alpha: release 0.8.0 serves the Qwen3 family, tuned on Qwen3-8B.
 
-What 0.7.0 gives today:
+What 0.8.0 gives today:
 
 - **A server for coding agents.** `torclm serve` answers OpenAI's Chat Completions, streamed or not, with reasoning and tool calls parsed from the model's text; OpenCode and other OpenAI-compatible clients connect to it.
 - **Several requests at once.** Requests share every GPU step (continuous batching), long prompts are cut into chunks so the others keep talking, the KV cache is paged, requests beyond capacity wait instead of being refused, and a prefix cache reuses a conversation's earlier turns.
@@ -41,24 +41,27 @@ What 0.7.0 gives today:
 
 ## Speed
 
-Release 0.7.0 on a DGX Spark, measured with `torclm bench` on 28 and 29 December 2026 on `5475935` (the code of 0.7.0), CI idle and nothing else on the GPU, A-B-B-A against the 0.6.0 build, two runs each.
+Release 0.8.0 on a DGX Spark, measured with `torclm bench` on 31 December 2026 and 1 January 2027 on `6b1a5b5` (the code of 0.8.0 but the EAGLE-3 default, which the last line sets by hand), CI idle and nothing else on the GPU, A-B-B-A against the 0.7.0 build.
 
 | Workload | `nvidia/Qwen3-8B-NVFP4` | `Qwen/Qwen3-8B-FP8` | `nvidia/Qwen3-8B-FP8` | `Qwen/Qwen3-8B`, BF16 |
 | --- | --- | --- | --- | --- |
-| First token of a 4,000-token prompt | 1.155 s | 0.727 s | 0.75-0.77 s | 0.930 s |
-| First token of a 32,000-token prompt, cold | 15.05 s | 11.58 s | 11.8-12.0 s | 13.10 s |
-| Decode, one request, short prompt | 40.4 tokens/s | 28.1 tokens/s | 27.7 tokens/s | 14.63 tokens/s |
-| Decode, one request, at 32K context | 25.2 tokens/s | 19.7 tokens/s | 19.7 tokens/s | 10.87 tokens/s |
-| Decode, 8 requests, short prompt, in total | 307.6 tokens/s | 212.1 tokens/s | 211.1 tokens/s | 112.7 tokens/s |
-| Decode, 8 requests at 4K context, in total | 202.5 tokens/s | 157.8 tokens/s | 157.5 tokens/s | 86.1 tokens/s |
-| One code edit, n-gram speculation (k 8) | 164.5 tokens/s (4.2×) | 118.4 tokens/s (4.3×) | 115.8 tokens/s (4.2×) | 63.5 tokens/s (4.4×) |
-| One chat reply, EAGLE-3 speculation (k 3) | 53.7 tokens/s (1.36×) | 43.2 tokens/s (1.56×) | 42.2 tokens/s (1.54×) | 26.0 tokens/s (1.78×) |
+| First token of a 4,000-token prompt | 1.154 s | 0.729 s | 0.767 s | 0.939 s |
+| First token of a 32,000-token prompt, cold | 15.08 s | 11.61 s | 11.93 s | 13.19 s |
+| Decode, one request, short prompt | 40.3 tokens/s | 28.1 tokens/s | 28.1 tokens/s | 14.69 tokens/s |
+| Decode, one request, at 32K context | 25.2 tokens/s | 19.8 tokens/s | 19.7 tokens/s | 10.92 tokens/s |
+| Decode, 8 requests, short prompt, in total | 306.5 tokens/s | 212.3 tokens/s | 212.0 tokens/s | 113.0 tokens/s |
+| Decode, 8 requests at 4K context, in total | 202.7 tokens/s | 158.4 tokens/s | 157.0 tokens/s | 86.5 tokens/s |
+| One code edit, n-gram speculation (k 8) | 164.4 tokens/s | 118.6 tokens/s | 117.1 tokens/s | 63.7 tokens/s |
+| One chat reply, EAGLE-3 speculation (k 3), FP8 drafter | 63.8 tokens/s (0.7.0: 53.7) | 50.2 tokens/s (43.3) | 48.6 tokens/s (42.5) | 28.8 tokens/s (25.8) |
 | KV cache tokens in the default 18 GiB pool | 254,192 | 254,192 | 254,192 | 131,072 |
 | Weights in memory | 6.41 GB | 9.44 GB | 9.44 GB | 16.38 GB |
 
-Every column runs at its checkpoint's defaults (W4A16 and an FP8 KV cache for NVFP4; FP8 KV cache and FP8 activations for FP8, where NVIDIA's `qkv` projection keeps BF16 activations), with CUDA graphs and programmatic dependent launch on; the speculation lines add `--speculative-config` and give the factor over the same reply without it, with the same ids. Against 0.6.0, NVFP4 decodes 4 % faster for one request and 62 % for eight, FP8 5 % and 16 %; BF16 keeps its GEMV and its speed. No line is slower than 0.6.0 beyond its noise. W4A4 (`--gemm-a fp4`, opt-in) changes the prompt only. Its prompt kernels got faster in 0.7.0: the 4K first token went from 0.85 s to 0.57 s, measured on that change's commit and not re-measured here.
+Every column runs at its checkpoint's defaults (W4A16 and an FP8 KV cache for NVFP4; FP8 KV cache and FP8 activations for FP8, where NVIDIA's `qkv` projection keeps BF16 activations), with CUDA graphs and programmatic dependent launch on; the speculation lines add `--speculative-config`, with the same ids as without. With speculation off, no line is faster or slower than 0.7.0 beyond its noise: 0.8.0 does not change that path. What changes:
 
-Speculation helps most where the reply repeats its prompt (a code edit, n-gram) and EAGLE-3 helps every reply; on free text n-gram changes nothing (−0.1 to +4 %), and a sampled chat gains 5-6 %. NVFP4's first token is still slower than the FP8 checkpoints' ([measuring speed](docs/bench.md#small-batches-and-speculative-decoding-receipts-of-070s-code)).
+- **EAGLE-3 is 8 to 20 % faster than in 0.7.0** on every reply measured, greedy or sampled, because the drafter's projections now run in FP8 by default (half the bytes a draft pass reads) and keep as many tokens a step as the BF16 drafter, within 0.1. `"draft_weights": "bf16"` gives 0.7.0's drafter back.
+- **W4A4 batches** (`--gemm-a fp4`, opt-in) decode 34 % faster at four requests and 62 % at eight (118.5 → 158.9 and 189.8 → 307.4 tokens/s on NVFP4), level with the default W4A16; a warm 4K prompt's first token 0.065 → 0.037 s.
+
+n-gram speculation helps most where the reply repeats its prompt (4.2 to 4.4× on a code edit, as in 0.7.0) and changes nothing on free text. NVFP4's first token is still slower than the FP8 checkpoints' ([measuring speed](docs/bench.md#080s-code)).
 
 Every workload, each option alone, the method and vLLM on the same machine for information: [measuring speed](docs/bench.md). Each release's receipts: [measuring speed](docs/bench.md#receipts-by-release), the [changelog](CHANGELOG.md) and the [roadmap](docs/roadmap.md).
 
@@ -69,17 +72,17 @@ TorcLM needs a DGX Spark or another GB10 machine (compute capability 12.1, aarch
 **1. Pull the image.**
 
 ```sh
-docker pull ghcr.io/torclm/torclm:0.7.0
+docker pull ghcr.io/torclm/torclm:0.8.0
 ```
 
 The image holds the release's binary and nothing else. There are two flavours of it, with the same binary:
 
 | Tag | What it is |
 | --- | --- |
-| `0.7.0`, `0.7`, `latest` | on a distroless base, no shell |
-| `0.7.0-ubuntu24.04`, `0.7-ubuntu24.04`, `latest-ubuntu24.04` | on Ubuntu 24.04, with a shell |
+| `0.8.0`, `0.8`, `latest` | on a distroless base, no shell |
+| `0.8.0-ubuntu24.04`, `0.8-ubuntu24.04`, `latest-ubuntu24.04` | on Ubuntu 24.04, with a shell |
 
-An exact tag such as `0.7.0` is never overwritten. To pin one build, use its digest: `ghcr.io/torclm/torclm@sha256:…`. The tags, the digests and how to check an image's provenance are in [serving](docs/serving.md#the-container-image).
+An exact tag such as `0.8.0` is never overwritten. To pin one build, use its digest: `ghcr.io/torclm/torclm@sha256:…`. The tags, the digests and how to check an image's provenance are in [serving](docs/serving.md#the-container-image).
 
 **2. Serve Qwen3-8B.** The model comes from the Hugging Face cache (`~/.cache/huggingface/hub`): download it first with `hf download Qwen/Qwen3-8B`. The whole hub folder is mounted, read-only, because a snapshot's files are links into the cache's `blobs/`. A read-only cache cannot take a download, so the model must be there already, and `--offline` keeps the server from trying.
 
@@ -89,7 +92,7 @@ docker run --rm --gpus all \
   -e TORCLM_API_KEY -e HF_HUB_CACHE=/hf/hub \
   -v "$HOME/.cache/huggingface/hub:/hf/hub:ro" \
   -p 127.0.0.1:8000:8000 \
-  ghcr.io/torclm/torclm:0.7.0 \
+  ghcr.io/torclm/torclm:0.8.0 \
   serve --model Qwen/Qwen3-8B --offline --host 0.0.0.0
 ```
 
@@ -108,12 +111,12 @@ curl -sN http://127.0.0.1:8000/v1/chat/completions \
 
 ### Other ways to install
 
-**Release archive.** Download `torclm-0.7.0-aarch64-linux-sm_121a.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/torclm/torclm/releases/tag/v0.7.0), then:
+**Release archive.** Download `torclm-0.8.0-aarch64-linux-sm_121a.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/torclm/torclm/releases/tag/v0.8.0), then:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar xzf torclm-0.7.0-aarch64-linux-sm_121a.tar.gz
-./torclm-0.7.0-aarch64-linux-sm_121a/torclm check
+tar xzf torclm-0.8.0-aarch64-linux-sm_121a.tar.gz
+./torclm-0.8.0-aarch64-linux-sm_121a/torclm check
 ```
 
 The archive holds the `torclm` binary (its kernels compiled in for `sm_121a`), `LICENSE`, `NOTICE`, the changelog and the third-party licences. The binary links only the system C libraries (glibc 2.39 or newer, as on DGX OS) and loads the NVIDIA driver at run time; `torclm check` says whether a machine qualifies. It serves with `./torclm serve --model Qwen/Qwen3-8B --port 8000`, `TORCLM_API_KEY` set, and listens on `127.0.0.1` only unless `--host` says otherwise. A model that is not in the cache is downloaded into it once; `--offline` uses the cache only.
@@ -122,7 +125,7 @@ The archive holds the `torclm` binary (its kernels compiled in for `sm_121a`), `
 
 ### Commands and options
 
-`torclm` also checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`) and measures speed (`torclm bench`). With Docker, `torclm check` runs as `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.7.0 check`.
+`torclm` also checks a machine (`torclm check`), inspects and loads a checkpoint (`torclm inspect`, `torclm load`), shows how a conversation is tokenized (`torclm tokenize`), talks with a model in the terminal (`torclm chat --model <folder or hub id>`) and measures speed (`torclm bench`). With Docker, `torclm check` runs as `docker run --rm --gpus all --network none ghcr.io/torclm/torclm:0.8.0 check`.
 
 `--model` takes a folder or a hub id ([serving](docs/serving.md#the-model-a-folder-or-a-hub-id)); `--override-generation-config '{"max_new_tokens": N}'` caps every reply ([the output cap](docs/serving.md#the-output-cap)); `--exact` turns the lossy modes off, and `--kv-cache-dtype` and `--gemm-a` choose them one by one ([precision](docs/serving.md#precision)). The server has no per-connection timeouts, so beyond a trusted network put it behind a reverse proxy ([exposure and the key](docs/serving.md#exposure-and-the-key)). [Serving](docs/serving.md) has every option, [long contexts with YaRN](docs/serving.md#long-contexts-yarn) and [the prefix cache](docs/serving.md#the-prefix-cache).
 
@@ -132,9 +135,9 @@ Only the Qwen3 family, at two levels. **Checked against `transformers`** means t
 
 | Checkpoint | Level of checking | Decode, one request |
 | --- | --- | --- |
-| `Qwen/Qwen3-8B` | checked against `transformers`; the model the engine is tuned on | 14.63 tokens/s (receipts of 0.7.0) |
-| `Qwen/Qwen3-8B-FP8`, `nvidia/Qwen3-8B-FP8` | checked against `transformers`: by default against references made with their FP8 KV cache and FP8 activations, and under `--exact` bit for bit their dequantized BF16 copy; the two E1 exceptions of earlier releases pass on the tensor-core decode route and stand only on the GEMV routes (`--exact`, opt-in configurations), stated in [checks](docs/checks.md) | 28.1, 27.7 tokens/s (receipts of 0.7.0) |
-| `nvidia/Qwen3-8B-NVFP4` | checked against `transformers`: W4A16 (the default) bit for bit its dequantized BF16 copy, W4A4 (`--gemm-a fp4`) against its own references | 40.4 tokens/s (receipts of 0.7.0) |
+| `Qwen/Qwen3-8B` | checked against `transformers`; the model the engine is tuned on | 14.69 tokens/s (receipts of 0.8.0) |
+| `Qwen/Qwen3-8B-FP8`, `nvidia/Qwen3-8B-FP8` | checked against `transformers`: by default against references made with their FP8 KV cache and FP8 activations, and under `--exact` bit for bit their dequantized BF16 copy; the two E1 exceptions of earlier releases pass on the tensor-core decode route and stand only on the GEMV routes (`--exact`, opt-in configurations), stated in [checks](docs/checks.md) | 28.1, 28.1 tokens/s (receipts of 0.8.0) |
+| `nvidia/Qwen3-8B-NVFP4` | checked against `transformers`: W4A16 (the default) bit for bit its dequantized BF16 copy, W4A4 (`--gemm-a fp4`) against its own references | 40.3 tokens/s (receipts of 0.8.0) |
 | `Qwen/Qwen3-4B` | checked against `transformers` under `--exact`, with its own, looser tolerances | 25 tokens/s ² |
 | `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B` | runs | 119, 54 tokens/s ² |
 | `Qwen/Qwen3-4B-Instruct-2507` | runs (40,960 of its 262,144 positions) | 25 tokens/s ² |
@@ -182,6 +185,7 @@ Released:
 - **0.5.0**: CUDA graphs and programmatic dependent launch for decode steps.
 - **0.6.0**: NVFP4 weights, `nvidia/Qwen3-8B-NVFP4` checked, the 14B and 32B ones running; W4A16 by default and W4A4 behind `--gemm-a fp4`.
 - **0.7.0**: faster decode for small batches on NVFP4 and FP8 weights (a tensor-core kernel for 1 to 16 rows; BF16 keeps its GEMV), and speculative decoding, n-gram and EAGLE-3 (`--speculative-config`, [serving](docs/serving.md#speculative-decoding)).
+- **0.8.0**: faster W4A4 batches (its decode rows on the tensor-core kernel), and a faster EAGLE-3 drafter, its projections in FP8 by default ([serving](docs/serving.md#fp8-drafter-weights)).
 
 Next: Qwen3.8-27B (M5), drafters and the agent APIs (M6) and Inkling 2 Mini (M7) on the way to 1.0. The [roadmap](docs/roadmap.md) says when each step counts as done.
 

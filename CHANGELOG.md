@@ -4,6 +4,13 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
+Faster W4A4 batches and a faster EAGLE-3 drafter. Under `--gemm-a fp4`, decode rows run on the tensor-core kernel: on `nvidia/Qwen3-8B-NVFP4` four requests decode at 158.9 tokens/s instead of 118.5, eight at 307.4 instead of 189.8, level with the default W4A16. The EAGLE-3 drafter's projections are quantized to FP8 at load by default, which makes every EAGLE-3 reply measured 8 to 20 % faster than in 0.7.0, greedy or sampled; `"draft_weights": "bf16"` restores 0.7.0's drafter. With speculation off, nothing changes in speed or bits ([speculative decoding](docs/serving.md#fp8-drafter-weights), [measuring speed](docs/bench.md#080s-code)).
+
+- **Outputs.** W4A4 outputs change in decode rows, within the bound and held to references made on the new route; every other default, `--exact` and `--reproducible` give 0.7.0's bits. The drafter never changes the target's logits: a greedy reply keeps the plain decoder's ids with either drafter.
+- **Known limits.** The EAGLE-3 draft chain runs eagerly (a graphed chain was slower on FP8); sampled requests still draft the head's most likely id; BF16 keeps its GEMV; the start-up memory plan misses its 2 % bound on a whole load of Qwen3-8B-FP8 with the drafter (+3.5 to 4.4 %).
+
 ### Changed
 
 - **W4A4 decode rows on the tensor-core decode kernel** (0.8.0 W3). Under `--gemm-a fp4`, every projection call of 1 to 16 rows on NVFP4 weights runs on `gemv_tc_nvfp4` (BF16 activations, as the GEMV's) instead of 0.6.0's NVFP4 GEMVs, where the kernel takes the shape; prompt rows stay on `gemm_w4a4`, `lm_head` on the BF16 GEMV. W4A4 outputs change in decode rows' accumulation order, within the bound, and are held to new references made for this route before its first forward pass (`-bf16p-kv8a4-tc`). `--exact` is unchanged. Only decode steps (and prompts of 16 tokens or fewer) change. The start-up line and the prefix cache's root name the route: `decode rows: tc (nvfp4, w4a4)`. On `nvidia/Qwen3-8B-NVFP4` against 0.7.0's W4A4: one request 38.8 → 40.5 tokens/s, four 119 → 159, eight 191 → 309 (level with W4A16); a warm 4K prompt's first token 0.065 → 0.038 s (−42 %), its one uncached row now on the tensor-core kernel; the cold first token unchanged.
@@ -24,6 +31,16 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 - An EAGLE-3 drafter folder holding a pickle file exits 1, as a model folder holding one does; stated in the serving guide.
 - Two refusal checks for the FP8 tensor-core GEMV's explicit split counts, as NVFP4 has; the explicit-split entries are hidden from the API documentation.
 - A test of `cargo xtask gpu-checks` that failed about 3 % of the time on Linux when its fake tools were exec'd while another test thread forked (`ETXTBSY`): the fakes are now written by a child process.
+
+### Checked
+
+Measured on a DGX Spark on 31 December 2026 and 1 January 2027 on `6b1a5b5` (every 0.8.0 task merged, the BF16 drafter still the default), CI idle and nothing else on the GPU for every speed figure; the later commits make the FP8 drafter the default and change documentation and the version ([measuring speed](docs/bench.md#080s-code)).
+
+- **Checks**, both passes identical. With the BF16 drafter: BF16 330 lines pass, Qwen FP8 332, NVIDIA FP8 333, NVFP4 331. The EAGLE-3 checks with the FP8 drafter: 9 of 9 on each checkpoint, greedy identity at k 1 and 3 included. `--exact` on all four, W4A4 (322) and the opt-in configurations pass; only the documented exceptions fail, at 0.7.0's values. Compute-sanitizer: 23 runs, 0 errors.
+- **Nothing slower with speculation off**: 56 lines on the four checkpoints within noise against the 0.7.0 build.
+- **W4A4 against 0.7.0**: one request +4.0 %, four +34 %, eight +62 %; a warm 4K first token −42 %, the cold one unchanged.
+- **EAGLE-3 (k 3) against 0.7.0**, FP8 drafter: chat +19 % (NVFP4), +16 % (Qwen FP8), +14 % (NVIDIA FP8), +11 % (BF16); every EAGLE-3 line +8 to +20 %. Tokens a step within 0.1 of the BF16 drafter on all 30 lines. n-gram unchanged.
+- **Missed, stated.** The graphed draft chain's 9.5 ms a step (9.9 to 10.0 ms; not on by default) and NVFP4's +3 % with the BF16 drafter (+1.5 %); the FP8 drafter's 1.5 ms pass on NVFP4 (1.5 to 1.7 ms, the 2.0 ms bound met); the memory plan's 2 % whole-load bound. A BF16 tensor-core decode kernel and drafts from the head's distribution were built and not shipped.
 
 ## [0.7.0] - 2026-12-29
 
