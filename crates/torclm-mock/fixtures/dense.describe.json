@@ -3,7 +3,7 @@
   "schema_version": "1.0",
   "server": {"name": "torclm-mock", "version": "0.9.0", "commit": null},
   "device": {"name": "mock device", "sm": "sm_121", "memory_bytes": 128526278656},
-  "model": {"id": "Qwen/Qwen3-8B-FP8", "architecture": "qwen3", "kind": "dense-decoder",
+  "model": {"id": "example/dense-8b-fp8", "architecture": "example_dense", "kind": "dense-decoder",
             "context_max": 40960, "vocab": 151936, "tasks": ["chat"]},
   "modules": [
     {"role": "embedding", "shape": [151936, 4096], "format": "bf16"},

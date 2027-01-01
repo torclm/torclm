@@ -14,7 +14,7 @@ futures-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time = { workspace = true, features = ["formatting"] }
-tokio = { workspace = true, features = ["sync", "time", "rt"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 jsonschema = { workspace = true, optional = true }
 
 [features]

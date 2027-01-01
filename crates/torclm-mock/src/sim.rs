@@ -333,7 +333,7 @@ impl Sim {
     fn model(&self) -> String {
         match self.s.describe.as_str() {
             "moe" => "example/moe-30b-a3b".to_string(),
-            _ => "Qwen/Qwen3-8B-FP8".to_string(),
+            _ => "example/dense-8b-fp8".to_string(),
         }
     }
 

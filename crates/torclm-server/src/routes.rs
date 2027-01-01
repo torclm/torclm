@@ -93,6 +93,8 @@ struct Admitted {
     events: UnboundedReceiver<Event>,
     /// Just before the engine was asked (the start of its queue clock, within microseconds).
     submitted: std::time::Instant,
+    /// Its name in the event stream, retired when dropped.
+    name: Option<NameGuard>,
 }
 
 async fn chat_completions(
@@ -116,13 +118,14 @@ async fn chat_completions(
         request,
         events,
         submitted,
+        name,
     } = admitted;
     log.admitted(submitted);
     log.counts(prompt_tokens, 0);
     log.stream(kept.stream);
     let mut guard = CancelOnDrop::new(state.engine.clone(), request);
-    if let Some(events) = &state.events {
-        guard.name(NameGuard::new(events.names.clone(), request));
+    if let Some(name) = name {
+        guard.name(name);
     }
     let reply = Reply::new(&state.text.tokenizer, kept.stops, prompt_tokens);
     let parser = ReplyParser::new(kept.reasoning_open, kept.tools);
@@ -214,10 +217,13 @@ async fn admit(
     };
     let submitted = std::time::Instant::now();
     // With the event stream on, the request's public id is named before the engine sees it.
+    // The guard is made with the name: a refusal, or this future dropped while it waits, retires
+    // the name as the end of the reply does.
+    let mut name = None;
     let names = state.events.as_ref().map(|e| e.names.clone());
     let named = |id| {
         if let Some(names) = names {
-            names.insert(id, public_id);
+            name = Some(NameGuard::register(names, id, public_id));
         }
     };
     let (request, events) = state.engine.submit_with(prompt, options, named).await?;
@@ -227,6 +233,7 @@ async fn admit(
         request,
         events,
         submitted,
+        name,
     })
 }
 
@@ -446,7 +453,8 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response 
         let t = &state.telemetry;
         t.events_readers().set(events.readers.open() as i64);
         let dropped = events.readers.dropped();
-        t.events_dropped().inc_by(dropped.saturating_sub(t.events_dropped().get()));
+        t.events_dropped()
+            .inc_by(dropped.saturating_sub(t.events_dropped().get()));
     }
     let (body, content_type) = state.telemetry.encode(&headers);
     ([(header::CONTENT_TYPE, content_type)], body).into_response()

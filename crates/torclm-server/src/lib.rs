@@ -299,6 +299,12 @@ impl AppState {
         }
     }
 
+    /// Requests the event stream names and has not retired (tests: nothing leaks).
+    #[doc(hidden)]
+    pub fn event_names_live(&self) -> usize {
+        self.events.as_ref().map_or(0, |e| e.names.live())
+    }
+
     /// The state with the engine's description, served at `GET /v1/engine/describe`.
     pub fn with_description(mut self, description: &EngineDescription) -> AppState {
         self.description = Some(Arc::new(describe::Described::new(description)));

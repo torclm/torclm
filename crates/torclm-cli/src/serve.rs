@@ -48,8 +48,7 @@ pub struct Options {
     pub served_model_name: Option<String>,
     /// The key from `--api-key` (wins over `TORCLM_API_KEY`).
     pub api_key: Option<String>,
-    /// The most tokens one request holds, prompt and reply (`None`: the positions the model is
-    /// served at).
+    /// The most tokens one request holds, prompt and reply (`None`: the model's served ones).
     pub max_model_len: Option<usize>,
     /// Bytes of the KV pool, shared by every request (`None`: from the fraction, or 18 GiB).
     pub kv_cache_memory_bytes: Option<u64>,
@@ -67,8 +66,7 @@ pub struct Options {
     pub long_prefill_token_threshold: usize,
     /// Every projection on the tensor-core GEMM: a reply never depends on its companions.
     pub reproducible: bool,
-    /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved once the
-    /// checkpoint's weight format is known.
+    /// The precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`), resolved per weights.
     pub precision: PrecisionRequest,
     /// What the steps launch with (`--enforce-eager`, `--no-pdl`).
     pub launch: LaunchOptions,
@@ -433,8 +431,8 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
             ""
         }
     );
-    println!("{}", prefix_cache_line(options.prefix_caching));
-    println!("{}", crate::options::events_line(options.events));
+    let events = crate::options::events_line(options.events);
+    println!("{}\n{events}", prefix_cache_line(options.prefix_caching));
     println!("{}", spec_line(options.spec.as_ref()));
     if let Some(note) = &pool.note {
         println!("{note}");

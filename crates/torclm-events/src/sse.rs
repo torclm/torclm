@@ -174,7 +174,13 @@ async fn feed<T, F>(
     let mut bucket = Bucket::new(c.grant.max_rate);
     let mut thinned: Option<(u64, u64, u64)> = None;
     loop {
-        let item = match ring.recv().await {
+        // A reader whose filter matches nothing still leaves when its client does: the ring
+        // is raced against the client's going, so its place is freed at once.
+        let received = tokio::select! {
+            () = out.tx.closed() => return,
+            r = ring.recv() => r,
+        };
+        let item = match received {
             Ok(item) => item,
             Err(RecvError::Lagged(n)) => {
                 dropped.fetch_add(n, Ordering::Relaxed);

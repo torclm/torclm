@@ -53,6 +53,12 @@ impl Names {
         }
     }
 
+    /// Names of requests not yet retired.
+    pub(crate) fn live(&self) -> usize {
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.names.len().saturating_sub(inner.retired.len())
+    }
+
     /// Names held (live and retired).
     #[cfg(test)]
     fn len(&self) -> usize {
@@ -71,7 +77,14 @@ pub(crate) struct NameGuard {
 }
 
 impl NameGuard {
-    pub(crate) fn new(names: Arc<Names>, id: RequestId) -> NameGuard {
+    /// Registers `name` for `id` and returns the guard that retires it.
+    pub(crate) fn register(names: Arc<Names>, id: RequestId, name: &str) -> NameGuard {
+        names.insert(id, name);
+        NameGuard { names, id }
+    }
+
+    #[cfg(test)]
+    fn new(names: Arc<Names>, id: RequestId) -> NameGuard {
         NameGuard { names, id }
     }
 }
@@ -104,5 +117,18 @@ mod tests {
             drop(NameGuard::new(Arc::clone(&names), RequestId(10_000 + i)));
         }
         assert_eq!(&*names.get(RequestId(9999)), "live");
+    }
+
+    /// A name registered for a submission the engine then refuses is retired with the guard,
+    /// never left live (the guard is made with the name, and dropped on the error path).
+    #[test]
+    fn a_refused_submission_retires_its_name() {
+        let names = Arc::new(Names::default());
+        let refused = || -> Result<NameGuard, ()> {
+            let _guard = NameGuard::register(Arc::clone(&names), RequestId(7), "chatcmpl-r");
+            Err(())
+        };
+        assert!(refused().is_err());
+        assert_eq!(names.live(), 0);
     }
 }

@@ -518,7 +518,10 @@ async fn events_resume_after_last_event_id_is_a_gap() {
     let seen = first.read(Duration::from_millis(200)).await;
     let last: u64 = seen.last().unwrap().id.parse().unwrap();
     drop(first);
+    // Another reader keeps the engine emitting while the first is away.
+    let mut other = Stream::open(&app, events_request("")).await;
     assert_eq!(chat(&app, body).await.0, StatusCode::OK);
+    other.read(Duration::from_millis(100)).await;
     let request = Request::get("/v1/engine/events")
         .header("host", "127.0.0.1:8000")
         .header("last-event-id", last.to_string())
@@ -532,4 +535,77 @@ async fn events_resume_after_last_event_id_is_a_gap() {
     assert_eq!(gap["reason"], "reconnect");
     assert_eq!(gap["from_seq"].as_u64(), Some(last + 1));
     assert_eq!(gap["to_seq"].as_u64(), Some(hello_seq));
+}
+
+/// A reader whose filter matches nothing gives its place back as soon as its client leaves,
+/// with the engine idle and under load.
+#[tokio::test]
+async fn events_filtered_reader_frees_its_slot_on_disconnect() {
+    let app = app_with(engine_with(fake(256), 4096, None), 1, None);
+    for busy in [false, true] {
+        // The previous probe's place may take a moment to come back.
+        for _ in 0..100 {
+            if app
+                .clone()
+                .oneshot(events_request("?types=x"))
+                .await
+                .unwrap()
+                .status()
+                == StatusCode::OK
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut quiet = Stream::open(&app, events_request("?types=nothing.matches")).await;
+        assert_eq!(
+            quiet.read(Duration::from_millis(100)).await[0].event,
+            "hello"
+        );
+        drop(quiet);
+        if busy {
+            let body = json!({"model": "m", "messages": [user("load")], "max_tokens": 30,
+                              "temperature": 0});
+            assert_eq!(chat(&app, body).await.0, StatusCode::OK);
+        }
+        let mut ok = false;
+        for _ in 0..100 {
+            let response = app.clone().oneshot(events_request("")).await.unwrap();
+            if response.status() == StatusCode::OK {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ok, "the place came back (busy: {busy})");
+    }
+}
+
+/// A request whose handler is dropped while it waits for the engine (the client left) retires
+/// its event-stream name: the map of live names does not grow.
+#[tokio::test]
+async fn events_names_retired_on_cancel() {
+    let slow = fake(256).with_delay(Duration::from_millis(150));
+    let state = state(engine_with(slow, 4096, None), |c| {
+        c.events_max_readers = Some(2)
+    });
+    let app = router(state.clone());
+    let long =
+        json!({"model": "m", "messages": [user("long")], "max_tokens": 20, "temperature": 0});
+    let busy = tokio::spawn({
+        let app = app.clone();
+        async move { call(&app, post(&long)).await.0 }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for i in 0..5 {
+        let body = json!({"model": "m", "messages": [user(&format!("c{i}"))], "max_tokens": 4});
+        let _ = tokio::time::timeout(Duration::from_millis(20), call(&app, post(&body))).await;
+    }
+    assert_eq!(busy.await.unwrap(), StatusCode::OK);
+    assert!(
+        common::within(Duration::from_secs(5), || state.event_names_live() == 0).await,
+        "live names left: {}",
+        state.event_names_live()
+    );
 }
