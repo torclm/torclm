@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/describe/v1/schema.json",
+  "title": "TorcLM engine description, version 1",
+  "description": "What an inference engine process runs: its model, the modules with their roles, formats and kernels, its precision, decode step, memory plan and scheduler. Readers ignore unknown fields and unknown role or kind values; adding fields, roles or kinds is a minor version, removing one or changing a meaning is a major one.",
+  "type": "object",
+  "required": ["type", "schema_version", "server", "model", "modules"],
+  "properties": {
+    "type": {"const": "torclm.engine.describe"},
+    "schema_version": {"type": "string", "pattern": "^1\\.[0-9]+$"},
+    "server": {
+      "type": "object",
+      "required": ["name", "version"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "minLength": 1},
+        "commit": {"type": ["string", "null"]}
+      }
+    },
+    "device": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string"},
+        "sm": {"type": "string", "pattern": "^sm_[0-9]+[a-z]?$"},
+        "memory_bytes": {"$ref": "#/$defs/bytes"},
+        "measured_peak_bytes_per_s": {"$ref": "#/$defs/bytes"}
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": ["id", "kind", "tasks"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "architecture": {"type": "string"},
+        "kind": {"type": "string", "minLength": 1, "description": "Open: dense-decoder, moe-decoder, encoder-pooling, ..."},
+        "context_max": {"$ref": "#/$defs/count"},
+        "vocab": {"$ref": "#/$defs/count"},
+        "tasks": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1, "description": "Open: chat, embed, rerank, moderation, ..."}
+        }
+      }
+    },
+    "modules": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/module"}},
+    "precision": {
+      "type": "object",
+      "properties": {
+        "exact": {"type": "boolean"},
+        "reproducible": {"type": "boolean"},
+        "default_for_weights": {"type": "boolean"},
+        "prompt_attention": {"type": "string"},
+        "kv": {"type": "string"},
+        "gemm_a": {"type": "string"}
+      }
+    },
+    "decode_step": {
+      "type": "object",
+      "properties": {
+        "route": {"type": "string"},
+        "graphs": {"type": "boolean"},
+        "pdl": {"type": "boolean"},
+        "launches_per_layer": {"$ref": "#/$defs/count"},
+        "launches": {"$ref": "#/$defs/count"},
+        "weight_bytes_read": {"$ref": "#/$defs/bytes"}
+      }
+    },
+    "memory_plan": {
+      "type": "object",
+      "properties": {
+        "weights_bytes": {"$ref": "#/$defs/bytes"},
+        "kv_pool_bytes": {"$ref": "#/$defs/bytes"},
+        "workspace_bytes": {"$ref": "#/$defs/bytes"},
+        "graphs_bytes": {"$ref": "#/$defs/bytes"},
+        "drafter_bytes": {"$ref": "#/$defs/bytes"},
+        "kv_tokens": {"$ref": "#/$defs/count"},
+        "kv_block_tokens": {"$ref": "#/$defs/count"},
+        "available_bytes": {"$ref": "#/$defs/bytes"},
+        "reserve_bytes": {"$ref": "#/$defs/bytes"},
+        "usable_bytes": {"$ref": "#/$defs/bytes"},
+        "source": {"type": "string"}
+      }
+    },
+    "scheduler": {
+      "type": "object",
+      "properties": {
+        "step_rows": {"$ref": "#/$defs/count"},
+        "prompt_rows_alone": {"$ref": "#/$defs/count"},
+        "prefill_cap": {"$ref": "#/$defs/count"},
+        "max_running": {"$ref": "#/$defs/count"},
+        "prefix_cache": {"type": "boolean"}
+      }
+    },
+    "observability": {"type": "object"}
+  },
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "bytes": {"type": "integer", "minimum": 0},
+    "kernel": {"type": "string", "minLength": 1},
+    "module": {
+      "type": "object",
+      "required": ["role"],
+      "properties": {
+        "role": {"type": "string", "minLength": 1, "description": "Known in 1.0: embedding, backbone, head, drafter, pooling. Unknown roles are drawn as a generic box."}
+      },
+      "allOf": [
+        {"if": {"properties": {"role": {"const": "embedding"}}}, "then": {"$ref": "#/$defs/embedding"}},
+        {"if": {"properties": {"role": {"const": "backbone"}}}, "then": {"$ref": "#/$defs/backbone"}},
+        {"if": {"properties": {"role": {"const": "head"}}}, "then": {"$ref": "#/$defs/head"}},
+        {"if": {"properties": {"role": {"const": "drafter"}}}, "then": {"$ref": "#/$defs/drafter"}},
+        {"if": {"properties": {"role": {"const": "pooling"}}}, "then": {"$ref": "#/$defs/pooling"}}
+      ]
+    },
+    "embedding": {
+      "required": ["shape", "format"],
+      "properties": {
+        "shape": {"type": "array", "items": {"$ref": "#/$defs/count"}, "minItems": 2, "maxItems": 2},
+        "format": {"type": "string"}
+      }
+    },
+    "backbone": {
+      "required": ["layers", "layer_groups"],
+      "properties": {
+        "layers": {"$ref": "#/$defs/count"},
+        "layer_groups": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/layer_group"}}
+      }
+    },
+    "layer_group": {
+      "type": "object",
+      "required": ["layers", "attention", "mlp"],
+      "properties": {
+        "layers": {"type": "array", "items": {"$ref": "#/$defs/count"}, "minItems": 2, "maxItems": 2, "description": "First and last layer, inclusive."},
+        "every": {"$ref": "#/$defs/count", "description": "Stride inside the range for an interleaved pattern (default 1)."},
+        "attention": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {"type": "string", "minLength": 1, "description": "Open: mha, gqa, mqa, mla, sliding, linear, ..."},
+            "q_heads": {"$ref": "#/$defs/count"},
+            "kv_heads": {"$ref": "#/$defs/count"},
+            "head_dim": {"$ref": "#/$defs/count"},
+            "window": {"$ref": "#/$defs/count"},
+            "rope": {"type": "string"},
+            "rope_factor": {"type": "number"},
+            "qk_norm": {"type": "boolean"},
+            "kv_format": {"type": "string"},
+            "prompt_kernel": {"$ref": "#/$defs/kernel"},
+            "decode_kernel": {"$ref": "#/$defs/kernel"}
+          }
+        },
+        "mlp": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {"type": "string", "minLength": 1, "description": "Open: swiglu, gelu, moe, ..."},
+            "intermediate": {"$ref": "#/$defs/count"},
+            "experts": {"$ref": "#/$defs/count"},
+            "active": {"$ref": "#/$defs/count"},
+            "shared_experts": {"$ref": "#/$defs/count"},
+            "router": {"type": "object"}
+          },
+          "if": {"properties": {"kind": {"const": "moe"}}},
+          "then": {"required": ["experts", "active"]}
+        },
+        "parts": {"type": "array", "items": {"$ref": "#/$defs/part"}}
+      }
+    },
+    "part": {
+      "type": "object",
+      "required": ["name", "weights", "prompt_kernel", "decode_kernel"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "weights": {"type": "string", "minLength": 1},
+        "activations": {"type": "string"},
+        "decode_activations": {"type": "string"},
+        "prompt_kernel": {"$ref": "#/$defs/kernel"},
+        "decode_kernel": {"$ref": "#/$defs/kernel"},
+        "decode_rows_kernel": {"$ref": "#/$defs/kernel"}
+      }
+    },
+    "head": {
+      "properties": {
+        "format": {"type": "string"},
+        "shape": {"type": "array", "items": {"$ref": "#/$defs/count"}, "minItems": 2, "maxItems": 2},
+        "rows": {"type": "array", "items": {"type": "string"}, "description": "Only these token rows are scored (a reranker's head)."},
+        "prompt_kernel": {"$ref": "#/$defs/kernel"},
+        "decode_kernel": {"$ref": "#/$defs/kernel"},
+        "decode_rows_kernel": {"$ref": "#/$defs/kernel"}
+      }
+    },
+    "drafter": {
+      "required": ["kind"],
+      "properties": {
+        "kind": {"type": "string", "minLength": 1, "description": "Open: ngram, eagle3, mtp, draft-model, ..."},
+        "k": {"type": "integer", "minimum": 1},
+        "weights": {"type": "string"},
+        "bytes": {"$ref": "#/$defs/bytes"},
+        "model": {"type": "object"}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"enum": ["ngram", "eagle3", "mtp"]}}}, "then": {"required": ["k"]}},
+        {"if": {"properties": {"kind": {"const": "draft-model"}}}, "then": {"required": ["model"]}}
+      ]
+    },
+    "pooling": {
+      "required": ["method"],
+      "properties": {
+        "method": {"type": "string", "minLength": 1, "description": "Open: last-token, mean, cls, ..."},
+        "normalize": {"type": "boolean"},
+        "dims": {"type": "array", "items": {"$ref": "#/$defs/count"}}
+      }
+    }
+  }
+}

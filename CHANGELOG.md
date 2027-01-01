@@ -4,6 +4,10 @@ Every release of TorcLM, newest first. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- **`GET /v1/engine/describe`** (0.9.0 W16): the engine's description of what it runs, built at start-up from what it resolved (model, modules with roles, each projection's formats and kernels, precision, decode launch, memory plan, limits, drafter), behind the API key, with a strong `ETag`. JSON Schema (draft 2020-12) and examples for future model kinds (MoE, hybrid attention, embedder, reranker) in [`docs/spec/describe/`](docs/spec/describe/README.md).
+
 ## [0.8.0] - 2027-01-01
 
 Faster W4A4 batches and a faster EAGLE-3 drafter. Under `--gemm-a fp4`, decode rows run on the tensor-core kernel: on `nvidia/Qwen3-8B-NVFP4` four requests decode at 158.9 tokens/s instead of 118.5, eight at 307.4 instead of 189.8, level with the default W4A16. The EAGLE-3 drafter's projections are quantized to FP8 at load by default, which makes every EAGLE-3 reply measured 8 to 20 % faster than in 0.7.0, greedy or sampled; `"draft_weights": "bf16"` restores 0.7.0's drafter. With speculation off, nothing changes in speed or bits ([speculative decoding](docs/serving.md#fp8-drafter-weights), [measuring speed](docs/bench.md#080s-code)).

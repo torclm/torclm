@@ -46,7 +46,7 @@ pub const API_KEY_VARIABLE: &str = "TORCLM_API_KEY";
 
 /// The commit this program was built from, as the build was given it in `TORCLM_COMMIT`; an
 /// empty value counts as unset.
-const BUILD_COMMIT: Option<&str> = match option_env!("TORCLM_COMMIT") {
+pub const BUILD_COMMIT: Option<&str> = match option_env!("TORCLM_COMMIT") {
     Some(commit) if commit.is_empty() => None,
     other => other,
 };

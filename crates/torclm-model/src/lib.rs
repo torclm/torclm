@@ -60,4 +60,5 @@ pub use load::{LoadStats, WeightMap, load, load_with_progress};
 pub use verify::verify_tensor;
 
 pub use overrides::{HfOverrides, MAX_YARN_FACTOR, MAX_YARN_POSITIONS};
+pub use torclm_kernels::registry::LinearRoute;
 pub use torclm_reference::ops::Yarn;

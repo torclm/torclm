@@ -1,0 +1,15 @@
+{
+  "type": "torclm.engine.describe",
+  "schema_version": "1.0",
+  "server": {"name": "example-engine", "version": "1.2.0"},
+  "model": {"id": "example/reranker-4b", "kind": "dense-decoder", "context_max": 32768, "tasks": ["rerank"]},
+  "modules": [
+    {"role": "embedding", "shape": [151669, 2560], "format": "bf16"},
+    {"role": "backbone", "layers": 36,
+     "layer_groups": [{"layers": [0, 35],
+       "attention": {"kind": "gqa", "q_heads": 32, "kv_heads": 8, "head_dim": 128},
+       "mlp": {"kind": "swiglu", "intermediate": 9728}}]},
+    {"role": "head", "format": "bf16", "rows": ["yes", "no"]},
+    {"role": "guardrail", "note": "an unknown role: readers draw a generic box"}
+  ]
+}

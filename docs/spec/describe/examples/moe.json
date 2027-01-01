@@ -1,0 +1,17 @@
+{
+  "type": "torclm.engine.describe",
+  "schema_version": "1.0",
+  "server": {"name": "example-engine", "version": "1.2.0"},
+  "model": {"id": "example/moe-30b-a3b", "architecture": "example_moe", "kind": "moe-decoder",
+            "context_max": 32768, "vocab": 151936, "tasks": ["chat"]},
+  "modules": [
+    {"role": "embedding", "shape": [151936, 2048], "format": "bf16"},
+    {"role": "backbone", "layers": 48,
+     "layer_groups": [{"layers": [0, 47],
+       "attention": {"kind": "gqa", "q_heads": 32, "kv_heads": 4, "head_dim": 128, "kv_format": "bf16"},
+       "mlp": {"kind": "moe", "experts": 128, "active": 8, "shared_experts": 0,
+               "router": {"kind": "softmax-topk", "normalize": true}},
+       "parts": [{"name": "experts.gate_up", "weights": "fp8", "prompt_kernel": "grouped_gemm", "decode_kernel": "grouped_gemv"}]}]},
+    {"role": "head", "format": "bf16", "prompt_kernel": "gemm", "decode_kernel": "gemv"}
+  ]
+}

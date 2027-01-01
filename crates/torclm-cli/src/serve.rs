@@ -113,6 +113,8 @@ pub struct Started {
     pub launch: String,
     /// Seconds from the call to ready.
     pub seconds: f64,
+    /// What the session resolved, for the self-description.
+    pub resolved: crate::describe::SessionFacts,
 }
 
 /// Checks `context` against the model in `dir` with `overrides` (exit 64 when out of range),
@@ -164,10 +166,11 @@ pub fn start_engine(
             shape,
             session.geometry(),
             session.launch_line(),
+            crate::describe::SessionFacts::of(&gpu, &session),
         ));
         inbox.run(session)
     })?;
-    let (plan, load, shape, geometry, launch) = facts_rx
+    let (plan, load, shape, geometry, launch, resolved) = facts_rx
         .recv()
         .map_err(|_| CliError::failed("the engine started without describing its model"))?;
     let seconds = started.elapsed().as_secs_f64();
@@ -184,6 +187,7 @@ pub fn start_engine(
         precision_lines,
         launch,
         seconds,
+        resolved,
     })
 }
 
@@ -468,8 +472,19 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         max_new_tokens: options.generation_override.max_new_tokens,
         ..ServerConfig::new(String::new())
     };
+    let described = crate::describe::Resolved {
+        dir,
+        name: server.served_model_name.clone(),
+        context: max_model_len,
+        weights: weight_format,
+        precision: precision.config,
+        yarn,
+        drafter_bytes: drafter_cost.map(|c| c.fixed),
+    }
+    .describe(&started, &options);
     let engine = started.engine.clone();
-    let state = AppState::new(started.engine, text, server, defaults, eos);
+    let state =
+        AppState::new(started.engine, text, server, defaults, eos).with_description(&described);
     serve_until_stopped(listener, state, engine)
 }
 

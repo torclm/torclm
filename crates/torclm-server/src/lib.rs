@@ -6,6 +6,7 @@
 //!   one JSON body, or as server-sent events (`stream: true`): a first chunk with the role,
 //!   content deltas, a last chunk with the finish reason, a usage chunk when asked, `[DONE]`.
 //! - `GET /v1/models`: the one served model. `GET /health`: 200, or 503 once the engine failed.
+//! - `GET /v1/engine/describe`: what the engine runs ([`EngineDescription`]).
 //!
 //! Exposure (the calibration's hard rule): the server listens where its caller binds it (`torclm
 //! serve` binds `127.0.0.1` unless `--host` says otherwise); with a key, every `/v1/` route needs
@@ -30,6 +31,7 @@
 //! on the text, and also ends the request in the engine.
 
 mod auth;
+mod describe;
 mod error;
 mod ids;
 mod limit;
@@ -54,6 +56,9 @@ use torclm_engine::EngineHandle;
 use torclm_model::generation::SamplingDefaults;
 
 pub use auth::normalize_host;
+pub use describe::{
+    DOCUMENT_TYPE, DescribeFacts, DeviceFacts, EngineDescription, MemoryFacts, SCHEMA_VERSION,
+};
 pub use reply::{Ending, Outcome, Reply};
 
 /// The default body limit: 2 MiB. A prompt at the 32,768-token context cap is about 130 to 200 KB
@@ -227,6 +232,8 @@ pub struct AppState {
     prompt_permits: Arc<tokio::sync::Semaphore>,
     /// Unix seconds when the state was made (the model's `created`).
     started: u64,
+    /// `GET /v1/engine/describe`'s document (`None`: the route answers 404).
+    description: Option<Arc<describe::Described>>,
 }
 
 impl AppState {
@@ -248,7 +255,14 @@ impl AppState {
             eos,
             broken: Arc::new(AtomicBool::new(false)),
             started: unix_seconds(),
+            description: None,
         }
+    }
+
+    /// The state with the engine's description, served at `GET /v1/engine/describe`.
+    pub fn with_description(mut self, description: &EngineDescription) -> AppState {
+        self.description = Some(Arc::new(describe::Described::new(description)));
+        self
     }
 }
 
