@@ -24,6 +24,9 @@
 //!   matrix the CPU rule dequantizes, bit for bit, at `m` 7, 17, 64, 300 and 4,096 on the served
 //!   shapes and edges, and on the fixed case of the sign of zero; `gemm_nvfp4_reference` against
 //!   `gemm_reference` at 17 rows.
+//! - `nvfp4_pair_conversion_equals_scalar_all_codes_and_scales` (in `pairs`, 0.9.0 W5): every
+//!   E2M1 pair under every E4M3 block scale, read through the GEMM, equals the CPU rule, bound
+//!   zero, in each configuration; with its planted fault (the scale rounded to BF16 first).
 //! - `gemm_mma_nvfp4_rows_are_invariant` (in `invariant`): a row's bits do not depend on `m`,
 //!   the tile or the configuration.
 //! - `gemm_mma_nvfp4_planted` (in `faults`), `gemm_mma_nvfp4_refuses_bad_shapes` (in
@@ -32,6 +35,7 @@
 mod bench;
 mod faults;
 mod invariant;
+mod pairs;
 mod refusals;
 
 use std::collections::BTreeSet;
@@ -68,6 +72,10 @@ pub fn all() -> Vec<Check> {
         (
             "gemm_mma_nvfp4_equals_bf16_on_dequantized",
             gemm_mma_nvfp4_equals_bf16_on_dequantized,
+        ),
+        (
+            "nvfp4_pair_conversion_equals_scalar_all_codes_and_scales",
+            pairs::nvfp4_pair_conversion_equals_scalar_all_codes_and_scales,
         ),
         (
             "gemm_mma_nvfp4_rows_are_invariant",

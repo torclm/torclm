@@ -1,5 +1,5 @@
 //! `fp4mma`: the only inline PTX in the engine (design §5.8 of the main design; 0.6.0 design §5).
-//! Two instructions cuda-oxide has no typed function for at the workspace's pin, each behind one
+//! Three instructions cuda-oxide has no typed function for at the workspace's pin, each behind one
 //! `#[inline(always)]` wrapper, and nothing else. `cargo xtask rules` refuses `ptx_asm!` and
 //! `asm!` in any other file. When cuda-oxide exposes them, these wrappers go and the rule with
 //! them.
@@ -13,6 +13,9 @@
 //!   the Rust function does not.
 //! - [`cvt_e2m1x2_f32`] runs `cvt.rn.satfinite.e2m1x2.f32`, two FP32 values to two E2M1 codes in one
 //!   byte (round to nearest even, saturated to ±6), for the FP4 activation quantizer.
+//! - [`cvt_f16x2_e2m1x4`] runs `cvt.rn.f16x2.e2m1x2` on each byte of a word: eight E2M1 codes to
+//!   four FP16 pairs (exact: every E2M1 value is an FP16 value), for the W4A16 prompt GEMM's
+//!   dequantization (0.9.0 W5).
 //!
 //! **Operand layouts** (lane `l`, `g = l / 4`, `t = l % 4`; each 32-bit register holds eight
 //! E2M1 values, the lowest `k` in the lowest nibble):
@@ -107,4 +110,27 @@ pub fn cvt_e2m1x2_f32(lo: f32, hi: f32) -> u8 {
         );
     }
     word as u8
+}
+
+/// The eight E2M1 codes of `word` (value `j` in nibble `j`, little endian) as four FP16 pairs:
+/// pair `b` holds the codes of byte `b`, its low nibble in the low half. Exact (every E2M1 value is
+/// an FP16 value); code 8 gives `-0`. On `sm_120a` or `sm_121a` only.
+#[inline(always)]
+pub fn cvt_f16x2_e2m1x4(word: u32) -> [u32; 4] {
+    let (p0, p1, p2, p3): (u32, u32, u32, u32);
+    // SAFETY: register-only conversions with no memory access and no warp-level semantics. The
+    // word is split into its four bytes (`mov.b32` unpacking into `.b8` registers, byte 0 first);
+    // the instruction puts a byte's upper nibble in the upper half.
+    unsafe {
+        ptx_asm!(
+            "{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }",
+            out("=r") p0,
+            out("=r") p1,
+            out("=r") p2,
+            out("=r") p3,
+            in("r") word,
+            options(register_only),
+        );
+    }
+    [p0, p1, p2, p3]
 }
