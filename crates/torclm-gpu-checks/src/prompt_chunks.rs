@@ -78,8 +78,8 @@ fn fnv(h: u64, bytes: &[u8]) -> u64 {
 
 /// A digest of every KV layer of the target's pool.
 fn kv_digests(session: &Session<'_>) -> Result<Vec<u64>, String> {
-    let layers =
-        session.shape().layers + usize::from(torclm_engine::Step::draft_head(session).is_some());
+    // The target's pool; the drafter's is its own (not read here).
+    let layers = session.shape().layers;
     (0..layers)
         .map(|i| {
             let h = 0xcbf2_9ce4_8422_2325;
