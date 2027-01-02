@@ -16,6 +16,9 @@ allow = [
 confidence-threshold = 0.9
 # The list is the policy, not an inventory: allowed licences the tree does not use yet are fine.
 unused-allowed-license = "allow"
+# The Mozilla root certificates (data, not code) of the OTLP export's TLS fallback: allowed for
+# that crate only.
+exceptions = [{ crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] }]
 
 [advisories]
 unmaintained = "workspace"

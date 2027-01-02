@@ -31,6 +31,7 @@ use crate::reply::{Ending, Outcome, Reply, await_spec_after_stop, finish_word};
 use crate::reply_limit::reply_limit;
 use crate::request_log::{Logged, RequestLog, access_log};
 use crate::stream::{CancelOnDrop, ChunkHeader, ReplyStream};
+use crate::telemetry::otlp::{RequestParams, input_messages};
 use crate::{AppState, PromptError, TextSide, unix_seconds};
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -88,6 +89,10 @@ struct Kept {
     tools: bool,
     /// The prefix cache's salt (never logged).
     cache_salt: Option<torclm_api::CacheSalt>,
+    /// The client's seed, if it gave one (for the span).
+    seed: Option<i64>,
+    /// The conversation as `gen_ai.input.messages`, only with OTLP content on.
+    input_messages: Option<String>,
 }
 
 /// A request accepted by the engine.
@@ -109,12 +114,17 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    let arrived = std::time::SystemTime::now();
     let mut log = RequestLog::new(new_chat_id(), &method, &uri, state.telemetry.clone());
-    let admitted = match admit(&state, &headers, body, log.id()).await {
+    let otlp = state.telemetry.otlp();
+    log.traced(otlp.and_then(|o| o.request_span(&headers, arrived)));
+    let capture = otlp.is_some_and(|o| o.content());
+    let trace_headers = log.trace_headers();
+    let admitted = match admit(&state, &headers, body, log.id(), capture).await {
         Ok(admitted) => admitted,
         Err(error) => {
             log.refused(&error);
-            return Logged::mark(error.into_response());
+            return Logged::mark(with_headers(error.into_response(), trace_headers));
         }
     };
     let Admitted {
@@ -128,6 +138,15 @@ async fn chat_completions(
     log.admitted(submitted);
     log.counts(prompt_tokens, 0);
     log.stream(kept.stream);
+    log.params(|| RequestParams {
+        max_tokens: kept.max_tokens,
+        temperature: kept.sampling.temperature,
+        top_p: kept.sampling.top_p,
+        top_k: kept.sampling.top_k,
+        seed: kept.seed,
+        stream: kept.stream,
+        input_messages: kept.input_messages.clone(),
+    });
     let mut guard = CancelOnDrop::new(state.engine.clone(), request);
     if let Some(name) = name {
         guard.name(name);
@@ -153,14 +172,22 @@ async fn chat_completions(
         );
         // A comment every 15 s while nothing else is sent (waiting, or preempted), so a proxy or
         // a client with an idle timeout does not close the stream; OpenAI clients ignore it.
-        Logged::mark(
+        Logged::mark(with_headers(
             Sse::new(stream)
                 .keep_alive(KeepAlive::default())
                 .into_response(),
-        )
+            trace_headers,
+        ))
     } else {
-        Logged::mark(whole(&state, events, reply, parser, guard, log, header).await)
+        let response = whole(&state, events, reply, parser, guard, log, header).await;
+        Logged::mark(with_headers(response, trace_headers))
     }
+}
+
+/// `response` with `headers` added (the span's `traceparent`, when the request sent one).
+fn with_headers(mut response: Response, headers: HeaderMap) -> Response {
+    response.headers_mut().extend(headers);
+    response
 }
 
 /// Checks, renders and submits a request; every refusal is an OpenAI-shaped error.
@@ -169,6 +196,7 @@ async fn admit(
     headers: &HeaderMap,
     body: Result<Bytes, BytesRejection>,
     public_id: &str,
+    capture: bool,
 ) -> Result<Admitted, HttpError> {
     let body = body.map_err(|rejection| {
         if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -194,7 +222,7 @@ async fn admit(
     let text = state.text.clone();
     let defaults = state.defaults;
     let (kept, prompt) = with_permit(&state.prompt_permits, move || {
-        prepare(&text, defaults.as_ref(), &body)
+        prepare(&text, defaults.as_ref(), &body, capture)
     })
     .await
     .ok_or_else(|| HttpError::server("rendering the prompt failed"))??;
@@ -244,10 +272,12 @@ async fn admit(
 
 /// Parses and checks a body, resolves its sampling, renders and tokenizes its conversation: what
 /// the request keeps, and its prompt ids. Runs on a blocking thread.
+/// With `capture` (OTLP content on), the conversation is also kept as `gen_ai.input.messages`.
 fn prepare(
     text: &TextSide,
     defaults: Option<&SamplingDefaults>,
     body: &[u8],
+    capture: bool,
 ) -> Result<(Kept, Vec<u32>), HttpError> {
     let ValidRequest {
         model: _,
@@ -276,6 +306,7 @@ fn prepare(
         fallback_seed(),
     )
     .map_err(sampling_refused)?;
+    let seed = fields.seed;
     let tools = render.tools.is_some();
     let (prompt, reasoning_open) =
         text.prompt_and_state(&messages, &render)
@@ -295,6 +326,8 @@ fn prepare(
         reasoning_open,
         tools,
         cache_salt,
+        seed,
+        input_messages: capture.then(|| input_messages(&messages)),
     };
     Ok((kept, prompt))
 }
@@ -315,7 +348,9 @@ async fn whole(
         let event = events.recv().await;
         match reply.on_event(event) {
             Outcome::Text(text) => {
-                message.add(parser.push(&text));
+                let parts = parser.push(&text);
+                log.output(&parts);
+                message.add(parts);
                 log.queued(reply.queued());
                 log.counts(reply.prompt_tokens(), reply.completion_tokens());
                 log.cached(reply.cached_tokens());
@@ -331,8 +366,10 @@ async fn whole(
                 log.cached(Some(cached_tokens));
                 log.spec(reply.spec());
                 guard.ended(ending);
-                message.add(parser.push(&text));
-                message.add(parser.finish());
+                let mut parts = parser.push(&text);
+                parts.extend(parser.finish());
+                log.output(&parts);
+                message.add(parts);
                 let finish = if message.tool_calls.is_empty() {
                     ending.api()
                 } else {

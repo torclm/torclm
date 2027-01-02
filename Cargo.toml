@@ -67,6 +67,27 @@ prometheus-client = "0.26"
 rust-embed = "8.14"
 # Session ids for the console: the operating system's randomness.
 getrandom = "0.3"
+# OpenTelemetry (the project's own crates, released in lockstep): OTLP over HTTP/protobuf with the
+# hyper client (no gRPC, no reqwest), batch export on the server's tokio runtime.
+opentelemetry = { version = "=0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["trace", "metrics", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "experimental_metrics_periodicreader_with_async_runtime"] }
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["http-proto", "hyper-client", "trace", "metrics"] }
+opentelemetry-semantic-conventions = { version = "=0.33.1", default-features = false, features = ["semconv_experimental"] }
+# Tests only: decoding OTLP protobuf in the mock collector.
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics"] }
+prost = "0.14"
+# OTLP over https: hyper's TLS connector on rustls (ring, no OpenSSL), the platform's roots, the
+# Mozilla roots only when the platform's cannot be loaded.
+opentelemetry-http = { version = "=0.33.1", default-features = false, features = ["hyper"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "ring", "native-tokio", "webpki-tokio"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
+rustls-pki-types = { version = "1.12", features = ["std"] }
+# Tests only: a self-signed CA and a TLS collector.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service", "client-legacy"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

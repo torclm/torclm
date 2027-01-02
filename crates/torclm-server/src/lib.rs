@@ -67,6 +67,9 @@ pub use describe::{
     SCHEMA_VERSION,
 };
 pub use reply::{Ending, Outcome, Reply};
+pub use telemetry::otlp::{
+    GENAI_SEMCONV, Otlp, OtlpError, OtlpFacts, OtlpOptions, OtlpSettings, Tuning,
+};
 pub use telemetry::{BuildInfo, FinishedReason, Telemetry};
 pub use torclm_console::auth::ConsoleKey;
 pub use torclm_console::host::normalize_host;
@@ -352,12 +355,33 @@ impl AppState {
             model: self.config.served_model_name.clone(),
             precision: precision.to_string(),
         };
-        self.telemetry = Arc::new(Telemetry::new(
-            self.engine.clone(),
-            build,
-            self.engine.limits().bound(),
-        ));
+        let telemetry = Telemetry::new(self.engine.clone(), build, self.engine.limits().bound());
+        if let Some(otlp) = self.telemetry.otlp() {
+            telemetry.set_otlp(otlp.clone());
+        }
+        self.telemetry = Arc::new(telemetry);
         self
+    }
+
+    /// This state, exporting over OTLP with `settings` (call inside the tokio runtime that
+    /// serves: the exporters run on it). The exporter is returned too, to flush and stop it
+    /// ([`Otlp::shutdown_blocking`]) once serving ends. Spans dropped for a full queue or a
+    /// failed export are counted in `torclm_otlp_dropped_total`.
+    pub fn with_otlp(
+        self,
+        settings: &OtlpSettings,
+        tuning: Tuning,
+        facts: OtlpFacts,
+    ) -> Result<(AppState, Arc<Otlp>), OtlpError> {
+        let otlp = Arc::new(Otlp::start(
+            settings,
+            tuning,
+            facts,
+            self.telemetry.otlp_dropped().clone(),
+            self.engine.clone(),
+        )?);
+        self.telemetry.set_otlp(otlp.clone());
+        Ok((self, otlp))
     }
 }
 

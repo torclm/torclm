@@ -5,10 +5,16 @@
 //! numbers, durations and a closed set of reasons ([`FinishedReason`]). The engine's own counts
 //! (running, waiting, KV cache use, preemptions, rows a step) are read at each scrape from
 //! [`torclm_engine::EngineHandle::stats`]; the engine thread records nothing for the metrics.
+//!
+//! With OTLP on ([`otlp`]), the same recording points also feed the OpenTelemetry instruments.
 
+pub mod otlp;
 mod prometheus;
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use opentelemetry::KeyValue;
 
 use axum::http::HeaderMap;
 use axum::http::header::ACCEPT;
@@ -26,6 +32,8 @@ use prometheus::{Families, FinishLabel};
 pub struct Telemetry {
     registry: Registry,
     families: Families,
+    /// The OTLP exporter, once started ([`Telemetry::set_otlp`]).
+    otlp: OnceLock<Arc<otlp::Otlp>>,
 }
 
 /// What a request's end records: its counts, why it ended, and its phases' times.
@@ -58,7 +66,25 @@ impl Telemetry {
     /// `max_model_len` bounds the token-count histograms (as vLLM's).
     pub fn new(engine: EngineHandle, build: BuildInfo, max_model_len: usize) -> Telemetry {
         let (registry, families) = prometheus::registry(engine, build, max_model_len);
-        Telemetry { registry, families }
+        Telemetry {
+            registry,
+            families,
+            otlp: OnceLock::new(),
+        }
+    }
+
+    /// Records into `otlp`'s instruments too, from now on (once; a second call is ignored).
+    pub fn set_otlp(&self, otlp: Arc<otlp::Otlp>) {
+        let _ = self.otlp.set(otlp);
+    }
+
+    /// The OTLP exporter, when on.
+    pub fn otlp(&self) -> Option<&Arc<otlp::Otlp>> {
+        self.otlp.get()
+    }
+
+    fn instruments(&self) -> Option<&otlp::Instruments> {
+        self.otlp.get().and_then(|o| o.instruments.as_ref())
     }
 
     /// The exposition, and its `Content-Type`: OpenMetrics text when the request's `Accept`
@@ -81,6 +107,9 @@ impl Telemetry {
         self.families.generation_tokens.inc_by(n as u64);
         if let Some(gap) = gap {
             self.families.inter_token_latency.observe(gap.as_secs_f64());
+        }
+        if let Some(i) = self.instruments() {
+            i.tokens.add(n as u64, &i.output);
         }
     }
 
@@ -125,6 +154,9 @@ impl Telemetry {
             f.request_inference_time
                 .observe((prefill + decode).as_secs_f64());
         }
+        if let Some(i) = self.instruments() {
+            record_otel(i, end);
+        }
     }
 
     /// Readers of the engine event stream (set by the event stream, 0 until it exists).
@@ -140,6 +172,39 @@ impl Telemetry {
     /// OpenTelemetry spans dropped for a full export queue.
     pub fn otlp_dropped(&self) -> &Counter {
         &self.families.otlp_dropped
+    }
+}
+
+/// A request's end in the OpenTelemetry GenAI server metrics: the duration of every request
+/// (`error.type` when it did not succeed), the time to first token and per output token of the
+/// successful ones, and the prompt tokens of a request the engine admitted (as the Prometheus
+/// counter).
+fn record_otel(i: &otlp::Instruments, end: &RequestEnd) {
+    if end.cached_tokens.is_some() {
+        i.tokens.add(end.prompt_tokens as u64, &i.input);
+    }
+    let success = matches!(
+        end.reason,
+        Some(FinishedReason::Stop | FinishedReason::Length | FinishedReason::ToolCalls)
+    );
+    if success {
+        i.request_duration.record(end.e2e.as_secs_f64(), &i.base);
+        if let Some(ttft) = end.ttft {
+            i.ttft.record(ttft.as_secs_f64(), &i.base);
+        }
+        if let Some(decode) = end.decode.filter(|_| end.completion_tokens > 1) {
+            let per = decode.as_secs_f64() / (end.completion_tokens - 1) as f64;
+            i.tpot.record(per, &i.base);
+        }
+    } else {
+        let word = end.reason.map_or("_OTHER", FinishedReason::word);
+        let mut attributes = i.base.clone();
+        attributes.push(KeyValue::new(
+            opentelemetry_semantic_conventions::attribute::ERROR_TYPE,
+            word,
+        ));
+        i.request_duration
+            .record(end.e2e.as_secs_f64(), &attributes);
     }
 }
 

@@ -87,3 +87,8 @@ license = "ISC"
 checksum = "4e622e20d04fd552b8b528b950c08a8125b0c7f934f20a2a1df75f8273a17773"
 start = "Copyright (c) 2014, Intel Corporation."
 end = "PERFORMANCE OF THIS SOFTWARE."
+
+# webpki-roots ships the Mozilla root certificates (data) under CDLA-Permissive-2.0: accepted for
+# that crate only (the OTLP export's TLS fallback), as deny.toml's exception.
+[webpki-roots]
+accepted = ["CDLA-Permissive-2.0"]

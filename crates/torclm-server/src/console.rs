@@ -94,12 +94,14 @@ fn snapshot(state: &AppState) -> Value {
             torclm_console::CONSOLE_READERS,
         )
     });
+    let otlp = state.telemetry.otlp();
     json!({
         "health": if failed { "failed" } else { "ok" },
         "started_unix_ms": state.started_ms,
         "metrics": {"enabled": true, "path": "/metrics",
                     "last_scrape_unix_ms": (scraped > 0).then_some(scraped)},
-        "otlp": {"enabled": false, "endpoint": null, "dropped_total": 0},
+        "otlp": {"enabled": otlp.is_some(), "endpoint": otlp.map(|o| o.endpoint()),
+                 "dropped_total": state.telemetry.otlp_dropped().get()},
         "events": {"public": state.config.events_max_readers.is_some(),
                    "path": "/v1/engine/events", "readers": readers, "max_readers": max,
                    "dropped_total": dropped},

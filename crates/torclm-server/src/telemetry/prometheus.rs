@@ -243,7 +243,7 @@ pub(crate) fn registry(
         ),
         (
             "torclm_otlp_dropped",
-            "OpenTelemetry spans dropped because the export queue was full",
+            "OpenTelemetry spans dropped: export queue full, or not taken by the collector",
             &f.otlp_dropped,
         ),
     ];

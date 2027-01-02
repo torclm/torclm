@@ -4,6 +4,8 @@
 // Each test file uses its own subset.
 #![allow(dead_code)]
 
+pub mod collector;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
