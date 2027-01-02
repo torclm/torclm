@@ -14,9 +14,9 @@ torclm serve --model <model> --console --console-key-file ./console.key # ask fo
 | --- | --- |
 | `--console` | Serve the console. Off by default. The engine keeps its event tap for it; `/v1/engine/events` stays off on the API listener unless `--events` is given too. |
 | `--console-port N` | The console alone on port `N` (same address as `--host`). The API listener is unchanged and does not serve the console. |
-| `--console-key-file PATH` | The console's key, read from a file (at least 16 characters; a trailing line break is ignored). A file, never a command-line value: `ps` shows arguments. The console then asks for the key once and keeps a session. The key is not the API key, and the API key never reaches the browser. |
+| `--console-key-file PATH` | The console's key, read from a file (at least 16 characters; a trailing line break is ignored). A file, never a command-line value: `ps` shows arguments. The console then asks for the key once and keeps a session. Without this file but with an API key, the console asks for the API key instead: it is never more open than the API. |
 
-Without a key file the console is open to whoever reaches it. On a loopback address (the default, `127.0.0.1`) that is the machine's own user. On any other address the server starts, logs a warning, and the console shows the same warning in its header while it lasts: anyone who can reach the address sees every request's timings. To reach a console on a remote machine without exposing it, keep it on loopback and forward the port (`ssh -L 8081:127.0.0.1:8081 <machine>`).
+With neither key the console is open to whoever reaches it. When only the machine itself can (a loopback address, the default `127.0.0.1`, and no `--allowed-host` other than loopback names), that is its own user. Otherwise (another address, or a name given with `--allowed-host`, the sign of a reverse proxy in front) the server starts, logs a warning, and the console shows the same warning in its header while it lasts: anyone who can reach it sees every request's timings. To reach a console on a remote machine without exposing it, keep it on loopback and forward the port (`ssh -L 8081:127.0.0.1:8081 <machine>`).
 
 ## Trying it without a GPU
 
@@ -36,7 +36,8 @@ cargo run -p torclm-mock -- --scenario eagle3 --console
 
 ## Security
 
-- **Session.** `POST /console/api/login` with the key (compared through SHA-256 digests in constant time) sets a cookie `torclm_console`, `HttpOnly; SameSite=Strict; Path=/console`, holding a random 256-bit session id; the server keeps only the id's digest. A session unused for 12 hours ends; all end on restart. Five failed sign-ins in a minute and the login answers 429 for the rest of that minute.
+- **Session.** `POST /console/api/login` with the key (compared through SHA-256 digests in constant time) sets a cookie `torclm_console`, `HttpOnly; SameSite=Strict; Path=/console`, holding a random 256-bit session id; the server keeps only the id's digest. A session unused for 12 hours ends; all end on restart; at most 256 live at once (the least recently used goes). An event stream opened in a session ends with it (sign-out, expiry, or pushed out).
+- **Failed sign-ins.** The key is checked first, so a correct key is always admitted. Wrong keys are counted per peer address (five a minute) and in all (a hundred a minute); beyond either, a wrong key gets 429 with `Retry-After`. Nobody can lock the owner out by failing on purpose.
 - **Origin.** `login` and `logout` require `Origin` to be the console's own and `Content-Type: application/json`; every console route checks `Host` like the API (DNS rebinding; `--allowed-host` adds names).
 - **Headers on every console response.** `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` (no inline script or style, no `eval`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `X-Frame-Options: DENY`.
 - **Nothing from elsewhere.** The page, its modules, the vendored libraries and the fonts are embedded in the binary; `cargo xtask rules` refuses a URL to another origin in them, and a headless-browser test checks that the screens make no request outside the origin.
@@ -53,7 +54,7 @@ All under `/console/`, JSON unless said.
 | `POST /console/api/login` | no | `{"key": "…"}`: 204 with the cookie; 401, 403, 415, 429. |
 | `POST /console/api/logout` | no | Ends the session. |
 | `GET /console/api/describe` | yes | The engine's description. |
-| `GET /console/api/events` | yes | The event stream, same spec and query as `/v1/engine/events`; shares the reader cap. |
+| `GET /console/api/events` | yes | The event stream, same spec and query as `/v1/engine/events`; its own cap of 4 readers, apart from the public route's. |
 | `GET /console/api/metrics-snapshot` | yes | `health`, `started_unix_ms`, `metrics` (`last_scrape_unix_ms`), `otlp` (`enabled`, `endpoint`, `dropped_total`), `events` (`public`, `readers`, `max_readers`, `dropped_total`). |
 
 `describe` and `events` are the server's own handlers called in-process: no second listener, no CORS.

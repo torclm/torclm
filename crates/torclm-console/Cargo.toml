@@ -10,15 +10,17 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+futures-core.workspace = true
 getrandom.workspace = true
 rust-embed.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
 tower = { workspace = true, features = ["util"] }
 
 [dev-dependencies]
 http-body-util.workspace = true
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
 
 [lints]
 workspace = true

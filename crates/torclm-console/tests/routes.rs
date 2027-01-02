@@ -24,9 +24,26 @@ fn backend() -> Backend {
             )
             .route(
                 "/v1/engine/events",
-                get(|| async { "event: hello\ndata: {}\n\n" }),
+                get(|| async { Body::from_stream(Endless(false)) }),
             ),
         snapshot: Arc::new(|| json!({"health": "ok"})),
+    }
+}
+
+/// A stream that sends one hello, then stays open for ever (a live event stream).
+struct Endless(bool);
+
+impl futures_core::Stream for Endless {
+    type Item = Result<&'static str, std::convert::Infallible>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.0 {
+            return std::task::Poll::Pending;
+        }
+        self.0 = true;
+        std::task::Poll::Ready(Some(Ok("event: hello\ndata: {}\n\n")))
     }
 }
 
@@ -42,7 +59,12 @@ fn get_req(path: &str) -> Request<Body> {
 }
 
 fn login(key: &str, origin: Option<&str>, content_type: &str) -> Request<Body> {
+    login_from(key, origin, content_type, "192.0.2.7")
+}
+
+fn login_from(key: &str, origin: Option<&str>, content_type: &str, peer: &str) -> Request<Body> {
     let mut r = Request::post("/console/api/login")
+        .extension(torclm_console::PeerIp(peer.parse().unwrap()))
         .header("host", "127.0.0.1:8080")
         .header("content-type", content_type);
     if let Some(o) = origin {
@@ -207,7 +229,7 @@ async fn sign_in_session_origin_and_rate() {
         send(&app, with("/console/api/describe")).await.status(),
         StatusCode::UNAUTHORIZED
     );
-    // Five wrong keys, then 429 even for the right one.
+    // Five wrong keys from one peer.
     for _ in 0..5 {
         assert_eq!(
             send(
@@ -219,22 +241,41 @@ async fn sign_in_session_origin_and_rate() {
             StatusCode::UNAUTHORIZED
         );
     }
-    let limited = send(&app, login(KEY, origin, "application/json")).await;
+    // The sixth wrong key from that peer is throttled; the right key is still admitted from it
+    // (nobody can lock the owner out); another peer is not throttled.
+    let limited = send(
+        &app,
+        login("wrong-key-wrong-key", origin, "application/json"),
+    )
+    .await;
     assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(limited.headers().contains_key("retry-after"));
+    let right = send(&app, login(KEY, origin, "application/json")).await;
+    assert_eq!(right.status(), StatusCode::NO_CONTENT);
+    let other = login_from(
+        "wrong-key-wrong-key",
+        origin,
+        "application/json",
+        "198.51.100.3",
+    );
+    assert_eq!(send(&app, other).await.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[test]
 fn warning_only_without_key_off_loopback() {
     use torclm_console::warning;
-    assert!(warning("127.0.0.1".parse().unwrap(), false).is_none());
-    assert!(warning("::1".parse().unwrap(), false).is_none());
-    assert!(warning("0.0.0.0".parse().unwrap(), true).is_none());
-    assert!(
-        warning("0.0.0.0".parse().unwrap(), false)
-            .unwrap()
-            .contains("--console-key-file")
-    );
+    let lo = "127.0.0.1".parse().unwrap();
+    let none: [String; 0] = [];
+    assert!(warning(lo, &none, false).is_none());
+    assert!(warning("::1".parse().unwrap(), &none, false).is_none());
+    assert!(warning(lo, &["localhost".into(), "[::1]".into()], false).is_none());
+    assert!(warning("0.0.0.0".parse().unwrap(), &none, true).is_none());
+    let open = warning("0.0.0.0".parse().unwrap(), &none, false).unwrap();
+    assert!(open.contains("--console-key-file"));
+    // Loopback behind a reverse proxy that names the machine: exposed, so warned.
+    let proxied = warning(lo, &["console.example".into()], false).unwrap();
+    assert!(proxied.contains("console.example"));
+    assert!(warning(lo, &["console.example".into()], true).is_none());
 }
 
 #[test]
@@ -318,4 +359,45 @@ fn every_embedded_file_is_served_with_a_type() {
             "{path} has no media type"
         );
     }
+}
+
+#[tokio::test]
+async fn signing_out_ends_the_event_stream() {
+    let app = router(config(Some(KEY)), backend());
+    let ok = send(
+        &app,
+        login(KEY, Some("http://127.0.0.1:8080"), "application/json"),
+    )
+    .await;
+    let pair = ok.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let events = Request::get("/console/api/events")
+        .header("host", "127.0.0.1:8080")
+        .header("cookie", &pair)
+        .body(Body::empty())
+        .unwrap();
+    let mut body = send(&app, events).await.into_body();
+    let first = body.frame().await.unwrap().unwrap();
+    assert!(first.data_ref().is_some());
+    // Still open while the session lives.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), body.frame())
+            .await
+            .is_err()
+    );
+    let out = Request::post("/console/api/logout")
+        .header("host", "127.0.0.1:8080")
+        .header("origin", "http://127.0.0.1:8080")
+        .header("content-type", "application/json")
+        .header("cookie", &pair)
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(send(&app, out).await.status(), StatusCode::NO_CONTENT);
+    let end = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame()).await;
+    assert!(matches!(end, Ok(None)), "the stream ends with the session");
 }

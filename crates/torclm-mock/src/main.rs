@@ -89,9 +89,14 @@ async fn main() -> ExitCode {
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    match axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
-        .await
+    // The console counts failed sign-ins per peer address.
+    let router = router.layer(axum::middleware::from_fn(peer_ip));
+    match axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
     {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -99,4 +104,21 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Copies the connection's peer address into the request for the console.
+async fn peer_ip(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(info) = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .copied()
+    {
+        request
+            .extensions_mut()
+            .insert(torclm_console::PeerIp(info.0.ip()));
+    }
+    next.run(request).await
 }

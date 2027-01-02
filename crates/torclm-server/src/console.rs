@@ -11,18 +11,29 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::get;
 use serde_json::{Value, json};
+use torclm_console::auth::ConsoleKey;
 use torclm_console::{Backend, ConsoleConfig};
 use torclm_engine::Health;
 
 use crate::AppState;
 
+/// The console's sign-in key: its own key file's, else the API key (the console is never
+/// weaker than the API it reads around), else none.
+fn key(config: &crate::ServerConfig) -> Option<ConsoleKey> {
+    let console = config.console.as_ref()?;
+    console
+        .key
+        .clone()
+        .or_else(|| config.api_key.as_deref().map(ConsoleKey::new))
+}
+
 /// The console's configuration for this server, when it serves one.
 fn config(state: &AppState) -> Option<ConsoleConfig> {
-    let settings = state.config.console.as_ref()?;
+    state.config.console.as_ref()?;
     Some(ConsoleConfig::new(
         state.config.host,
         &state.config.allowed_hosts,
-        settings.key.clone(),
+        key(&state.config),
     ))
 }
 
@@ -67,16 +78,21 @@ pub(crate) fn listener_router(state: &AppState) -> Option<Router> {
 
 /// The warning of this server's console, if any (logged at start; the console shows it too).
 pub fn warning(config: &crate::ServerConfig) -> Option<String> {
-    let console = config.console.as_ref()?;
-    torclm_console::warning(config.host, console.key.is_some())
+    config.console.as_ref()?;
+    torclm_console::warning(config.host, &config.allowed_hosts, key(config).is_some())
 }
 
 /// `metrics-snapshot`: health, start, the last scrape, OTLP, the event stream's readers.
 fn snapshot(state: &AppState) -> Value {
     let failed = state.engine.health() == Health::Failed || state.broken.load(Ordering::SeqCst);
     let scraped = state.scraped_ms.load(Ordering::Relaxed);
+    // The console's own readers (its cap is apart from the public route's).
     let (readers, dropped, max) = state.events.as_ref().map_or((0, 0, 0), |e| {
-        (e.readers.open(), e.readers.dropped(), e.max_readers)
+        (
+            e.console_readers.open(),
+            e.console_readers.dropped(),
+            torclm_console::CONSOLE_READERS,
+        )
     });
     json!({
         "health": if failed { "failed" } else { "ok" },

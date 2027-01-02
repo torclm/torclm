@@ -60,9 +60,12 @@ async fn console_mounted_serves_page_and_headers_and_keeps_events_private() {
     assert!(String::from_utf8_lossy(&body).contains("app.js"));
     let csp = headers["content-security-policy"].to_str().unwrap();
     assert_eq!(csp, torclm_console::CSP);
-    // The console reads the description without the API key (its own session rules).
-    let (status, _) = call_json(&app, get("/console/api/metrics-snapshot")).await;
-    assert_eq!(status, StatusCode::OK);
+    // With an API key and no console key file, the console is not open: it signs in with the
+    // API key (never weaker than the API).
+    let (status, _, _) = call(&app, get("/console/api/metrics-snapshot")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(&app, get("/console/api/events")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     // The public stream stays off without --events, and the API still wants its key.
     let (status, _, _) = call(&app, get("/v1/engine/events")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -192,4 +195,72 @@ async fn console_key_is_a_session_not_the_api_key() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _, _) = call(&app, get("/console/api/describe")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+fn login_req(key: &str) -> Request<Body> {
+    Request::post("/console/api/login")
+        .header("host", "127.0.0.1:8000")
+        .header("origin", "http://127.0.0.1:8000")
+        .header("content-type", "application/json")
+        .body(Body::from(format!("{{\"key\":\"{key}\"}}")))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn console_without_key_file_signs_in_with_the_api_key() {
+    let app = router(state(tapped_engine(), |c| {
+        c.console = Some(console_on(None, None));
+        c.api_key = Some("api-key-text".to_string());
+    }));
+    let (_, session) = call_json(&app, get("/console/api/session")).await;
+    assert_eq!(session["key_required"], true);
+    assert_eq!(session["warning"], Value::Null);
+    let (status, _, _) = call(&app, login_req("wrong-key-text")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, headers, _) = call(&app, login_req("api-key-text")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let pair = headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let with = Request::get("/console/api/metrics-snapshot")
+        .header("host", "127.0.0.1:8000")
+        .header("cookie", &pair)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = call(&app, with).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn console_readers_have_their_own_cap() {
+    let app = router(state(tapped_engine(), |c| {
+        c.console = Some(console_on(None, None));
+        c.events_max_readers = Some(1);
+    }));
+    // The one public place taken: the console still streams, and the reverse.
+    let public = app.clone().oneshot(get("/v1/engine/events")).await.unwrap();
+    assert_eq!(public.status(), StatusCode::OK);
+    let (status, _, _) = call(&app, get("/v1/engine/events")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let mut held = Vec::new();
+    for _ in 0..torclm_console::CONSOLE_READERS {
+        let r = app
+            .clone()
+            .oneshot(get("/console/api/events"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        held.push(r);
+    }
+    let (status, _, _) = call(&app, get("/console/api/events")).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the console's own cap"
+    );
+    drop((public, held));
 }

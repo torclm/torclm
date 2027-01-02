@@ -7,14 +7,17 @@
 //!   SHA-256 digest, with the time it was last used. A session unused for [`IDLE`] is gone, and
 //!   so is every session on restart (nothing is stored). At most [`MAX_SESSIONS`] live at once:
 //!   a new one pushes out the least recently used.
-//! - Five failed logins in a minute on a listener, and the login answers 429 until the oldest
-//!   of them is a minute old ([`LoginLimiter`]).
+//! - The key is checked first: a correct key is always admitted. Wrong keys are counted per
+//!   peer address (five a minute) and in all (a hundred a minute); beyond, a wrong key gets 429
+//!   ([`LoginLimiter`]).
 
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 /// A session unused this long is gone (12 hours).
 pub const IDLE: Duration = Duration::from_secs(12 * 60 * 60);
@@ -24,6 +27,12 @@ pub const MAX_SESSIONS: usize = 256;
 
 /// Failed logins allowed in [`LOGIN_WINDOW`] before the login answers 429.
 pub const LOGIN_FAILURES: usize = 5;
+
+/// Failed sign-ins allowed in [`LOGIN_WINDOW`] from all peers together.
+pub const LOGIN_FAILURES_ALL: usize = 100;
+
+/// Peer addresses whose failures are remembered at once.
+pub const LOGIN_PEERS: usize = 1024;
 
 /// The window of [`LOGIN_FAILURES`].
 pub const LOGIN_WINDOW: Duration = Duration::from_secs(60);
@@ -84,11 +93,24 @@ impl std::fmt::Debug for ConsoleKey {
     }
 }
 
+/// One live session: when it was last used, and the signal its event streams end on.
+struct Session {
+    last: Instant,
+    ended: watch::Sender<bool>,
+}
+
+impl Drop for Session {
+    /// However a session goes (sign-out, idle, pushed out by a newer one), its streams end.
+    fn drop(&mut self) {
+        let _ = self.ended.send(true);
+    }
+}
+
 /// The live sessions, by the digest of their id.
 pub struct Sessions {
     clock: Clock,
     idle: Duration,
-    live: Mutex<HashMap<[u8; 32], Instant>>,
+    live: Mutex<HashMap<[u8; 32], Session>>,
 }
 
 impl Sessions {
@@ -108,13 +130,14 @@ impl Sessions {
         let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
         let now = (self.clock)();
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        live.retain(|_, last| now.saturating_duration_since(*last) < self.idle);
+        live.retain(|_, s| now.saturating_duration_since(s.last) < self.idle);
         if live.len() >= MAX_SESSIONS
-            && let Some(oldest) = live.iter().min_by_key(|(_, last)| **last).map(|(k, _)| *k)
+            && let Some(oldest) = live.iter().min_by_key(|(_, s)| s.last).map(|(k, _)| *k)
         {
             live.remove(&oldest);
         }
-        live.insert(sha256(hex.as_bytes()), now);
+        let (ended, _) = watch::channel(false);
+        live.insert(sha256(hex.as_bytes()), Session { last: now, ended });
         Ok(hex)
     }
 
@@ -124,8 +147,8 @@ impl Sessions {
         let now = (self.clock)();
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         match live.get_mut(&key) {
-            Some(last) if now.saturating_duration_since(*last) < self.idle => {
-                *last = now;
+            Some(s) if now.saturating_duration_since(s.last) < self.idle => {
+                s.last = now;
                 true
             }
             Some(_) => {
@@ -134,6 +157,30 @@ impl Sessions {
             }
             None => false,
         }
+    }
+
+    /// Whether `id` names a live session, without counting this as a use (an expired one is
+    /// removed, which ends its streams).
+    pub fn is_live(&self, id: &str) -> bool {
+        let key = sha256(id.as_bytes());
+        let now = (self.clock)();
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        match live.get(&key) {
+            Some(s) if now.saturating_duration_since(s.last) < self.idle => true,
+            Some(_) => {
+                live.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The signal the session `id`'s streams end on (`true` once it is gone); `None` when it
+    /// is not live.
+    pub fn ended(&self, id: &str) -> Option<watch::Receiver<bool>> {
+        let key = sha256(id.as_bytes());
+        let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        live.get(&key).map(|s| s.ended.subscribe())
     }
 
     /// Ends the session `id`, if it lives.
@@ -159,10 +206,29 @@ impl Sessions {
     }
 }
 
-/// Failed logins on one listener, over the last [`LOGIN_WINDOW`].
+/// Failed sign-ins, over the last [`LOGIN_WINDOW`]: per peer address (at most
+/// [`LOGIN_FAILURES`] each, the map bounded to [`LOGIN_PEERS`] addresses), and in all (at most
+/// [`LOGIN_FAILURES_ALL`]). Only wrong keys are counted and only wrong keys are refused with
+/// 429: the key is checked first, so a correct key is always admitted and nobody can lock the
+/// owner out by failing on purpose.
 pub struct LoginLimiter {
     clock: Clock,
-    failures: Mutex<VecDeque<Instant>>,
+    state: Mutex<Failures>,
+}
+
+#[derive(Default)]
+struct Failures {
+    by_peer: HashMap<IpAddr, VecDeque<Instant>>,
+    all: VecDeque<Instant>,
+}
+
+fn prune(times: &mut VecDeque<Instant>, now: Instant) {
+    while times
+        .front()
+        .is_some_and(|t| now.saturating_duration_since(*t) >= LOGIN_WINDOW)
+    {
+        times.pop_front();
+    }
 }
 
 impl LoginLimiter {
@@ -170,33 +236,46 @@ impl LoginLimiter {
     pub fn new(clock: Clock) -> LoginLimiter {
         LoginLimiter {
             clock,
-            failures: Mutex::new(VecDeque::new()),
+            state: Mutex::new(Failures::default()),
         }
     }
 
-    /// `None` when a login may be tried now; else how long until one may.
-    pub fn wait(&self) -> Option<Duration> {
+    /// A wrong key from `peer` now: `None` to answer 401, or how long to wait (429) when this
+    /// peer, or everyone together, has failed too often in the window.
+    pub fn failed(&self, peer: Option<IpAddr>) -> Option<Duration> {
         let now = (self.clock)();
-        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        while failures
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= LOGIN_WINDOW)
-        {
-            failures.pop_front();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        prune(&mut st.all, now);
+        st.all.push_back(now);
+        let wait = |t: &VecDeque<Instant>, n: usize| {
+            (t.len() > n).then(|| {
+                let oldest = t.front().copied().unwrap_or(now);
+                LOGIN_WINDOW
+                    .saturating_sub(now.saturating_duration_since(oldest))
+                    .max(Duration::from_secs(1))
+            })
+        };
+        let global = wait(&st.all, LOGIN_FAILURES_ALL);
+        let peer = peer.unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        if !st.by_peer.contains_key(&peer) && st.by_peer.len() >= LOGIN_PEERS {
+            st.by_peer.retain(|_, t| {
+                prune(t, now);
+                !t.is_empty()
+            });
+            if st.by_peer.len() >= LOGIN_PEERS
+                && let Some(oldest) = st
+                    .by_peer
+                    .iter()
+                    .min_by_key(|(_, t)| t.back().copied())
+                    .map(|(k, _)| *k)
+            {
+                st.by_peer.remove(&oldest);
+            }
         }
-        (failures.len() >= LOGIN_FAILURES).then(|| {
-            let oldest = failures.front().copied().unwrap_or(now);
-            LOGIN_WINDOW.saturating_sub(now.saturating_duration_since(oldest))
-        })
-    }
-
-    /// A login failed now.
-    pub fn failed(&self) {
-        let now = (self.clock)();
-        self.failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(now);
+        let times = st.by_peer.entry(peer).or_default();
+        prune(times, now);
+        times.push_back(now);
+        wait(times, LOGIN_FAILURES).or(global)
     }
 }
 
@@ -255,17 +334,47 @@ mod tests {
     }
 
     #[test]
-    fn five_failures_a_minute_then_wait() {
+    fn failures_throttled_per_peer_and_in_all() {
         let (clock, now) = manual();
         let limiter = LoginLimiter::new(clock);
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "192.0.2.2".parse().unwrap();
         for _ in 0..LOGIN_FAILURES {
-            assert_eq!(limiter.wait(), None);
-            limiter.failed();
+            assert_eq!(limiter.failed(Some(a)), None);
         }
-        let wait = limiter.wait().expect("limited");
-        assert!(wait <= LOGIN_WINDOW && wait > Duration::ZERO);
+        assert!(
+            limiter.failed(Some(a)).is_some(),
+            "the sixth from a is throttled"
+        );
+        assert_eq!(limiter.failed(Some(b)), None, "another peer is not");
         *now.lock().unwrap() += LOGIN_WINDOW;
-        assert_eq!(limiter.wait(), None);
+        assert_eq!(limiter.failed(Some(a)), None, "a minute later");
+        // The global ceiling.
+        for i in 0..LOGIN_FAILURES_ALL {
+            let p = IpAddr::from([10, 0, (i / 250) as u8, (i % 250) as u8]);
+            let _ = limiter.failed(Some(p));
+        }
+        assert!(
+            limiter
+                .failed(Some("198.51.100.9".parse().unwrap()))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn closing_or_evicting_ends_the_streams() {
+        let sessions = Sessions::new(IDLE, system_clock());
+        let id = sessions.open().unwrap();
+        let rx = sessions.ended(&id).unwrap();
+        assert!(!*rx.borrow());
+        sessions.close(&id);
+        assert!(*rx.borrow());
+        let first = sessions.open().unwrap();
+        let rx = sessions.ended(&first).unwrap();
+        for _ in 0..MAX_SESSIONS {
+            sessions.open().unwrap();
+        }
+        assert!(*rx.borrow(), "pushed out by newer sessions");
     }
 
     #[test]

@@ -14,14 +14,22 @@
 //! (415), so a page elsewhere can neither post a login nor a logout.
 
 use axum::body::{Body, Bytes};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use futures_core::Stream;
 use serde_json::json;
 use tower::ServiceExt;
 
-use crate::Console;
 use crate::auth::{COOKIE, session_cookie};
+use crate::{Console, PeerIp};
 
 /// A JSON error `{"error": {"message": …}}` with `status`.
 pub fn error(status: StatusCode, message: &str) -> Response {
@@ -46,15 +54,18 @@ fn json_response(status: StatusCode, value: &serde_json::Value) -> Response {
 impl Console {
     /// Whether the request may read: no key, or a live session.
     fn signed_in(&self, headers: &HeaderMap) -> bool {
-        if self.config.key.is_none() {
-            return true;
-        }
+        self.config.key.is_none() || self.session(headers).is_some()
+    }
+
+    /// The live session the request's cookie names (used now), if any.
+    fn session(&self, headers: &HeaderMap) -> Option<String> {
         headers
             .get_all(header::COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok())
             .filter_map(session_cookie)
-            .any(|id| self.sessions.touch(id))
+            .find(|id| self.sessions.touch(id))
+            .map(str::to_string)
     }
 
     /// Whether a state-changing request comes from the console's own page: its `Origin` is
@@ -137,6 +148,7 @@ pub(crate) async fn session(State(console): State<Console>, headers: HeaderMap) 
 /// `POST /console/api/login`.
 pub(crate) async fn login(
     State(console): State<Console>,
+    peer: Option<Extension<PeerIp>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -146,26 +158,25 @@ pub(crate) async fn login(
     let Some(key) = &console.config.key else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    if let Some(wait) = console.limiter.wait() {
-        let mut response = error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many failed sign-ins: wait a minute",
-        );
-        let seconds = wait.as_secs().max(1).to_string();
-        if let Ok(v) = HeaderValue::from_str(&seconds) {
-            response.headers_mut().insert(header::RETRY_AFTER, v);
-        }
-        return response;
-    }
     let sent = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| v.get("key").and_then(|k| k.as_str()).map(str::to_string));
     let Some(sent) = sent else {
         return error(StatusCode::BAD_REQUEST, "send {\"key\": \"…\"}");
     };
+    // The key first (constant time): a correct key is always admitted; only wrong keys count.
     if !key.admits(&sent) {
-        console.limiter.failed();
-        return error(StatusCode::UNAUTHORIZED, "that is not the console key");
+        let Some(wait) = console.limiter.failed(peer.map(|Extension(p)| p.0)) else {
+            return error(StatusCode::UNAUTHORIZED, "that is not the console key");
+        };
+        let mut response = error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed sign-ins: wait a minute",
+        );
+        if let Ok(v) = HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return response;
     }
     match console.sessions.open() {
         Ok(id) => (
@@ -246,10 +257,53 @@ pub(crate) async fn events(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if !console.signed_in(&headers) {
-        return unauthorized();
+    if console.config.key.is_none() {
+        return forward(&console, "/v1/engine/events", uri.query(), &headers).await;
     }
-    forward(&console, "/v1/engine/events", uri.query(), &headers).await
+    let Some(id) = console.session(&headers) else {
+        return unauthorized();
+    };
+    let Some(ended) = console.sessions.ended(&id) else {
+        return unauthorized();
+    };
+    let response = forward(&console, "/v1/engine/events", uri.query(), &headers).await;
+    // The stream lives as long as its session: sign-out, expiry or eviction ends the body.
+    let (parts, body) = response.into_parts();
+    let sessions = Arc::clone(&console.sessions);
+    let end = async move {
+        let mut ended = ended;
+        loop {
+            tokio::select! {
+                changed = ended.changed() => if changed.is_err() || *ended.borrow() { return },
+                () = tokio::time::sleep(SESSION_CHECK) => if !sessions.is_live(&id) { return },
+            }
+        }
+    };
+    let guarded = Until {
+        inner: body.into_data_stream(),
+        end: Box::pin(end),
+    };
+    Response::from_parts(parts, Body::from_stream(guarded))
+}
+
+/// How often a streaming session is checked for idle expiry (sign-out ends it at once).
+const SESSION_CHECK: Duration = Duration::from_secs(30);
+
+/// A body stream that ends when `end` completes.
+struct Until {
+    inner: axum::body::BodyDataStream,
+    end: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl Stream for Until {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.end.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
 }
 
 /// `GET /console/api/metrics-snapshot`: what the Observe screen shows of `/metrics`, OTLP and

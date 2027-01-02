@@ -41,6 +41,10 @@ pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; 
                        font-src 'self'; img-src 'self' data:; connect-src 'self'; \
                        base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+/// Event-stream readers the console may hold at once (its tabs), apart from the public
+/// route's cap.
+pub const CONSOLE_READERS: usize = 4;
+
 /// The largest body a console route reads (a login is a few dozen bytes).
 const BODY_LIMIT: usize = 16 << 10;
 
@@ -75,7 +79,7 @@ impl ConsoleConfig {
     /// [`warning`] gives for them.
     pub fn new(bind: IpAddr, names: &[String], key: Option<ConsoleKey>) -> ConsoleConfig {
         ConsoleConfig {
-            warning: warning(bind, key.is_some()),
+            warning: warning(bind, names, key.is_some()),
             key,
             hosts: AllowedHosts::new(bind, names),
             secure_cookie: false,
@@ -84,17 +88,46 @@ impl ConsoleConfig {
     }
 }
 
-/// The warning of a console on `bind` with or without a key: `Some` only for a console without
-/// a key on an address other than loopback (the owner's answer of 1 January 2027: start, and
-/// say so, rather than refuse).
-pub fn warning(bind: IpAddr, has_key: bool) -> Option<String> {
-    (!has_key && !bind.is_loopback()).then(|| {
+/// The warning of a console without a key that may be reached from elsewhere: bound to an
+/// address other than loopback, or answering for a host name other than a loopback one
+/// (`--allowed-host`, the sign of a reverse proxy in front). `None` with a key, or when only
+/// the machine itself can reach it. A warning, not a refusal (the owner's answer of
+/// 1 January 2027).
+pub fn warning(bind: IpAddr, names: &[String], has_key: bool) -> Option<String> {
+    if has_key {
+        return None;
+    }
+    let loopback_name = |n: &String| {
+        let n = host::normalize_host(n);
+        let bare = n.trim_start_matches('[').trim_end_matches(']');
+        n == "localhost" || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    };
+    let outside: Vec<&String> = names.iter().filter(|n| !loopback_name(n)).collect();
+    if bind.is_loopback() && outside.is_empty() {
+        return None;
+    }
+    let reach = if bind.is_loopback() {
         format!(
-            "console open without a key on {bind}: anyone who can reach this address sees every \
-             request's timings and can send chats (set --console-key-file)"
+            "reached as {} (--allowed-host)",
+            outside
+                .iter()
+                .map(|n| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )
-    })
+    } else {
+        format!("on {bind}")
+    };
+    Some(format!(
+        "console open without a key {reach}: anyone who can reach it sees every request's \
+         timings and can send chats (set --console-key-file)"
+    ))
 }
+
+/// The peer address of a request, when the serving side knows it (a request extension it sets
+/// from the connection): the sign-in's failures are counted per address.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerIp(pub IpAddr);
 
 /// Reads the console key from `path`: its content without a trailing line break; an empty key,
 /// or one shorter than 16 characters, is refused (a guessable key).

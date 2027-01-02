@@ -2593,6 +2593,7 @@ name = "torclm-console"
 version = "0.8.0"
 dependencies = [
  "axum",
+ "futures-core",
  "getrandom 0.3.4",
  "http-body-util",
  "rust-embed",

@@ -33,6 +33,9 @@ use crate::AppState;
 /// The event stream's state, when the server serves one.
 pub(crate) struct EventsState {
     pub(crate) readers: Readers,
+    /// The console's readers, capped apart ([`torclm_console::CONSOLE_READERS`]): console tabs
+    /// never take the public route's places, nor the reverse.
+    pub(crate) console_readers: Readers,
     pub(crate) names: Arc<Names>,
     /// The CloudEvents `source`: a random instance id.
     source: Arc<str>,
@@ -45,6 +48,7 @@ impl EventsState {
     pub(crate) fn new(max_readers: usize) -> EventsState {
         EventsState {
             readers: Readers::new(max_readers),
+            console_readers: Readers::new(torclm_console::CONSOLE_READERS),
             names: Arc::new(Names::default()),
             source: Arc::from(torclm_events::instance_source()),
             max_readers,
@@ -63,7 +67,7 @@ pub(crate) async fn events(
     if state.config.events_max_readers.is_none() {
         return crate::routes::not_found().await;
     }
-    serve_events(state, uri, headers).await
+    serve_events(state, uri, headers, false).await
 }
 
 /// The same stream for the console, in-process (the console checked its session).
@@ -72,19 +76,24 @@ pub(crate) async fn events_for_console(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    serve_events(state, uri, headers).await
+    serve_events(state, uri, headers, true).await
 }
 
-async fn serve_events(state: AppState, uri: Uri, headers: HeaderMap) -> Response {
+async fn serve_events(state: AppState, uri: Uri, headers: HeaderMap, console: bool) -> Response {
     let Some(events) = state.events.as_ref() else {
         return crate::routes::not_found().await;
+    };
+    let (readers, cap) = if console {
+        (&events.console_readers, torclm_console::CONSOLE_READERS)
+    } else {
+        (&events.readers, events.max_readers)
     };
     let grant = match negotiate(uri.query(), &headers, DEFAULT_MAX_RATE) {
         Ok(grant) => grant,
         Err(refusal) => return sse::refused(refusal),
     };
-    let Some(slot) = events.readers.admit() else {
-        return sse::too_many_readers(events.max_readers);
+    let Some(slot) = readers.admit() else {
+        return sse::too_many_readers(cap);
     };
     let Some(sub) = state.engine.subscribe_events().await else {
         // The engine is gone (shutting down, or failed).
@@ -133,5 +142,5 @@ async fn serve_events(state: AppState, uri: Uri, headers: HeaderMap) -> Response
         let _ = &guard;
         (context.data(stamped), stamped.unix_us)
     };
-    sse::respond(connection, sub.ring, convert, &events.readers)
+    sse::respond(connection, sub.ring, convert, readers)
 }

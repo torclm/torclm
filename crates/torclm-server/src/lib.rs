@@ -417,18 +417,26 @@ pub async fn serve_with_console(
         let mut stopping = console_stopping;
         let listener = limit::Limited::new(listener, state.config.max_connections);
         tokio::spawn(
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = stopping.wait_for(|stop| *stop).await;
-                })
-                .into_future(),
+            axum::serve(
+                listener,
+                router
+                    .layer(axum::middleware::from_fn(limit::peer_ip))
+                    .into_make_service_with_connect_info::<limit::Peer>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stopping.wait_for(|stop| *stop).await;
+            })
+            .into_future(),
         )
     });
     let signal = async move {
         signal.await;
         let _ = console_stop.send(true);
     };
-    let server = axum::serve(listener, router(state))
+    let app = router(state)
+        .layer(axum::middleware::from_fn(limit::peer_ip))
+        .into_make_service_with_connect_info::<limit::Peer>();
+    let server = axum::serve(listener, app)
         .with_graceful_shutdown(signal)
         .into_future();
     let grace = async move {
