@@ -78,7 +78,7 @@ const _: () = assert!(
     TILE * 4 == 2 * THREADS as usize
         && SCALE_WORDS == THREADS as usize
         && WARPS_M * 2 * 32 == THREADS as usize
-        && NT % 2 == 0
+        && NT.is_multiple_of(2)
 );
 
 /// This module in the [registry](crate::registry).

@@ -426,7 +426,7 @@ fn w4a4_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     // `a[2]`/`a[3]`, fp4mma's layout): the first and last 16 bytes of every 32-byte (64-value)
     // group of a row, as a wrong ldmatrix address would load them. The scales stay in place.
     let mut pair_swapped = good_a.clone();
-    for group in pair_swapped.chunks_exact_mut(32) {
+    for group in pair_swapped.as_chunks_mut::<32>().0 {
         let (lo, hi) = group.split_at_mut(16);
         lo.swap_with_slice(hi);
     }
