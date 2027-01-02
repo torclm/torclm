@@ -82,6 +82,8 @@ pub struct Options {
     pub console: Option<crate::options::ConsoleOptions>,
     /// The start-up line naming the vLLM-only options given, if any.
     pub vllm_note: Option<String>,
+    /// OTLP export (`--otlp-endpoint` or the standard variables; `None`: off).
+    pub otlp: Option<torclm_server::OtlpSettings>,
 }
 
 /// What a command without GPU kernels says.
@@ -471,6 +473,10 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     if !options.allowed_hosts.is_empty() {
         println!("host names allowed: {}", options.allowed_hosts.join(", "));
     }
+    if let Some(otlp) = &options.otlp {
+        println!("{}", otlp.line());
+        otlp.warnings().iter().for_each(|w| warn!("{w}"));
+    }
     println!("listening on http://{address}");
     info!(%address, "listening");
     if let Some(c) = &console {
@@ -505,13 +511,14 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     .with_observability(torclm_server::ObservabilityFacts {
         events_public: server.events_max_readers.is_some(),
         console: server.console.is_some(),
-        otlp: false,
+        otlp: options.otlp.is_some(),
     });
     let engine = started.engine.clone();
+    let otlp = crate::otlp::plan(&options, &server, &precision_word);
     let state = AppState::new(started.engine, text, server, defaults, eos)
         .with_description(&described)
         .with_build_info(build_commit(), &precision_word);
-    crate::serve_http::serve_until_stopped(listener, console_listener, state, engine)
+    crate::serve_http::serve_until_stopped(listener, console_listener, state, engine, otlp)
 }
 
 #[cfg(test)]

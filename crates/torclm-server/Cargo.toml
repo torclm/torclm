@@ -11,6 +11,18 @@ publish.workspace = true
 [dependencies]
 axum.workspace = true
 prometheus-client.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry-semantic-conventions.workspace = true
+opentelemetry-http.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+webpki-roots.workspace = true
+rustls-pki-types.workspace = true
 futures-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,6 +37,12 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util"] }
+opentelemetry-proto.workspace = true
+prost.workspace = true
+rcgen.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
+hyper.workspace = true
 http-body-util.workspace = true
 jsonschema.workspace = true
 tower = { workspace = true, features = ["util"] }

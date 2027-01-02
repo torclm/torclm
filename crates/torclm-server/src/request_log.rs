@@ -12,7 +12,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::Request;
 use axum::http::{Method, Uri};
@@ -21,6 +21,7 @@ use axum::response::Response;
 use tracing::{Level, debug, info};
 
 use crate::error::HttpError;
+use crate::telemetry::otlp::{RequestParams, RequestSpan, SpanEnd};
 use crate::telemetry::{FinishedReason, RequestEnd, Telemetry};
 
 /// What one request's log line says. Absent fields are left out of the line.
@@ -231,6 +232,8 @@ pub(crate) struct RequestLog {
     last_token: Option<Instant>,
     /// Tokens already counted in the metrics.
     tokens_counted: usize,
+    /// Its OpenTelemetry span, when OTLP exports traces; ended with the line.
+    span: Option<RequestSpan>,
 }
 
 impl RequestLog {
@@ -253,7 +256,32 @@ impl RequestLog {
             first_token: None,
             last_token: None,
             tokens_counted: 0,
+            span: None,
         }
+    }
+
+    /// The request's span (OTLP), ended with the line.
+    pub fn traced(&mut self, span: Option<RequestSpan>) {
+        self.span = span;
+    }
+
+    /// What the request asked for, on its span.
+    pub fn params(&mut self, params: impl FnOnce() -> RequestParams) {
+        if let Some(span) = self.span.as_mut() {
+            span.request(&params());
+        }
+    }
+
+    /// Parts of the reply, for the span (kept only with `--otlp-content`).
+    pub fn output(&mut self, parts: &[torclm_api::Part]) {
+        self.span.iter_mut().for_each(|s| s.output(parts));
+    }
+
+    /// The span's `traceparent` for the response, if the request carried one (else empty).
+    pub fn trace_headers(&self) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        self.span.iter().for_each(|s| s.respond(&mut headers));
+        headers
     }
 
     /// The engine accepted the request, submitted at `submitted`: its end is recorded in the
@@ -299,6 +327,11 @@ impl RequestLog {
             self.telemetry
                 .tokens(completion_tokens - self.tokens_counted, gap);
             self.tokens_counted = completion_tokens;
+            if self.first_token.is_none()
+                && let Some(span) = &mut self.span
+            {
+                span.first_token(SystemTime::now());
+            }
             self.first_token.get_or_insert(now);
             self.last_token = Some(now);
         }
@@ -354,6 +387,19 @@ impl RequestLog {
         self.record.emit(Level::INFO);
         if let Some(admitted) = self.admitted {
             self.telemetry.request_ended(&self.end(admitted));
+        }
+        if let Some(span) = self.span.take() {
+            let r = &self.record;
+            span.end(&SpanEnd {
+                response_id: self.id.clone(),
+                finish: r.finish,
+                status: r.status,
+                prompt_tokens: r.prompt_tokens,
+                completion_tokens: r.completion_tokens,
+                cached_tokens: r.cached_tokens,
+                queued: self.queued,
+                spec: r.spec.as_ref().map(|s| (s.drafted, s.accepted)),
+            });
         }
     }
 

@@ -146,6 +146,7 @@ impl ReplyStream {
     /// One chunk for each part of the structured reply, in order. A function call is one delta
     /// carrying the whole call.
     fn parts(&mut self, parts: Vec<Part>) {
+        self.log.output(&parts);
         for part in parts {
             let h = &self.header;
             let chunk = match part {

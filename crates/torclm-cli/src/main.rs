@@ -27,6 +27,7 @@ mod inspect;
 mod load;
 mod logging;
 mod options;
+mod otlp;
 mod pool;
 mod serve;
 mod serve_http;
@@ -42,9 +43,9 @@ use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
 use crate::options::{
-    AUTO_LEN, ConsoleArgs, EventsArgs, HfOverridesArg, LaunchArgs, ModelArg, PrecisionArgs,
-    PrefixCaching, SpecArgs, VllmOnly, fraction_arg, generation_override_arg, kv_bytes_arg,
-    max_model_len_arg, positive_arg,
+    AUTO_LEN, ConsoleArgs, EventsArgs, HfOverridesArg, LaunchArgs, ModelArg, OtlpArgs,
+    PrecisionArgs, PrefixCaching, SpecArgs, VllmOnly, fraction_arg, generation_override_arg,
+    kv_bytes_arg, max_model_len_arg, positive_arg,
 };
 use torclm_model::generation::GenerationOverride;
 
@@ -267,6 +268,8 @@ enum Command {
         events: EventsArgs,
         #[command(flatten)]
         console: ConsoleArgs,
+        #[command(flatten)]
+        otlp: OtlpArgs,
         #[command(flatten)]
         vllm: Box<VllmOnly>,
     },
@@ -505,9 +508,11 @@ fn run(command: Command) -> Result<(), CliError> {
             prefix_caching,
             events,
             console,
+            otlp,
             vllm,
         } => {
             let precision = precision.request()?;
+            let otlp = otlp.settings()?;
             let spec = spec.config()?;
             let config = Config::from_env()?;
             let model = model(value.value(), &hub, &config.hub)?;
@@ -540,6 +545,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     events: events.max_readers(),
                     console: console.options(),
                     vllm_note: vllm.note(),
+                    otlp,
                 },
                 &config,
             )

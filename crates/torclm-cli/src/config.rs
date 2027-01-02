@@ -103,6 +103,14 @@ const MAX_RESERVE_GIB: u64 = 1024;
 /// The hub's address when `HF_ENDPOINT` is not set.
 pub const DEFAULT_ENDPOINT: &str = "https://huggingface.co";
 
+/// An OpenTelemetry SDK variable (`OTEL_…` only), for the OTLP export's settings
+/// ([`torclm_server::OtlpSettings::resolve`]).
+pub fn otel_var(name: &str) -> Option<String> {
+    name.starts_with("OTEL_")
+        .then(|| std::env::var(name).ok())
+        .flatten()
+}
+
 /// What the commands need to know about their environment.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {

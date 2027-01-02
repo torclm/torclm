@@ -229,6 +229,8 @@ At 120,000 tokens, a turn adding 6,500 to 7,100 tokens (prompts of 126,400 to 12
 | `--no-pdl` | off (PDL on) | launch the decode path's kernels without programmatic dependent launch, each starting once the one before it has finished, as in 0.4.0 ([launch](#launch)); the answers are the same bit for bit either way |
 | `--enable-prefix-caching`, `--no-enable-prefix-caching` | on | the [prefix cache](#the-prefix-cache), vLLM's flags (the last one given wins) |
 | `--speculative-config` | off | [speculative decoding](#speculative-decoding), vLLM's option: `'{"method": "ngram", "num_speculative_tokens": 8}'` |
+| `--otlp-endpoint` | off | export traces and metrics over OTLP/HTTP to this collector (`OTEL_EXPORTER_OTLP_ENDPOINT` does the same) ([Observability](observability.md#otlp-export)) |
+| `--otlp-content` | off | also export the prompt's and the reply's text ([Observability](observability.md#privacy)) |
 | `--log-level` | `info` | accepted anywhere on the line |
 
 `chat` and `inspect` take `--max-model-len` (default 4,096 there, also for `auto` and `-1`), `--hf-overrides`, `--enforce-eager`, `--no-pdl` and the three precision options (`--exact`, `--kv-cache-dtype`, `--gemm-a`; `inspect` plans the KV cache in the type they resolve to); `chat` takes the prefix cache's flags and `--speculative-config` too (the cache on by default).
@@ -371,7 +373,7 @@ With a key, add `-H "Authorization: Bearer $TORCLM_API_KEY"`. Any OpenAI client 
 | `torclm_request_prompt_tokens`, `torclm_request_generation_tokens` | histogram | tokens of each request (1-2-5 bounds up to the context) |
 | `torclm_iteration_tokens` | histogram | rows computed by each engine step |
 | `torclm_spec_draft_tokens_total`, `torclm_spec_accepted_tokens_total` | counter | drafts checked and kept ([speculative decoding](#speculative-decoding)) |
-| `torclm_events_readers`, `torclm_events_dropped_total`, `torclm_otlp_dropped_total` | gauge, counter | the event stream and the OpenTelemetry export (0 until they exist) |
+| `torclm_events_readers`, `torclm_events_dropped_total`, `torclm_otlp_dropped_total` | gauge, counter | the event stream (0 until it exists), and the spans the [OTLP export](observability.md#otlp-export) dropped (queue full, or not taken by the collector) |
 | `torclm_build_info{version,commit,model,precision}` | gauge | 1; the release, the commit built from, the served name and the precision |
 
 Requests refused before the engine took them (a 400, 401, 413, ...) are in none of them. The engine's own counts are read when Prometheus scrapes; the engine thread records nothing for the metrics but one clock read a request, at its first step.

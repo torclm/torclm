@@ -9,12 +9,13 @@ use tracing::{info, warn};
 
 use crate::error::CliError;
 
-/// Runs the HTTP side until a signal or the end of the engine thread; the engine's result.
+/// Runs the HTTP side (and the OTLP export, if any) until a signal or the end of the engine thread; the engine's result.
 pub fn serve_until_stopped(
     listener: std::net::TcpListener,
     console_listener: Option<std::net::TcpListener>,
     state: AppState,
     engine: EngineHandle,
+    otlp: crate::otlp::Plan,
 ) -> Result<(), CliError> {
     // The thread that waits for the engine thread to end (after a shutdown or a failure).
     let ended = Arc::new(tokio::sync::Notify::new());
@@ -35,6 +36,8 @@ pub fn serve_until_stopped(
         .build()
         .map_err(|e| CliError::failed(format!("starting the async runtime: {e}")))?;
     let served = runtime.block_on(async move {
+        // The OTLP exporters start on this runtime and get a bounded time at the end.
+        let (state, exporter) = crate::otlp::start(state, otlp)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
         let console_listener = console_listener
             .map(tokio::net::TcpListener::from_std)
@@ -45,7 +48,10 @@ pub fn serve_until_stopped(
                 () = ended.notified() => warn!("shutting down: the engine stopped"),
             }
         };
-        torclm_server::serve_with_console(listener, console_listener, state, shutdown).await
+        let served =
+            torclm_server::serve_with_console(listener, console_listener, state, shutdown).await;
+        crate::otlp::stop(exporter).await;
+        served
     });
     // Every stream was told to end; stop the HTTP side's tasks.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));

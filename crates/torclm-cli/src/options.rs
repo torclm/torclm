@@ -276,6 +276,37 @@ pub fn output_cap_line(cap: usize) -> String {
     format!("output cap: {cap} tokens per reply (--override-generation-config max_new_tokens)")
 }
 
+/// OTLP export of traces and metrics (`serve`): off unless an endpoint is set.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct OtlpArgs {
+    /// Export traces and metrics over OTLP/HTTP (protobuf) to this collector, e.g.
+    /// `http://127.0.0.1:4318` (`/v1/traces` and `/v1/metrics` are added). Without it, the
+    /// standard OTEL_EXPORTER_OTLP_ENDPOINT (or per-signal) variables switch the export on;
+    /// OTEL_SDK_DISABLED=true switches it off. Headers come from OTEL_EXPORTER_OTLP_HEADERS
+    /// (never logged). `https://` is checked against the platform's roots, or the CA file
+    /// OTEL_EXPORTER_OTLP_CERTIFICATE names.
+    #[arg(long, value_name = "URL")]
+    otlp_endpoint: Option<String>,
+    /// Also export the prompt's and the reply's text (`gen_ai.input.messages`,
+    /// `gen_ai.output.messages`); off by default, and only this flag turns it on
+    /// (OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT is ignored).
+    #[arg(long)]
+    otlp_content: bool,
+}
+
+impl OtlpArgs {
+    /// The export's settings from these options and the environment; `None`: off. A bad
+    /// endpoint exits 64 before the model is fetched.
+    pub fn settings(&self) -> Result<Option<torclm_server::OtlpSettings>, CliError> {
+        let options = torclm_server::OtlpOptions {
+            endpoint: self.otlp_endpoint.clone(),
+            content: self.otlp_content,
+        };
+        torclm_server::OtlpSettings::resolve(&options, crate::config::otel_var)
+            .map_err(|e| CliError::Usage(e.to_string()))
+    }
+}
+
 /// The precision options of `serve`, `chat`, `bench` and `inspect` (`torclm_model::PrecisionRequest`),
 /// resolved once the checkpoint's weight format is known ([`resolve_precision`]).
 #[derive(Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
