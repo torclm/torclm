@@ -46,6 +46,7 @@ mod padding;
 mod pdl_order;
 mod pdl_tokens;
 mod probe;
+mod prompt_chunks;
 mod proofs;
 mod route_probe;
 mod sass;
@@ -439,7 +440,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    // The 0.7.0 route probe: information, only when `--only` names it.
+    failed |= prompt_chunks::run(&gpu, model_dir.as_deref(), &explicitly);
     route_probe::run(
         &gpu,
         model_dir.as_deref().map(Path::new),
@@ -526,6 +527,7 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
             spec_batch::PREFILL,
             spec_batch::PREEMPTED,
             spec_sampled::NAME,
+            prompt_chunks::NAME,
         ])
         .chain(eagle3::NAMES)
         .chain(graphs::NAMES)

@@ -35,7 +35,7 @@ pub mod testing;
 mod thread;
 
 pub use self::core::{EngineCore, PhaseTimes, StepReport};
-pub use config::{ConfigError, EngineConfig};
+pub use config::{ConfigError, EngineConfig, MAX_PROMPT_ROWS_ALONE};
 pub use error::EngineError;
 pub use events::{
     EngineStats, Event, FinishReason, Health, Limits, RequestOptions, STEP_ROW_BOUNDS, SubmitError,

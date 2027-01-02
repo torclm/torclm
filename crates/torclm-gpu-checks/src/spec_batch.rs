@@ -92,6 +92,7 @@ pub fn together_each(
     let config = EngineConfig {
         max_running: MAX_RUNNING,
         step_rows: rows,
+        prompt_rows_alone: rows,
         prefill_cap: shape.prefill_cap.unwrap_or(rows),
         block_limit: shape.block_limit,
         spec,

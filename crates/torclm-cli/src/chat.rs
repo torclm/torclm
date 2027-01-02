@@ -139,6 +139,7 @@ pub fn run(
         max_running: 1,
         step_rows: options.context,
         prefill_cap: options.context,
+        prompt_rows_alone: options.context,
         prefix_cache: prefix_cache(
             dir,
             family.weight_format(),

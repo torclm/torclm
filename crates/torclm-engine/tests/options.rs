@@ -89,3 +89,68 @@ fn the_lossy_options_pass_the_session_check() {
     }
     assert!(with(PrecisionConfig::EXACT).check().is_ok());
 }
+
+/// Qwen3-8B's shape.
+const QWEN3_8B: torclm_model::ModelShape = torclm_model::ModelShape {
+    hidden: 4096,
+    layers: 36,
+    heads: 32,
+    kv_heads: 8,
+    head_dim: 128,
+    intermediate: 12288,
+    vocab: 151_936,
+    max_positions: 40_960,
+};
+
+/// 0.9.0 W2: a session sized for the engine's `model_rows` counts the larger chunk's workspace
+/// and W8A8 scratch, and the memory plan grows by exactly those bytes.
+#[test]
+fn memory_plan_counts_prompt_rows_alone() {
+    use torclm_engine::EngineConfig;
+    use torclm_model::plan::serve_request;
+    use torclm_model::{KvDtype, LayerState, MAX_LOGIT_ROWS, StateSpec, Workspace};
+    let spec = StateSpec {
+        layers: vec![
+            LayerState::FullAttentionKv {
+                kv_heads: 8,
+                head_dim: 128,
+                dtype: KvDtype::Bf16,
+            };
+            36
+        ],
+    };
+    let session = |alone: usize| {
+        let config = EngineConfig {
+            prompt_rows_alone: alone,
+            ..EngineConfig::default()
+        };
+        assert!(config.check().is_ok());
+        SessionOptions {
+            step_rows: config.model_rows(),
+            ..options(40_960, 65_536, 0)
+        }
+    };
+    let request = |o: &SessionOptions| {
+        serve_request(
+            16 << 30,
+            &spec,
+            &QWEN3_8B,
+            o.kv_tokens,
+            o.step_geometry(),
+            Workspace::a8_bytes(&QWEN3_8B, o.step_rows),
+        )
+    };
+    let (small, large) = (session(2048), session(8192));
+    assert_eq!((small.step_rows, large.step_rows), (2048, 8192));
+    let (before, after) = (request(&small), request(&large));
+    let workspace = Workspace::bytes(&QWEN3_8B, large.step_geometry(), MAX_LOGIT_ROWS)
+        - Workspace::bytes(&QWEN3_8B, small.step_geometry(), MAX_LOGIT_ROWS);
+    let a8 = Workspace::a8_bytes(&QWEN3_8B, 8192) - Workspace::a8_bytes(&QWEN3_8B, 2048);
+    assert!(workspace > 0 && a8 > 0);
+    assert_eq!(after.workspace - before.workspace, workspace + a8);
+    assert_eq!(after.total() - before.total(), workspace + a8);
+    assert_eq!(
+        (after.weights, after.state, after.graphs),
+        (before.weights, before.state, before.graphs)
+    );
+}

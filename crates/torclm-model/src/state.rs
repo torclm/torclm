@@ -344,6 +344,45 @@ impl KvCache {
         }
     }
 
+    /// For checks: every layer's pool (keys, values and FP8 scales) set to the byte `byte`
+    /// repeated, so a slot no step writes shows afterwards. Waits for the copies.
+    pub fn fill_for_checks(&mut self, gpu: &Gpu, byte: u8) -> Result<(), ModelError> {
+        let s = gpu.stream();
+        let write = GpuError::driver;
+        let b16 = Bf16::from_bits(u16::from_le_bytes([byte; 2]));
+        let f32v = f32::from_bits(u32::from_le_bytes([byte; 4]));
+        for layer in &mut self.layers {
+            match layer {
+                LayerPool::Bf16 { k, v } => {
+                    for buf in [k, v] {
+                        let host = vec![b16; buf.len()];
+                        buf.copy_from_host(s, &host)
+                            .map_err(write("filling the KV cache"))?;
+                    }
+                }
+                LayerPool::Fp8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                } => {
+                    for buf in [k, v] {
+                        let host = vec![byte; buf.len()];
+                        buf.copy_from_host(s, &host)
+                            .map_err(write("filling the KV cache"))?;
+                    }
+                    for buf in [k_scales, v_scales] {
+                        let host = vec![f32v; buf.len()];
+                        buf.copy_from_host(s, &host)
+                            .map_err(write("filling the KV cache"))?;
+                    }
+                }
+            }
+        }
+        s.synchronize().map_err(write("filling the KV cache"))?;
+        Ok(())
+    }
+
     /// Layer `i`'s pool on the host, for checks (a model check compares what the forward pass
     /// stored with what it should have; panics if there is no such layer). Waits for the work
     /// queued before it.

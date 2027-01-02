@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use torclm_cache::{BLOCK_SIZE, BlockHash};
 use torclm_model::generation::SamplingDefaults;
 
-use super::lab::{Borrowed, Window, decode_window, first_token, replies};
+use super::lab::{Borrowed, Window, decode_window, first_token, mixed_first_token, replies};
 use super::report::{Line, Measured};
 use super::stats::{Summary, repeat};
-use super::workloads::{DECODE_STEPS, PromptSize, REPLY_TOKENS, Workload};
+use super::workloads::{DECODE_STEPS, MIXED_DECODERS, PromptSize, REPLY_TOKENS, Workload};
 use super::yardstick::Costs;
 use crate::{
     EngineConfig, EngineCore, PhaseTimes, RequestOptions, Sampling, SamplingRequest, Session,
@@ -26,9 +26,20 @@ pub fn needs(workload: Workload, prompt: usize) -> (usize, usize) {
         Workload::Decode { .. } => DECODE_STEPS + 1,
         Workload::Ttft { .. } => 1,
         Workload::Reply { .. } => REPLY_TOKENS,
+        Workload::Mixed => 1,
     };
+    if workload == Workload::Mixed {
+        // The long prompt, and the decoders' short prompts with the ids they get meanwhile (a
+        // 512-row chunk a step: about 63 steps for 32K).
+        let decoders = MIXED_DECODERS * (MIXED_DECODER_SLOTS + BLOCK_SIZE);
+        return (prompt + ids, prompt + ids + BLOCK_SIZE + decoders);
+    }
     (prompt + ids, workload.batch() * (prompt + ids + BLOCK_SIZE))
 }
+
+/// Slots a `mixed-load` decoder may hold: its short prompt and the ids it decodes while the 32K
+/// prompt prefills.
+const MIXED_DECODER_SLOTS: usize = 512;
 
 fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len().max(1) as f64
@@ -44,7 +55,8 @@ pub enum Outcome {
 }
 
 /// A loaded session and what the workloads share. The engine's limits are
-/// [`EngineConfig::default`]'s (`torclm serve`'s defaults) with the session's step rows.
+/// [`EngineConfig::default`]'s (`torclm serve`'s defaults) when the session's step holds
+/// [`EngineConfig::model_rows`] rows; otherwise one budget of the session's step rows.
 pub struct Bench<'s, 'g> {
     /// The model.
     pub session: &'s mut Session<'g>,
@@ -87,10 +99,20 @@ fn options(defaults: Option<&SamplingDefaults>, seed: u64) -> Result<RequestOpti
 
 impl Bench<'_, '_> {
     fn config(&self, prefix_cache: Option<BlockHash>) -> EngineConfig {
+        // `torclm serve`'s limits; the session's step holds `EngineConfig::model_rows` (a session
+        // of other rows keeps one budget for every step).
+        let rows = self.session.max_rows();
+        let default = EngineConfig::default();
+        let (step_rows, prompt_rows_alone) = if rows == default.model_rows() {
+            (default.step_rows, default.prompt_rows_alone)
+        } else {
+            (rows, rows)
+        };
         EngineConfig {
-            step_rows: self.session.max_rows(),
+            step_rows,
+            prompt_rows_alone,
             prefix_cache,
-            ..EngineConfig::default()
+            ..default
         }
     }
 
@@ -169,6 +191,26 @@ impl Bench<'_, '_> {
                     seconds: Summary::of(&seconds)?,
                     cached,
                     flop: self.costs.prompt_flop(cached, prompt.len()),
+                }
+            }
+            Workload::Mixed => {
+                let short = prompts
+                    .get(&PromptSize::Short)
+                    .ok_or("no short prompt was made")?;
+                let config = self.config(None);
+                let sampling = self.sampling;
+                let request = move |seed| options(sampling.as_ref(), seed);
+                let runs = {
+                    let mut core = EngineCore::new(Borrowed::new(&mut *self.session), config)
+                        .map_err(|e| e.to_string())?;
+                    repeat(repeats, || {
+                        mixed_first_token(&mut core, &request, short, prompt, MIXED_DECODERS)
+                    })?
+                };
+                Measured::Ttft {
+                    seconds: Summary::of(&runs)?,
+                    cached: 0,
+                    flop: self.costs.prompt_flop(0, prompt.len()),
                 }
             }
             Workload::Reply { batch, sampled, .. } => {

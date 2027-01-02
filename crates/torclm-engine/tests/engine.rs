@@ -394,7 +394,7 @@ fn sampled_draws_ignore_companions() {
 /// that sleeps `delay` a step; the core, after the steps ran.
 fn ten_steps(timing: bool) -> (EngineCore<PagedFake>, std::time::Duration) {
     let cfg = config(8, 8, 4);
-    let fake = PagedFake::new(VOCAB, 64, 64, cfg.step_rows)
+    let fake = PagedFake::new(VOCAB, 64, 64, cfg.model_rows())
         .with_delay(std::time::Duration::from_millis(3));
     let mut c = EngineCore::new(fake, cfg).expect("a valid engine");
     c.set_phase_timing(timing);

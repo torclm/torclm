@@ -85,6 +85,7 @@ impl Sim {
         let config = EngineConfig {
             max_running,
             step_rows,
+            prompt_rows_alone: step_rows,
             prefill_cap: rng.range(1, 64).min(step_rows),
             ..EngineConfig::default()
         };

@@ -41,6 +41,7 @@ pub fn config(step_rows: usize) -> EngineConfig {
         max_running: 4,
         step_rows,
         prefill_cap: step_rows.min(32),
+        prompt_rows_alone: step_rows,
         control_capacity: 64,
         block_limit: None,
         prefix_cache: Some(prefix_root(

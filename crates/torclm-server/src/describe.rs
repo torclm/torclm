@@ -99,6 +99,8 @@ pub struct DescribeFacts {
     pub kv_block_tokens: usize,
     /// Rows one step computes at most.
     pub step_rows: usize,
+    /// Rows of the prompt chunk of a request alone (0.9.0 W2); `None` when not known.
+    pub prompt_rows_alone: Option<usize>,
     /// Rows of a prompt chunk while another request runs.
     pub prefill_cap: usize,
     /// Requests running at once.
@@ -316,6 +318,8 @@ struct MemoryPlanView {
 #[derive(Debug, Clone, Serialize)]
 struct SchedulerView {
     step_rows: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_rows_alone: Option<usize>,
     prefill_cap: usize,
     max_running: usize,
     prefix_cache: bool,
@@ -427,6 +431,7 @@ impl EngineDescription {
             },
             scheduler: SchedulerView {
                 step_rows: facts.step_rows,
+                prompt_rows_alone: facts.prompt_rows_alone,
                 prefill_cap: facts.prefill_cap,
                 max_running: facts.max_running,
                 prefix_cache: facts.prefix_cache,

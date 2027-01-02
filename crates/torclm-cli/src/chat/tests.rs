@@ -164,6 +164,7 @@ fn run_chat(model: &Scripted, options: Options, input: &str) -> (Chunks, String)
         max_running: 1,
         step_rows: model.capacity,
         prefill_cap: model.capacity,
+        prompt_rows_alone: model.capacity,
         ..EngineConfig::default()
     };
     let engine = spawn(config, move |inbox| inbox.run(model)).unwrap();

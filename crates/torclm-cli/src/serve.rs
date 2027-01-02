@@ -331,14 +331,11 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     // same share: its pool's layer is counted in a token's bytes (the two pools hold the same
     // slots), the rest as fixed bytes. With `--kv-cache-memory-bytes`, that pool is the
     // target's, and the drafter's comes on top (docs/serving.md).
+    // The model's step holds the chunk of a request alone (0.9.0 W2): the memory plan counts
+    // its rows, the engine's budget stays `--max-num-batched-tokens` otherwise.
+    let model_rows = EngineConfig::prompt_rows_alone_for(options.max_num_batched_tokens);
     let drafter_cost = options.drafter.as_ref().map(|d| {
-        crate::pool::drafter_cost(
-            d,
-            &spec,
-            family.shape(),
-            options.max_num_batched_tokens,
-            options.max_num_seqs,
-        )
+        crate::pool::drafter_cost(d, &spec, family.shape(), model_rows, options.max_num_seqs)
     });
     let bytes_per_token = match (&drafter_cost, options.gpu_memory_utilization) {
         (Some(c), Some(_)) if options.kv_cache_memory_bytes.is_none() => c.bytes_per_token,
@@ -353,15 +350,11 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
             let weights = family.planned_weight_bytes(&family.loadable(&Checkpoint::open(dir)?)?);
             let a8 = match precision.config.gemm_a {
                 GemmInput::Bf16 => 0,
-                GemmInput::Fp8 { .. } => {
-                    Workspace::a8_bytes(family.shape(), options.max_num_batched_tokens)
-                }
-                GemmInput::Fp4 => {
-                    Workspace::a4_bytes(family.shape(), options.max_num_batched_tokens)
-                }
+                GemmInput::Fp8 { .. } => Workspace::a8_bytes(family.shape(), model_rows),
+                GemmInput::Fp4 => Workspace::a4_bytes(family.shape(), model_rows),
             };
             let steps = StepGeometry {
-                rows: options.max_num_batched_tokens,
+                rows: model_rows,
                 sequences: options.max_num_seqs,
                 max_model_len,
             };
@@ -378,7 +371,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     let session = SessionOptions {
         context: max_model_len,
         kv_tokens,
-        step_rows: options.max_num_batched_tokens,
+        step_rows: model_rows,
         max_running: options.max_num_seqs,
         reserve: config.host_reserve_bytes,
         reproducible: options.reproducible,
@@ -394,6 +387,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         max_running: options.max_num_seqs,
         step_rows: options.max_num_batched_tokens,
         prefill_cap: options.long_prefill_token_threshold,
+        prompt_rows_alone: model_rows,
         prefix_cache: prefix_cache(
             dir,
             weight_format,
@@ -429,11 +423,12 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     )?;
     print_started(&started, max_model_len);
     println!(
-        "limits: context {} tokens per request, {} running, steps of {} rows, prompt chunks of \
-         {} rows while others run{}",
+        "limits: context {} tokens per request, {} running, steps of {} rows ({} for a prompt \
+         alone), prompt chunks of {} rows while others run{}",
         max_model_len,
         options.max_num_seqs,
         options.max_num_batched_tokens,
+        model_rows,
         options.long_prefill_token_threshold,
         if options.reproducible {
             "; reproducible (every projection on the tensor-core GEMM)"

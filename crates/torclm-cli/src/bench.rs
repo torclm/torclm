@@ -108,7 +108,7 @@ fn prompts(dir: &Path, workloads: &[Workload]) -> Result<Prompts, CliError> {
     };
     let mut prompts = Prompts::new();
     for size in PromptSize::ALL {
-        if !workloads.iter().any(|w| w.prompt() == size) {
+        if !workloads.iter().any(|w| w.uses(size)) {
             continue;
         }
         let ids = match size.tokens() {
@@ -216,7 +216,7 @@ fn machine_lines(gpu: &Gpu, yardstick: &Yardstick, before_load: u64) -> Vec<Stri
 }
 
 /// The lines saying how each figure is made.
-fn method_lines() -> [String; 4] {
+fn method_lines() -> [String; 5] {
     [
         format!(
             "decode: {DECODE_STEPS} decode steps timed once every request has its first id, \
@@ -227,6 +227,10 @@ fn method_lines() -> [String; 4] {
          after 1, 120K one run; cold = prefix cache off, warm = the same prompt computed just \
          before with the cache on; share = (2 x projection parameters x rows computed + causal \
          attention FLOP) / time / tensor-core peak"
+            .to_string(),
+        "mixed-load: four short-prompt requests decode, then the 32K prompt arrives: its submit \
+         to its first id beside them (512-row chunks: never a request alone), median of 3 \
+         after 1 (named only, not in all)"
             .to_string(),
         "sampling: the checkpoint's defaults, one seed a request, no stop id".to_string(),
         format!(
@@ -282,7 +286,7 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
     let session_options = SessionOptions {
         context,
         kv_tokens,
-        step_rows: engine.step_rows,
+        step_rows: engine.model_rows(),
         max_running: engine.max_running,
         reserve: config.host_reserve_bytes,
         reproducible: options.reproducible,
@@ -366,10 +370,11 @@ pub fn run(model: &hub::Model, options: Options, config: &Config) -> Result<(), 
         size(session.plan().request.state)
     );
     println!(
-        "engine: context {context}, {} running, steps of {} rows, prompt chunks of {} rows \
-         while others run, {}, YaRN {}",
+        "engine: context {context}, {} running, steps of {} rows ({} for a prompt alone), \
+         prompt chunks of {} rows while others run, {}, YaRN {}",
         engine.max_running,
         engine.step_rows,
+        engine.prompt_rows_alone,
         engine.prefill_cap,
         if options.reproducible {
             "reproducible (every projection on the tensor-core GEMM)"
