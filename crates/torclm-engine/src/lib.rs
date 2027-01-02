@@ -28,6 +28,7 @@ pub mod sample;
 mod scheduler;
 mod session;
 pub mod spec;
+pub mod tap;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod testing;

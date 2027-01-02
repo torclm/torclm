@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/kv.blocks.schema.json",
+  "title": "TorcLM engine events v1: kv.blocks",
+  "description": "The KV pool, coalesced (at most one every 250 ms).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The event's sequence number: one counter per producer process, +1 each engine event."
+    },
+    "total": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Blocks of the pool."
+    },
+    "used": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Blocks held by at least one request."
+    },
+    "shared": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Blocks held by more than one request."
+    },
+    "free": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Blocks neither held nor cached."
+    },
+    "cached": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Blocks held by no request, kept for the prefix cache."
+    },
+    "block_tokens": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295,
+      "description": "Tokens a block holds."
+    },
+    "reqs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "req": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$",
+            "description": "The request's public id: the id of its response (gen_ai.response.id). Opaque."
+          },
+          "blocks": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "shared": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "Of them, blocks another request holds too."
+          }
+        },
+        "required": [
+          "req",
+          "blocks",
+          "shared"
+        ]
+      }
+    }
+  },
+  "required": [
+    "seq",
+    "total",
+    "used",
+    "shared",
+    "free",
+    "cached",
+    "block_tokens",
+    "reqs"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "moe",
+  "summary": "A mixture-of-experts model's description (128 experts, 8 active) under light traffic.",
+  "describe": "moe",
+  "engine": {"max_running": 8, "step_rows": 2048, "prefill_cap": 512, "kv_blocks": 12000, "ring": 4096,
+             "decode_step_us": 15000, "prefill_row_us": 60},
+  "arrivals": {"every_ms": 1000, "prompt_tokens": [200, 1500], "output_tokens": [60, 300]},
+  "seed": 4
+}

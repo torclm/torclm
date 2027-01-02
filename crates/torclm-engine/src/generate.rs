@@ -94,6 +94,12 @@ pub trait Step {
     /// a model that records nothing ignores it).
     fn set_phase_timing(&mut self, _on: bool) {}
 
+    /// Whether the last step replayed a captured graph (`None`: the model does not say). Read by
+    /// the event stream's `step.decode`; a model with no graphs keeps the default.
+    fn last_replayed(&self) -> Option<bool> {
+        None
+    }
+
     /// Where the last step's time went, when recording is on and the model records it.
     fn last_phases(&self) -> Option<StepPhases> {
         None

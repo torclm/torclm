@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/request.preempted.schema.json",
+  "title": "TorcLM engine events v1: request.preempted",
+  "description": "A request gave its KV blocks back and waits again.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The event's sequence number: one counter per producer process, +1 each engine event."
+    },
+    "req": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "The request's public id: the id of its response (gen_ai.response.id). Opaque."
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+      "maxLength": 64,
+      "description": "Why: kv_blocks (its blocks were taken back for others); open."
+    }
+  },
+  "required": [
+    "seq",
+    "req",
+    "reason"
+  ]
+}

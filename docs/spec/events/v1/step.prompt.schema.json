@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/step.prompt.schema.json",
+  "title": "TorcLM engine events v1: step.prompt",
+  "description": "A step computed prompt rows.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The event's sequence number: one counter per producer process, +1 each engine event."
+    },
+    "step": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The step's number; a step with prompt and decode rows has both events with the same number."
+    },
+    "dur_us": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The step's wall time, prompt and decode rows together."
+    },
+    "rows": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "step_rows": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "All rows of the step."
+    },
+    "reqs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "req": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$",
+            "description": "The request's public id: the id of its response (gen_ai.response.id). Opaque."
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The chunk's first prompt position."
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "context_tokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Tokens its prefill covers: its prompt, or after a preemption its prompt and output so far, computed again; the chunk is the last when start + rows reaches it."
+          }
+        },
+        "required": [
+          "req",
+          "start",
+          "rows",
+          "context_tokens"
+        ]
+      }
+    }
+  },
+  "required": [
+    "seq",
+    "step",
+    "dur_us",
+    "rows",
+    "step_rows",
+    "reqs"
+  ]
+}

@@ -77,6 +77,14 @@ impl Drafter {
 }
 
 impl Session<'_> {
+    /// The draft head's limits, when there is one ([`crate::Step::draft_head`]).
+    pub(super) fn draft_limits(&self) -> Option<crate::spec::DraftLimits> {
+        self.drafter.as_ref().map(|d| crate::spec::DraftLimits {
+            rows: d.head.rows(),
+            slots: d.head.slots(),
+        })
+    }
+
     /// The first `rows` rows of the last step's aux rows (`[plane][row][hidden]`, as `f64`), when
     /// the session captures them (an EAGLE-3 drafter is open).
     pub fn aux_to_host(&self, rows: usize) -> Result<Option<Vec<f64>>, EngineError> {

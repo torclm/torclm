@@ -1,0 +1,9 @@
+{
+  "name": "busy",
+  "summary": "More requests than run at once on a small KV pool: a waiting queue, long prompts in chunks, preemptions.",
+  "describe": "dense",
+  "engine": {"max_running": 4, "step_rows": 2048, "prefill_cap": 512, "kv_blocks": 900, "ring": 4096,
+             "decode_step_us": 30000, "prefill_row_us": 90},
+  "arrivals": {"every_ms": 120, "prompt_tokens": [500, 6000], "output_tokens": [100, 600]},
+  "seed": 2
+}

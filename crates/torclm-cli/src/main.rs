@@ -41,8 +41,9 @@ use crate::config::{Config, HubConfig};
 use crate::error::{CliError, EXIT_USAGE};
 use crate::logging::LogLevel;
 use crate::options::{
-    AUTO_LEN, HfOverridesArg, LaunchArgs, ModelArg, PrecisionArgs, PrefixCaching, SpecArgs,
-    VllmOnly, fraction_arg, generation_override_arg, kv_bytes_arg, max_model_len_arg, positive_arg,
+    AUTO_LEN, EventsArgs, HfOverridesArg, LaunchArgs, ModelArg, PrecisionArgs, PrefixCaching,
+    SpecArgs, VllmOnly, fraction_arg, generation_override_arg, kv_bytes_arg, max_model_len_arg,
+    positive_arg,
 };
 use torclm_model::generation::GenerationOverride;
 
@@ -262,6 +263,8 @@ enum Command {
         #[command(flatten)]
         prefix_caching: PrefixCaching,
         #[command(flatten)]
+        events: EventsArgs,
+        #[command(flatten)]
         vllm: Box<VllmOnly>,
     },
     /// Measure the engine's speed on fixed workloads through the engine core (no HTTP): decode
@@ -289,6 +292,10 @@ enum Command {
         launch: LaunchArgs,
         #[command(flatten)]
         spec: SpecArgs,
+        /// Measurement of the event stream's cost: the engine keeps its event tap with this many
+        /// in-process readers (0: the tap, no reader). Off when absent.
+        #[arg(long, hide = true, value_parser = clap::value_parser!(u16).range(0..=64))]
+        events_readers: Option<u16>,
         /// The workloads, comma separated: names such as `decode-b1-short` or `ttft-32k-warm`,
         /// or the groups `all` (the default), `decode`, `ttft`. `ttft-120k-cold` needs YaRN
         /// (`--hf-overrides`); `all` holds it when YaRN is on.
@@ -443,10 +450,12 @@ fn run(command: Command) -> Result<(), CliError> {
             precision,
             launch,
             spec,
+            events_readers,
             workloads,
             csv,
             note,
         } => {
+            torclm_engine::tap::set_harness_readers(events_readers.map(usize::from));
             let precision = precision.request()?;
             let spec = spec.config()?;
             let config = Config::from_env()?;
@@ -491,6 +500,7 @@ fn run(command: Command) -> Result<(), CliError> {
             launch,
             spec,
             prefix_caching,
+            events,
             vllm,
         } => {
             let precision = precision.request()?;
@@ -523,6 +533,7 @@ fn run(command: Command) -> Result<(), CliError> {
                     spec,
                     drafter,
                     prefix_caching: prefix_caching.on(),
+                    events: events.max_readers(),
                     vllm_note: vllm.note(),
                 },
                 &config,

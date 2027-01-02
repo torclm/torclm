@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/draft.proposed.schema.json",
+  "title": "TorcLM engine events v1: draft.proposed",
+  "description": "A drafter proposed tokens for a request.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The event's sequence number: one counter per producer process, +1 each engine event."
+    },
+    "req": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "The request's public id: the id of its response (gen_ai.response.id). Opaque."
+    },
+    "step": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The step that verifies them."
+    },
+    "source": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+      "maxLength": 64,
+      "description": "The drafter: ngram, eagle3; open."
+    },
+    "tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    }
+  },
+  "required": [
+    "seq",
+    "req",
+    "step",
+    "source",
+    "tokens"
+  ]
+}

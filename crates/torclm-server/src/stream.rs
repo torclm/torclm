@@ -32,6 +32,8 @@ pub(crate) struct CancelOnDrop {
     engine: EngineHandle,
     id: RequestId,
     armed: bool,
+    /// The request's name in the event stream, retired with the reply.
+    name: Option<crate::events::NameGuard>,
 }
 
 impl CancelOnDrop {
@@ -40,7 +42,13 @@ impl CancelOnDrop {
             engine,
             id,
             armed: true,
+            name: None,
         }
+    }
+
+    /// Keeps the request's event stream name until the reply is done.
+    pub fn name(&mut self, name: crate::events::NameGuard) {
+        self.name = Some(name);
     }
 
     /// The reply ended: cancel now if a stop string ended it (the engine would go on), and never

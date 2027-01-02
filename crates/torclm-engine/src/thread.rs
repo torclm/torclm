@@ -24,6 +24,7 @@ use torclm_model::RequestId;
 
 use crate::core::{EngineCore, StepReport};
 use crate::events::{EngineStats, Event, Health, Limits, RequestOptions, SubmitError};
+use crate::tap::Subscription;
 use crate::{EngineConfig, EngineError, Step};
 
 /// The engine's health, shared by the thread and the handles.
@@ -59,6 +60,8 @@ enum Control {
         submitted: std::time::Instant,
     },
     Cancel(RequestId),
+    /// A new event stream reader (`None` back when the engine runs without events).
+    Subscribe(oneshot::Sender<Option<Subscription>>),
     Shutdown,
 }
 
@@ -75,6 +78,8 @@ struct Shared {
     fallbacks: AtomicU64,
     next_id: AtomicU64,
     limits: Limits,
+    /// Whether the engine keeps an event tap ([`EngineConfig::events`]).
+    events: bool,
     thread: Mutex<Option<JoinHandle<Result<(), EngineError>>>>,
     #[cfg(feature = "testing")]
     after_full: Option<Box<dyn Fn() + Send + Sync>>,
@@ -137,6 +142,7 @@ where
     #[cfg(not(feature = "testing"))]
     let Hooks {} = hooks;
     config.check()?;
+    let events = config.events.is_some();
     let (control_tx, control_rx) = mpsc::channel(config.control_capacity);
     let (fallback_tx, fallback_rx) = mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
@@ -181,6 +187,7 @@ where
             fallbacks: AtomicU64::new(0),
             next_id: AtomicU64::new(0),
             limits,
+            events,
             thread: Mutex::new(Some(thread)),
             #[cfg(feature = "testing")]
             after_full: hooks.after_full,
@@ -213,7 +220,20 @@ impl EngineHandle {
         prompt: Vec<u32>,
         options: RequestOptions,
     ) -> Result<(RequestId, UnboundedReceiver<Event>), SubmitError> {
+        self.submit_with(prompt, options, |_| {}).await
+    }
+
+    /// [`submit`](EngineHandle::submit), calling `named` with the request's id before the engine
+    /// can see it: a caller that names its requests in the event stream registers the name
+    /// there, so no event of the request comes before its name.
+    pub async fn submit_with(
+        &self,
+        prompt: Vec<u32>,
+        options: RequestOptions,
+        named: impl FnOnce(RequestId),
+    ) -> Result<(RequestId, UnboundedReceiver<Event>), SubmitError> {
         let (id, control, reply, events) = self.prepare(prompt, options)?;
+        named(id);
         match self.shared.control.try_send(control) {
             Ok(()) => {}
             Err(TrySendError::Full(control)) => {
@@ -295,6 +315,27 @@ impl EngineHandle {
             Health::Failed => SubmitError::Failed,
             Health::Ready => SubmitError::ShuttingDown,
         }
+    }
+
+    /// A reader of the live event stream ([`crate::tap`]): the engine's state now and every event
+    /// after it, taken between two steps (waits at most one step). `None` when the engine runs
+    /// without events, or is gone.
+    pub async fn subscribe_events(&self) -> Option<Subscription> {
+        if !self.shared.events {
+            return None;
+        }
+        let (reply, answer) = oneshot::channel();
+        self.shared
+            .control
+            .send(Control::Subscribe(reply))
+            .await
+            .ok()?;
+        answer.await.ok().flatten()
+    }
+
+    /// Whether the engine keeps an event tap ([`EngineConfig::events`]).
+    pub fn events_on(&self) -> bool {
+        self.shared.events
     }
 
     /// Cancels request `id` at the next step boundary; never waits.
@@ -493,6 +534,10 @@ fn apply<S: Step>(core: &mut EngineCore<S>, message: Control) -> bool {
         }
         Control::Cancel(id) => {
             core.cancel(id);
+            false
+        }
+        Control::Subscribe(reply) => {
+            let _ = reply.send(core.subscribe_events());
             false
         }
         Control::Shutdown => {

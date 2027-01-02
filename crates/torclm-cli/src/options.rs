@@ -208,6 +208,37 @@ pub fn prefix_cache_line(on: bool) -> String {
     }
 }
 
+/// The live engine event stream (`GET /v1/engine/events`, spec in `docs/spec/events/`): off
+/// unless asked for.
+#[derive(Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventsArgs {
+    /// Serve the live engine event stream at `/v1/engine/events` (behind the API key): request
+    /// and step timings, no text.
+    #[arg(long)]
+    events: bool,
+    /// Readers of the event stream at once; more are refused with 503.
+    #[arg(long, requires = "events", value_parser = clap::value_parser!(u16).range(1..=64))]
+    events_max_readers: Option<u16>,
+}
+
+impl EventsArgs {
+    /// The most readers at once, when the stream is on.
+    pub fn max_readers(&self) -> Option<usize> {
+        self.events.then(|| {
+            self.events_max_readers
+                .map_or(torclm_server::EVENTS_MAX_READERS, usize::from)
+        })
+    }
+}
+
+/// The start-up line saying whether the event stream is on.
+pub fn events_line(max_readers: Option<usize>) -> String {
+    match max_readers {
+        Some(n) => format!("event stream: on at /v1/engine/events, at most {n} readers"),
+        None => "event stream: off (--events)".to_string(),
+    }
+}
+
 /// An `--override-generation-config` value: a JSON object with `max_new_tokens`, `temperature`,
 /// `top_p` and `top_k` (vLLM's option); any other key is refused by name.
 pub fn generation_override_arg(text: &str) -> Result<GenerationOverride, String> {

@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://torclm.dev/spec/events/v1/request.finished.schema.json",
+  "title": "TorcLM engine events v1: request.finished",
+  "description": "A request ended, whatever the reason.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The event's sequence number: one counter per producer process, +1 each engine event."
+    },
+    "req": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "The request's public id: the id of its response (gen_ai.response.id). Opaque."
+    },
+    "gen_ai.response.finish_reasons": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+        "maxLength": 64,
+        "description": "stop, length, cancelled or error; open."
+      }
+    },
+    "gen_ai.usage.output_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "duration_ms": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Time from admission to the end."
+    },
+    "decode_tok_s": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Output tokens after the first over the time after the first (absent below two)."
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "proposed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "accepted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "proposed",
+        "accepted",
+        "steps"
+      ],
+      "description": "Speculative decoding counts, when it speculated."
+    }
+  },
+  "required": [
+    "seq",
+    "req",
+    "gen_ai.response.finish_reasons",
+    "gen_ai.usage.output_tokens",
+    "duration_ms"
+  ]
+}

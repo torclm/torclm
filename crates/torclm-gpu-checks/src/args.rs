@@ -88,3 +88,21 @@ pub(crate) fn arg_value(flag: &str) -> Option<String> {
     }
     None
 }
+
+/// `--events-readers <n>` (0.9.0 W17): every engine core keeps an event tap with `n` draining
+/// readers, so a check pass shows its lines do not move with the event stream on.
+pub(crate) fn events_readers() {
+    let Some(value) = arg_value("--events-readers") else {
+        return;
+    };
+    match value.parse::<usize>() {
+        Ok(n) if n <= 64 => {
+            torclm_engine::tap::set_harness_readers(Some(n));
+            println!("INFO events: every engine core keeps a tap with {n} readers");
+        }
+        _ => {
+            eprintln!("--events-readers: `{value}` is not a number of readers from 0 to 64");
+            std::process::exit(2);
+        }
+    }
+}

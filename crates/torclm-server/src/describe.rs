@@ -448,6 +448,9 @@ fn drafter(spec: &SpecConfig, bytes: Option<u64>) -> Module {
 pub(crate) struct Described {
     body: Bytes,
     etag: HeaderValue,
+    /// What the event stream's `hello` and `step.decode` repeat of it.
+    pub(crate) server: (String, Option<String>),
+    pub(crate) weight_bytes_read: Option<u64>,
 }
 
 impl Described {
@@ -459,7 +462,17 @@ impl Described {
         Described {
             body: Bytes::from(body),
             etag,
+            server: (
+                description.server.version.clone(),
+                description.server.commit.clone(),
+            ),
+            weight_bytes_read: description.decode_step.weight_bytes_read,
         }
+    }
+
+    /// The `ETag`, quoted.
+    pub(crate) fn etag(&self) -> String {
+        self.etag.to_str().unwrap_or_default().to_string()
     }
 
     /// 200 with the JSON and its `ETag`, or 304 when `If-None-Match` names it (or is `*`).
