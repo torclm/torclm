@@ -22,7 +22,7 @@ fn block_scale_clamps_and_takes_one_for_zero() {
 }
 
 #[test]
-fn the_swizzle_keeps_chunks_whole_and_reads_free_of_bank_conflicts() {
+fn the_swizzle_keeps_chunks_whole_and_spreads_scalar_word_reads() {
     for r in 0..TILE {
         for p in 0..4 {
             let base = swizzled(r, 4 * p);
@@ -32,7 +32,9 @@ fn the_swizzle_keeps_chunks_whole_and_reads_free_of_bank_conflicts() {
             }
         }
     }
-    // A warp's fragment read: lane (g, t) reads word 8 kk + t (or + 4) of row base + g.
+    // The word-level property of the swizzle (the fragments were read this way before 0.9.0 W4;
+    // ldmatrix's phases are checked in `ldmatrix_reads_are_free_of_bank_conflicts`): lane (g, t)
+    // reading word 8 kk + t (or + 4) of row base + g hits 32 different banks.
     for base in (0..TILE).step_by(8) {
         for kk in 0..2 {
             for h in 0..2 {
