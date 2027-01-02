@@ -101,6 +101,7 @@ fn facts(
         kv_tokens: 254_192,
         kv_block_tokens: 16,
         step_rows: 2048,
+        prompt_rows_alone: Some(4096),
         prefill_cap: 512,
         max_running: 8,
         prefix_cache: true,
@@ -286,6 +287,7 @@ fn describe_matches_startup_line() {
             }
             assert_eq!(doc["memory_plan"]["kv_tokens"], f.kv_tokens);
             assert_eq!(doc["scheduler"]["step_rows"], f.step_rows);
+            assert_eq!(doc["scheduler"]["prompt_rows_alone"], 4096);
             assert_eq!(doc["model"]["context_max"], f.context_max);
         }
     }
@@ -471,4 +473,20 @@ async fn describe_if_none_match_weak_list_and_star() {
             "{value}"
         );
     }
+}
+
+/// 0.9.0 W2: `scheduler.prompt_rows_alone` is optional: present when known, valid against the
+/// schema either way.
+#[test]
+fn scheduler_prompt_rows_alone_is_optional() {
+    let (id, w, r) = checkpoints()[1];
+    let validator = validator();
+    let known = describe(&facts(id, w, r, false, None));
+    assert_eq!(known["scheduler"]["prompt_rows_alone"], 4096);
+    assert_valid(&validator, &known, "with prompt_rows_alone");
+    let mut f = facts(id, w, r, false, None);
+    f.prompt_rows_alone = None;
+    let unknown = describe(&f);
+    assert!(unknown["scheduler"].get("prompt_rows_alone").is_none());
+    assert_valid(&validator, &unknown, "without prompt_rows_alone");
 }

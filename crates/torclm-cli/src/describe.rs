@@ -97,6 +97,8 @@ fn facts(started: &Started, options: &Options, r: Resolved<'_>) -> DescribeFacts
         kv_tokens: started.geometry.0,
         kv_block_tokens: BLOCK_SIZE,
         step_rows: options.max_num_batched_tokens,
+        // The session's step holds the chunk of a request alone (EngineConfig::model_rows).
+        prompt_rows_alone: Some(started.geometry.1),
         prefill_cap: options.long_prefill_token_threshold,
         max_running: options.max_num_seqs,
         prefix_cache: options.prefix_caching,

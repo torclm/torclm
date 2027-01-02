@@ -48,7 +48,7 @@ served.
   "memory_plan": {"weights_bytes": 0, "kv_pool_bytes": 0, "workspace_bytes": 0, "graphs_bytes": 0,
                   "kv_tokens": 254192, "kv_block_tokens": 16, "available_bytes": 0,
                   "reserve_bytes": 0, "usable_bytes": 0, "source": "MemAvailable"},
-  "scheduler": {"step_rows": 2048, "prefill_cap": 512, "max_running": 8, "prefix_cache": true}
+  "scheduler": {"step_rows": 2048, "prompt_rows_alone": 4096, "prefill_cap": 512, "max_running": 8, "prefix_cache": true}
 }
 ```
 
