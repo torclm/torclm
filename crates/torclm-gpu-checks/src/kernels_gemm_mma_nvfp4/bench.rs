@@ -2,7 +2,7 @@
 //! same shapes, in the same process (the method of `gemm_mma_fp8_bench`): prompts (`m` 512 to
 //! 4,096) in TFLOP/s against the tensor cores' measured peak, decode batches (`m` 2 to 16, the
 //! reproducible mode only) in GB/s against the day's streaming ceiling with the weights read from
-//! memory, and the NVFP4 time over the BF16 time. The design's target for prompts is an NVFP4
+//! memory, and the NVFP4 time over the BF16 time (prompts to 8,192 rows since 0.9.0 W5). The design's target for prompts is an NVFP4
 //! time within 10 % of BF16's.
 
 use std::path::Path;
@@ -19,7 +19,8 @@ use crate::kernels_gemv_nvfp4::{GLOBALS, random_packed, random_scales};
 use crate::kernels_rows::{ceiling_gb_s, zeroed};
 use crate::kit::random_bf16;
 
-const PROMPT_ROWS: [usize; 4] = [512, 1024, 2048, 4096];
+/// Prompt rows, to the largest prompt chunk (8,192 rows, 0.9.0 W2).
+const PROMPT_ROWS: [usize; 5] = [512, 1024, 2048, 4096, 8192];
 const DECODE_ROWS: [usize; 4] = [2, 4, 8, 16];
 
 /// Decode batches rotate through copies of the weight adding up to this much, more than the L2
@@ -39,8 +40,8 @@ pub(super) fn gemm_mma_nvfp4_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), Str
     let block_scales = random_scales(6402, CHUNK_VALUES);
     println!("INFO bench gemm_mma_nvfp4: each stage dequantized once into a BF16 tile");
     for (n, k) in PROJECTIONS {
-        let x = repeated(gpu, &block_bf16, PROMPT_ROWS[3] * k)?;
-        let mut y = zeroed(gpu, PROMPT_ROWS[3] * n)?;
+        let x = repeated(gpu, &block_bf16, PROMPT_ROWS[4] * k)?;
+        let mut y = zeroed(gpu, PROMPT_ROWS[4] * n)?;
         let weight_bytes = n * k / 2 + n * k / 16;
         let copies_bf16 = ROTATION_BYTES.div_ceil(2 * n * k).clamp(1, MAX_COPIES);
         let copies_nvfp4 = ROTATION_BYTES.div_ceil(weight_bytes).clamp(1, MAX_COPIES);
