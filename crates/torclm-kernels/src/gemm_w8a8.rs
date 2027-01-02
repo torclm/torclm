@@ -120,7 +120,7 @@ pub const TILE_THREADS: u32 = 256;
 /// Rows of the tile of `y` a block of `gemm_w8a8_large` computes (two blocks a multiprocessor).
 pub const LARGE_TILE_M: usize = 64;
 /// Rows of the tile of `y` a block of `gemm_w8a8_deep` computes.
-pub const DEEP_TILE_M: usize = 128;
+pub const DEEP_TILE_M: usize = 64;
 /// Columns of the tile of either prompt configuration: one block row of the weight's grid.
 pub const TILE_N: usize = 128;
 /// Words of one stage of a prompt configuration of `rows_a` rows of `a`: those rows, then
@@ -131,7 +131,7 @@ pub(crate) const fn stage_words(rows_a: usize) -> usize {
 /// Stages in `gemm_w8a8_large`'s ring.
 pub const LARGE_STAGES: usize = 2;
 /// Stages in `gemm_w8a8_deep`'s ring.
-pub const DEEP_STAGES: usize = 3;
+pub const DEEP_STAGES: usize = 2;
 /// Bytes of dynamic shared memory a block of `gemm_w8a8_large` takes (its `dynamic_shared`,
 /// kept equal by a test).
 pub const LARGE_SHARED_BYTES: usize = 4 * LARGE_STAGES * stage_words(LARGE_TILE_M);
@@ -145,7 +145,7 @@ const _: () = assert!(2 * (LARGE_SHARED_BYTES + 1024) <= 102_400);
 /// 32 x 32 in `large`, 64 x 32 in `deep`.
 pub(crate) const WARPS_N: usize = 4;
 pub(crate) const LARGE_WARP_M: usize = 32;
-pub(crate) const DEEP_WARP_M: usize = 64;
+pub(crate) const DEEP_WARP_M: usize = 32;
 pub(crate) const WARP_N: usize = 32;
 pub(crate) const LARGE_WARP_TILES_M: usize = LARGE_WARP_M / 16;
 pub(crate) const DEEP_WARP_TILES_M: usize = DEEP_WARP_M / 16;

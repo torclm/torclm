@@ -454,7 +454,7 @@ mod tests {
         );
         assert_eq!(
             run(1143, 4096, 12_288, lens(1143, 4096, 12_288)),
-            Ok(Some(9 * 32))
+            Ok(Some(18 * 32))
         );
         assert_eq!(
             product_grid(
@@ -507,7 +507,7 @@ mod tests {
         // a and 128 of w, 128 bytes each. Two large blocks fit a multiprocessor's 100 KiB.
         assert_eq!(LARGE_SHARED_BYTES, 2 * (64 + 128) * 128);
         assert_eq!(LARGE_SHARED_BYTES, 49_152);
-        assert_eq!(DEEP_SHARED_BYTES, 3 * 256 * 128);
-        assert_eq!(DEEP_SHARED_BYTES, 98_304);
+        assert_eq!(DEEP_SHARED_BYTES, 2 * (64 + 128) * 128);
+        assert_eq!(DEEP_SHARED_BYTES, 49_152);
     }
 }

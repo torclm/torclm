@@ -448,7 +448,7 @@ local_bytes = 0
 shared_bytes = 0
 
 [gemm_w8a8_deep]
-registers = 226
+registers = 127
 local_bytes = 0
 shared_bytes = 0
 

@@ -137,10 +137,11 @@ pub(super) mod kernels {
     /// stages in its ring ([`super::super::DEEP_SHARED_BYTES`] of dynamic shared memory; the
     /// launch opts in), for `down` from 1,024 rows. The same rule and host checks.
     #[kernel]
+    #[launch_bounds(256, 2)]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
-        dynamic_shared = 98304,
+        dynamic_shared = 49152,
         requires = (
             a.len() >= m * k,
             a_scales.len() * 128 >= m * k,
