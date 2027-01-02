@@ -12,7 +12,12 @@ function watch(page) {
   });
   page.on('pageerror', (e) => errors.push(String(e)));
   page.on('request', (r) => requests.push(r.url()));
-  return { errors, requests };
+  // A file the page needs and does not get (a module, a font) fails here by name.
+  const missing = [];
+  page.on('response', (r) => {
+    if (r.status() >= 400) missing.push(`${r.status()} ${r.url()}`);
+  });
+  return { errors, requests, missing };
 }
 
 function sameOrigin(requests, base) {
@@ -23,6 +28,8 @@ function sameOrigin(requests, base) {
 test('both screens load, no console error, nothing outside the origin', async ({ page, baseURL }) => {
   const seen = watch(page);
   await page.goto('/console/');
+  await page.waitForLoadState('networkidle').catch(() => {});
+  expect(seen.missing).toEqual([]);
   await expect(page.getByRole('heading', { level: 1, name: 'How the server is doing' })).toBeVisible();
   await expect(page.locator('.status')).toContainText('healthy');
   await expect(page.locator('.tile')).toHaveCount(6);
