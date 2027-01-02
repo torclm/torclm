@@ -210,8 +210,10 @@ impl Sessions {
 /// under one lock ([`LoginLimiter::wait`]); with the bucket empty the answer is 429 with
 /// `Retry-After` until the next token (about a second) and the guess is not evaluated. So
 /// guessing from one address stays at about one key a second (hopeless against a key of 16
-/// random characters or more), and the right key, even from an address an attacker shares (a
-/// proxy), gets in within about a second. A success refills its peer's bucket. Wrong keys from
+/// random characters or more). The right key gets in within about a second, unless another
+/// client behind the same address (a proxy) is failing at the same time: their attempts then
+/// compete for one token a second. Rate limiting per client at the proxy covers that case (this
+/// side does not read `X-Forwarded-For`). A success refills its peer's bucket. Wrong keys from
 /// everyone together beyond [`LOGIN_FAILURES_ALL`] in [`LOGIN_WINDOW`] get 429 as well, after
 /// the comparison (so never a right key). A rate limit at the proxy, if there is one, adds to
 /// this.
