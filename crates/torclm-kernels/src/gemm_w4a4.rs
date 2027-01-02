@@ -21,11 +21,12 @@
 //!
 //! **Tiles.** A block of 256 threads computes a 128 x 128 tile of `y` (`m` rows guarded, `n` a
 //! multiple of 128); its eight warps 32 rows x 64 columns each (2 x 8 MMA tiles). `k` goes in
-//! stages of 128 values (two MMAs): each thread loads two 16-byte chunks of `a`, two of `b` and
-//! one scale word of each into registers while the stage before is multiplied, then stores them
-//! to shared memory. A row of a stage is 16 words; word `w` of row `r` is stored at word
-//! `w ^ (4 · ((r / 2) % 4))` of it, so the fragment reads of a warp (rows `g`, `g + 8`, words `t`
-//! and `4 + t`, `fp4mma`'s layout) touch 32 different banks, and a 16-byte chunk stays whole.
+//! stages of 128 values (two MMAs), through two shared stages filled by `cp.async` (0.9.0 W4):
+//! each thread copies two 16-byte chunks of `a`, two of `b` and one scale word of each for the
+//! next stage while the current one is multiplied (rows of `a` past `m` zero-filled). A row of a
+//! stage is 16 words; word `w` of row `r` is stored at word `w ^ (4 · ((r / 2) % 4))` of it, so a
+//! 16-byte chunk stays whole and the fragments, read by `ldmatrix.x4` (one for an A tile of 16
+//! rows, one for two B tiles of 8 columns), touch eight different bank groups in each phase.
 //! Blocks take their tiles in the grouped order of the other prompt GEMMs ([`tile_of`]: groups of
 //! eight row tiles, the row tile moving fastest), so the weight tiles are shared in the L2.
 //! A row of `y` gets the same bits whatever `m` and the tile it falls in: each output is its own
