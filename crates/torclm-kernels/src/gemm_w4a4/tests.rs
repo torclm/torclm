@@ -22,7 +22,7 @@ fn block_scale_clamps_and_takes_one_for_zero() {
 }
 
 #[test]
-fn the_swizzle_keeps_chunks_whole_and_reads_free_of_bank_conflicts() {
+fn the_swizzle_keeps_chunks_whole_and_spreads_scalar_word_reads() {
     for r in 0..TILE {
         for p in 0..4 {
             let base = swizzled(r, 4 * p);
@@ -32,7 +32,9 @@ fn the_swizzle_keeps_chunks_whole_and_reads_free_of_bank_conflicts() {
             }
         }
     }
-    // A warp's fragment read: lane (g, t) reads word 8 kk + t (or + 4) of row base + g.
+    // The word-level property of the swizzle (the fragments were read this way before 0.9.0 W4;
+    // ldmatrix's phases are checked in `ldmatrix_reads_are_free_of_bank_conflicts`): lane (g, t)
+    // reading word 8 kk + t (or + 4) of row base + g hits 32 different banks.
     for base in (0..TILE).step_by(8) {
         for kk in 0..2 {
             for h in 0..2 {
@@ -43,6 +45,24 @@ fn the_swizzle_keeps_chunks_whole_and_reads_free_of_bank_conflicts() {
                     assert!(!banks[bank], "row tile {base}, kk {kk}, h {h}");
                     banks[bank] = true;
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn ldmatrix_reads_are_free_of_bank_conflicts() {
+    // ldmatrix reads each 8 x 8 matrix in one phase: eight rows of 16 bytes (one chunk of a
+    // stage row) at 8-row boundaries (`8 (j % 2)` for A, a column tile of 8 for B), chunk
+    // `2 kk + h`: the eight chunks must fall on eight different groups of four banks.
+    for base in (0..TILE).step_by(8) {
+        for chunk in 0..4 {
+            let mut groups = [false; 8];
+            for row in 0..8 {
+                let word = swizzled(base + row, 4 * chunk);
+                let group = (word % 32) / 4;
+                assert!(!groups[group], "rows {base}.., chunk {chunk}");
+                groups[group] = true;
             }
         }
     }
@@ -108,6 +128,11 @@ fn matmul_launches_are_refused_or_sized() {
         refused(matmul_grid((m, n, k, bad), lens, at), "alpha");
     }
     refused(matmul_grid((usize::MAX, n, k, 0.5), lens, at), "overflow");
+    let huge = 1usize << 20;
+    refused(
+        matmul_grid((huge, n, 8192, 0.5), [usize::MAX; 5], at),
+        "4 GiB",
+    );
     for (i, what) in ["a ", "a_scales", "b ", "b_scales", "y "]
         .iter()
         .enumerate()

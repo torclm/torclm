@@ -21,18 +21,25 @@
 //!
 //! **Tiles.** A block of 256 threads computes a 128 x 128 tile of `y` (`m` rows guarded, `n` a
 //! multiple of 128); its eight warps 32 rows x 64 columns each (2 x 8 MMA tiles). `k` goes in
-//! stages of 128 values (two MMAs): each thread loads two 16-byte chunks of `a`, two of `b` and
-//! one scale word of each into registers while the stage before is multiplied, then stores them
-//! to shared memory. A row of a stage is 16 words; word `w` of row `r` is stored at word
-//! `w ^ (4 · ((r / 2) % 4))` of it, so the fragment reads of a warp (rows `g`, `g + 8`, words `t`
-//! and `4 + t`, `fp4mma`'s layout) touch 32 different banks, and a 16-byte chunk stays whole.
+//! stages of 128 values (two MMAs), through two shared stages filled by `cp.async` (0.9.0 W4):
+//! each thread copies two 16-byte chunks of `a`, two of `b` and one scale word of each for the
+//! next stage while the current one is multiplied (rows of `a` past `m` zero-filled). A row of a
+//! stage is 16 words; word `w` of row `r` is stored at word `w ^ (4 · ((r / 2) % 4))` of it, so a
+//! 16-byte chunk stays whole and the fragments, read by `ldmatrix.x4` (one for an A tile of 16
+//! rows, one for two B tiles of 8 columns), touch eight different bank groups in each phase.
 //! Blocks take their tiles in the grouped order of the other prompt GEMMs ([`tile_of`]: groups of
 //! eight row tiles, the row tile moving fastest), so the weight tiles are shared in the L2.
 //! A row of `y` gets the same bits whatever `m` and the tile it falls in: each output is its own
 //! chain of MMAs over `k`, and no split of `k` exists.
 
+use cuda_device::async_copy::{
+    cp_async_ca_4, cp_async_ca_zfill_4, cp_async_cg_16, cp_async_cg_zfill_16,
+    cp_async_commit_group, cp_async_wait_group,
+};
 use cuda_device::convert::cvt_rn_satfinite_e4m3x2_f32;
+use cuda_device::shared::cvta_generic_to_shared_u32;
 use cuda_device::vector::{U32x2, U32x4};
+use cuda_device::wmma::ldmatrix_x4_shared_u32;
 use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread};
 
 use crate::Bf16;
@@ -76,6 +83,7 @@ const _: () = assert!(
     TILE * 4 == 2 * THREADS as usize
         && SCALE_WORDS == THREADS as usize
         && WARPS_M * 2 * 32 == THREADS as usize
+        && NT.is_multiple_of(2)
 );
 
 /// This module in the [registry](crate::registry).
@@ -182,6 +190,98 @@ pub const fn tile_of(block: usize, m: usize, n: usize) -> (usize, usize) {
     crate::gemm_mma::tile_in_groups(block, m.div_ceil(TILE), n / TILE)
 }
 
+/// Thread `tid`'s fixed place in every stage it copies (the copies' sources as byte offsets of
+/// stage 0, 32-bit: the host refuses operands of 4 GiB or more): chunks `tid + 256 i` (row
+/// `tid / 4 + 64 i`, chunk `tid % 4`) of `a` and `b`, and scale word `tid` (row `tid / 2`, word
+/// `tid % 2`) of each. A row of `a` at or past `m` copies nothing and fills with zeros (source
+/// size 0, the address read is `a`'s first byte, valid as `m >= 1`).
+struct Copies {
+    /// Row `tid / 4` of `a` and `b` (row `+ 64` is `64 · k / 2` bytes on).
+    a: u32,
+    b: u32,
+    /// Rows `tid / 4` and `tid / 4 + 64` of `a` inside `m`.
+    a_in: [bool; 2],
+    sa: u32,
+    sa_in: bool,
+    sb: u32,
+}
+
+/// Rows between a thread's two chunks of a stage.
+const CHUNK_ROWS: usize = THREADS as usize / 4;
+
+#[inline(always)]
+fn copies(tid: usize, (row0, col0, m): (usize, usize, usize), k: usize) -> Copies {
+    let (row_bytes, scale_bytes) = (k / 2, k / GROUP);
+    let (r, p) = (tid / 4, tid % 4);
+    let (s_row, s_word) = (tid / 2, tid % 2);
+    Copies {
+        a: ((row0 + r) * row_bytes + 16 * p) as u32,
+        b: ((col0 + r) * row_bytes + 16 * p) as u32,
+        a_in: [row0 + r < m, row0 + r + CHUNK_ROWS < m],
+        sa: ((row0 + s_row) * scale_bytes + 4 * s_word) as u32,
+        sa_in: row0 + s_row < m,
+        sb: ((col0 + s_row) * scale_bytes + 4 * s_word) as u32,
+    }
+}
+
+/// Thread `tid`'s share of stage `kt` copied into buffer `buf` of the shared stages by
+/// `cp.async` (no staging registers), at the places [`copies`] gave.
+///
+/// # Safety
+/// Inside `gemm_w4a4_mma` under its launch contract and host checks; `shared` are its four
+/// shared arrays of two stages each; no thread reads buffer `buf` until the group holding these
+/// copies has been waited for and a barrier follows.
+#[inline(always)]
+unsafe fn copy_stage(
+    shared: (*mut u32, *mut u32, *mut u32, *mut u32),
+    src: (&[u8], &[u8], &[u8], &[u8]),
+    at: &Copies,
+    row_bytes: u32,
+    tid: usize,
+    kt: usize,
+    buf: usize,
+) {
+    let (a_s, b_s, sa_s, sb_s) = shared;
+    let (a, a_scales, b, b_scales) = src;
+    let (off, soff) = ((kt * (TILE / 2)) as u32, (kt * (TILE / GROUP)) as u32);
+    let mut i = 0usize;
+    while i < 2 {
+        let rows = (CHUNK_ROWS * i) as u32 * row_bytes;
+        let dst = STAGE_WORDS * buf + swizzled(tid / 4 + CHUNK_ROWS * i, 4 * (tid % 4));
+        let (a_src, a_size) = if at.a_in[i] {
+            (at.a + rows + off, 16)
+        } else {
+            (0, 0)
+        };
+        // SAFETY: the sources are inside `a` (a row < m, off + 16 <= k / 2) or `a`'s first
+        // byte with nothing read, and inside `b` (row col0 + r < n); 16-byte aligned (host
+        // checks, k a multiple of 128); the destination a whole chunk of buffer `buf`, one
+        // writer each.
+        unsafe {
+            cp_async_cg_zfill_16(a_s.add(dst), a.as_ptr().add(a_src as usize), a_size);
+            cp_async_cg_16(
+                b_s.add(dst),
+                b.as_ptr().add((at.b + rows + off) as usize).cast::<u32>(),
+            );
+        }
+        i += 1;
+    }
+    let (sa_src, sa_size) = if at.sa_in { (at.sa + soff, 4) } else { (0, 0) };
+    // SAFETY: as above, for the scales: 4-byte aligned (host check, k / 16 a multiple of 8);
+    // one writer each.
+    unsafe {
+        cp_async_ca_zfill_4(
+            sa_s.add(SCALE_WORDS * buf + tid),
+            a_scales.as_ptr().add(sa_src as usize),
+            sa_size,
+        );
+        cp_async_ca_4(
+            sb_s.add(SCALE_WORDS * buf + tid),
+            b_scales.as_ptr().add((at.sb + soff) as usize).cast::<u32>(),
+        );
+    }
+}
+
 #[cuda_module]
 mod kernels {
     use super::*;
@@ -251,10 +351,10 @@ mod kernels {
         k: u64,
         mut y: DisjointSlice<Bf16>,
     ) {
-        static mut A_S: SharedArray<u32, STAGE_WORDS, 16> = SharedArray::UNINIT;
-        static mut B_S: SharedArray<u32, STAGE_WORDS, 16> = SharedArray::UNINIT;
-        static mut SA_S: SharedArray<u32, SCALE_WORDS, 16> = SharedArray::UNINIT;
-        static mut SB_S: SharedArray<u32, SCALE_WORDS, 16> = SharedArray::UNINIT;
+        static mut A_S: SharedArray<u32, { 2 * STAGE_WORDS }, 16> = SharedArray::UNINIT;
+        static mut B_S: SharedArray<u32, { 2 * STAGE_WORDS }, 16> = SharedArray::UNINIT;
+        static mut SA_S: SharedArray<u32, { 2 * SCALE_WORDS }, 16> = SharedArray::UNINIT;
+        static mut SB_S: SharedArray<u32, { 2 * SCALE_WORDS }, 16> = SharedArray::UNINIT;
 
         let tid = thread::threadIdx_x() as usize;
         let (lane, warp) = (tid % 32, tid / 32);
@@ -264,140 +364,120 @@ mod kernels {
         let (row_tile, col_tile) = tile_of(blk, m, n);
         let (row0, col0) = (row_tile * TILE, col_tile * TILE);
         let (wm, wn) = (warp % WARPS_M, warp / WARPS_M);
-        let (row_bytes, scale_bytes) = (k / 2, k / GROUP);
         let tiles = k / TILE;
         let a_s = core::ptr::addr_of_mut!(A_S) as *mut u32;
         let b_s = core::ptr::addr_of_mut!(B_S) as *mut u32;
         let sa_s = core::ptr::addr_of_mut!(SA_S) as *mut u32;
         let sb_s = core::ptr::addr_of_mut!(SB_S) as *mut u32;
 
-        let zero = U32x4::splat(0);
-        let mut ra = [zero; 2];
-        let mut rb = [zero; 2];
-        let (mut rsa, mut rsb) = (0u32, 0u32);
-        // This thread's copies: chunks c = tid + 256 i (row c / 4, chunk c % 4) of a and b, and
-        // scale word tid (row tid / 2, word tid % 2).
-        let (s_row, s_word) = (tid / 2, tid % 2);
-
         let mut acc = [[0.0f32; 4]; MT * NT];
+        let (at, src) = (copies(tid, (row0, col0, m), k), (a, a_scales, b, b_scales));
+        // SAFETY: stage 0 into buffer 0, which no thread reads yet (copy_stage's contract).
+        unsafe {
+            copy_stage((a_s, b_s, sa_s, sb_s), src, &at, (k / 2) as u32, tid, 0, 0);
+            cp_async_commit_group();
+        }
         let mut kt = 0usize;
-        while kt <= tiles {
-            if kt > 0 {
-                // Store stage kt - 1 (loaded below on the previous round), then multiply it.
-                let mut i = 0usize;
-                while i < 2 {
-                    let c = tid + THREADS as usize * i;
-                    let (r, p) = (c / 4, c % 4);
-                    // SAFETY: r < 128 and p < 4, so the chunk is inside the stage (16-byte
-                    // aligned arrays, chunks of four words); each chunk has one writer; the
-                    // barrier at the end of the previous round ended every read of the stage.
-                    unsafe {
-                        *a_s.add(swizzled(r, 4 * p)).cast::<U32x4>() = ra[i];
-                        *b_s.add(swizzled(r, 4 * p)).cast::<U32x4>() = rb[i];
-                    }
-                    i += 1;
+        while kt < tiles {
+            let buf = kt % 2;
+            // SAFETY: stage kt + 1 goes to the other buffer, whose last reads (stage kt - 1)
+            // ended at the barrier closing the previous round. An empty group is committed on
+            // the last stage, so waiting for all but one always leaves stage kt complete.
+            unsafe {
+                if kt + 1 < tiles {
+                    copy_stage(
+                        (a_s, b_s, sa_s, sb_s),
+                        src,
+                        &at,
+                        (k / 2) as u32,
+                        tid,
+                        kt + 1,
+                        1 - buf,
+                    );
                 }
-                // SAFETY: tid < 256 = SCALE_WORDS; one writer each.
-                unsafe {
-                    *sa_s.add(tid) = rsa;
-                    *sb_s.add(tid) = rsb;
-                }
-                thread::sync_threads();
+                cp_async_commit_group();
+                cp_async_wait_group(1);
             }
-            if kt < tiles {
-                // Load stage kt into registers.
-                let mut i = 0usize;
-                while i < 2 {
-                    let c = tid + THREADS as usize * i;
-                    let (r, p) = (c / 4, c % 4);
-                    let off = kt * (TILE / 2) + 16 * p;
-                    let row = row0 + r;
-                    ra[i] = if row < m {
-                        // SAFETY: row < m and off + 16 <= k / 2, inside a (launch contract);
-                        // a starts 16-byte aligned (host check), and row · k / 2 + off is a
-                        // multiple of 16 (k a multiple of 128).
-                        unsafe { *a.as_ptr().add(row * row_bytes + off).cast::<U32x4>() }
-                    } else {
-                        zero
+            thread::sync_threads();
+            {
+                // The scale words of both MMAs of the stage for this lane's two A rows: words
+                // 2 r and 2 r + 1 (one 8-byte read a row tile).
+                let mut sfa2 = [[0u32; 2]; MT];
+                let mut mi = 0usize;
+                while mi < MT {
+                    let r = wm * WARP_M + mi * 16 + g + if t & 1 == 0 { 0 } else { 8 };
+                    // SAFETY: 2 r + 1 < 256 = SCALE_WORDS, stored before the barrier above; 2 r
+                    // is even and the array 16-byte aligned, so the pair is 8-byte aligned.
+                    sfa2[mi] = unsafe {
+                        (*sa_s.add(SCALE_WORDS * buf + 2 * r).cast::<U32x2>()).to_array()
                     };
-                    // SAFETY: col0 + r < n (n a multiple of 128, the grid's column tiles), the
-                    // same bounds and alignment for b.
-                    rb[i] =
-                        unsafe { *b.as_ptr().add((col0 + r) * row_bytes + off).cast::<U32x4>() };
-                    i += 1;
+                    mi += 1;
                 }
-                let off = kt * (TILE / GROUP) + 4 * s_word;
-                let row = row0 + s_row;
-                rsa = if row < m {
-                    // SAFETY: row < m, off + 4 <= k / 16 (launch contract); a_scales starts
-                    // 4-byte aligned and k / 16 is a multiple of 8.
-                    unsafe { *a_scales.as_ptr().add(row * scale_bytes + off).cast::<u32>() }
-                } else {
-                    0
-                };
-                // SAFETY: col0 + s_row < n; the same for b_scales.
-                rsb = unsafe {
-                    *b_scales
-                        .as_ptr()
-                        .add((col0 + s_row) * scale_bytes + off)
-                        .cast::<u32>()
-                };
-            }
-            if kt > 0 {
                 let mut kk = 0usize;
                 while kk < 2 {
-                    let (w0, w1) = (8 * kk + t, 8 * kk + 4 + t);
                     let mut fa = [[0u32; 4]; MT];
-                    let mut sfa = [0u32; MT];
                     let mut mi = 0usize;
                     while mi < MT {
-                        let r0 = wm * WARP_M + mi * 16 + g;
-                        let r1 = r0 + 8;
-                        // SAFETY: r1 < 128 and words < 16: inside the stage, stored before the
-                        // barrier above; the scale words 2 r + kk < 256.
-                        unsafe {
-                            fa[mi] = [
-                                *a_s.add(swizzled(r0, w0)),
-                                *a_s.add(swizzled(r1, w0)),
-                                *a_s.add(swizzled(r0, w1)),
-                                *a_s.add(swizzled(r1, w1)),
-                            ];
-                            sfa[mi] = *sa_s.add(2 * (if t & 1 == 0 { r0 } else { r1 }) + kk);
-                        }
+                        // ldmatrix .x4: lanes 8 j .. 8 j + 7 address matrix j, rows `8 (j % 2)`
+                        // on, chunk `2 kk + j / 2` (words `8 kk + 4 (j / 2) ..`), so register j
+                        // holds fp4mma's `a[j]` (the module documentation).
+                        let r = wm * WARP_M + mi * 16 + (lane % 8) + 8 * ((lane / 8) % 2);
+                        // SAFETY: r < 128 and the chunk < 4: inside the stage, 16-byte aligned
+                        // (swizzled keeps chunks whole), stored before the barrier above; the
+                        // whole warp, converged.
+                        fa[mi] = unsafe {
+                            ldmatrix_x4_shared_u32(cvta_generic_to_shared_u32(
+                                a_s.add(STAGE_WORDS * buf + swizzled(r, 8 * kk + 4 * (lane / 16)))
+                                    .cast::<u8>(),
+                            ))
+                        };
                         mi += 1;
                     }
                     let mut ni = 0usize;
                     while ni < NT {
-                        let c = wn * WARP_N + ni * 8 + g;
+                        // ldmatrix .x4 over two MMA tiles of columns: matrix j is columns of
+                        // tile `ni + j / 2`, chunk `2 kk + j % 2`: registers 0-1 are `b` of tile
+                        // ni, 2-3 of tile ni + 1.
+                        let c = wn * WARP_N + (ni + lane / 16) * 8 + (lane % 8);
                         // SAFETY: c < 128: as above.
-                        let (fb, sfb) = unsafe {
-                            (
-                                [*b_s.add(swizzled(c, w0)), *b_s.add(swizzled(c, w1))],
-                                *sb_s.add(2 * c + kk),
-                            )
-                        };
-                        let mut mi = 0usize;
-                        while mi < MT {
-                            // SAFETY: the whole warp, converged (`tiles` is one value for the
-                            // block); operands in fp4mma's layout.
-                            acc[mi * NT + ni] = unsafe {
-                                fp4mma::mma_m16n8k64_nvf4(
-                                    fa[mi],
-                                    fb,
-                                    sfa[mi],
-                                    sfb,
-                                    acc[mi * NT + ni],
+                        let fb4 = unsafe {
+                            ldmatrix_x4_shared_u32(cvta_generic_to_shared_u32(
+                                b_s.add(
+                                    STAGE_WORDS * buf + swizzled(c, 8 * kk + 4 * ((lane / 8) % 2)),
                                 )
-                            };
-                            mi += 1;
+                                .cast::<u8>(),
+                            ))
+                        };
+                        let mut h = 0usize;
+                        while h < 2 {
+                            let cc = wn * WARP_N + (ni + h) * 8 + g;
+                            // SAFETY: 2 cc + kk < 256: as above.
+                            let sfb = unsafe { *sb_s.add(SCALE_WORDS * buf + 2 * cc + kk) };
+                            let fb = [fb4[2 * h], fb4[2 * h + 1]];
+                            let mut mi = 0usize;
+                            while mi < MT {
+                                // SAFETY: the whole warp, converged (`tiles` is one value for
+                                // the block); operands in fp4mma's layout.
+                                acc[mi * NT + ni + h] = unsafe {
+                                    fp4mma::mma_m16n8k64_nvf4(
+                                        fa[mi],
+                                        fb,
+                                        sfa2[mi][kk],
+                                        sfb,
+                                        acc[mi * NT + ni + h],
+                                    )
+                                };
+                                mi += 1;
+                            }
+                            h += 1;
                         }
-                        ni += 1;
+                        ni += 2;
                     }
                     kk += 1;
                 }
-                // Every read of the stage ends before the next round stores over it.
-                thread::sync_threads();
             }
+            // Every read of buffer `buf` ends before the round after next copies over it.
+            thread::sync_threads();
             kt += 1;
         }
 

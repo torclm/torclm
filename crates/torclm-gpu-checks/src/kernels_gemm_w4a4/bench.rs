@@ -22,7 +22,7 @@ pub(super) fn gemm_w4a4_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
     let w4a4 = GemmW4a4Kernels::load(gpu.context()).map_err(text)?;
     let w4a16 = GemmMmaNvfp4Kernels::load(gpu.context()).map_err(text)?;
     let s = gpu.stream();
-    let m_max = 4096usize;
+    let m_max = 8192usize;
     let x = upload_bf16(gpu, &activations(7800, m_max, 12288, 1.0))?;
     let mut a = device_u8(gpu, &vec![0; m_max * 12288 / 2])?;
     let mut sa = device_u8(gpu, &vec![0; m_max * 12288 / 16])?;
@@ -38,7 +38,7 @@ pub(super) fn gemm_w4a4_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
             scales: &sb,
             global: GLOBALS[0],
         };
-        for m in [512usize, 1024, 2048, 4096] {
+        for m in [512usize, 1024, 2048, 4096, 8192] {
             let quant = time(gpu, &mut |_| {
                 w4a4.quantize(s, &x, m, k, 0.0123, &mut a, &mut sa)
             })?;

@@ -18,9 +18,12 @@
 //! - `gemm_w4a4_on_checkpoint_tiles`: the same on the first 256 rows of each projection of layer 0
 //!   of the `--model-dir` checkpoint, with its own `input_scale` and `weight_scale_2` (skipped for
 //!   another checkpoint).
-//! - `gemm_w4a4_rows_are_invariant`: a row's bits do not depend on `m` or the tile.
+//! - `gemm_w4a4_rows_are_invariant`: a row's bits do not depend on `m` or the tile, in batches up
+//!   to 8,192 rows (the largest prompt chunk, 0.9.0 W2).
 //! - `w4a4_planted`: a wrong `input_scale`, the next block's scale, `alpha` left out, the nibbles
-//!   of the activations swapped: each must make the product differ from the reference.
+//!   of the activations swapped, the two `k` halves of an MMA's fragment exchanged
+//!   (`gemm_w4a4_planted_fragment_pair_swapped`, 0.9.0 W4): each must make the product differ from
+//!   the reference.
 //! - `w4a4_decode_rows_equal_w4a16`: through `blocks::linear` with `gemm_a=fp4`, a step of 1 to 16
 //!   rows gives the bits of `gemm_a=bf16` (W4A16), on W4A4's route (the tc kernel, `tc (nvfp4,
 //!   w4a4)`, 0.8.0 W3) and on the GEMV route, and a step of 17 rows the bits of the W4A4 kernels.
@@ -347,7 +350,8 @@ fn gemm_w4a4_on_checkpoint_tiles(gpu: &Gpu, _scratch: &Path) -> Result<(), Strin
 fn gemm_w4a4_rows_are_invariant(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let w4a4 = GemmW4a4Kernels::load(gpu.context()).map_err(text)?;
     let (n, k, input_scale) = (256usize, 1024usize, INPUT_SCALES[0]);
-    let x = activations(7400, 300, k, 1.0);
+    // Up to the largest prompt chunk (8,192 rows, 0.9.0 W2).
+    let x = activations(7400, INVARIANT_MAX_ROWS, k, 1.0);
     let w = (
         random_packed(7401, n * k / 2),
         random_scales(7402, n * k / 16),
@@ -361,17 +365,33 @@ fn gemm_w4a4_rows_are_invariant(gpu: &Gpu, _scratch: &Path) -> Result<(), String
             .map_err(text)?;
         bits(gpu, &y)
     };
-    let all = run(300, 0)?;
-    for (m, from) in [(1usize, 0usize), (17, 0), (17, 130), (128, 172)] {
+    let all = run(INVARIANT_MAX_ROWS, 0)?;
+    for (m, from) in [
+        (1usize, 0usize),
+        (17, 0),
+        (17, 130),
+        (128, 172),
+        (300, 0),
+        (2048, 4096),
+        (4096, 0),
+        (4096, 4000),
+        (1000, 7192),
+    ] {
         let part = run(m, from)?;
         same_bits(
-            &format!("rows {from}..{} alone against within 300", from + m),
+            &format!(
+                "rows {from}..{} alone against within {INVARIANT_MAX_ROWS}",
+                from + m
+            ),
             &part,
             &all[from * n..(from + m) * n],
         )?;
     }
     Ok(())
 }
+
+/// The largest batch of `gemm_w4a4_rows_are_invariant`: W2's largest prompt chunk.
+const INVARIANT_MAX_ROWS: usize = 8192;
 
 fn w4a4_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let w4a4 = GemmW4a4Kernels::load(gpu.context()).map_err(text)?;
@@ -402,7 +422,15 @@ fn w4a4_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let mut next_sa = good_sa.clone();
     next_sa.rotate_left(1);
     let swapped: Vec<u8> = good_a.iter().map(|b| b.rotate_left(4)).collect();
-    let faults: [(&str, Vec<u16>); 4] = [
+    // The two fragment registers of an MMA's `k` halves exchanged (`a[0]`/`a[1]` against
+    // `a[2]`/`a[3]`, fp4mma's layout): the first and last 16 bytes of every 32-byte (64-value)
+    // group of a row, as a wrong ldmatrix address would load them. The scales stay in place.
+    let mut pair_swapped = good_a.clone();
+    for group in pair_swapped.as_chunks_mut::<32>().0 {
+        let (lo, hi) = group.split_at_mut(16);
+        lo.swap_with_slice(hi);
+    }
+    let faults: [(&str, Vec<u16>); 5] = [
         (
             "w4a4_planted_wrong_input_scale",
             product(&wrong_a, &wrong_sa, alpha)?,
@@ -418,6 +446,10 @@ fn w4a4_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
         (
             "w4a4_planted_nibble_swap",
             product(&swapped, &good_sa, alpha)?,
+        ),
+        (
+            "gemm_w4a4_planted_fragment_pair_swapped",
+            product(&pair_swapped, &good_sa, alpha)?,
         ),
     ];
     for (name, got) in faults {

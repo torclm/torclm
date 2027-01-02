@@ -115,6 +115,10 @@ pub fn matmul_grid(
             return Err(format!("{what} holds {have} values, {need} are needed"));
         }
     }
+    // The kernel addresses its operands by 32-bit byte offsets.
+    if mk / 2 > u32::MAX as usize || nk / 2 > u32::MAX as usize {
+        return Err(format!("[{m}][{n}][{k}]: an operand of 4 GiB or more"));
+    }
     if m == 0 {
         return Ok(None);
     }
