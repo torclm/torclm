@@ -325,6 +325,33 @@ class LossyOptions(unittest.TestCase):
                        "--nudge-route", "--nudge-rope-freq"], "one nudge a run")
         self.rejected(["--attention", "torclm_gemm_bf16p", "--nudge-route"], "third reference")
 
+    def test_the_fp8_prompt_attention(self):
+        """0.9.0 W10: its first and third references need the FP8 KV cache; the third needs the
+        MMA's model (which also serves W8A8), and may take the tc decode route."""
+        kv = ["--kv-cache-dtype", "fp8"]
+        first = self.parse(["--attention", "torclm_fp8attn"] + kv)
+        self.assertEqual(first.attention, "torclm_fp8attn")
+        self.parse(["--attention", "torclm_fp8attn", "--nudge-rope-freq",
+                    "--teacher-forced-from", "r"] + kv)
+        self.rejected(["--attention", "torclm_fp8attn"], "needs --kv-cache-dtype fp8")
+        self.rejected(["--attention", "torclm_fp8attn", "--mma-accumulation", "truncated:26"]
+                      + kv, "for the third reference")
+        third = ["--dequantize-nvfp4", "--attention", "torclm_gemm_fp8attn",
+                 "--teacher-forced-from", "r"] + kv
+        self.rejected(third, "needs --mma-accumulation")
+        self.rejected(third[:5] + ["--mma-accumulation", "truncated:26"], "needs --kv-cache")
+        self.rejected(third[:2] + ["torclm_gemm_fp8attn", "--mma-accumulation",
+                                   "truncated:26"] + kv, "third reference")  # teacher-forced
+        here = Path(generate.__file__).parent
+        tc = third + ["--mma-accumulation", "truncated:26", "--decode-route", "tc"]
+        fields = generate.option_fields(self.parse(tc), here)
+        self.assertEqual((fields["mma_accumulation"], fields["decode_route"]),
+                         ("truncated:26", "tc"))
+        self.parse(tc + ["--nudge-route"])
+        fp8 = ["--dequantize-fp8"] + tc[1:] + ["--gemm-a", "fp8"]
+        self.assertEqual(generate.option_fields(self.parse(fp8), here)["gemm_a"], "fp8")
+        self.assertIn("torclm_gemm_fp8attn", generate.THIRD_REFERENCES)
+
     def test_accumulation_names_agree_with_w8a8(self):
         try:
             import w8a8

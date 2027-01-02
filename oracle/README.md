@@ -594,6 +594,30 @@ With YaRN the same (`-yarn4` folders, `-tc-yarn4` tolerances). `test_gemv_tc_rou
 (`test_w4a4_decode_rows_use_tc_order`) checks the composition: a W4A4 decode row equals the
 W4A16 tc row on the same weights, a prompt row keeps the FP4 activations.
 
+## The FP8 prompt attention (0.9.0 W10)
+
+`--prompt-attention fp8` (opt-in, lossy) runs the prompt rows' attention with both products on
+the FP8 tensor cores over the FP8 KV cache's codes; decode rows keep the default mode's. Its
+scheme and each rounding point are in `attention_fp8.py` (Q codes one scale per row and head,
+the V scale folded into the base-2 exponent, P codes `e4m3(256 p)` against the running maximum,
+FP32 accumulation). Its sets, on each checkpoint's default configuration (Qwen FP8 `kv8a8`,
+NVIDIA FP8 `kv8a8xqkv`, NVIDIA NVFP4 `kv8`; standard and `-yarn4`), by the lossy-mode rule:
+
+| Folder | Made with |
+| --- | --- |
+| `<rev>-bf16p-<cfg>-attn8` | `--attention torclm_fp8attn` (the first: each product's exact value rounded once) |
+| `...-attn8-sdpa` | `--attention sdpa`, teacher-forced from the first (no FP8 rounding in attention) |
+| `...-attn8-gemm` | `--attention torclm_gemm_fp8attn --mma-accumulation truncated:26 --decode-route tc` (the GPU's order), teacher-forced from the first |
+| `...-attn8-nudge` | the first with `--nudge-rope-freq` |
+| `...-attn8-route` | the third with `--nudge-route` |
+| `...-attn8-quality` (standard set) | the third's options, teacher-forced from the committed default first reference `<rev>-bf16p-<cfg>`: the quality floor (corpus top-1 agreement >= 0.94, mean KL <= 0.08 against the BF16-arithmetic attention) |
+
+each with the configuration's own options (`--kv-cache-dtype fp8`, and `--gemm-a fp8` or
+`fp8:keep=qkv` on the FP8 checkpoints). `test_attention_fp8.py` checks the scheme on a
+hand-computed tile, the two orders against each other, the chunk-start invariance and the cache;
+a `torclm_gemm_fp8attn` run first checks its fast path against the readable MMA model
+(`check_fast_path`).
+
 ## Long contexts: YaRN
 
 Qwen3 reaches 131,072 positions only with YaRN, a change of the RoPE frequencies (Qwen's model

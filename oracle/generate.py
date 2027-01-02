@@ -1,7 +1,8 @@
 """Writes the reference outputs ("oracles") for one model, with Hugging Face transformers.
 
     python generate.py --model <snapshot folder> --out <new folder>
-                       [--attention eager|sdpa|torclm_bf16p|torclm_gemm|torclm_gemm_bf16p]
+                       [--attention eager|sdpa|torclm_bf16p|torclm_gemm|torclm_gemm_bf16p
+                                    |torclm_fp8attn|torclm_gemm_fp8attn]
                        [--teacher-forced-from <oracle folder>] [--reruns 2]
                        [--dequantize-fp8 | --dequantize-nvfp4] [--nudge-rope-freq | --nudge-route]
                        [--decode-route gemm|tc]
@@ -52,6 +53,19 @@ point. It runs teacher-forced from the eager reference (`--teacher-forced-from`)
 `--attention torclm_gemm_bf16p` is the third reference of the default mode's sets: every
 projection as `torclm_gemm` computes it (`gemm_route.py`'s `gemm_route_linear`) and attention as
 `torclm_bf16p` (`bf16p_attention.py`), teacher-forced from the `torclm_bf16p` reference.
+
+`--attention torclm_fp8attn` and `--attention torclm_gemm_fp8attn` (0.9.0 W10) are the first
+and third references of the opt-in FP8 prompt attention (`--prompt-attention fp8`): the prompt
+rows' attention with both products in FP8 over the pool's codes (`attention_fp8.py`, which says
+the scheme and each rounding point), decode rows as `torclm_bf16p`. Both need `--kv-cache-dtype
+fp8` (the cache then also keeps the codes, `attention_fp8.Fp8CodesCache`, with the same read-back
+values). `torclm_fp8attn` takes each product's exact value rounded once (`fake`);
+`torclm_gemm_fp8attn` is a third reference (projections as `torclm_gemm_bf16p`, teacher-forced)
+whose attention products follow the FP8 MMA's accumulation model, so it needs
+`--mma-accumulation` (the GB10: `truncated:26`), which also serves `--gemm-a fp8`'s projections
+when given; `--decode-route tc` applies to it as to `torclm_gemm_bf16p`. The manifest records
+`prompt_attention` (`"fp8"`) and `attention_fp8_py_sha256`. The set's second reference is SDPA
+(`--attention sdpa`), as for the other lossy sets.
 
 `--dequantize-fp8` is required for a checkpoint whose `config.json` has a `quantization_config`
 (an FP8 checkpoint), and refused for one without: no reference ever runs transformers' own FP8
@@ -137,9 +151,12 @@ OVERRIDE_KEYS = ("rope_parameters", "rope_scaling", "max_position_embeddings")
 ROPE_KEYS = ("rope_type", "factor", "original_max_position_embeddings", "rope_theta")
 MAX_YARN_FACTOR = 4.0
 SDPA_BACKENDS = {"flash": "FLASH_ATTENTION", "efficient": "EFFICIENT_ATTENTION"}
-ATTENTIONS = ["eager", "sdpa", "torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p"]
+ATTENTIONS = ["eager", "sdpa", "torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p",
+              "torclm_fp8attn", "torclm_gemm_fp8attn"]
 # Third references: teacher-forced from their set's first, standard prompts only.
-THIRD_REFERENCES = ("torclm_gemm", "torclm_gemm_bf16p")
+THIRD_REFERENCES = ("torclm_gemm", "torclm_gemm_bf16p", "torclm_gemm_fp8attn")
+# The FP8 prompt attention's references (0.9.0 W10, attention_fp8.py).
+FP8_ATTENTIONS = ("torclm_fp8attn", "torclm_gemm_fp8attn")
 WEIGHTS_BF16, WEIGHTS_FP8 = "bf16", "fp8 e4m3 dequantized to bf16"
 WEIGHTS_NVFP4 = "nvfp4 e2m1 dequantized to bf16"
 NUDGE = "rope inv_freq[0] + 1 FP32 ulp"
@@ -414,8 +431,17 @@ def parse_args(argv=None):
                  "model needs its own order in w4a4.py first)")
     if args.fp4_mma_accumulation and not fp4_third:
         ap.error("--fp4-mma-accumulation is for the third reference under --gemm-a fp4")
-    if args.mma_accumulation and not blocked:
-        ap.error("--mma-accumulation is for the third reference under --gemm-a fp8")
+    fp8attn_third = args.attention == "torclm_gemm_fp8attn"
+    if args.attention in FP8_ATTENTIONS and args.kv_cache_dtype != "fp8":
+        ap.error(f"--attention {args.attention} (the FP8 prompt attention) reads the FP8 KV "
+                 "cache's codes: it needs --kv-cache-dtype fp8")
+    if fp8attn_third and not args.mma_accumulation:
+        ap.error("--attention torclm_gemm_fp8attn computes the attention products in the FP8 "
+                 "MMA's order: it needs --mma-accumulation (the FP8 MMA's model, from the "
+                 "engine's probe)")
+    if args.mma_accumulation and not (blocked or fp8attn_third):
+        ap.error("--mma-accumulation is for the third reference under --gemm-a fp8 or of the "
+                 "FP8 prompt attention (--attention torclm_gemm_fp8attn)")
     if args.mma_accumulation and not ACCUMULATION.fullmatch(args.mma_accumulation):
         ap.error(f"--mma-accumulation {args.mma_accumulation!r}: wider, fp32-rn, "
                  "narrower:<bits> (1 to 23) or truncated:<bits> (1 to 32; w8a8.py's models)")
@@ -424,11 +450,13 @@ def parse_args(argv=None):
                  "torclm_gemm_bf16p")
     tc_weights = ((args.dequantize_nvfp4 and args.gemm_a in ("bf16", "fp4"))
                   or (args.dequantize_fp8 and args.gemm_a != "fp4"))
-    if args.decode_route == "tc" and (args.attention != "torclm_gemm_bf16p" or not tc_weights):
+    if args.decode_route == "tc" and (args.attention not in ("torclm_gemm_bf16p",
+                                                             "torclm_gemm_fp8attn")
+                                      or not tc_weights):
         ap.error("--decode-route tc is the default-mode third reference of an NVFP4 checkpoint "
                  "(--dequantize-nvfp4: W4A16 without --gemm-a, or W4A4 with --gemm-a fp4) or of "
                  "an FP8 checkpoint (--dequantize-fp8, --gemm-a bf16 or fp8[:keep=...]): it "
-                 "needs --attention torclm_gemm_bf16p")
+                 "needs --attention torclm_gemm_bf16p (or torclm_gemm_fp8attn)")
     if args.nudge_route and args.nudge_rope_freq:
         ap.error("one nudge a run: --nudge-route or --nudge-rope-freq")
     if args.reruns < 1:
@@ -732,7 +760,8 @@ def main():
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
     lossy = args.kv_cache_dtype != "bf16" or args.gemm_a != "bf16"
-    if args.attention in ("torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p") or lossy \
+    if args.attention in ("torclm_bf16p", "torclm_gemm", "torclm_gemm_bf16p") + FP8_ATTENTIONS \
+            or lossy \
             or args.nudge_route or args.decode_route == "tc":
         sys.path.insert(0, str(here))
     if args.attention == "torclm_bf16p":
@@ -745,6 +774,14 @@ def main():
         import bf16p_attention, gemm_route
         from transformers import AttentionInterface
         AttentionInterface.register("torclm_gemm_bf16p", bf16p_attention.bf16p_attention)
+    if args.attention in FP8_ATTENTIONS:
+        import attention_fp8, w8a8
+        if args.attention == "torclm_gemm_fp8attn":
+            import gemm_route
+        attention_fp8.register(args.attention, w8a8.parse_accumulation(args.mma_accumulation)
+                               if args.attention == "torclm_gemm_fp8attn" else None)
+        if args.attention == "torclm_gemm_fp8attn":  # the fast path's bits, before any prompt
+            attention_fp8.check_fast_path(w8a8.parse_accumulation(args.mma_accumulation))
     tok = AutoTokenizer.from_pretrained(Path(args.model))
     try:
         weights_of(json.loads((model_dir / "config.json").read_text(encoding="utf-8")),
@@ -807,6 +844,9 @@ def main():
     if args.kv_cache_dtype == "fp8":
         import fp8_kv
         cache = lambda: fp8_kv.Fp8RoundedCache(config=model.config)
+        if args.attention in FP8_ATTENTIONS:  # the same values, and the codes the attention reads
+            import attention_fp8
+            cache = lambda: attention_fp8.Fp8CodesCache(config=model.config)
     nudge = nudge_rope(torch, model) if args.nudge_rope_freq else {}
     rope = rope_facts(model, args.hf_overrides)
     attention = contextlib.nullcontext  # a new context for each run: sdpa_kernel's is single-use
@@ -870,9 +910,12 @@ def main():
         manifest.update(weight_fields)
         manifest.update(nudge)
         manifest.update(option_fields(args, here))
-        if args.attention in ("torclm_bf16p", "torclm_gemm_bf16p"):
+        if args.attention in ("torclm_bf16p", "torclm_gemm_bf16p") + FP8_ATTENTIONS:
             manifest["bf16p_attention_py_sha256"] = sha256(here / "bf16p_attention.py")
             manifest["fp32_matmul"] = "TF32 off"
+        if args.attention in FP8_ATTENTIONS:
+            manifest["prompt_attention"] = "fp8"
+            manifest["attention_fp8_py_sha256"] = sha256(here / "attention_fp8.py")
         if args.attention in THIRD_REFERENCES:
             import triton
             manifest["gemm_route_py_sha256"] = sha256(here / "gemm_route.py")
