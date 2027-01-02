@@ -148,11 +148,18 @@ mod tests {
         // bytes), and one BF16 tile of 32 rows (64 bytes).
         assert_eq!(SMALL_SHARED_BYTES, 4 * (16 * 64 + 32 * 16) + 32 * 64);
         assert_eq!(SMALL_SHARED_BYTES, 8192);
-        // gemm_mma_nvfp4_large's launch contract says `dynamic_shared = 38912`.
-        assert_eq!(LARGE_SHARED_BYTES, 3 * (128 * 64 + 128 * 16) + 128 * 64);
-        assert_eq!(LARGE_SHARED_BYTES, 38_912);
-        // gemm_mma_nvfp4_deep's says `dynamic_shared = 81920`.
-        assert_eq!(DEEP_SHARED_BYTES, 4 * (256 * 64 + 128 * 16) + 128 * 64);
-        assert_eq!(DEEP_SHARED_BYTES, 81_920);
+        // gemm_mma_nvfp4_large's launch contract says `dynamic_shared = 49152` (two blocks a
+        // multiprocessor still fit).
+        assert_eq!(
+            LARGE_SHARED_BYTES,
+            3 * 128 * 64 + 4 * 128 * 16 + 2 * 128 * 64
+        );
+        assert_eq!(LARGE_SHARED_BYTES, 49_152);
+        // gemm_mma_nvfp4_deep's says `dynamic_shared = 92160`.
+        assert_eq!(
+            DEEP_SHARED_BYTES,
+            4 * 256 * 64 + 5 * 128 * 16 + 2 * 128 * 64
+        );
+        assert_eq!(DEEP_SHARED_BYTES, 92_160);
     }
 }

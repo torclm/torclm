@@ -6,6 +6,7 @@
 use cuda_device::async_copy::{cp_async_cg_zfill_16, cp_async_commit_group};
 use cuda_device::vector::{U32x2, U32x4};
 
+use cuda_device::DisjointSlice;
 use cuda_device::convert::{cvt_bf16x2_f32, cvt_f32x2_f16x2};
 
 use crate::Bf16;
@@ -13,6 +14,7 @@ use crate::fp4mma::cvt_f16x2_e2m1x4;
 use crate::gemm_mma::ring::copy_chunk;
 use crate::gemm_mma::tiling::*;
 use crate::gemv_nvfp4::{BLOCK_VALUES, block_scale};
+use crate::mma_tile::{self, MMA_M, MMA_N};
 
 /// Words in a packed stage row: 32 E2M1 values of `k`, 16 bytes, one 16-byte chunk.
 pub(crate) const P_ROW_WORDS: usize = K_TILE / 8;
@@ -67,15 +69,19 @@ pub(crate) struct Nvfp4Operands<'a> {
     pub(crate) k: usize,
 }
 
-/// The copies of tile `t` into its stage of a prompt configuration's rings (`ROWS_A` rows of `x`
-/// as `gemm_mma` lays them out, `ROWS_B` packed rows of `w`, `STAGES` stages), then a commit.
-/// Thread `tid` copies chunks `tid + 256 c` of `A` (rows `tid / 4 + 64 c`, chunk `tid % 4`) and,
-/// for `tid < ROWS_B`, packed row `tid`.
+/// The copies of iteration `t` of a prompt configuration's pipeline, then a commit: `A`'s tile `t`
+/// into its stage (`ROWS_A` rows of `x` as `gemm_mma` lays them out, `STAGES` stages) and the
+/// packed tile `t + 1` into its stage of the packed ring (`ROWS_B` rows, `STAGES + 1` stages),
+/// with packed tile 0 too when `t` is 0. So the group committed `t`-th holds `A`'s tile `t` and the
+/// packed tile `t + 1`: the tile the iteration after it computes and the one it converts. Thread
+/// `tid` copies chunks `tid + 256 c` of `A` (rows `tid / 4 + 64 c`, chunk `tid % 4`) and, for
+/// `tid < ROWS_B`, packed row `tid`; a tile past `tiles` is not copied.
 ///
 /// # Safety
 /// As `gemm_mma`'s `issue_ring`, for `tid < 256`, `ROWS_A` a multiple of 64, `ROWS_B <= 256` and
 /// the rings the kernel's, issued in the iteration of tile `t - (STAGES - 1)`, after its barrier,
-/// which follows every read of the stage (tile `t - STAGES`'s).
+/// which follows every read of `A`'s stage (tile `t - STAGES`'s) and of the packed stage (tile
+/// `t - STAGES`'s, converted in the iteration before).
 #[inline(always)]
 pub(crate) unsafe fn issue_nvfp4<const ROWS_A: usize, const ROWS_B: usize, const STAGES: usize>(
     t: usize,
@@ -85,27 +91,30 @@ pub(crate) unsafe fn issue_nvfp4<const ROWS_A: usize, const ROWS_B: usize, const
     (a_ring, p_ring): (*mut u32, *mut u32),
     ops: &Nvfp4Operands,
 ) {
+    let (x, m, n, k) = (ops.x, ops.m, ops.n, ops.k);
     if t < tiles {
-        let stage = t % STAGES;
-        let k0 = t * K_TILE;
-        let a_stage = a_ring.wrapping_add(stage * ROWS_A * ROW_WORDS);
-        let p_stage = p_ring.wrapping_add(stage * ROWS_B * P_ROW_WORDS);
-        let (x, m, n, k) = (ops.x, ops.m, ops.n, ops.k);
+        let a_stage = a_ring.wrapping_add((t % STAGES) * ROWS_A * ROW_WORDS);
         let step = LARGE_THREADS as usize / ROW_CHUNKS;
         let mut c = 0usize;
         while c < ROWS_A / 64 {
             let r = tid / ROW_CHUNKS + c * step;
             // SAFETY: r < ROWS_A, a row of the A stage, inside the ring; x holds m * k values
             // (launch contract), 16-byte aligned with k a multiple of 32 (host checks),
-            // k0 + 32 <= k.
-            unsafe { copy_chunk(a_stage, r, tid % ROW_CHUNKS, x, row0 + r, m, k, k0) };
+            // t * 32 + 32 <= k.
+            unsafe { copy_chunk(a_stage, r, tid % ROW_CHUNKS, x, row0 + r, m, k, t * K_TILE) };
             c += 1;
         }
-        if tid < ROWS_B {
+    }
+    if tid < ROWS_B {
+        let first = if t == 0 { 0 } else { t + 1 };
+        let mut p = first;
+        while p <= t + 1 && p < tiles {
+            let p_stage = p_ring.wrapping_add((p % (STAGES + 1)) * ROWS_B * P_ROW_WORDS);
             // SAFETY: tid < ROWS_B, a row of the packed stage, inside the ring; packed holds
             // n * k / 2 bytes (launch contract), 16-byte aligned with k a multiple of 32 (host
-            // checks).
-            unsafe { copy_packed_row(p_stage, tid, ops.packed, col0 + tid, n, k, k0) };
+            // checks), p * 32 + 32 <= k.
+            unsafe { copy_packed_row(p_stage, tid, ops.packed, col0 + tid, n, k, p * K_TILE) };
+            p += 1;
         }
     }
     // SAFETY: commits this thread's own copies only.
@@ -163,7 +172,12 @@ pub(crate) fn dequant_word_bf16x4(word: u32, scaled: f32) -> U32x4 {
         let (lo, hi) = cvt_f32x2_f16x2(pair);
         cvt_bf16x2_f32(lo * scaled, hi * scaled)
     };
-    U32x4::new([bf16(pairs[0]), bf16(pairs[1]), bf16(pairs[2]), bf16(pairs[3])])
+    U32x4::new([
+        bf16(pairs[0]),
+        bf16(pairs[1]),
+        bf16(pairs[2]),
+        bf16(pairs[3]),
+    ])
 }
 
 /// Thread `tid`'s share of a packed stage of `ROWS` rows dequantized into a BF16 tile laid out as
@@ -198,25 +212,72 @@ pub(crate) unsafe fn dequantize_half(
     }
 }
 
+/// A warp's `64 x 8 TN` piece of `y` at `(row0, col0)` from its `ACC = 4 TN` MMA tiles' FP32
+/// accumulators (tile `i TN + j` at rows `16 i`, columns `8 j`), each rounded once to BF16;
+/// outputs past `m` or `n` are not written.
+///
+/// # Safety
+/// `y` holds at least `m * n` values, and no other warp writes this piece (warps and blocks own
+/// disjoint pieces of `y`).
+#[inline(always)]
+pub(crate) unsafe fn store_piece<const TN: usize, const ACC: usize>(
+    y: &mut DisjointSlice<Bf16>,
+    acc: &[[f32; 4]; ACC],
+    (row0, col0): (usize, usize),
+    (m, n): (usize, usize),
+    lane: usize,
+) {
+    let mut i = 0usize;
+    while i < ACC / TN {
+        crate::pdl::unroll!();
+        let mut j = 0usize;
+        while j < TN {
+            crate::pdl::unroll!();
+            let mut e = 0usize;
+            while e < 4 {
+                crate::pdl::unroll!();
+                let (r, c) = mma_tile::acc_coords(lane, e);
+                let (row, col) = (row0 + i * MMA_M + r, col0 + j * MMA_N + c);
+                if row < m && col < n {
+                    // SAFETY: row < m and col < n, so row * n + col < m * n <= y.len(); (lane, e)
+                    // to (r, c) is a bijection (mma_frag), MMA tiles own disjoint pieces, and the
+                    // caller's warps and blocks too, so no two writes share a slot.
+                    unsafe {
+                        *y.get_unchecked_mut(row * n + col) = Bf16::from_f32(acc[i * TN + j][e])
+                    };
+                }
+                e += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
 /// Words of one packed stage, and of each configuration's packed rings.
 pub(crate) const SMALL_P_STAGE: usize = SMALL_TILE_N * P_ROW_WORDS;
 pub(crate) const SMALL_P_RING: usize = SMALL_STAGES * SMALL_P_STAGE;
 pub(crate) const LARGE_P_STAGE: usize = LARGE_TILE_N * P_ROW_WORDS;
 pub(crate) const DEEP_P_STAGE: usize = DEEP_TILE_N * P_ROW_WORDS;
+/// Stages of the large and deep configurations' packed rings: one more than `A`'s, since a packed
+/// tile is converted an iteration before its `A` tile is read.
+pub(crate) const LARGE_P_STAGES: usize = LARGE_STAGES + 1;
+pub(crate) const DEEP_P_STAGES: usize = DEEP_STAGES + 1;
 
 /// Bytes of static shared memory a block of `gemm_mma_nvfp4_small` takes: `gemm_mma_small`'s `A`
 /// ring (4 KiB), the packed ring (4 stages of 32 rows of 16 bytes, 2 KiB) and the BF16 tile (32
 /// rows, 2 KiB).
 pub const SMALL_SHARED_BYTES: usize = 4 * (SMALL_A_RING + SMALL_P_RING + SMALL_B_STAGE);
 /// Bytes of dynamic shared memory a block of `gemm_mma_nvfp4_large` takes: `gemm_mma_large`'s `A`
-/// ring (24 KiB), the packed ring (3 stages of 128 rows, 6 KiB), then the BF16 tile (128 rows,
-/// 8 KiB). The kernel's `dynamic_shared`, kept equal by a test.
+/// ring (24 KiB), the packed ring (4 stages of 128 rows, 8 KiB), then two BF16 tiles (128 rows,
+/// 8 KiB each). The kernel's `dynamic_shared`, kept equal by a test.
 pub const LARGE_SHARED_BYTES: usize =
-    4 * (LARGE_A_RING + LARGE_STAGES * LARGE_P_STAGE + LARGE_B_STAGE);
+    4 * (LARGE_A_RING + LARGE_P_STAGES * LARGE_P_STAGE + 2 * LARGE_B_STAGE);
 /// Bytes of dynamic shared memory a block of `gemm_mma_nvfp4_deep` takes: `gemm_mma_deep`'s `A`
-/// ring (64 KiB), the packed ring (4 stages of 128 rows, 8 KiB), then the BF16 tile (8 KiB); the
-/// launch opts in.
-pub const DEEP_SHARED_BYTES: usize = 4 * (DEEP_A_RING + DEEP_STAGES * DEEP_P_STAGE + DEEP_B_STAGE);
+/// ring (64 KiB), the packed ring (5 stages of 128 rows, 10 KiB), then two BF16 tiles (8 KiB
+/// each); the launch opts in.
+pub const DEEP_SHARED_BYTES: usize =
+    4 * (DEEP_A_RING + DEEP_P_STAGES * DEEP_P_STAGE + 2 * DEEP_B_STAGE);
 const _: () = assert!(LARGE_SHARED_BYTES <= 101_376 && DEEP_SHARED_BYTES <= 101_376);
 
 // The dequantization: 256 threads take the 128 rows of a large or deep tile in halves, one each;
