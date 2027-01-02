@@ -20,7 +20,8 @@ pub struct EngineConfig {
     pub prefill_cap: usize,
     /// Rows of the one prompt chunk of a step whose request is the only one running and none
     /// waits (0.9.0 W2): `step_rows` (0.8.0's steps) or a multiple of it up to
-    /// [`MAX_PROMPT_ROWS_ALONE`]. The model's step holds this many rows
+    /// [`MAX_PROMPT_ROWS_ALONE`]; 4,096 by default (the smallest measured size meeting the ship
+    /// rule: 32K first token −3.4 to −5.6 %, the same bits). The model's step holds this many rows
     /// ([`model_rows`](Self::model_rows)); a second request arriving brings the next step back
     /// to `step_rows`.
     pub prompt_rows_alone: usize,
@@ -55,7 +56,7 @@ impl Default for EngineConfig {
             max_running: 8,
             step_rows: 2048,
             prefill_cap: 512,
-            prompt_rows_alone: 2048,
+            prompt_rows_alone: 4096,
             control_capacity: 64,
             block_limit: None,
             prefix_cache: None,

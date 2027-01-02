@@ -4,13 +4,15 @@
 //! request of a 32,000-token prompt alone on an [`EngineCore`] whose `prompt_rows_alone` is
 //! 2,048 (0.8.0's chunks), 4,096 and 8,192 (`step_rows` 2,048 each time). Compared with the
 //! 2,048-row run, bound zero: the ids; the rows of logits of every id (the prompt's last
-//! position and [`IDS`] - 1 decode rows); and the whole KV pool of every layer (the drafter's
-//! included), bit for bit, which holds the K and V of every prompt position (each run is a new
-//! core over the same pool, so the same blocks; the pool is filled with a sentinel before each
-//! run, so a slot one run leaves unwritten differs). Each size runs in the default mode, then with
+//! position and [`IDS`] - 1 decode rows); and the target's whole KV pool, every layer, bit for
+//! bit, which holds the K and V of every prompt position (each run is a new core over the same
+//! pool, so the same blocks; the pool is filled with a sentinel before each run, so a slot one
+//! run leaves unwritten differs). Each size runs in the default mode, then with
 //! the session reproducible. With `--drafter-dir`, the request also speculates with EAGLE-3
-//! (the drafter's prefill runs at the chunk size): ids and pool compared, logits not captured
-//! (a captured row is chosen on the host, which does not speculate). The GEMM tile grid and the
+//! (the drafter's prefill runs at the chunk size), [`SPEC_IDS`] ids: ids, the target's pool and
+//! the speculation counts (drafts proposed and accepted, which follow the drafter's bits)
+//! compared; logits not captured (a captured row is chosen on the host, which does not
+//! speculate). The GEMM tile grid and the
 //! deep-K choice depend on a step's rows; nothing the request computes may. Runs only when
 //! `--only` names it.
 
@@ -62,6 +64,9 @@ struct Run {
     steps: usize,
     /// A digest of each KV layer's pool after the run.
     kv: Vec<u64>,
+    /// The speculation counts, when the request speculated (drafts and acceptances follow the
+    /// drafter's bits: its prefill at the chunk size is compared through them).
+    spec: Option<String>,
 }
 
 /// FNV-1a over `bytes`, from `h`.
@@ -71,7 +76,7 @@ fn fnv(h: u64, bytes: &[u8]) -> u64 {
     })
 }
 
-/// A digest of every KV layer of `session`'s pool (the drafter's layer last, when there is one).
+/// A digest of every KV layer of the target's pool.
 fn kv_digests(session: &Session<'_>) -> Result<Vec<u64>, String> {
     let layers =
         session.shape().layers + usize::from(torclm_engine::Step::draft_head(session).is_some());
@@ -123,7 +128,7 @@ fn run_alone(
     let mut core = EngineCore::new(Limited(Borrowed::new(session), alone), config).map_err(text)?;
     let (tx, mut rx) = unbounded_channel();
     let options = RequestOptions {
-        max_tokens: Some(IDS),
+        max_tokens: Some(if spec.is_some() { SPEC_IDS } else { IDS }),
         capture_logits: spec.is_none(),
         ..RequestOptions::default()
     };
@@ -134,7 +139,9 @@ fn run_alone(
         logits: Vec::new(),
         steps: 0,
         kv: Vec::new(),
+        spec: None,
     };
+    let ids = if spec.is_some() { SPEC_IDS } else { IDS };
     while !core.is_idle() {
         if out.steps == 1000 {
             return Err("still busy after 1,000 steps".to_string());
@@ -150,13 +157,13 @@ fn run_alone(
                             .push(logits.ok_or("a token came without its logits")?);
                     }
                 }
-                Event::Finished { .. } => {}
+                Event::Finished { spec: stats, .. } => out.spec = stats.map(|s| format!("{s:?}")),
                 Event::Error(e) => return Err(e.to_string()),
             }
         }
     }
-    if out.ids.len() != IDS {
-        return Err(format!("{} ids, {IDS} asked", out.ids.len()));
+    if out.ids.len() != ids {
+        return Err(format!("{} ids, {ids} asked", out.ids.len()));
     }
     drop(core);
     out.kv = kv_digests(session)?;
@@ -248,6 +255,9 @@ pub fn run(gpu: &Gpu, model_dir: Option<&str>, selected: &dyn Fn(&str) -> bool) 
     }
 }
 
+/// Ids of a speculating request: enough verify steps for the acceptances to tell drafters apart.
+const SPEC_IDS: usize = 64;
+
 /// The byte every KV slot holds before a run (BF16 0xA5A5, FP8 code 0xA5, scale 0xA5A5A5A5).
 const SENTINEL: u8 = 0xA5;
 
@@ -314,18 +324,24 @@ pub fn check(gpu: &Gpu, model_dir: &Path) -> Result<(), String> {
         }
     }
     println!(
-        "INFO {NAME}: {}{}, {PROMPT}-token prompt alone, {IDS} ids; equal bit for bit to 2,048-row \
-         chunks: ids, {}every KV layer's whole pool ({})",
+        "INFO {NAME}: {}{}, {PROMPT}-token prompt alone, {} ids; equal bit for bit to 2,048-row \
+         chunks: ids, {}every KV layer's whole pool{} ({})",
         session.precision().line(),
         if spec.is_some() {
             format!(", EAGLE-3 k {K}")
         } else {
             String::new()
         },
+        if spec.is_some() { SPEC_IDS } else { IDS },
         if spec.is_some() {
             ""
         } else {
             "every id's row of logits, "
+        },
+        if spec.is_some() {
+            ", speculation counts"
+        } else {
+            ""
         },
         lines.join("; ")
     );
@@ -352,6 +368,12 @@ fn compare(reference: &Run, got: &Run) -> Result<(), String> {
     }
     if let Some(layer) = (0..reference.kv.len()).find(|&l| reference.kv.get(l) != got.kv.get(l)) {
         return Err(format!("KV layer {layer}'s pool differs"));
+    }
+    if reference.spec != got.spec {
+        return Err(format!(
+            "other speculation counts: {:?} against {:?}",
+            got.spec, reference.spec
+        ));
     }
     if reference.kv.len() != got.kv.len() {
         return Err("another number of KV layers".to_string());

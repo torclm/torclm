@@ -113,7 +113,7 @@ fn defaults_are_the_approved_ones() {
 #[test]
 fn config_prompt_rows_alone_default() {
     let config = EngineConfig::default();
-    assert_eq!(config.prompt_rows_alone, 2048);
+    assert_eq!(config.prompt_rows_alone, 4096);
     assert!(config.prompt_rows_alone >= config.step_rows);
     assert_eq!(config.model_rows(), config.prompt_rows_alone);
     assert!(config.check().is_ok());
@@ -126,7 +126,9 @@ fn config_prompt_rows_alone_default() {
         assert_eq!(config.model_rows(), alone);
     }
     // A budget the default is a multiple of takes it; any other keeps one budget.
-    assert_eq!(EngineConfig::prompt_rows_alone_for(2048), 2048);
+    assert_eq!(EngineConfig::prompt_rows_alone_for(2048), 4096);
+    assert_eq!(EngineConfig::prompt_rows_alone_for(1024), 4096);
+    assert_eq!(EngineConfig::prompt_rows_alone_for(4096), 4096);
     assert_eq!(EngineConfig::prompt_rows_alone_for(40_960), 40_960);
     assert_eq!(EngineConfig::prompt_rows_alone_for(3000), 3000);
 }
@@ -188,7 +190,10 @@ fn scheduler_chunk_alone_vs_mixed() {
         prompt_rows_alone: 8192,
         ..EngineConfig::default()
     };
-    let old = EngineConfig::default();
+    let old = EngineConfig {
+        prompt_rows_alone: 2048,
+        ..EngineConfig::default()
+    };
     let mut alloc = BlockAllocator::new(4096);
     let mut queue = Queue::new();
     queue.push_waiting(prompt(0, 32_000));
