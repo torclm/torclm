@@ -133,7 +133,7 @@ fn refuse_post(console: &Console, headers: &HeaderMap) -> Result<bool, Response>
 fn too_many(wait: Duration) -> Response {
     let mut response = error(
         StatusCode::TOO_MANY_REQUESTS,
-        "too many failed sign-ins from this address: wait and try again",
+        "too many sign-in attempts from this address: try again in a second",
     );
     if let Ok(v) = HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
         response.headers_mut().insert(header::RETRY_AFTER, v);
@@ -182,7 +182,8 @@ pub(crate) async fn login(
         return StatusCode::NO_CONTENT.into_response();
     };
     let peer = peer.map(|Extension(p)| p.0);
-    // The peer's wait first: a waiting peer's guess is not evaluated.
+    // A token from the peer's bucket first (checked and taken at once): without one, the guess
+    // is not evaluated.
     if let Some(wait) = console.limiter.wait(peer) {
         return too_many(wait);
     }
@@ -193,11 +194,12 @@ pub(crate) async fn login(
         return error(StatusCode::BAD_REQUEST, "send {\"key\": \"…\"}");
     };
     if !key.admits(&sent) {
-        return match console.limiter.failed(peer) {
+        return match console.limiter.failed() {
             Some(wait) => too_many(wait),
             None => error(StatusCode::UNAUTHORIZED, "that is not the console key"),
         };
     }
+    console.limiter.succeeded(peer);
     match console.sessions.open() {
         Ok(id) => (
             StatusCode::NO_CONTENT,

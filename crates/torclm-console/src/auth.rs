@@ -7,9 +7,9 @@
 //!   SHA-256 digest, with the time it was last used. A session unused for [`IDLE`] is gone, and
 //!   so is every session on restart (nothing is stored). At most [`MAX_SESSIONS`] live at once:
 //!   a new one pushes out the least recently used.
-//! - Sign-in is rate-limited per peer address before the key is compared: five wrong keys,
-//!   then a doubling wait (2 s … 5 min) during which that peer's tries get 429 unevaluated; a
-//!   delay, never a lockout ([`LoginLimiter`]).
+//! - Sign-in attempts are paced per peer address by a token bucket taken before the key is
+//!   compared (five at once, one a second), plus a ceiling on wrong keys from everyone
+//!   ([`LoginLimiter`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -25,19 +25,13 @@ pub const IDLE: Duration = Duration::from_secs(12 * 60 * 60);
 /// The most sessions at once.
 pub const MAX_SESSIONS: usize = 256;
 
-/// Wrong keys a peer may send in [`LOGIN_WINDOW`] before each further one makes it wait.
-pub const LOGIN_FAILURES: usize = 5;
-
-/// The longest a peer waits between tries (the delay doubles up to it).
-pub const LOGIN_MAX_DELAY: Duration = Duration::from_secs(300);
-
 /// Failed sign-ins allowed in [`LOGIN_WINDOW`] from all peers together.
 pub const LOGIN_FAILURES_ALL: usize = 100;
 
-/// Peer addresses whose failures are remembered at once.
+/// Peer addresses whose buckets are kept at once.
 pub const LOGIN_PEERS: usize = 1024;
 
-/// How long a peer's wrong keys are remembered (15 minutes).
+/// The window of [`LOGIN_FAILURES_ALL`] (15 minutes).
 pub const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 /// The session cookie's name.
@@ -209,121 +203,140 @@ impl Sessions {
     }
 }
 
-/// Failed sign-ins per peer address (the map bounded to [`LOGIN_PEERS`]) and in all.
+/// Sign-in attempts, paced per peer address by a token bucket, and wrong keys counted in all.
 ///
-/// A peer's first [`LOGIN_FAILURES`] wrong keys cost nothing (the count is forgotten after
-/// [`LOGIN_WINDOW`] without a failure); each one
-/// after that makes the peer wait before its next try, 2 s, 4 s, 8 s … up to [`LOGIN_MAX_DELAY`].
-/// The wait is checked **before** the key is compared ([`LoginLimiter::wait`]): a waiting peer
-/// gets 429 and its guess is not evaluated, so guesses are rate-limited, not merely answered
-/// differently. It is a delay, never a lockout: an owner behind the same proxy address as an
-/// attacker is slowed, then let in with the right key. Wrong keys from everyone together beyond
-/// [`LOGIN_FAILURES_ALL`] in the window get 429 too (after the comparison: a global wait would
-/// let anyone lock the owner out).
+/// Each peer (see [`peer_key`]) has a bucket of [`PEER_BURST`] evaluated attempts refilled at
+/// [`PEER_RATE`] a second. An attempt takes a token **before** the key is compared, in one step
+/// under one lock ([`LoginLimiter::wait`]); with the bucket empty the answer is 429 with
+/// `Retry-After` until the next token (about a second) and the guess is not evaluated. So
+/// guessing from one address stays at about one key a second (hopeless against a key of 16
+/// random characters or more), and the right key, even from an address an attacker shares (a
+/// proxy), gets in within about a second. A success refills its peer's bucket. Wrong keys from
+/// everyone together beyond [`LOGIN_FAILURES_ALL`] in [`LOGIN_WINDOW`] get 429 as well, after
+/// the comparison (so never a right key). A rate limit at the proxy, if there is one, adds to
+/// this.
 pub struct LoginLimiter {
     clock: Clock,
-    state: Mutex<Failures>,
+    state: Mutex<Limits>,
 }
 
-#[derive(Default)]
-struct Failures {
-    by_peer: HashMap<IpAddr, PeerFailures>,
+struct Limits {
+    buckets: HashMap<IpAddr, Bucket>,
     all: VecDeque<Instant>,
 }
 
-#[derive(Default)]
-struct PeerFailures {
-    times: VecDeque<Instant>,
-    until: Option<Instant>,
+/// A peer's evaluated attempts.
+struct Bucket {
+    tokens: f64,
+    at: Instant,
 }
 
-fn prune(times: &mut VecDeque<Instant>, now: Instant) {
-    while times
-        .front()
-        .is_some_and(|t| now.saturating_duration_since(*t) >= LOGIN_WINDOW)
-    {
-        times.pop_front();
+impl Bucket {
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * PEER_RATE).min(PEER_BURST);
+        self.at = now;
     }
 }
+
+/// Attempts a peer may make at once …
+pub const PEER_BURST: f64 = 5.0;
+/// … refilled at this many a second.
+pub const PEER_RATE: f64 = 1.0;
 
 const NO_PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
 
+/// The key a peer is counted under: an IPv4-mapped IPv6 address as its IPv4 address, any other
+/// IPv6 address as its /64 (one host usually holds a whole /64), IPv4 as is.
+pub fn peer_key(ip: Option<IpAddr>) -> IpAddr {
+    match ip {
+        None => NO_PEER,
+        Some(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        Some(v4) => v4,
+    }
+}
+
 impl LoginLimiter {
-    /// No failure yet.
+    /// No attempt yet.
     pub fn new(clock: Clock) -> LoginLimiter {
         LoginLimiter {
             clock,
-            state: Mutex::new(Failures::default()),
+            state: Mutex::new(Limits {
+                buckets: HashMap::new(),
+                all: VecDeque::new(),
+            }),
         }
     }
 
-    /// Before the key is compared: `Some(wait)` when `peer` must wait (answer 429, do not
-    /// evaluate the guess), `None` when it may try now.
+    /// Before the key is compared, checked and debited at once: `None` when `peer` may try now
+    /// (a token is taken), `Some(wait)` when its bucket is empty (answer 429; do not evaluate).
     pub fn wait(&self, peer: Option<IpAddr>) -> Option<Duration> {
         let now = (self.clock)();
-        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let until = st.by_peer.get(&peer.unwrap_or(NO_PEER))?.until?;
-        let left = until.saturating_duration_since(now);
-        (!left.is_zero()).then(|| left.max(Duration::from_secs(1)))
+        let key = peer_key(peer);
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !st.buckets.contains_key(&key) && st.buckets.len() >= LOGIN_PEERS {
+            // Room: forget buckets that are full again (idle peers), else the least recent.
+            st.buckets.retain(|_, b| {
+                b.refill(now);
+                b.tokens < PEER_BURST
+            });
+            if st.buckets.len() >= LOGIN_PEERS
+                && let Some(oldest) = st.buckets.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k)
+            {
+                st.buckets.remove(&oldest);
+            }
+        }
+        let b = st.buckets.entry(key).or_insert(Bucket {
+            tokens: PEER_BURST,
+            at: now,
+        });
+        b.refill(now);
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            return None;
+        }
+        let secs = ((1.0 - b.tokens) / PEER_RATE).ceil().max(1.0);
+        Some(Duration::from_secs_f64(secs))
     }
 
-    /// A wrong key from `peer` (one allowed to try, see [`LoginLimiter::wait`]): records it and
-    /// returns `Some(wait)` when the answer is 429 (this peer now waits, or everyone together
-    /// failed too often), `None` for a plain 401.
-    pub fn failed(&self, peer: Option<IpAddr>) -> Option<Duration> {
+    /// A correct key from `peer`: its bucket is full again.
+    pub fn succeeded(&self, peer: Option<IpAddr>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .buckets
+            .remove(&peer_key(peer));
+    }
+
+    /// A wrong key (after the comparison): `Some(wait)` when everyone together has sent more
+    /// than [`LOGIN_FAILURES_ALL`] wrong keys in the window (answer 429), else `None` (401).
+    pub fn failed(&self) -> Option<Duration> {
         let now = (self.clock)();
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        prune(&mut st.all, now);
+        while st
+            .all
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= LOGIN_WINDOW)
+        {
+            st.all.pop_front();
+        }
         st.all.push_back(now);
-        let global = (st.all.len() > LOGIN_FAILURES_ALL).then(|| {
+        // A hard cap: the count never holds more than the ceiling needs.
+        while st.all.len() > LOGIN_FAILURES_ALL + 1 {
+            st.all.pop_front();
+        }
+        (st.all.len() > LOGIN_FAILURES_ALL).then(|| {
             let oldest = st.all.front().copied().unwrap_or(now);
             LOGIN_WINDOW
                 .saturating_sub(now.saturating_duration_since(oldest))
                 .max(Duration::from_secs(1))
-        });
-        let peer = peer.unwrap_or(NO_PEER);
-        if !st.by_peer.contains_key(&peer) && st.by_peer.len() >= LOGIN_PEERS {
-            st.by_peer.retain(|_, f| {
-                f.times
-                    .back()
-                    .is_some_and(|t| now.saturating_duration_since(*t) < LOGIN_WINDOW)
-                    || f.until.is_some_and(|u| u > now)
-            });
-            if st.by_peer.len() >= LOGIN_PEERS
-                && let Some(oldest) = st
-                    .by_peer
-                    .iter()
-                    .min_by_key(|(_, f)| f.times.back().copied())
-                    .map(|(k, _)| *k)
-            {
-                st.by_peer.remove(&oldest);
-            }
-        }
-        let f = st.by_peer.entry(peer).or_default();
-        // A peer's count lasts until it has been quiet for the window, so waits keep growing
-        // across a slow, patient series of guesses.
-        if f.times
-            .back()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= LOGIN_WINDOW)
-        {
-            f.times.clear();
-        }
-        // A waiting peer is refused before it gets here; never append past its limit's wait.
-        if f.until.is_some_and(|u| u > now) {
-            return f.until.map(|u| u.saturating_duration_since(now));
-        }
-        f.times.push_back(now);
-        if f.times.len() > LOGIN_FAILURES + 32 {
-            f.times.pop_front(); // the count is capped; the delay already is
-        }
-        let over = f.times.len().saturating_sub(LOGIN_FAILURES);
-        let mine = (over > 0).then(|| {
-            let shift = u32::try_from(over.min(16)).unwrap_or(16);
-            let delay = Duration::from_secs(1u64 << shift).min(LOGIN_MAX_DELAY);
-            f.until = Some(now + delay);
-            delay
-        });
-        mine.or(global)
+        })
     }
 }
 
@@ -382,53 +395,83 @@ mod tests {
     }
 
     #[test]
-    fn failures_make_a_peer_wait_longer_and_longer() {
+    fn each_peer_gets_five_tries_then_one_a_second() {
         let (clock, now) = manual();
         let limiter = LoginLimiter::new(clock);
-        let a: IpAddr = "192.0.2.1".parse().unwrap();
-        let b: IpAddr = "192.0.2.2".parse().unwrap();
-        for _ in 0..LOGIN_FAILURES {
-            assert_eq!(limiter.wait(Some(a)), None);
-            assert_eq!(limiter.failed(Some(a)), None);
+        let a = Some("192.0.2.1".parse().unwrap());
+        let b = Some("192.0.2.2".parse().unwrap());
+        for _ in 0..(PEER_BURST as usize) {
+            assert_eq!(limiter.wait(a), None);
         }
-        assert_eq!(limiter.wait(Some(a)), None, "the sixth may still try");
-        assert_eq!(limiter.failed(Some(a)), Some(Duration::from_secs(2)));
-        assert!(limiter.wait(Some(a)).is_some(), "now it waits");
-        assert_eq!(limiter.wait(Some(b)), None, "another peer does not");
-        *now.lock().unwrap() += Duration::from_secs(2);
-        assert_eq!(limiter.wait(Some(a)), None, "the wait passed");
-        assert_eq!(
-            limiter.failed(Some(a)),
-            Some(Duration::from_secs(4)),
-            "doubled"
-        );
-        // Capped, never a lockout: after each wait, one more try.
-        let mut d = Duration::from_secs(4);
-        for _ in 0..12 {
-            *now.lock().unwrap() += d;
-            assert_eq!(limiter.wait(Some(a)), None);
-            d = limiter.failed(Some(a)).unwrap();
-            assert!(d <= LOGIN_MAX_DELAY);
-        }
-        assert_eq!(d, LOGIN_MAX_DELAY);
-        *now.lock().unwrap() += d;
-        assert_eq!(limiter.wait(Some(a)), None);
+        let w = limiter.wait(a).expect("empty");
+        assert_eq!(w, Duration::from_secs(1), "the next token");
+        assert_eq!(limiter.wait(b), None, "another peer has its own bucket");
+        *now.lock().unwrap() += Duration::from_secs(1);
+        assert_eq!(limiter.wait(a), None, "a token a second: never locked out");
+        assert!(limiter.wait(a).is_some());
+        limiter.succeeded(a);
+        assert_eq!(limiter.wait(a), None, "a success refills");
     }
 
     #[test]
-    fn global_ceiling_answers_wrong_keys_with_429() {
-        let limiter = LoginLimiter::new(system_clock());
-        for i in 0..LOGIN_FAILURES_ALL {
-            let p = IpAddr::from([10, 0, (i / 250) as u8, (i % 250) as u8]);
-            let _ = limiter.failed(Some(p));
-        }
-        let fresh: IpAddr = "198.51.100.9".parse().unwrap();
+    fn peers_are_keyed_by_ipv4_or_ipv6_64() {
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
         assert_eq!(
-            limiter.wait(Some(fresh)),
-            None,
-            "no global wait before the compare"
+            peer_key(Some(mapped)),
+            "192.0.2.1".parse::<IpAddr>().unwrap()
         );
-        assert!(limiter.failed(Some(fresh)).is_some());
+        let x: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let y: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        assert_eq!(peer_key(Some(x)), peer_key(Some(y)));
+        assert_ne!(
+            peer_key(Some(x)),
+            peer_key(Some("2001:db8:1:3::1".parse().unwrap()))
+        );
+        let (clock, _) = manual();
+        let limiter = LoginLimiter::new(clock);
+        for i in 0..(PEER_BURST as usize) {
+            let ip: IpAddr = format!("2001:db8:1:2::{}", i + 1).parse().unwrap();
+            assert_eq!(limiter.wait(Some(ip)), None);
+        }
+        assert!(
+            limiter
+                .wait(Some("2001:db8:1:2::abcd".parse().unwrap()))
+                .is_some(),
+            "one /64"
+        );
+        assert_eq!(limiter.wait(Some("192.0.2.1".parse().unwrap())), None);
+        assert_eq!(
+            limiter.wait(Some(mapped)),
+            None,
+            "mapped and plain IPv4 share a bucket"
+        );
+    }
+
+    #[test]
+    fn the_map_stays_bounded_and_keeps_busy_buckets() {
+        let (clock, _) = manual();
+        let limiter = LoginLimiter::new(clock);
+        let busy = Some("192.0.2.1".parse().unwrap());
+        for _ in 0..(PEER_BURST as usize) {
+            let _ = limiter.wait(busy);
+        }
+        for i in 0..(LOGIN_PEERS * 2) {
+            let p = IpAddr::from([10, (i >> 16) as u8, (i >> 8) as u8, i as u8]);
+            let _ = limiter.wait(Some(p));
+        }
+        assert!(limiter.state.lock().unwrap().buckets.len() <= LOGIN_PEERS);
+    }
+
+    #[test]
+    fn global_ceiling_counts_wrong_keys_with_a_hard_cap() {
+        let limiter = LoginLimiter::new(system_clock());
+        for _ in 0..LOGIN_FAILURES_ALL {
+            assert_eq!(limiter.failed(), None);
+        }
+        for _ in 0..50 {
+            assert!(limiter.failed().is_some());
+        }
+        assert!(limiter.state.lock().unwrap().all.len() <= LOGIN_FAILURES_ALL + 1);
     }
 
     #[test]

@@ -234,7 +234,7 @@ async fn sign_in_session_origin_and_rate() {
         send(&app, with("/console/api/describe")).await.status(),
         StatusCode::UNAUTHORIZED
     );
-    // Five wrong keys from one peer.
+    // Five attempts from one peer empty its bucket.
     for _ in 0..5 {
         assert_eq!(
             send(
@@ -246,9 +246,8 @@ async fn sign_in_session_origin_and_rate() {
             StatusCode::UNAUTHORIZED
         );
     }
-    // The sixth wrong key from that peer makes it wait; while it waits even the right key is
-    // refused unevaluated (429); another peer is not affected; once the wait passes, the right
-    // key is admitted (a delay, never a lockout).
+    // That peer's bucket is empty: even the right key is refused unevaluated (429) until the
+    // next token, about a second; another peer is not affected.
     let limited = send(
         &app,
         login("wrong-key-wrong-key", origin, "application/json"),
