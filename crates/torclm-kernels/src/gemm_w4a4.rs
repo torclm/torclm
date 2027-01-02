@@ -39,7 +39,9 @@ use cuda_device::convert::cvt_rn_satfinite_e4m3x2_f32;
 use cuda_device::shared::cvta_generic_to_shared_u32;
 use cuda_device::vector::{U32x2, U32x4};
 use cuda_device::wmma::ldmatrix_x4_shared_u32;
-use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread};
+use cuda_device::{
+    DisjointSlice, SharedArray, cuda_module, kernel, launch_bounds, launch_contract, thread,
+};
 
 use crate::Bf16;
 use crate::fp4mma;
@@ -327,6 +329,7 @@ mod kernels {
     /// non-zero multiples of 128, that `a` and `b` start on a 16-byte boundary and the scales on a
     /// 4-byte one.
     #[kernel]
+    #[launch_bounds(256, 2)]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
