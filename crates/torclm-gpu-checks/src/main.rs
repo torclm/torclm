@@ -441,7 +441,6 @@ fn main() -> ExitCode {
         }
     }
     failed |= prompt_chunks::run(&gpu, model_dir.as_deref(), &explicitly);
-    // The 0.7.0 route probe: information, only when `--only` names it.
     route_probe::run(
         &gpu,
         model_dir.as_deref().map(Path::new),
