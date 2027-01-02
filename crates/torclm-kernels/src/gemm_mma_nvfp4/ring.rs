@@ -6,10 +6,13 @@
 use cuda_device::async_copy::{cp_async_cg_zfill_16, cp_async_commit_group};
 use cuda_device::vector::{U32x2, U32x4};
 
+use cuda_device::convert::{cvt_bf16x2_f32, cvt_f32x2_f16x2};
+
 use crate::Bf16;
+use crate::fp4mma::cvt_f16x2_e2m1x4;
 use crate::gemm_mma::ring::copy_chunk;
 use crate::gemm_mma::tiling::*;
-use crate::gemv_nvfp4::{BLOCK_VALUES, block_scale, dequant_byte_bf16x2};
+use crate::gemv_nvfp4::{BLOCK_VALUES, block_scale};
 
 /// Words in a packed stage row: 32 E2M1 values of `k`, 16 bytes, one 16-byte chunk.
 pub(crate) const P_ROW_WORDS: usize = K_TILE / 8;
@@ -136,10 +139,37 @@ pub(crate) unsafe fn scale_byte(
     }
 }
 
+/// `word` (eight E2M1 codes, value `j` in nibble `j`) with every code 8 (`-0`) made code 0 (`+0`),
+/// as ModelOpt's table reads it, and every other code kept. `(word & 0x7777_7777) + 0x7777_7777`
+/// sets bit 3 of a nibble exactly when its magnitude is not zero (a nibble's sum is at most 14, so
+/// nothing carries into the next): those nibbles keep their sign bit.
+#[inline(always)]
+pub(crate) const fn plus_zero_codes(word: u32) -> u32 {
+    let nonzero = ((word & 0x7777_7777) + 0x7777_7777) & 0x8888_8888;
+    word & (nonzero | 0x7777_7777)
+}
+
+/// The eight values of `word` (value `j` in nibble `j`) dequantized with the block scale `scaled`
+/// ([`block_scale`]) as four words of two BF16 values, value order: the codes to FP16 pairs by the
+/// native pair conversion ([`cvt_f16x2_e2m1x4`], exact, code 8 read as `+0` by
+/// [`plus_zero_codes`]), widened to FP32 (exact), each product rounded once in FP32, then to BF16
+/// (to nearest even). The bits of `gemv_nvfp4`'s `dequant_byte_bf16x2` on each byte (the FP16
+/// values are the same, and the route factor of its lookup route is 1), checked on every code and
+/// scale by `nvfp4_pair_conversion_equals_scalar_all_codes_and_scales`.
+#[inline(always)]
+pub(crate) fn dequant_word_bf16x4(word: u32, scaled: f32) -> U32x4 {
+    let pairs = cvt_f16x2_e2m1x4(plus_zero_codes(word));
+    let bf16 = |pair: u32| {
+        let (lo, hi) = cvt_f32x2_f16x2(pair);
+        cvt_bf16x2_f32(lo * scaled, hi * scaled)
+    };
+    U32x4::new([bf16(pairs[0]), bf16(pairs[1]), bf16(pairs[2]), bf16(pairs[3])])
+}
+
 /// Thread `tid`'s share of a packed stage of `ROWS` rows dequantized into a BF16 tile laid out as
 /// `gemm_mma`'s stage (rows of 32 values, its XOR swizzle), so `gemm_mma`'s own `ldmatrix` reads
 /// give the `B` fragments: half `tid % 2` (8 bytes, values `16 (tid % 2) ..`, one block) of row
-/// `tid / 2`, for `tid < 2 ROWS`, each byte by [`dequant_byte_bf16x2`] with the block's scale
+/// `tid / 2`, for `tid < 2 ROWS`, each word by [`dequant_word_bf16x4`] with the block's scale
 /// `scale` (its E4M3 byte) and `global`, written as BF16 chunks `2 (tid % 2)` and
 /// `2 (tid % 2) + 1` of the row.
 ///
@@ -163,16 +193,8 @@ pub(crate) unsafe fn dequantize_half(
     // rows and halves).
     unsafe {
         let [lo, hi] = (*packed.add(row * P_ROW_WORDS + 2 * half).cast::<U32x2>()).to_array();
-        let out = |word: u32| {
-            U32x4::new([
-                dequant_byte_bf16x2(word & 0xff, scaled),
-                dequant_byte_bf16x2((word >> 8) & 0xff, scaled),
-                dequant_byte_bf16x2((word >> 16) & 0xff, scaled),
-                dequant_byte_bf16x2(word >> 24, scaled),
-            ])
-        };
-        *bf16.add(chunk_word(row, 2 * half)).cast::<U32x4>() = out(lo);
-        *bf16.add(chunk_word(row, 2 * half + 1)).cast::<U32x4>() = out(hi);
+        *bf16.add(chunk_word(row, 2 * half)).cast::<U32x4>() = dequant_word_bf16x4(lo, scaled);
+        *bf16.add(chunk_word(row, 2 * half + 1)).cast::<U32x4>() = dequant_word_bf16x4(hi, scaled);
     }
 }
 
@@ -251,6 +273,21 @@ pub(crate) unsafe fn issue_small(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_8_becomes_code_0_and_nothing_else_changes() {
+        // Every code in every nibble: code 8 (-0) goes to 0, the other fifteen stay.
+        for code in 0u32..16 {
+            for nibble in 0..8 {
+                let filler = 0x1234_5679u32 & !(0xf << (4 * nibble));
+                let word = filler | (code << (4 * nibble));
+                let want = if code == 8 { filler } else { word };
+                assert_eq!(plus_zero_codes(word), want, "code {code} nibble {nibble}");
+            }
+        }
+        assert_eq!(plus_zero_codes(0x8888_8888), 0);
+        assert_eq!(plus_zero_codes(0xffff_ffff), 0xffff_ffff);
+    }
 
     #[test]
     fn a_half_row_is_one_block_and_two_bf16_chunks() {
