@@ -20,7 +20,7 @@
 //! 1. the largest value (ties to the lowest id) and the first non-finite one: a non-finite row
 //!    falls back (the host names the index), temperature 0 is that argmax;
 //! 2. a histogram of [`select::BINS`] bins of the values' distance to the largest, 1/32 of a
-//!    logit wide; the smallest prefix of bins that surely holds the top `k` (by counts) or the
+//!    logit wide; the smallest prefix of bins that holds the top `k` (by counts) or the
 //!    nucleus (by the bins' mass bounds, [`select::mass_bounds`]) is the gathered set: a prefix
 //!    of the greedy order ([`select`]), at most `limit` ids or the row falls back;
 //! 3. the set's keys gathered into shared memory and sorted (bitonic), highest first; top-k keeps

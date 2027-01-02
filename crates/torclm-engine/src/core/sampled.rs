@@ -76,7 +76,12 @@ impl<S: Step> EngineCore<S> {
                 .map(|c| c.map_or_else(Choice::NotFinite, Choice::Id))
                 .collect());
         }
-        let Some(params) = self.sampler_rows(plan) else {
+        // The parameters must match the batch's logit rows one for one; if a plan entry ever
+        // gives another count, the step samples on the host rather than fail.
+        let params = self
+            .sampler_rows(plan)
+            .filter(|p| p.len() == batch.logit_rows().len());
+        let Some(params) = params else {
             return Ok(self
                 .model
                 .step(batch)?

@@ -115,7 +115,9 @@ pub fn bin(max: f32, v: f32) -> usize {
     }
 }
 
-/// The relative slack of the bins' FP32 mass bounds: covers `expf` (2 ulp), the rounding of the
+/// The relative slack of the bins' FP32 mass bounds, a heuristic: below a temperature of about
+/// 0.01 the bin edge's FP32 rounding over `t` exceeds it, and a set that misses the nucleus falls
+/// back (`Exhausted`), never a wrong id. It covers `expf` (2 ulp), the rounding of the
 /// bin edge over the temperature, and a serial FP32 sum of 2,048 bounds (2,048 · 2^-24 = 2^-13).
 pub const MASS_SLACK: f32 = 1.0 / 2048.0;
 
