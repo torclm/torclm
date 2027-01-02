@@ -112,6 +112,7 @@ export function Overview() {
   const glide = !reduced && pausedAt === null;
   const since = store.firstBucketMs === null ? 'now' : clock(store.firstBucketMs);
   const open = (id, element) => {
+    if (element?.dataset) element.dataset.chartId = id;
     opener.current = element;
     // A new key each time: a dialog closed a moment ago is never reused half-unmounted.
     opens.current += 1;
@@ -123,7 +124,12 @@ export function Overview() {
     if (big !== null) return;
     const el = opener.current;
     opener.current = null;
-    if (el && el.isConnected) el.focus();
+    if (!el) return;
+    // The element that opened it, or, if a redraw replaced it, its chart's plot.
+    const target = el.isConnected
+      ? el
+      : document.querySelector(`[data-chart="${el.dataset?.chartId ?? ''}"] .plot`);
+    target?.focus();
   }, [big]);
   return html`<div class="page">
     <div class="page-head">
