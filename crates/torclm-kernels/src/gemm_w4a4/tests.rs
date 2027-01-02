@@ -126,6 +126,11 @@ fn matmul_launches_are_refused_or_sized() {
         refused(matmul_grid((m, n, k, bad), lens, at), "alpha");
     }
     refused(matmul_grid((usize::MAX, n, k, 0.5), lens, at), "overflow");
+    let huge = 1usize << 20;
+    refused(
+        matmul_grid((huge, n, 8192, 0.5), [usize::MAX; 5], at),
+        "4 GiB",
+    );
     for (i, what) in ["a ", "a_scales", "b ", "b_scales", "y "]
         .iter()
         .enumerate()
