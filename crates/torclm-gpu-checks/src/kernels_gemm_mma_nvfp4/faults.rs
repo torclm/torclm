@@ -1,6 +1,6 @@
 //! `gemm_mma_nvfp4_planted`: the planted faults of the NVFP4 GEMM (review focus 1, "the wrong
-//! scale, plausibly"), the GEMV's five, each failing at its place in every configuration and the
-//! reference.
+//! scale, plausibly"), the GEMV's five, and a stale stage (0.9.0 W5), each failing at its place in
+//! every configuration and the reference.
 
 use std::path::Path;
 
@@ -20,6 +20,10 @@ const ROW: usize = 777;
 /// blocks.
 const SWAP_AT: usize = 1500;
 const FLIP_AT: usize = 1600;
+/// The stage (32 values, 16 bytes) holding [`FLIP_AT`], and the one before it: in row [`ROW`] the
+/// earlier one is all zeros and the later one zeros but the byte at [`FLIP_AT`], so a stage whose
+/// producer was skipped (the BF16 tile still holding the earlier stage) loses that byte's product.
+const STALE_STAGE: usize = FLIP_AT / 16;
 /// The fused region's global scale, and the other region's.
 const GLOBAL: f32 = GLOBALS[0];
 const OTHER_REGION: f32 = GLOBALS[1];
@@ -61,7 +65,9 @@ type Fault<'a> = (&'a str, &'a [u8], &'a [u8], f32, bool);
 ///   last from the first): column 777;
 /// - `nvfp4_planted_wrong_region_global`: the other fused region's global scale: every output;
 /// - `nvfp4_planted_inverted_global`: `1 / global`: every output;
-/// - `nvfp4_planted_byte_flip`: the sign bit of a code 7 (6) at row 777 flipped: column 777.
+/// - `nvfp4_planted_byte_flip`: the sign bit of a code 7 (6) at row 777 flipped: column 777;
+/// - `nvfp4_planted_producer_stage_skipped` (0.9.0 W5): row 777's stage [`STALE_STAGE`] reads as
+///   the stage before it, as a BF16 tile left unconverted would: column 777.
 ///
 /// The two planted bytes' blocks get scale 16 (`0x58`, above every other block's), so each fault
 /// moves its output by many times the bound; the column faults must be seen by every checked row.
@@ -78,6 +84,8 @@ pub(super) fn gemm_mma_nvfp4_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), S
         x[r * K + 2 * flip_at] = 1.0;
     }
     let mut packed = random_packed(6101, N * K / 2);
+    let stale = ROW * K / 2 + STALE_STAGE * 16;
+    packed[stale - 16..stale + 16].fill(0);
     packed[ROW * K / 2 + swap_at] = 0x17;
     packed[ROW * K / 2 + flip_at] = 0x07;
     let mut scales = planted_scales();
@@ -96,7 +104,9 @@ pub(super) fn gemm_mma_nvfp4_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), S
     }
     let mut flipped = packed.clone();
     flipped[ROW * K / 2 + flip_at] ^= 0x08;
-    let faults: [Fault; 5] = [
+    let mut skipped = packed.clone();
+    skipped.copy_within(stale - 16..stale, stale);
+    let faults: [Fault; 6] = [
         ("nvfp4_planted_nibble_swap", &swapped, &scales, GLOBAL, true),
         (
             "nvfp4_planted_next_block_scale",
@@ -120,6 +130,13 @@ pub(super) fn gemm_mma_nvfp4_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), S
             false,
         ),
         ("nvfp4_planted_byte_flip", &flipped, &scales, GLOBAL, true),
+        (
+            "nvfp4_planted_producer_stage_skipped",
+            &skipped,
+            &scales,
+            GLOBAL,
+            true,
+        ),
     ];
 
     for (kernel, m) in RUNS {
@@ -173,7 +190,7 @@ pub(super) fn gemm_mma_nvfp4_planted(gpu: &Gpu, _scratch: &Path) -> Result<(), S
             &want,
             &bound,
         )?;
-        println!("INFO {name} m {m}: the five planted faults fail at their places");
+        println!("INFO {name} m {m}: the six planted faults fail at their places");
     }
     Ok(())
 }
@@ -187,6 +204,12 @@ mod tests {
     fn the_runs_reach_every_configuration() {
         let configs: Vec<Config> = RUNS.iter().take(3).map(|&(_, m)| config(m, N, K)).collect();
         assert_eq!(configs, [Config::Small, Config::Large, Config::Deep]);
+    }
+
+    #[test]
+    fn the_stale_stage_holds_only_the_flipped_byte() {
+        assert_eq!(FLIP_AT / 16, STALE_STAGE);
+        assert!((SWAP_AT / 16).abs_diff(STALE_STAGE) > 1);
     }
 
     #[test]
