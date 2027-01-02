@@ -19,10 +19,12 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "mac
 torclm-api = { path = "../torclm-api" }
 torclm-engine = { path = "../torclm-engine" }
 torclm-events = { path = "../torclm-events" }
+torclm-console = { path = "../torclm-console" }
 torclm-model = { path = "../torclm-model" }
 tracing.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
 http-body-util.workspace = true
 jsonschema.workspace = true
 tower = { workspace = true, features = ["util"] }

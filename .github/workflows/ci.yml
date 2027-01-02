@@ -70,6 +70,23 @@ jobs:
       - name: CPU tests
         run: toolchain/run.sh cargo test --workspace --exclude torclm-kernels
 
+      # The web console in headless Chromium against the CPU-only mock engine: the screens load
+      # with no console error and no request outside the origin, keyboard, reduced motion, tables.
+      # Playwright comes from the committed lockfile (`npm ci` checks each package's integrity).
+      # A release build: it embeds the console's files. A debug build reads them from the path
+      # it was compiled at (`/work/...` inside the toolchain container), which the runner does
+      # not have, so the page would load none of its modules.
+      - name: Console in a headless browser (Playwright, against the mock)
+        working-directory: crates/torclm-console/tests/browser
+        env:
+          TORCLM_MOCK_BIN: ../../../../target/release/torclm-mock
+        run: |
+          set -euo pipefail
+          (cd "${GITHUB_WORKSPACE}" && toolchain/run.sh cargo build --release -p torclm-mock)
+          npm ci --no-audit --no-fund --ignore-scripts
+          npx playwright install --with-deps chromium-headless-shell
+          npx playwright test
+
       # `/metrics` after a scripted run through Prometheus's own linter, no warning allowed. promtool
       # reads the Prometheus text format (it looks up an OpenMetrics counter's HELP under its `_total`
       # sample name, so it cannot lint OpenMetrics text); the OpenMetrics answer is checked by the tests.

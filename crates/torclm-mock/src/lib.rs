@@ -12,6 +12,7 @@ mod metrics;
 pub mod scenario;
 pub mod sim;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
@@ -36,12 +37,21 @@ pub struct Mock {
     readers: Readers,
     describe: Arc<(Vec<u8>, String)>,
     source: Arc<str>,
+    /// Unix milliseconds of the last `GET /metrics` (0: never) and of the mock's start.
+    scraped_ms: Arc<AtomicU64>,
+    started_ms: u64,
 }
 
 impl Mock {
     /// A mock playing `scenario`, its engine not yet started ([`Mock::run`]).
     pub fn new(scenario: Scenario) -> Result<Mock, String> {
-        let doc: Value = scenario.description()?;
+        let mut doc: Value = scenario.description()?;
+        // What the mock serves of the observability routes (W19: the console reads it).
+        doc["observability"] = serde_json::json!({
+            "metrics": {"path": "/metrics"},
+            "events": {"path": "/v1/engine/events", "enabled": true, "spec": ["1.0"]},
+            "otlp": {"enabled": false},
+        });
         let body = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
         let digest = Sha256::digest(&body);
         let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
@@ -50,6 +60,8 @@ impl Mock {
             readers: Readers::new(DEFAULT_MAX_READERS),
             describe: Arc::new((body, format!("\"{hex}\""))),
             source: Arc::from(format!("torclm-mock/{}", sse::random_id())),
+            scraped_ms: Arc::new(AtomicU64::new(0)),
+            started_ms: sse::now_us() / 1000,
         })
     }
 
@@ -74,6 +86,33 @@ impl Mock {
             .route("/v1/engine/events", get(events))
             .route("/health", get(|| async { StatusCode::OK }))
             .with_state(self.clone())
+    }
+
+    /// The routes with the embedded console under `/console/` (`torclm-mock --console`): the
+    /// console reads this mock's description and event stream in-process, as it reads
+    /// `torclm serve`'s.
+    pub fn router_with_console(&self, config: torclm_console::ConsoleConfig) -> Router {
+        let mock = self.clone();
+        let backend = torclm_console::Backend {
+            router: self.router(),
+            snapshot: Arc::new(move || mock.snapshot()),
+        };
+        self.router().merge(torclm_console::router(config, backend))
+    }
+
+    /// The console's `metrics-snapshot`: the observability routes' state.
+    pub fn snapshot(&self) -> Value {
+        let scraped = self.scraped_ms.load(Ordering::Relaxed);
+        serde_json::json!({
+            "health": "ok",
+            "started_unix_ms": self.started_ms,
+            "metrics": {"enabled": true, "path": "/metrics",
+                        "last_scrape_unix_ms": (scraped > 0).then_some(scraped)},
+            "otlp": {"enabled": false, "endpoint": null, "dropped_total": 0},
+            "events": {"public": true, "path": "/v1/engine/events",
+                       "readers": self.readers.open(), "max_readers": DEFAULT_MAX_READERS,
+                       "dropped_total": self.readers.dropped()},
+        })
     }
 }
 
@@ -101,6 +140,8 @@ async fn describe(State(mock): State<Mock>, headers: HeaderMap) -> Response {
 }
 
 async fn metrics(State(mock): State<Mock>) -> Response {
+    mock.scraped_ms
+        .store(sse::now_us() / 1000, Ordering::Relaxed);
     let text = {
         let sim = mock.sim.lock().unwrap_or_else(PoisonError::into_inner);
         metrics::render(&sim, &mock.readers)

@@ -136,6 +136,20 @@ pub struct EngineDescription {
     memory_plan: MemoryPlanView,
     /// The scheduler's limits.
     scheduler: SchedulerView,
+    /// The observability routes ([`EngineDescription::with_observability`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observability: Option<serde_json::Value>,
+}
+
+/// What the server exposes to observers, for the description's `observability` section.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObservabilityFacts {
+    /// `GET /v1/engine/events` is served on the API listener (`--events`).
+    pub events_public: bool,
+    /// The console is served (`--console`).
+    pub console: bool,
+    /// OTLP export is on (`--otlp-endpoint`).
+    pub otlp: bool,
 }
 
 /// `server`.
@@ -417,7 +431,24 @@ impl EngineDescription {
                 max_running: facts.max_running,
                 prefix_cache: facts.prefix_cache,
             },
+            observability: None,
         }
+    }
+
+    /// The description with its `observability` section: the metrics path, the event stream
+    /// (its path, whether it is public, the spec majors), OTLP and the console on or off.
+    pub fn with_observability(mut self, o: ObservabilityFacts) -> EngineDescription {
+        let majors: Vec<String> = torclm_events::SPEC_MAJORS
+            .iter()
+            .map(|m| format!("{m}.{}", torclm_events::SPEC_MINOR))
+            .collect();
+        self.observability = Some(serde_json::json!({
+            "metrics": {"path": "/metrics"},
+            "events": {"path": "/v1/engine/events", "enabled": o.events_public, "spec": majors},
+            "otlp": {"enabled": o.otlp},
+            "console": {"enabled": o.console, "path": "/console/"},
+        }));
+        self
     }
 }
 

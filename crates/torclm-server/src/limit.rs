@@ -193,3 +193,30 @@ mod tests {
         assert!(back.is_ok(), "the permit comes back when the work ends");
     }
 }
+
+/// The peer address of a connection accepted by [`Limited`], for the handlers that want it (the
+/// console counts failed sign-ins per address).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Peer(pub SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Limited>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, Limited>) -> Peer {
+        Peer(*stream.remote_addr())
+    }
+}
+
+/// Copies the connection's peer address, when known, into the request as the console's
+/// [`torclm_console::PeerIp`].
+pub(crate) async fn peer_ip(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<Peer>>()
+        .map(|c| c.0.0.ip());
+    if let Some(ip) = peer {
+        request.extensions_mut().insert(torclm_console::PeerIp(ip));
+    }
+    next.run(request).await
+}
