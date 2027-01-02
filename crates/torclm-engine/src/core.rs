@@ -40,6 +40,7 @@ mod counts;
 mod next;
 mod observe;
 mod phases;
+mod sampled;
 mod spec;
 mod writes;
 
@@ -113,6 +114,8 @@ pub struct EngineCore<S: Step> {
     /// The event tap ([`EngineConfig::events`]) and when it last sent `kv.blocks`.
     tap: Option<EventTap>,
     last_kv: Option<Instant>,
+    /// Sampled rows go to the device sampler (0.9.0 W7; [`EngineCore::set_device_sampler`]).
+    device_sampler: bool,
 }
 
 impl<S: Step> EngineCore<S> {
@@ -169,6 +172,7 @@ impl<S: Step> EngineCore<S> {
             eagle,
             tap,
             last_kv: None,
+            device_sampler: true,
         };
         for _ in 0..harness.unwrap_or(0) {
             crate::tap::drain(core.subscribe_events().expect("the harness tap is on"));
@@ -367,29 +371,9 @@ impl<S: Step> EngineCore<S> {
         report.rows = batch.rows().len();
         report.logit_rows = batch.logit_rows().len();
         let before_model = lap.lap();
-        // A step whose every logit row is a greedy choice the host would make from the raw
-        // logits (no sampling, penalty, log-probabilities or captured logits) takes the device's
-        // choice and copies one id a row (0.7.0); any other copies the logits.
-        let on_device = plan.entries.iter().filter(|e| e.wants_logits).all(|e| {
-            self.requests
-                .get(&e.id)
-                .is_some_and(Request::greedy_on_device)
-        });
-        let rows = if on_device {
-            match self.model.step_choices(&batch) {
-                // A non-finite row fails only the request that owns it, as on the host path.
-                Ok(out) => out
-                    .choices
-                    .into_iter()
-                    .map(|c| c.map_or_else(Choice::NotFinite, Choice::Id))
-                    .collect(),
-                Err(e) => return Err(self.fail(e)),
-            }
-        } else {
-            match self.model.step(&batch) {
-                Ok(logits) => logits.into_iter().map(Choice::Logits).collect::<Vec<_>>(),
-                Err(e) => return Err(self.fail(e)),
-            }
+        let rows = match self.run_model(&plan, &batch) {
+            Ok(rows) => rows,
+            Err(e) => return Err(self.fail(e)),
         };
         let in_model = lap.lap();
         let vocab = self.model.vocab();

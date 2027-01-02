@@ -72,6 +72,42 @@ pub trait Step {
         })
     }
 
+    /// Runs `batch` and samples each of its logit rows, in the order of `batch.logit_rows()`,
+    /// under `rows[i]` (0.9.0 W7): the id the host sampler draws, or the row's logits when the
+    /// host must decide it (the row asked for it, or the device sampler fell back). A loaded
+    /// model ([`crate::Session`]) samples on the device and copies one word a row, and the
+    /// logits of the rows left to the host.
+    ///
+    /// By default the device sampler's CPU model over [`step`](Step::step)'s logits (a test's
+    /// fake): a row that is not BF16-exact, which a device never holds, is left to the host.
+    fn step_sampled(
+        &mut self,
+        batch: &StepBatch,
+        rows: &[torclm_kernels::sample::select::Params],
+    ) -> Result<Vec<Sampled>, EngineError> {
+        let logits = self.step(batch)?;
+        if logits.len() != rows.len() {
+            return Err(EngineError::Shape(format!(
+                "{} sampler rows for {} logit rows",
+                rows.len(),
+                logits.len()
+            )));
+        }
+        Ok(logits
+            .into_iter()
+            .zip(rows)
+            .map(|(row, p)| {
+                let exact = row.iter().all(|v| v.to_bits() & 0xffff == 0);
+                let word =
+                    torclm_kernels::sample::model(&row, p, crate::sample::DEVICE_CANDIDATE_LIMIT);
+                match torclm_kernels::sample::decode(word) {
+                    Ok(id) if exact && !row.is_empty() => Sampled::Id(id),
+                    _ => Sampled::Logits(row),
+                }
+            })
+            .collect())
+    }
+
     /// Positions one request may use (its context cap).
     fn capacity(&self) -> usize;
 
@@ -156,6 +192,15 @@ pub struct StepChoices {
     pub choices: Vec<Result<u32, usize>>,
     /// The logits of the same rows, when `batch.wants_logits()`.
     pub logits: Option<Vec<Vec<f32>>>,
+}
+
+/// What [`Step::step_sampled`] gives a logit row.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sampled {
+    /// The id drawn (the host sampler's for the row's settings, seed and position).
+    Id(u32),
+    /// The row's logits: the host decides it.
+    Logits(Vec<f32>),
 }
 
 /// Where one model step's host time went (the bench's phase times, [`crate::PhaseTimes`]).

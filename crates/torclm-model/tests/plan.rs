@@ -107,10 +107,12 @@ fn run_request_counts_kv_and_workspace() {
     // in two pinned staging areas: 3 x 4 x 10,522,688 = 126,272,256 bytes; the decode
     // attention's scratch, 16 rows x 32 heads x ceil(40,960 / 512) = 80 splits x 130 FP32 values
     // x 4 bytes = 21,299,200 bytes; the greedy ids of 0.7.0, 64 words on the device and 64
-    // pinned, 512 bytes) plus the RoPE table (40,960 positions x 128 x 2 bytes = 10 MiB).
+    // pinned, 512 bytes; the device sampler's parameters of 0.9.0, 64 rows x 8 words on the
+    // device and pinned, 4,096 bytes) plus the RoPE table (40,960 positions x 128 x 2 bytes =
+    // 10 MiB).
     assert_eq!(
         request.workspace,
-        573_620_224 + 19_447_808 + 126_272_256 + 21_299_200 + 512 + 10_485_760
+        573_620_224 + 19_447_808 + 126_272_256 + 21_299_200 + 512 + 4_096 + 10_485_760
     );
     assert_eq!(
         request.workspace,
@@ -128,6 +130,7 @@ fn run_request_counts_kv_and_workspace() {
             + 126_272_256
             + 21_299_200
             + 512
+            + 4_096
             + 10_485_760
     );
     // Exactly enough fits; one byte short is refused with the three numbers.

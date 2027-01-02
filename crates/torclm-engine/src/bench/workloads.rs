@@ -97,7 +97,8 @@ pub enum Workload {
     /// ids after each one's first, per second. With `--speculative-config`, they speculate; the
     /// replies are the same. `sampled` (`chat-sampled`, 0.7.0 V8): one request sampled with the
     /// checkpoint's defaults and seed 0, so every run gives the same reply; 0.8.0 W4 adds every
-    /// reply prompt sampled with seeds 0 and 1 (`<prompt>-sampled`, `<prompt>-sampled-s1`).
+    /// reply prompt sampled with seeds 0 and 1 (`<prompt>-sampled`, `<prompt>-sampled-s1`);
+    /// 0.9.0 W7 adds `chat-sampled-b4`, four requests sampled together with seed 0.
     Reply {
         /// Requests together.
         batch: usize,
@@ -127,7 +128,7 @@ pub const MIXED_DECODERS: usize = 4;
 /// Every workload, in the order they run (the 120K one only when the model is served with
 /// YaRN): the prompts first, so a long decode never warms the GPU before a compute-bound prompt
 /// (M4a S1 measured a 4K prompt 3 % slower right after `decode-b8-4k`).
-pub const ALL: [Workload; 29] = {
+pub const ALL: [Workload; 30] = {
     use PromptSize::{Chat, CodeEdit, FreeText, JsonExtract, K1, K4, K32, K120, Short};
     const fn d(batch: usize, prompt: PromptSize) -> Workload {
         Workload::Decode { batch, prompt }
@@ -182,6 +183,11 @@ pub const ALL: [Workload; 29] = {
         s(JsonExtract, 1),
         s(FreeText, 0),
         s(FreeText, 1),
+        Workload::Reply {
+            batch: 4,
+            prompt: Chat,
+            sampled: Some(0),
+        },
         Workload::Mixed,
     ]
 };
@@ -205,7 +211,12 @@ impl Workload {
                 Some(0) => format!("{}-sampled", prompt.label()),
                 Some(seed) => format!("{}-sampled-s{seed}", prompt.label()),
             },
-            Workload::Reply { batch, prompt, .. } => format!("{}-b{batch}", prompt.label()),
+            Workload::Reply {
+                batch,
+                prompt,
+                sampled: None,
+            } => format!("{}-b{batch}", prompt.label()),
+            Workload::Reply { batch, prompt, .. } => format!("{}-sampled-b{batch}", prompt.label()),
             Workload::Mixed => "mixed-load".to_string(),
         }
     }
@@ -407,6 +418,10 @@ mod tests {
                 ..
             }
         ));
+        // Four sampled chat replies together (0.9.0 W7): named only.
+        let sb4 = parse_workloads(Some("chat-sampled-b4"), false).unwrap();
+        assert_eq!(names(&sb4), ["chat-sampled-b4"]);
+        assert_eq!((sb4[0].batch(), sb4[0].prompt()), (4, PromptSize::Chat));
         let s1 = parse_workloads(Some("free-text-sampled-s1"), false).unwrap();
         assert!(matches!(
             s1[0],

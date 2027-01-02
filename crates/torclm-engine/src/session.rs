@@ -17,11 +17,12 @@ use torclm_model::{
 };
 
 use crate::launch::LaunchMode;
-use crate::{EngineError, Step, StepChoices, StepPhases};
+use crate::{EngineError, Sampled, Step, StepChoices, StepPhases};
 
 mod drafter;
 mod graphs;
 mod options;
+mod sampled;
 
 use drafter::Drafter;
 use graphs::Graphs;
@@ -512,38 +513,27 @@ impl Step for Session<'_> {
         // Every step ends with the greedy choice on the device (`torclm_model::greedy_choice`,
         // eager or in the replayed graph): only its words cross, and the logits when asked.
         let rows = batch.logit_rows().len();
-        if let Some(log) = &mut self.token_log {
-            log.push(batch.rows().iter().map(|r| r.token).collect());
-        }
-        let started = Instant::now();
-        let (mut staged, mut launched) = (started, started);
-        let replayed = if self.phase_timing {
-            self.launch_step(batch, &mut || staged = Instant::now(), &mut || {
-                launched = Instant::now()
-            })?
-        } else {
-            self.launch_step(batch, &mut || {}, &mut || {})?
-        };
-        self.last_replayed = Some(replayed);
+        let timed = self.launch_timed(batch)?;
         let words = self.ws.ids_to_host(self.gpu, rows)?;
         let logits = if batch.wants_logits() {
             Some(self.ws.logits_to_host(self.gpu, rows)?)
         } else {
             None
         };
-        if self.phase_timing {
-            self.last_phases = Some(StepPhases {
-                stage: staged - started,
-                launch: launched - staged,
-                wait: launched.elapsed(),
-                replayed,
-            });
-        }
+        self.finish_timed(timed);
         let choices = words
             .into_iter()
             .map(|word| torclm_kernels::argmax::decode(word).map_err(|index| index as usize))
             .collect();
         Ok(StepChoices { choices, logits })
+    }
+
+    fn step_sampled(
+        &mut self,
+        batch: &StepBatch,
+        rows: &[torclm_kernels::sample::select::Params],
+    ) -> Result<Vec<Sampled>, EngineError> {
+        self.sampled_step(batch, rows)
     }
 
     fn set_phase_timing(&mut self, on: bool) {
