@@ -210,7 +210,7 @@ the first event is `hello`, and the sequence accounting of section 4 holds.
 
 - [`tools/events-conformance/conformance.py`](../../../tools/events-conformance/conformance.py)
   reads a live stream and checks all of it: any engine can run it against its endpoint.
-- In this repository, the Rust checker (`torclm_events::conformance`, feature `conformance`)
+- In this repository, the Rust checker (`crates/torclm-events/conformance/checker.rs`, test-only)
   runs in CI on every event the engine's server emits over a scripted fake-model run (greedy and
   sampled, n-gram and EAGLE-3 speculation) and on every scenario of the mock engine.
 

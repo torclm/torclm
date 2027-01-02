@@ -1,5 +1,6 @@
-//! Conformance (feature `conformance`): checks a recorded stream against the spec, for this
-//! repository's tests (the engine's server and the mock) and any Rust producer.
+//! Conformance: checks a recorded stream against the spec, for this repository's tests (the
+//! engine's server and the mock), included by path (`#[path]`) so its JSON Schema validator stays
+//! a test-only dependency of each crate that uses it.
 //!
 //! A stream conforms when: every SSE event's `data:` is a CloudEvents 1.0 JSON event valid
 //! against `cloudevent.schema.json`, its `data` valid against its type's schema, its SSE `event:`
@@ -14,7 +15,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::data::TYPES;
+use torclm_events::data::TYPES;
 
 /// One SSE event of a recorded stream.
 #[derive(Debug, Clone)]

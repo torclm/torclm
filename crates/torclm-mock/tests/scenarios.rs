@@ -3,15 +3,19 @@
 //! schema, its metrics page is Prometheus text, and the slow-reader scenario gives a paused reader
 //! `stream.gap` with the exact count.
 
+#[path = "../../torclm-events/conformance/checker.rs"]
+#[allow(dead_code)]
+mod conformance;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use conformance::{Checker, SseFrame, parse_sse};
 use http_body_util::BodyExt;
 use serde_json::Value;
-use torclm_events::conformance::{Checker, SseFrame, parse_sse};
 use torclm_mock::{Mock, Scenario};
 use tower::ServiceExt;
 

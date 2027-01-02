@@ -12,8 +12,6 @@
 
 use std::time::Duration;
 
-#[cfg(feature = "conformance")]
-pub mod conformance;
 pub mod data;
 pub mod envelope;
 pub mod handshake;

@@ -19,7 +19,6 @@ torclm-events = { path = "../torclm-events" }
 
 [dev-dependencies]
 http-body-util.workspace = true
-torclm-events = { path = "../torclm-events", features = ["conformance"] }
 jsonschema.workspace = true
 tower = { workspace = true, features = ["util"] }
 

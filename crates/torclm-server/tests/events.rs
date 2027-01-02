@@ -7,6 +7,10 @@
 
 mod common;
 
+#[path = "../../torclm-events/conformance/checker.rs"]
+#[allow(dead_code)]
+mod conformance;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -631,7 +635,7 @@ async fn events_names_retired_on_cancel() {
 /// (the pending rate gap before the lagged one), and every number received or counted once.
 #[tokio::test]
 async fn events_gaps_in_order_under_thinning_and_lag() {
-    let checker = torclm_events::conformance::Checker::load(&spec_dir()).unwrap();
+    let checker = conformance::Checker::load(&spec_dir()).unwrap();
     let app = app_with(engine_with(fake(512), 16, None), 2, None);
     let response = app
         .clone()
@@ -653,7 +657,7 @@ async fn events_gaps_in_order_under_thinning_and_lag() {
         }
     }
     let end = text.rfind("\n\n").map_or(0, |i| i + 2);
-    let frames = torclm_events::conformance::parse_sse(&text[..end]);
+    let frames = conformance::parse_sse(&text[..end]);
     let errors = checker.check_stream(&frames, true);
     assert!(errors.is_empty(), "{errors:#?}");
     let reasons: Vec<_> = frames

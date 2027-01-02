@@ -15,11 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
-jsonschema = { workspace = true, optional = true }
 
-[features]
-# `conformance`: checks a recorded stream against the spec's JSON Schemas (tests, tools).
-conformance = ["dep:jsonschema"]
 
 [dev-dependencies]
 jsonschema.workspace = true
