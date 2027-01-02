@@ -531,3 +531,8 @@ shared_bytes = 384
 registers = 34
 local_bytes = 0
 shared_bytes = 384
+
+[sample_rows]
+registers = 64
+local_bytes = 0
+shared_bytes = 42896

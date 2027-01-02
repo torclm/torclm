@@ -411,6 +411,70 @@ pub fn sample(logits: &[f32], s: &Sampling, position: u32) -> Result<u32, Engine
     Ok(probabilities(logits, s, &HashMap::new())?.draw(s.seed, position))
 }
 
+/// The most candidates a row sampled on the device may gather before the host takes it: the
+/// kernel's capacity until W7's measurement of the host and device costs sets it
+/// (`torclm_kernels::sample::select::CAPACITY`).
+pub const DEVICE_CANDIDATE_LIMIT: usize = torclm_kernels::sample::select::CAPACITY;
+
+/// Whether the device sampler may decide a row under `s`: not when the row itself is wanted
+/// on the host (`needs_row`: log-probabilities, captured logits, a forced id), not with a
+/// penalty, not above the candidate limit, and not without top-k or top-p (the race would run
+/// over the whole vocabulary: the host's). Temperature 0 always may (the device's argmax). A
+/// row the device does decide may still come back to the host ([`torclm_kernels::sample`]'s
+/// margins): the answer is then the host's too.
+pub(crate) fn takes_device_path(s: &Sampling, needs_row: bool) -> bool {
+    if needs_row || s.penalized() {
+        return false;
+    }
+    if s.temperature == 0.0 {
+        return true;
+    }
+    match s.top_k {
+        0 => s.top_p < 1.0,
+        k => k <= DEVICE_CANDIDATE_LIMIT,
+    }
+}
+
+/// The device sampler's parameters for a row drawn at `position` under `s` (`host`: the host
+/// samples it, [`takes_device_path`] said no).
+pub(crate) fn device_params(
+    s: &Sampling,
+    position: u32,
+    host: bool,
+) -> torclm_kernels::sample::select::Params {
+    torclm_kernels::sample::select::Params {
+        seed: s.seed,
+        position,
+        temperature: s.temperature,
+        top_k: u32::try_from(s.top_k).unwrap_or(u32::MAX),
+        top_p: s.top_p,
+        host,
+    }
+}
+
+/// The device sampler's choice for one row, computed by its CPU model
+/// ([`torclm_kernels::sample::model`]), the host's [`sample`] when it falls back: what a step
+/// on the device gives this row (the penalties are the caller's, as for [`sample`]).
+#[cfg(test)]
+pub(crate) fn device_model_sample(
+    logits: &[f32],
+    s: &Sampling,
+    position: u32,
+) -> Result<u32, EngineError> {
+    let p = device_params(s, position, !takes_device_path(s, false));
+    match torclm_kernels::sample::decode(torclm_kernels::sample::model(
+        logits,
+        &p,
+        DEVICE_CANDIDATE_LIMIT,
+    )) {
+        Ok(id) => Ok(id),
+        Err(_) => sample(logits, s, position),
+    }
+}
+
+#[cfg(test)]
+mod device_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

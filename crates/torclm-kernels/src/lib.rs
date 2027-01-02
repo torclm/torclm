@@ -46,6 +46,7 @@ pub mod qk_norm_rope;
 pub mod registry;
 pub mod rmsnorm;
 pub mod rope;
+pub mod sample;
 pub mod strided;
 pub mod swiglu;
 pub mod view;

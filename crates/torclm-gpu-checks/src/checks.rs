@@ -57,6 +57,7 @@ pub fn all() -> Vec<Check> {
     checks.extend(crate::probe::all());
     checks.extend(crate::kernels_rows::all());
     checks.extend(crate::kernels_argmax::all());
+    checks.extend(crate::sampler::all());
     checks.extend(crate::kernels_attention::all());
     checks.extend(crate::kernels_attention_fast::all());
     checks.extend(crate::kernels_gemm::all());
@@ -559,4 +560,12 @@ fn upload_buffer_reuses_and_keeps_live_uploads(gpu: &Gpu, _scratch: &Path) -> Re
         return Err("an empty upload is not empty".into());
     }
     Ok(())
+}
+
+/// `PASS name` or `FAIL name: detail`, and whether it fails the run.
+pub(crate) fn plain(name: &str, result: &Result<(), String>) -> (String, bool) {
+    match result {
+        Ok(()) => (format!("PASS {name}"), false),
+        Err(detail) => (format!("FAIL {name}: {detail}"), true),
+    }
 }

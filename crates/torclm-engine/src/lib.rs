@@ -41,8 +41,8 @@ pub use events::{
     EngineStats, Event, FinishReason, Health, Limits, RequestOptions, STEP_ROW_BOUNDS, SubmitError,
 };
 pub use generate::{
-    GenerateOptions, Generated, SCORED_TOP, Step, StepChoices, StepOut, StepPhases, StopReason,
-    generate, position_scores, score,
+    GenerateOptions, Generated, SCORED_TOP, Sampled, Step, StepChoices, StepOut, StepPhases,
+    StopReason, generate, position_scores, score,
 };
 pub use prefix::{ROPE_AS_CONFIGURED, checkpoint_name, prefix_root, rope_settings};
 pub use request::{Queue, Seq};

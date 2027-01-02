@@ -479,3 +479,56 @@ fn uncovered_settings_run_without_drafts() {
         }
     }
 }
+
+/// The device sampler (0.9.0 W7) against the host's (0.8.0's path): every setting, alone and
+/// mixed in one step with a penalty row, a log-probabilities row, a forced row and a greedy row,
+/// plain and speculating, the same reply id for id. The fake's rows are BF16-exact, so the
+/// device sampler's CPU model takes every row it may (`Step::step_sampled`'s default).
+#[test]
+fn sampler_mixed_host_device_rows_equal_0_8_0() {
+    let cfg = config(16, 64, 16);
+    for seed in [3, 77, 123_456] {
+        let mut requests: Vec<(Vec<u32>, RequestOptions)> = settings(seed)
+            .into_iter()
+            .enumerate()
+            .map(|(i, o)| (trap(9 + i, seed as u32 + i as u32), o))
+            .collect();
+        requests.push((trap(12, 3), greedy(Some(25))));
+        requests.push((
+            trap(11, 4),
+            RequestOptions {
+                top_logprobs: 2,
+                ..sampling(0.6, 20, 0.95, 0.0, 0.0, seed)
+            },
+        ));
+        requests.push((
+            trap(10, 5),
+            RequestOptions {
+                forced: vec![4, 4, 4],
+                ..sampling(0.7, 0, 0.9, 0.0, 0.0, seed)
+            },
+        ));
+        for spec in [None, Some(3)] {
+            let build = |device: bool| {
+                let cfg = match spec {
+                    Some(k) => with_spec(&cfg, k),
+                    None => cfg.clone(),
+                };
+                let mut c = engine(cfg, 256, 128);
+                c.set_device_sampler(device);
+                let replies = run(&mut c, &requests).0;
+                assert_eq!(c.free_blocks(), c.total_blocks());
+                replies
+            };
+            let (host, device) = (build(false), build(true));
+            assert_eq!(device, host, "seed {seed} spec {spec:?}");
+            // Each request alone, on the host: the same reply as in the mixed step.
+            for (i, request) in requests.iter().enumerate() {
+                let mut c = engine(cfg.clone(), 256, 128);
+                c.set_device_sampler(false);
+                let alone = run(&mut c, std::slice::from_ref(request)).0.remove(0);
+                assert_eq!(split(&device[i]).0, alone, "seed {seed} request {i} alone");
+            }
+        }
+    }
+}

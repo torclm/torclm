@@ -49,6 +49,8 @@ mod probe;
 mod prompt_chunks;
 mod proofs;
 mod route_probe;
+mod sampler;
+mod sampler_engine;
 mod sass;
 mod spec_batch;
 mod spec_sampled;
@@ -65,6 +67,7 @@ pub(crate) use args::{
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
+use checks::plain;
 use torclm_families::{CheckInputs, CheckOutcome};
 use torclm_gpu::{Gpu, cuda_version};
 use torclm_model::{
@@ -403,6 +406,8 @@ fn main() -> ExitCode {
     failed |= spec_batch::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
     // Sampled speculation against plain sampling, token frequencies over seeds (0.7.0 V8).
     failed |= spec_sampled::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
+    // The device sampler against the host path on the checkpoint (0.9.0 W7).
+    failed |= sampler_engine::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
     // EAGLE-3: aux capture, the draft head against a CPU reference, greedy speculation (V11).
     failed |= eagle3::run(&gpu, model_dir.as_deref(), oracle_dir.as_deref(), &selected);
     // Graph replays against eager steps on the checkpoint (0.5.0 T5).
@@ -530,6 +535,7 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
             prompt_chunks::NAME,
         ])
         .chain(eagle3::NAMES)
+        .chain(sampler_engine::NAMES)
         .chain(graphs::NAMES)
         .chain(fp8_identity::NAMES)
         .chain(nvfp4_identity::NAMES)
@@ -538,14 +544,6 @@ fn names_match(prefix: &str, names: &[&str]) -> bool {
         || engine_equality::names().any(|name| name.starts_with(prefix))
         || speed::names().any(|name| name.starts_with(prefix))
         || route_probe::names().any(|name| name.starts_with(prefix))
-}
-
-/// `PASS name` or `FAIL name: detail`, and whether it fails the run.
-fn plain(name: &str, result: &Result<(), String>) -> (String, bool) {
-    match result {
-        Ok(()) => (format!("PASS {name}"), false),
-        Err(detail) => (format!("FAIL {name}: {detail}"), true),
-    }
 }
 
 /// The precision configuration of the checks that open the model (the oracle verdict, the

@@ -37,6 +37,7 @@ use crate::probe::{self, ProbeKernels};
 use crate::qk_norm_rope::{self, QkNormRopeKernels};
 use crate::rmsnorm::{self, RmsnormKernels};
 use crate::rope::{self, RopeKernels};
+use crate::sample::{self, SampleKernels};
 use crate::swiglu::{self, SwigluKernels};
 use crate::view::{self, ViewKernels};
 
@@ -80,6 +81,7 @@ pub const MODULES: &[ModuleInfo] = &[
     pdl_probe::INFO,
     fp4mma_probe::INFO,
     argmax::INFO,
+    sample::INFO,
 ];
 
 /// Every module's kernels, loaded on one device.
@@ -154,6 +156,8 @@ pub struct Kernels {
     pub fp4mma_probe: Fp4mmaProbeKernels,
     /// The greedy choice on the device: each logit row's argmax, ties to the lowest id (0.7.0).
     pub argmax: ArgmaxKernels,
+    /// The sampler on the device: each logit row's sampled id, the host sampler's (0.9.0 W7).
+    pub sample: SampleKernels,
     /// Which kernel a projection of up to 16 rows runs on (`blocks::linear`).
     pub linear_route: LinearRoute,
     /// The precision of prompt attention's weights, which picks its kernel
@@ -418,6 +422,7 @@ impl Kernels {
             pdl_probe: PdlProbeKernels::load(ctx)?,
             fp4mma_probe: Fp4mmaProbeKernels::load(ctx)?,
             argmax: ArgmaxKernels::load(ctx)?,
+            sample: SampleKernels::load(ctx)?,
             linear_route: LinearRoute::default(),
             attention_p: AttentionP::Bf16,
             gemm_a: GemmInput::Bf16,
@@ -481,6 +486,7 @@ impl Kernels {
         all.extend(self.pdl_probe.resources()?);
         all.extend(self.fp4mma_probe.resources()?);
         all.extend(self.argmax.resources()?);
+        all.extend(self.sample.resources()?);
         // Later modules: `all.extend(self.<module>.resources()?);`
         Ok(all)
     }
