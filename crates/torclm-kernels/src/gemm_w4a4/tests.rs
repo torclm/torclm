@@ -49,6 +49,24 @@ fn the_swizzle_keeps_chunks_whole_and_reads_free_of_bank_conflicts() {
 }
 
 #[test]
+fn ldmatrix_reads_are_free_of_bank_conflicts() {
+    // ldmatrix reads each 8 x 8 matrix in one phase: eight rows of 16 bytes (one chunk of a
+    // stage row) at 8-row boundaries (`8 (j % 2)` for A, a column tile of 8 for B), chunk
+    // `2 kk + h`: the eight chunks must fall on eight different groups of four banks.
+    for base in (0..TILE).step_by(8) {
+        for chunk in 0..4 {
+            let mut groups = [false; 8];
+            for row in 0..8 {
+                let word = swizzled(base + row, 4 * chunk);
+                let group = (word % 32) / 4;
+                assert!(!groups[group], "rows {base}.., chunk {chunk}");
+                groups[group] = true;
+            }
+        }
+    }
+}
+
+#[test]
 fn quantize_launches_are_refused_or_sized() {
     let (m, k) = (3usize, 256usize);
     let lens = (m * k, m * k / 2, m * k / 16);
