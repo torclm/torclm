@@ -68,25 +68,28 @@ impl Console {
             .map(str::to_string)
     }
 
-    /// Whether a state-changing request comes from the console's own page: its `Origin` is
-    /// this console's scheme and `Host`.
-    fn same_origin(&self, headers: &HeaderMap) -> bool {
-        let (Some(origin), Some(host)) = (
-            headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
-            headers.get(header::HOST).and_then(|v| v.to_str().ok()),
-        ) else {
-            return false;
-        };
-        let scheme = if self.config.secure_cookie {
-            "https"
+    /// Whether a state-changing request comes from the console's own page: `Some(https)` when
+    /// `Origin`'s host and port are the request's `Host` (default ports aside), over http or
+    /// https (a TLS-terminating proxy that keeps `Host` forwards an https origin to a plain
+    /// listener); `None` otherwise.
+    fn origin_scheme(&self, headers: &HeaderMap) -> Option<bool> {
+        let origin = headers.get(header::ORIGIN)?.to_str().ok()?;
+        let host = headers.get(header::HOST)?.to_str().ok()?;
+        let (https, authority) = if let Some(rest) = origin.strip_prefix("https://") {
+            (true, rest)
         } else {
-            "http"
+            (false, origin.strip_prefix("http://")?)
         };
-        origin.eq_ignore_ascii_case(&format!("{scheme}://{host}"))
+        let default = if https { ":443" } else { ":80" };
+        let norm = |a: &str| {
+            let a = a.to_ascii_lowercase();
+            a.strip_suffix(default).map_or(a.clone(), str::to_string)
+        };
+        (!authority.contains('/') && norm(authority) == norm(host)).then_some(https)
     }
 
-    fn cookie(&self, value: &str, clear: bool) -> HeaderValue {
-        let secure = if self.config.secure_cookie {
+    fn cookie(&self, value: &str, clear: bool, https: bool) -> HeaderValue {
+        let secure = if https || self.config.secure_cookie {
             "; Secure"
         } else {
             ""
@@ -101,13 +104,13 @@ impl Console {
 
 /// A `POST`'s refusal before its body is read: a foreign `Origin` (403) or a body other than
 /// JSON (415).
-fn refuse_post(console: &Console, headers: &HeaderMap) -> Option<Response> {
-    if !console.same_origin(headers) {
-        return Some(error(
+fn refuse_post(console: &Console, headers: &HeaderMap) -> Result<bool, Response> {
+    let Some(https) = console.origin_scheme(headers) else {
+        return Err(error(
             StatusCode::FORBIDDEN,
             "the request does not come from this console's page",
         ));
-    }
+    };
     let json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -116,7 +119,26 @@ fn refuse_post(console: &Console, headers: &HeaderMap) -> Option<Response> {
                 .next()
                 .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
         });
-    (!json).then(|| error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send application/json"))
+    if json {
+        Ok(https)
+    } else {
+        Err(error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send application/json",
+        ))
+    }
+}
+
+/// 429 with `Retry-After` in whole seconds.
+fn too_many(wait: Duration) -> Response {
+    let mut response = error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many failed sign-ins from this address: wait and try again",
+    );
+    if let Ok(v) = HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    response
 }
 
 fn unauthorized() -> Response {
@@ -152,37 +174,35 @@ pub(crate) async fn login(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Some(refused) = refuse_post(&console, &headers) {
-        return refused;
-    }
+    let https = match refuse_post(&console, &headers) {
+        Ok(https) => https,
+        Err(refused) => return refused,
+    };
     let Some(key) = &console.config.key else {
         return StatusCode::NO_CONTENT.into_response();
     };
+    let peer = peer.map(|Extension(p)| p.0);
+    // The peer's wait first: a waiting peer's guess is not evaluated.
+    if let Some(wait) = console.limiter.wait(peer) {
+        return too_many(wait);
+    }
     let sent = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| v.get("key").and_then(|k| k.as_str()).map(str::to_string));
     let Some(sent) = sent else {
         return error(StatusCode::BAD_REQUEST, "send {\"key\": \"…\"}");
     };
-    // The key first (constant time): a correct key is always admitted; only wrong keys count.
     if !key.admits(&sent) {
-        let Some(wait) = console.limiter.failed(peer.map(|Extension(p)| p.0)) else {
-            return error(StatusCode::UNAUTHORIZED, "that is not the console key");
+        return match console.limiter.failed(peer) {
+            Some(wait) => too_many(wait),
+            None => error(StatusCode::UNAUTHORIZED, "that is not the console key"),
         };
-        let mut response = error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many failed sign-ins: wait a minute",
-        );
-        if let Ok(v) = HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
-            response.headers_mut().insert(header::RETRY_AFTER, v);
-        }
-        return response;
     }
     match console.sessions.open() {
         Ok(id) => (
             StatusCode::NO_CONTENT,
             [
-                (header::SET_COOKIE, console.cookie(&id, false)),
+                (header::SET_COOKIE, console.cookie(&id, false, https)),
                 (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
             ],
         )
@@ -196,9 +216,10 @@ pub(crate) async fn login(
 
 /// `POST /console/api/logout`.
 pub(crate) async fn logout(State(console): State<Console>, headers: HeaderMap) -> Response {
-    if let Some(refused) = refuse_post(&console, &headers) {
-        return refused;
-    }
+    let https = match refuse_post(&console, &headers) {
+        Ok(https) => https,
+        Err(refused) => return refused,
+    };
     for id in headers
         .get_all(header::COOKIE)
         .iter()
@@ -209,7 +230,7 @@ pub(crate) async fn logout(State(console): State<Console>, headers: HeaderMap) -
     }
     (
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, console.cookie("", true))],
+        [(header::SET_COOKIE, console.cookie("", true, https))],
     )
         .into_response()
 }

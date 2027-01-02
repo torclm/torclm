@@ -151,7 +151,12 @@ async fn assets_have_types_etags_and_no_cache() {
 
 #[tokio::test]
 async fn sign_in_session_origin_and_rate() {
-    let app = router(config(Some(KEY)), backend());
+    // A clock the test moves (the sign-in waits).
+    let now = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    let read = Arc::clone(&now);
+    let mut cfg = config(Some(KEY));
+    cfg.clock = Arc::new(move || *read.lock().unwrap());
+    let app = router(cfg, backend());
     let session = send(&app, get_req("/console/api/session")).await;
     let body = session.into_body().collect().await.unwrap().to_bytes();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -241,8 +246,9 @@ async fn sign_in_session_origin_and_rate() {
             StatusCode::UNAUTHORIZED
         );
     }
-    // The sixth wrong key from that peer is throttled; the right key is still admitted from it
-    // (nobody can lock the owner out); another peer is not throttled.
+    // The sixth wrong key from that peer makes it wait; while it waits even the right key is
+    // refused unevaluated (429); another peer is not affected; once the wait passes, the right
+    // key is admitted (a delay, never a lockout).
     let limited = send(
         &app,
         login("wrong-key-wrong-key", origin, "application/json"),
@@ -251,7 +257,21 @@ async fn sign_in_session_origin_and_rate() {
     assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(limited.headers().contains_key("retry-after"));
     let right = send(&app, login(KEY, origin, "application/json")).await;
-    assert_eq!(right.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        right.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "not evaluated while waiting"
+    );
+    assert!(right.headers().contains_key("retry-after"));
+    let elsewhere = login_from(KEY, origin, "application/json", "198.51.100.4");
+    assert_eq!(send(&app, elsewhere).await.status(), StatusCode::NO_CONTENT);
+    *now.lock().unwrap() += std::time::Duration::from_secs(2);
+    let right = send(&app, login(KEY, origin, "application/json")).await;
+    assert_eq!(
+        right.status(),
+        StatusCode::NO_CONTENT,
+        "admitted once the wait passed"
+    );
     let other = login_from(
         "wrong-key-wrong-key",
         origin,
@@ -400,4 +420,61 @@ async fn signing_out_ends_the_event_stream() {
     assert_eq!(send(&app, out).await.status(), StatusCode::NO_CONTENT);
     let end = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame()).await;
     assert!(matches!(end, Ok(None)), "the stream ends with the session");
+}
+
+#[tokio::test]
+async fn sign_in_through_a_tls_proxy_gets_a_secure_cookie() {
+    let app = router(
+        ConsoleConfig::new(
+            "127.0.0.1".parse().unwrap(),
+            &["console.example".into()],
+            Some(ConsoleKey::new(KEY)),
+        ),
+        backend(),
+    );
+    let via_proxy = |origin: &str| {
+        Request::post("/console/api/login")
+            .header("host", "console.example")
+            .header("origin", origin)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"key": KEY}).to_string()))
+            .unwrap()
+    };
+    let ok = send(&app, via_proxy("https://console.example")).await;
+    assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+    let cookie = ok.headers()["set-cookie"].to_str().unwrap();
+    assert!(cookie.contains("; Secure"), "{cookie}");
+    // The default port is the same origin.
+    assert_eq!(
+        send(&app, via_proxy("https://console.example:443"))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    // Foreign origins stay refused, whatever the scheme.
+    for bad in [
+        "https://evil.example",
+        "http://console.example.evil",
+        "https://console.example:8443",
+        "null",
+    ] {
+        assert_eq!(
+            send(&app, via_proxy(bad)).await.status(),
+            StatusCode::FORBIDDEN,
+            "{bad}"
+        );
+    }
+    // Plain http on loopback: no Secure flag, so the browser keeps the cookie.
+    let plain = send(
+        &app,
+        login(KEY, Some("http://127.0.0.1:8080"), "application/json"),
+    )
+    .await;
+    assert_eq!(plain.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !plain.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Secure")
+    );
 }

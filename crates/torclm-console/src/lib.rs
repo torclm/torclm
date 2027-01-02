@@ -41,6 +41,9 @@ pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; 
                        font-src 'self'; img-src 'self' data:; connect-src 'self'; \
                        base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+/// The shortest console key accepted (from a key file, or the API key standing in for one).
+pub const MIN_KEY_CHARS: usize = 16;
+
 /// Event-stream readers the console may hold at once (its tabs), apart from the public
 /// route's cap.
 pub const CONSOLE_READERS: usize = 4;
@@ -120,7 +123,7 @@ pub fn warning(bind: IpAddr, names: &[String], has_key: bool) -> Option<String> 
     };
     Some(format!(
         "console open without a key {reach}: anyone who can reach it sees every request's \
-         timings and can send chats (set --console-key-file)"
+         timings (set --console-key-file)"
     ))
 }
 
@@ -129,13 +132,13 @@ pub fn warning(bind: IpAddr, names: &[String], has_key: bool) -> Option<String> 
 #[derive(Clone, Copy, Debug)]
 pub struct PeerIp(pub IpAddr);
 
-/// Reads the console key from `path`: its content without a trailing line break; an empty key,
+/// Reads the console key from `path`: its content without trailing white space; an empty key,
 /// or one shorter than 16 characters, is refused (a guessable key).
 pub fn read_key_file(path: &Path) -> Result<ConsoleKey, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read the console key file {}: {e}", path.display()))?;
-    let key = text.trim_end_matches(['\n', '\r']);
-    if key.chars().count() < 16 {
+    let key = text.trim_end();
+    if key.chars().count() < MIN_KEY_CHARS {
         return Err(format!(
             "the console key file {} holds a key shorter than 16 characters",
             path.display()

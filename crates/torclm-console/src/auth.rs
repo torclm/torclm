@@ -7,9 +7,9 @@
 //!   SHA-256 digest, with the time it was last used. A session unused for [`IDLE`] is gone, and
 //!   so is every session on restart (nothing is stored). At most [`MAX_SESSIONS`] live at once:
 //!   a new one pushes out the least recently used.
-//! - The key is checked first: a correct key is always admitted. Wrong keys are counted per
-//!   peer address (five a minute) and in all (a hundred a minute); beyond, a wrong key gets 429
-//!   ([`LoginLimiter`]).
+//! - Sign-in is rate-limited per peer address before the key is compared: five wrong keys,
+//!   then a doubling wait (2 s … 5 min) during which that peer's tries get 429 unevaluated; a
+//!   delay, never a lockout ([`LoginLimiter`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -25,8 +25,11 @@ pub const IDLE: Duration = Duration::from_secs(12 * 60 * 60);
 /// The most sessions at once.
 pub const MAX_SESSIONS: usize = 256;
 
-/// Failed logins allowed in [`LOGIN_WINDOW`] before the login answers 429.
+/// Wrong keys a peer may send in [`LOGIN_WINDOW`] before each further one makes it wait.
 pub const LOGIN_FAILURES: usize = 5;
+
+/// The longest a peer waits between tries (the delay doubles up to it).
+pub const LOGIN_MAX_DELAY: Duration = Duration::from_secs(300);
 
 /// Failed sign-ins allowed in [`LOGIN_WINDOW`] from all peers together.
 pub const LOGIN_FAILURES_ALL: usize = 100;
@@ -34,8 +37,8 @@ pub const LOGIN_FAILURES_ALL: usize = 100;
 /// Peer addresses whose failures are remembered at once.
 pub const LOGIN_PEERS: usize = 1024;
 
-/// The window of [`LOGIN_FAILURES`].
-pub const LOGIN_WINDOW: Duration = Duration::from_secs(60);
+/// How long a peer's wrong keys are remembered (15 minutes).
+pub const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 /// The session cookie's name.
 pub const COOKIE: &str = "torclm_console";
@@ -206,11 +209,17 @@ impl Sessions {
     }
 }
 
-/// Failed sign-ins, over the last [`LOGIN_WINDOW`]: per peer address (at most
-/// [`LOGIN_FAILURES`] each, the map bounded to [`LOGIN_PEERS`] addresses), and in all (at most
-/// [`LOGIN_FAILURES_ALL`]). Only wrong keys are counted and only wrong keys are refused with
-/// 429: the key is checked first, so a correct key is always admitted and nobody can lock the
-/// owner out by failing on purpose.
+/// Failed sign-ins per peer address (the map bounded to [`LOGIN_PEERS`]) and in all.
+///
+/// A peer's first [`LOGIN_FAILURES`] wrong keys cost nothing (the count is forgotten after
+/// [`LOGIN_WINDOW`] without a failure); each one
+/// after that makes the peer wait before its next try, 2 s, 4 s, 8 s … up to [`LOGIN_MAX_DELAY`].
+/// The wait is checked **before** the key is compared ([`LoginLimiter::wait`]): a waiting peer
+/// gets 429 and its guess is not evaluated, so guesses are rate-limited, not merely answered
+/// differently. It is a delay, never a lockout: an owner behind the same proxy address as an
+/// attacker is slowed, then let in with the right key. Wrong keys from everyone together beyond
+/// [`LOGIN_FAILURES_ALL`] in the window get 429 too (after the comparison: a global wait would
+/// let anyone lock the owner out).
 pub struct LoginLimiter {
     clock: Clock,
     state: Mutex<Failures>,
@@ -218,8 +227,14 @@ pub struct LoginLimiter {
 
 #[derive(Default)]
 struct Failures {
-    by_peer: HashMap<IpAddr, VecDeque<Instant>>,
+    by_peer: HashMap<IpAddr, PeerFailures>,
     all: VecDeque<Instant>,
+}
+
+#[derive(Default)]
+struct PeerFailures {
+    times: VecDeque<Instant>,
+    until: Option<Instant>,
 }
 
 fn prune(times: &mut VecDeque<Instant>, now: Instant) {
@@ -231,6 +246,8 @@ fn prune(times: &mut VecDeque<Instant>, now: Instant) {
     }
 }
 
+const NO_PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+
 impl LoginLimiter {
     /// No failure yet.
     pub fn new(clock: Clock) -> LoginLimiter {
@@ -240,42 +257,73 @@ impl LoginLimiter {
         }
     }
 
-    /// A wrong key from `peer` now: `None` to answer 401, or how long to wait (429) when this
-    /// peer, or everyone together, has failed too often in the window.
+    /// Before the key is compared: `Some(wait)` when `peer` must wait (answer 429, do not
+    /// evaluate the guess), `None` when it may try now.
+    pub fn wait(&self, peer: Option<IpAddr>) -> Option<Duration> {
+        let now = (self.clock)();
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let until = st.by_peer.get(&peer.unwrap_or(NO_PEER))?.until?;
+        let left = until.saturating_duration_since(now);
+        (!left.is_zero()).then(|| left.max(Duration::from_secs(1)))
+    }
+
+    /// A wrong key from `peer` (one allowed to try, see [`LoginLimiter::wait`]): records it and
+    /// returns `Some(wait)` when the answer is 429 (this peer now waits, or everyone together
+    /// failed too often), `None` for a plain 401.
     pub fn failed(&self, peer: Option<IpAddr>) -> Option<Duration> {
         let now = (self.clock)();
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         prune(&mut st.all, now);
         st.all.push_back(now);
-        let wait = |t: &VecDeque<Instant>, n: usize| {
-            (t.len() > n).then(|| {
-                let oldest = t.front().copied().unwrap_or(now);
-                LOGIN_WINDOW
-                    .saturating_sub(now.saturating_duration_since(oldest))
-                    .max(Duration::from_secs(1))
-            })
-        };
-        let global = wait(&st.all, LOGIN_FAILURES_ALL);
-        let peer = peer.unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        let global = (st.all.len() > LOGIN_FAILURES_ALL).then(|| {
+            let oldest = st.all.front().copied().unwrap_or(now);
+            LOGIN_WINDOW
+                .saturating_sub(now.saturating_duration_since(oldest))
+                .max(Duration::from_secs(1))
+        });
+        let peer = peer.unwrap_or(NO_PEER);
         if !st.by_peer.contains_key(&peer) && st.by_peer.len() >= LOGIN_PEERS {
-            st.by_peer.retain(|_, t| {
-                prune(t, now);
-                !t.is_empty()
+            st.by_peer.retain(|_, f| {
+                f.times
+                    .back()
+                    .is_some_and(|t| now.saturating_duration_since(*t) < LOGIN_WINDOW)
+                    || f.until.is_some_and(|u| u > now)
             });
             if st.by_peer.len() >= LOGIN_PEERS
                 && let Some(oldest) = st
                     .by_peer
                     .iter()
-                    .min_by_key(|(_, t)| t.back().copied())
+                    .min_by_key(|(_, f)| f.times.back().copied())
                     .map(|(k, _)| *k)
             {
                 st.by_peer.remove(&oldest);
             }
         }
-        let times = st.by_peer.entry(peer).or_default();
-        prune(times, now);
-        times.push_back(now);
-        wait(times, LOGIN_FAILURES).or(global)
+        let f = st.by_peer.entry(peer).or_default();
+        // A peer's count lasts until it has been quiet for the window, so waits keep growing
+        // across a slow, patient series of guesses.
+        if f.times
+            .back()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= LOGIN_WINDOW)
+        {
+            f.times.clear();
+        }
+        // A waiting peer is refused before it gets here; never append past its limit's wait.
+        if f.until.is_some_and(|u| u > now) {
+            return f.until.map(|u| u.saturating_duration_since(now));
+        }
+        f.times.push_back(now);
+        if f.times.len() > LOGIN_FAILURES + 32 {
+            f.times.pop_front(); // the count is capped; the delay already is
+        }
+        let over = f.times.len().saturating_sub(LOGIN_FAILURES);
+        let mine = (over > 0).then(|| {
+            let shift = u32::try_from(over.min(16)).unwrap_or(16);
+            let delay = Duration::from_secs(1u64 << shift).min(LOGIN_MAX_DELAY);
+            f.until = Some(now + delay);
+            delay
+        });
+        mine.or(global)
     }
 }
 
@@ -334,31 +382,53 @@ mod tests {
     }
 
     #[test]
-    fn failures_throttled_per_peer_and_in_all() {
+    fn failures_make_a_peer_wait_longer_and_longer() {
         let (clock, now) = manual();
         let limiter = LoginLimiter::new(clock);
         let a: IpAddr = "192.0.2.1".parse().unwrap();
         let b: IpAddr = "192.0.2.2".parse().unwrap();
         for _ in 0..LOGIN_FAILURES {
+            assert_eq!(limiter.wait(Some(a)), None);
             assert_eq!(limiter.failed(Some(a)), None);
         }
-        assert!(
-            limiter.failed(Some(a)).is_some(),
-            "the sixth from a is throttled"
+        assert_eq!(limiter.wait(Some(a)), None, "the sixth may still try");
+        assert_eq!(limiter.failed(Some(a)), Some(Duration::from_secs(2)));
+        assert!(limiter.wait(Some(a)).is_some(), "now it waits");
+        assert_eq!(limiter.wait(Some(b)), None, "another peer does not");
+        *now.lock().unwrap() += Duration::from_secs(2);
+        assert_eq!(limiter.wait(Some(a)), None, "the wait passed");
+        assert_eq!(
+            limiter.failed(Some(a)),
+            Some(Duration::from_secs(4)),
+            "doubled"
         );
-        assert_eq!(limiter.failed(Some(b)), None, "another peer is not");
-        *now.lock().unwrap() += LOGIN_WINDOW;
-        assert_eq!(limiter.failed(Some(a)), None, "a minute later");
-        // The global ceiling.
+        // Capped, never a lockout: after each wait, one more try.
+        let mut d = Duration::from_secs(4);
+        for _ in 0..12 {
+            *now.lock().unwrap() += d;
+            assert_eq!(limiter.wait(Some(a)), None);
+            d = limiter.failed(Some(a)).unwrap();
+            assert!(d <= LOGIN_MAX_DELAY);
+        }
+        assert_eq!(d, LOGIN_MAX_DELAY);
+        *now.lock().unwrap() += d;
+        assert_eq!(limiter.wait(Some(a)), None);
+    }
+
+    #[test]
+    fn global_ceiling_answers_wrong_keys_with_429() {
+        let limiter = LoginLimiter::new(system_clock());
         for i in 0..LOGIN_FAILURES_ALL {
             let p = IpAddr::from([10, 0, (i / 250) as u8, (i % 250) as u8]);
             let _ = limiter.failed(Some(p));
         }
-        assert!(
-            limiter
-                .failed(Some("198.51.100.9".parse().unwrap()))
-                .is_some()
+        let fresh: IpAddr = "198.51.100.9".parse().unwrap();
+        assert_eq!(
+            limiter.wait(Some(fresh)),
+            None,
+            "no global wait before the compare"
         );
+        assert!(limiter.failed(Some(fresh)).is_some());
     }
 
     #[test]

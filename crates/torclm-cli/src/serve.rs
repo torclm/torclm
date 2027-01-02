@@ -312,7 +312,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     }
     let (api_key, key_source) = resolve_api_key(options.api_key.as_deref(), config)?;
     let console = (options.console.as_ref())
-        .map(|c| c.settings(options.port))
+        .map(|c| c.settings(options.port, api_key.as_deref()))
         .transpose()?;
     // The model's numbers decide the default context and the pool's tokens.
     let family = torclm_families::open_with(dir, &options.hf_overrides)?;
