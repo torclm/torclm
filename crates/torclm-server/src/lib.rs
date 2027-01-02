@@ -34,6 +34,7 @@
 //! on the text, and also ends the request in the engine.
 
 mod auth;
+pub(crate) mod console;
 mod describe;
 mod error;
 mod events;
@@ -60,12 +61,15 @@ use torclm_api::{ApiError, ChatTemplate, Message, RenderOptions, Tokenizer};
 use torclm_engine::EngineHandle;
 use torclm_model::generation::SamplingDefaults;
 
-pub use auth::normalize_host;
+pub use console::warning as console_warning;
 pub use describe::{
-    DOCUMENT_TYPE, DescribeFacts, DeviceFacts, EngineDescription, MemoryFacts, SCHEMA_VERSION,
+    DOCUMENT_TYPE, DescribeFacts, DeviceFacts, EngineDescription, MemoryFacts, ObservabilityFacts,
+    SCHEMA_VERSION,
 };
 pub use reply::{Ending, Outcome, Reply};
 pub use telemetry::{BuildInfo, FinishedReason, Telemetry};
+pub use torclm_console::auth::ConsoleKey;
+pub use torclm_console::host::normalize_host;
 
 /// The default body limit: 2 MiB. A prompt at the 32,768-token context cap is about 130 to 200 KB
 /// of text, so this leaves ample room for a long conversation and its tool schemas, while a body
@@ -119,6 +123,19 @@ pub struct ServerConfig {
     /// `n` readers at once (`--events-max-readers`; the engine must run with its tap,
     /// [`torclm_engine::EngineConfig::events`]); `None` (the default) answers 404.
     pub events_max_readers: Option<usize>,
+    /// The embedded web console (`--console`); `None` (the default): not served.
+    pub console: Option<ConsoleSettings>,
+}
+
+/// How the console is served (`--console`, `--console-port`, `--console-key-file`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ConsoleSettings {
+    /// Its own listener's port (same address as the API); `None`: under `/console/` on the API
+    /// listener.
+    pub port: Option<u16>,
+    /// The console key's digest, read from the key file; `None`: no sign-in (a warning when the
+    /// address is not loopback).
+    pub key: Option<ConsoleKey>,
 }
 
 impl ServerConfig {
@@ -137,6 +154,7 @@ impl ServerConfig {
             allowed_hosts: Vec::new(),
             max_new_tokens: None,
             events_max_readers: None,
+            console: None,
         }
     }
 }
@@ -155,6 +173,10 @@ impl fmt::Debug for ServerConfig {
             .field("allowed_hosts", &self.allowed_hosts)
             .field("max_new_tokens", &self.max_new_tokens)
             .field("events_max_readers", &self.events_max_readers)
+            .field(
+                "console",
+                &self.console.as_ref().map(|c| (c.port, c.key.is_some())),
+            )
             .finish()
     }
 }
@@ -257,6 +279,10 @@ pub struct AppState {
     pub telemetry: Arc<Telemetry>,
     /// The event stream (`None`: the route answers 404).
     events: Option<Arc<events::EventsState>>,
+    /// Unix milliseconds of the last `GET /metrics` (0: never), for the console.
+    scraped_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Unix milliseconds when the state was made.
+    started_ms: u64,
 }
 
 impl AppState {
@@ -280,8 +306,10 @@ impl AppState {
             build,
             engine.limits().bound(),
         ));
+        // The console reads the stream too, without making the public route serve it.
         let events = config
             .events_max_readers
+            .or(config.console.as_ref().map(|_| EVENTS_MAX_READERS))
             .filter(|_| engine.events_on())
             .map(|max| Arc::new(events::EventsState::new(max)));
         AppState {
@@ -296,6 +324,8 @@ impl AppState {
             started: unix_seconds(),
             description: None,
             events,
+            scraped_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            started_ms: unix_millis(),
         }
     }
 
@@ -331,6 +361,13 @@ impl AppState {
     }
 }
 
+/// Milliseconds since the Unix epoch (0 if the clock is before it).
+pub(crate) fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Seconds since the Unix epoch (0 if the clock is before it).
 pub(crate) fn unix_seconds() -> u64 {
     SystemTime::now()
@@ -352,6 +389,21 @@ pub async fn serve(
     state: AppState,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    serve_with_console(listener, None, state, shutdown).await
+}
+
+/// [`serve`], and the console on `console_listener` when the state has a console with its own
+/// port ([`ConsoleSettings::port`]): both stop on `shutdown`.
+pub async fn serve_with_console(
+    listener: tokio::net::TcpListener,
+    console_listener: Option<tokio::net::TcpListener>,
+    state: AppState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let console = match (console_listener, console::listener_router(&state)) {
+        (Some(l), Some(router)) => Some((l, router)),
+        _ => None,
+    };
     let engine = state.engine.clone();
     let listener = limit::Limited::new(listener, state.config.max_connections);
     let (told, stopping) = tokio::sync::oneshot::channel::<()>();
@@ -359,6 +411,22 @@ pub async fn serve(
         shutdown.await;
         engine.shutdown();
         let _ = told.send(());
+    };
+    let (console_stop, console_stopping) = tokio::sync::watch::channel(false);
+    let console_task = console.map(|(listener, router)| {
+        let mut stopping = console_stopping;
+        let listener = limit::Limited::new(listener, state.config.max_connections);
+        tokio::spawn(
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = stopping.wait_for(|stop| *stop).await;
+                })
+                .into_future(),
+        )
+    });
+    let signal = async move {
+        signal.await;
+        let _ = console_stop.send(true);
     };
     let server = axum::serve(listener, router(state))
         .with_graceful_shutdown(signal)
@@ -369,8 +437,12 @@ pub async fn serve(
             Err(_) => std::future::pending().await,
         }
     };
-    tokio::select! {
+    let served = tokio::select! {
         served = server => served,
         () = grace => Ok(()),
+    };
+    if let Some(task) = console_task {
+        task.abort();
     }
+    served
 }

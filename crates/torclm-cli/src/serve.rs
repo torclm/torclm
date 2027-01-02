@@ -78,6 +78,8 @@ pub struct Options {
     pub prefix_caching: bool,
     /// The event stream's reader cap (`--events`; `None`: off).
     pub events: Option<usize>,
+    /// The web console (`--console`; `None`: off).
+    pub console: Option<crate::options::ConsoleOptions>,
     /// The start-up line naming the vLLM-only options given, if any.
     pub vllm_note: Option<String>,
 }
@@ -309,6 +311,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         return Err(CliError::Unsupported(NO_KERNELS.to_string()));
     }
     let (api_key, key_source) = resolve_api_key(options.api_key.as_deref(), config)?;
+    let console = (options.console.as_ref())
+        .map(|c| c.settings(options.port))
+        .transpose()?;
     // The model's numbers decide the default context and the pool's tokens.
     let family = torclm_families::open_with(dir, &options.hf_overrides)?;
     let max_model_len = options
@@ -396,7 +401,9 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
             session.reproducible,
         )?,
         spec: options.spec.clone(),
-        events: options.events.map(|_| torclm_server::EVENTS_RING),
+        // The console reads the event stream too: the engine keeps its tap for either.
+        events: (options.events.is_some() || console.is_some())
+            .then_some(torclm_server::EVENTS_RING),
         ..EngineConfig::default()
     };
     // The text side first: a folder without a tokenizer or template fails before the load.
@@ -408,6 +415,7 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         .and_then(|l| l.set_nonblocking(true).map(|()| l))
         .map_err(|e| CliError::failed(format!("cannot listen on {address}: {e}")))?;
     let address = listener.local_addr().unwrap_or(address);
+    let console_listener = crate::options::console::bind_console(options.host, console.as_ref())?;
 
     let started = start_engine(
         dir,
@@ -465,6 +473,10 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
     }
     println!("listening on http://{address}");
     info!(%address, "listening");
+    if let Some(c) = &console {
+        let line = crate::options::console::console_line(c, address, console_listener.as_ref());
+        println!("{line}");
+    }
 
     let server = ServerConfig {
         host: options.host,
@@ -474,8 +486,12 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         allowed_hosts: options.allowed_hosts.clone(),
         max_new_tokens: options.generation_override.max_new_tokens,
         events_max_readers: options.events,
+        console,
         ..ServerConfig::new(String::new())
     };
+    if let Some(warning) = torclm_server::console_warning(&server) {
+        warn!("{warning}");
+    }
     let described = crate::describe::Resolved {
         dir,
         name: server.served_model_name.clone(),
@@ -485,82 +501,17 @@ pub fn run(dir: &Path, options: Options, config: &Config) -> Result<(), CliError
         yarn,
         drafter_bytes: drafter_cost.map(|c| c.fixed),
     }
-    .describe(&started, &options);
+    .describe(&started, &options)
+    .with_observability(torclm_server::ObservabilityFacts {
+        events_public: server.events_max_readers.is_some(),
+        console: server.console.is_some(),
+        otlp: false,
+    });
     let engine = started.engine.clone();
     let state = AppState::new(started.engine, text, server, defaults, eos)
         .with_description(&described)
         .with_build_info(build_commit(), &precision_word);
-    serve_until_stopped(listener, state, engine)
-}
-
-/// Runs the HTTP side until a signal or the end of the engine thread; the engine's result.
-fn serve_until_stopped(
-    listener: std::net::TcpListener,
-    state: AppState,
-    engine: EngineHandle,
-) -> Result<(), CliError> {
-    // The thread that waits for the engine thread to end (after a shutdown or a failure).
-    let ended = Arc::new(tokio::sync::Notify::new());
-    let watcher = {
-        let (engine, ended) = (engine.clone(), Arc::clone(&ended));
-        std::thread::Builder::new()
-            .name("torclm-engine-watch".to_string())
-            .spawn(move || {
-                let result = engine.join();
-                ended.notify_one();
-                result
-            })
-            .map_err(|e| CliError::failed(format!("starting a thread: {e}")))?
-    };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("torclm-http")
-        .build()
-        .map_err(|e| CliError::failed(format!("starting the async runtime: {e}")))?;
-    let served = runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::from_std(listener)?;
-        let shutdown = async move {
-            tokio::select! {
-                () = signal() => info!("shutting down: signal received"),
-                () = ended.notified() => warn!("shutting down: the engine stopped"),
-            }
-        };
-        torclm_server::serve(listener, state, shutdown).await
-    });
-    // Every stream was told to end; stop the HTTP side's tasks.
-    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
-    engine.shutdown();
-    let result = watcher
-        .join()
-        .map_err(|_| CliError::failed("the engine watcher panicked"))?;
-    served.map_err(|e| CliError::failed(format!("serving: {e}")))?;
-    result.map_err(|e| CliError::failed(format!("the engine failed: {e}")))
-}
-
-/// SIGINT (Ctrl-C) or SIGTERM. A signal that cannot be listened for is never received (the
-/// server is then stopped by the other one, or by killing it).
-async fn signal() {
-    let interrupt = async {
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                term.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        () = interrupt => {}
-        () = terminate => {}
-    }
+    crate::serve_http::serve_until_stopped(listener, console_listener, state, engine)
 }
 
 #[cfg(test)]

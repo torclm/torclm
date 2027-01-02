@@ -14,9 +14,11 @@ use torclm_model::{
 
 use crate::error::CliError;
 
+pub mod console;
 mod launch;
 mod vllm_only;
 
+pub use console::{ConsoleArgs, ConsoleOptions};
 pub use launch::{LaunchArgs, SpecArgs, spec_line};
 pub use vllm_only::VllmOnly;
 

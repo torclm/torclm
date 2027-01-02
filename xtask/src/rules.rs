@@ -31,22 +31,15 @@ pub enum Rule {
     DeviceAlloc,
     /// Inline assembly outside `INLINE_ASM_FILE`, the one module allowed it (`fp4mma`).
     InlineAsm,
+    /// The console's files (`console_rules`): a vendored file not matching `vendor.lock`, or a
+    /// URL to another origin in a file the browser loads.
+    Console,
 }
 
 impl fmt::Display for Rule {
+    /// The variant's name (`ModelName`, `Unsafe`, …), as the report prints it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Rule::ModelName => "ModelName",
-            Rule::Unsafe => "Unsafe",
-            Rule::EnvRead => "EnvRead",
-            Rule::FileTooLong => "FileTooLong",
-            Rule::KernelPrefix => "KernelPrefix",
-            Rule::Unreadable => "Unreadable",
-            Rule::Bytecode => "Bytecode",
-            Rule::HomePath => "HomePath",
-            Rule::DeviceAlloc => "DeviceAlloc",
-            Rule::InlineAsm => "InlineAsm",
-        })
+        fmt::Debug::fmt(self, f)
     }
 }
 
@@ -107,6 +100,7 @@ pub fn check(root: &Path) -> Vec<Violation> {
         all
     });
     check_private(root, &all, &mut out);
+    crate::console_rules::check(root, &mut out);
     out.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
     out
 }

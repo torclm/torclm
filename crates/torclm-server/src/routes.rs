@@ -46,19 +46,24 @@ pub(crate) fn router(state: AppState) -> Router {
     }
     let limit = state.config.body_limit;
     let hosts = AllowedHosts::new(state.config.host, &state.config.allowed_hosts);
-    Router::new()
+    // The console's routes (`--console` without its own port): their own session and headers.
+    let console = crate::console::mounted_router(&state);
+    let mut app = Router::new()
         .merge(v1)
         .route("/health", get(health))
         // Open, as vLLM's: counts and timings only (decision of 1 January 2027); the docs say to
         // block it at the proxy. Still behind the `Host` check.
         .route("/metrics", get(metrics))
         .fallback(not_found)
-        .layer(DefaultBodyLimit::max(limit))
+        .with_state(state);
+    if let Some(console) = console {
+        app = app.merge(console);
+    }
+    app.layer(DefaultBodyLimit::max(limit))
         // Outermost: every route, the fallback included, checks the Host first.
         .layer(from_fn_with_state(hosts, require_host))
         // Outside that: the line of every request the routes do not log themselves.
         .layer(from_fn(access_log))
-        .with_state(state)
 }
 
 /// `GET /v1/engine/describe`: the description given at start-up, 404 without one.
@@ -448,6 +453,9 @@ async fn health(State(state): State<AppState>) -> Response {
 
 /// The metrics, in the format `Accept` prefers (Prometheus text by default).
 async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    state
+        .scraped_ms
+        .store(crate::unix_millis(), Ordering::Relaxed);
     // The event stream's counts, read at the scrape (they live with its readers).
     if let Some(events) = &state.events {
         let t = &state.telemetry;

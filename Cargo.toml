@@ -14,6 +14,7 @@ members = [
     "crates/torclm-server",
     "crates/torclm-events",
     "crates/torclm-mock",
+    "crates/torclm-console",
     "models/qwen3",
     "models/families",
     "xtask",
@@ -62,6 +63,10 @@ ureq = { version = "3.5", default-features = false, features = ["rustls-no-provi
 jsonschema = { version = "0.68", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 prometheus-client = "0.26"
+# The console's files embedded in the binary (read from disk in debug builds).
+rust-embed = "8.14"
+# Session ids for the console: the operating system's randomness.
+getrandom = "0.3"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

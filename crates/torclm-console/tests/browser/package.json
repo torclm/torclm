@@ -1,0 +1,9 @@
+{
+  "name": "torclm-console-browser-tests",
+  "private": true,
+  "description": "Headless browser tests of the TorcLM console against the CPU-only mock engine (CI and local).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": { "test": "playwright test" },
+  "devDependencies": { "@playwright/test": "1.66.1" }
+}

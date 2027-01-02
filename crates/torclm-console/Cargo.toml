@@ -1,0 +1,24 @@
+[package]
+name = "torclm-console"
+description = "TorcLM: the embedded web console (Preact + htm, no build step), its session, security headers and in-process routes over the engine's description and event stream."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+getrandom.workspace = true
+rust-embed.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[dev-dependencies]
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

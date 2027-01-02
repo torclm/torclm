@@ -36,7 +36,7 @@ pub(crate) struct EventsState {
     pub(crate) names: Arc<Names>,
     /// The CloudEvents `source`: a random instance id.
     source: Arc<str>,
-    max_readers: usize,
+    pub(crate) max_readers: usize,
     /// Held while a scrape brings `torclm_events_dropped_total` up to the readers' count.
     pub(crate) scrape: std::sync::Mutex<()>,
 }
@@ -53,12 +53,29 @@ impl EventsState {
     }
 }
 
-/// `GET /v1/engine/events`.
+/// `GET /v1/engine/events` on the API listener: 404 unless `--events` (the console's stream
+/// alone does not make it public).
 pub(crate) async fn events(
     State(state): State<AppState>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    if state.config.events_max_readers.is_none() {
+        return crate::routes::not_found().await;
+    }
+    serve_events(state, uri, headers).await
+}
+
+/// The same stream for the console, in-process (the console checked its session).
+pub(crate) async fn events_for_console(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    serve_events(state, uri, headers).await
+}
+
+async fn serve_events(state: AppState, uri: Uri, headers: HeaderMap) -> Response {
     let Some(events) = state.events.as_ref() else {
         return crate::routes::not_found().await;
     };

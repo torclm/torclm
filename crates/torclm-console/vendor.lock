@@ -1,0 +1,26 @@
+# The console's vendored files, pinned: `cargo xtask rules` checks each SHA-256 and that every
+# file under web/vendor/ and web/fonts/ is listed. Licences and notices: THIRD_PARTY_NOTICES.md.
+#
+# sha256  path-under-web/  source (npm tarball, its sha512 integrity checked at download)  licence
+#
+# Preact 11.3.0: dist/preact.mjs, unmodified (npm preact@11.3.0,
+#   sha512-wVrk8JgYg6prRFvdGssPI+ZDFNKc5sAlihtovQ/9ZiLYgqctQMGCzlXuPUeYuAO7WwjTPLhvsrD+xMrHZqdKfg==).
+# Preact hooks 11.3.0: hooks/dist/hooks.mjs with one change, its bare import `from"preact"` made
+#   `from"./preact-11.3.0.module.js"` (a browser resolves no bare name, and an inline import map
+#   would need an exception to the CSP). Upstream file sha256
+#   b1db41409d81e5217de2ad204c9cbedb9f2c9d25e98938b08cfa43c75966a354.
+# htm 3.1.1: dist/htm.module.js, unmodified (npm htm@3.1.1,
+#   sha512-983Vyg8NwUE7JkZ6NmOqpCZ+sh1bKv2iYTlUkzlWmA5JD2acKoxd4KVxbMmxX/85mtfdnDmTFoNKcg5DGAvxNQ==).
+# Fonts, Latin subset WOFF2, unmodified, from Fontsource: @fontsource/space-grotesk@5.3.1
+#   (sha512-z5zh+8Ik923J2wJy51NxiDVcGEV5PAkYCXKJ4PMle6m6A6p4nIYKdTcN+MWxxRvsQG25/8Cg3FzY7gn0V9Xsnw==),
+#   @fontsource/inter@5.3.2 (sha512-I+pXQo1WKffhFiryhbijhnUhoTYAy5WXaAXrRWe7VzMFEKUyQEnSrbNB3IogsYpw1rD0RUNm5SzrV5CCuBMQ7w==),
+#   @fontsource/ibm-plex-mono@5.3.2 (sha512-FTiS2Eikv25AeMo5qslJhEAV4VWzREQE37VzgXCd3ekccNCGaegEhJdj+rPTvAIxNbshImF1GzOcLFQR9d6T/w==).
+948b322c19f2fe6f0e9a8ba7f893fe5336666f2c731809f108dcefe4f8b84911  vendor/preact-11.3.0.module.js  npm-preact@11.3.0  MIT
+2c7f001f47049e08d048570a7a15b28d0850adb077bf8a12534c14a713439180  vendor/preact-hooks-11.3.0.module.js  npm-preact@11.3.0-hooks-patched  MIT
+ab33dd3f38059b9be4d5f5350128eefb2356639c4e0bbe9d9e8b3ba75847e9e4  vendor/htm-3.1.1.module.js  npm-htm@3.1.1  Apache-2.0
+1b1a8131d9edf975d9decee81e2f2bf504812f7a4f498e5500f28a613e22e64c  fonts/space-grotesk-latin-500-normal.woff2  npm-@fontsource/space-grotesk@5.3.1  OFL-1.1
+685bbbf69fa616df1ef81847c85fc76be097ddfb3468ff2257be54511ab3130f  fonts/space-grotesk-latin-600-normal.woff2  npm-@fontsource/space-grotesk@5.3.1  OFL-1.1
+8909904ab6c872eb994093482a88a28eca2cd95912d7b6fecd72103b0dc07edc  fonts/inter-latin-400-normal.woff2  npm-@fontsource/inter@5.3.2  OFL-1.1
+f3779f1efccc4bdcdf9c0a02ab95bf6bd092ed09c48c08cedc725889edd1d19f  fonts/inter-latin-500-normal.woff2  npm-@fontsource/inter@5.3.2  OFL-1.1
+7ced53420784c93cecccb7c27237594f0e41e5a7990581565f0aef8eda9e9d2f  fonts/ibm-plex-mono-latin-400-normal.woff2  npm-@fontsource/ibm-plex-mono@5.3.2  OFL-1.1
+6e618344335cc436ffd25deba4f4cb5a60ca6c3a4832e67f236ca43922f74eea  fonts/ibm-plex-mono-latin-500-normal.woff2  npm-@fontsource/ibm-plex-mono@5.3.2  OFL-1.1
