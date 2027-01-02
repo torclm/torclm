@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(run(17, 4096, 4096, lens(17, 4096, 4096)), Ok(Some(32)));
         assert_eq!(
             run(300, 4096, 4096, lens(300, 4096, 4096)),
-            Ok(Some(3 * 32))
+            Ok(Some(5 * 32))
         );
         assert_eq!(
             run(1143, 4096, 12_288, lens(1143, 4096, 12_288)),
@@ -503,9 +503,10 @@ mod tests {
         // gemm_w8a8_small: 4 stages of 16 rows of a and 32 of w, 128 bytes each.
         assert_eq!(SMALL_SHARED_BYTES, 4 * (16 + 32) * 128);
         assert_eq!(SMALL_SHARED_BYTES, 24_576);
-        // The prompt configurations' `dynamic_shared`: stages of 128 + 128 rows of 128 bytes.
-        assert_eq!(LARGE_SHARED_BYTES, 2 * (128 + 128) * 128);
-        assert_eq!(LARGE_SHARED_BYTES, 65_536);
+        // The prompt configurations' `dynamic_shared`: stages of 64 (large) or 128 (deep) rows of
+        // a and 128 of w, 128 bytes each. Two large blocks fit a multiprocessor's 100 KiB.
+        assert_eq!(LARGE_SHARED_BYTES, 2 * (64 + 128) * 128);
+        assert_eq!(LARGE_SHARED_BYTES, 49_152);
         assert_eq!(DEEP_SHARED_BYTES, 3 * 256 * 128);
         assert_eq!(DEEP_SHARED_BYTES, 98_304);
     }

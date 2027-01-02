@@ -33,15 +33,18 @@
 //! stage row of 128 bytes read by `ldmatrix` 16 bytes at a time gives them as it gives BF16
 //! fragments: K-major bytes, no transpose, no conversion.
 //!
-//! **The prompt configurations** (`large`, `deep`): a block of 8 warps computes a 128 x 128 tile
-//! of `y` (`gemm_mma`'s [`large_tile`] order), the warps as 2 x 4, each a 64 x 32 piece (4 x 4
-//! MMA tiles). A stage is one 128-wide block of `k`: 128 rows of `a` and 128 of `w`, 128 bytes
-//! each (32 KiB), chunk `q` of row `r` stored at chunk `q ^ (r % 8)` so the eight rows an
-//! `ldmatrix` phase reads fall in eight different 16-byte bank groups. Each thread holds 64
-//! partials (the block's four MMAs) beside its 64 accumulators, which is why the tile is not
-//! larger: `gemm_mma_deep`'s 256 x 128 tile would need 256 registers a thread for them. `large`
-//! keeps [`LARGE_STAGES`] stages in flight, `deep` (the down projection from 1,024 rows)
-//! [`DEEP_STAGES`].
+//! **The prompt configurations** (`large`, `deep`): a block of 8 warps computes a tile of `y`
+//! 128 columns wide (`gemm_mma`'s [`large_tile`] order), the warps as 2 x 4. `deep` (the down
+//! projection from 1,024 rows) takes 128 rows, each warp a 64 x 32 piece (4 x 4 MMA tiles), with
+//! [`DEEP_STAGES`] stages in flight: each thread holds 64 partials (the block's four MMAs) beside
+//! its 64 accumulators, 226 registers, one block a multiprocessor. `large` takes 64 rows, each
+//! warp 32 x 32 (2 x 4 MMA tiles), [`LARGE_STAGES`] stages, under `launch_bounds(256, 2)`: 32
+//! partials and 32 accumulators a thread, at most 128 registers, so two blocks share a
+//! multiprocessor and one block's MMAs run while the other waits on its own (0.9.0 W3: at 128
+//! rows the kernel waited on its MMAs' latency, one block of 8 warps a multiprocessor). A stage is
+//! one 128-wide block of `k`: the tile's rows of `a` and 128 of `w`, 128 bytes each, chunk `q` of
+//! row `r` stored at chunk `q ^ (r % 8)` so the eight rows an `ldmatrix` phase reads fall in eight
+//! different 16-byte bank groups. Both run `main_loop`'s loop, generic in the tile.
 //!
 //! **`small`** (at most 16 rows): a block of 4 warps computes 32 columns of every row, one MMA
 //! tile a warp, through [`SMALL_STAGES`] stages of 16 rows of `a` and 32 of `w`.
@@ -114,8 +117,8 @@ pub const SMALL_SHARED_BYTES: usize = 4 * (SMALL_A_RING + SMALL_B_RING);
 
 /// Threads of a block of `gemm_w8a8_large` and `gemm_w8a8_deep`.
 pub const TILE_THREADS: u32 = 256;
-/// Rows of the tile of `y` a block of `gemm_w8a8_large` computes.
-pub const LARGE_TILE_M: usize = 128;
+/// Rows of the tile of `y` a block of `gemm_w8a8_large` computes (two blocks a multiprocessor).
+pub const LARGE_TILE_M: usize = 64;
 /// Rows of the tile of `y` a block of `gemm_w8a8_deep` computes.
 pub const DEEP_TILE_M: usize = 128;
 /// Columns of the tile of either prompt configuration: one block row of the weight's grid.
@@ -135,10 +138,13 @@ pub const LARGE_SHARED_BYTES: usize = 4 * LARGE_STAGES * stage_words(LARGE_TILE_
 /// Bytes of dynamic shared memory a block of `gemm_w8a8_deep` takes (the launch opts in).
 pub const DEEP_SHARED_BYTES: usize = 4 * DEEP_STAGES * stage_words(DEEP_TILE_M);
 const _: () = assert!(DEEP_SHARED_BYTES <= 101_376 && LARGE_SHARED_BYTES <= 101_376);
+// Two `gemm_w8a8_large` blocks fit a multiprocessor's 100 KiB of shared memory, with the 1 KiB
+// the hardware reserves for each block.
+const _: () = assert!(2 * (LARGE_SHARED_BYTES + 1024) <= 102_400);
 /// Warps of a prompt tile along columns (2 x 4), the piece each computes, and its MMA tiles:
-/// 64 x 32 in both (the constants are apart so a tile can change for one only).
+/// 32 x 32 in `large`, 64 x 32 in `deep`.
 pub(crate) const WARPS_N: usize = 4;
-pub(crate) const LARGE_WARP_M: usize = 64;
+pub(crate) const LARGE_WARP_M: usize = 32;
 pub(crate) const DEEP_WARP_M: usize = 64;
 pub(crate) const WARP_N: usize = 32;
 pub(crate) const LARGE_WARP_TILES_M: usize = LARGE_WARP_M / 16;
@@ -209,6 +215,7 @@ pub fn quantize_four(v: [f32; 4]) -> ([u16; 2], f32) {
 }
 
 mod launch;
+mod main_loop;
 mod prompt;
 mod ring;
 

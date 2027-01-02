@@ -443,7 +443,7 @@ local_bytes = 0
 shared_bytes = 24576
 
 [gemm_w8a8_large]
-registers = 222
+registers = 127
 local_bytes = 0
 shared_bytes = 0
 

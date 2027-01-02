@@ -37,12 +37,16 @@ pub(crate) fn quantized_product(
     kernels.run(gpu, Kernel::Mma, (&codes, &scales), w, m)
 }
 
-/// Seven fixed rows of `x` at the top of batches of 1 to 4,096 rows, at rows 9 and 133 of a batch
+/// Batch sizes past `gemm_mma`'s list: the 8,192-row prompt step a request alone may take (0.9.0
+/// W2), checked since 0.9.0 W3 moved `gemm_w8a8_large` to 64-row tiles.
+const LONG_ROWS: [usize; 1] = [8192];
+
+/// Seven fixed rows of `x` at the top of batches of 1 to 8,192 rows, at rows 9 and 133 of a batch
 /// of 300 and at row 300 of a batch of 2,048: quantized and multiplied, their outputs must have
 /// the same bits in every placement (the first `m` of them when `m < 7`), for every served
 /// projection. W8A8 applies to every row the GEMM takes, the small configuration (the
 /// reproducible mode's decode steps) included: a result that depended on the tile a row fell in,
-/// its place in the tile, the configuration (16 rows against 17; `down` on `gemm_w8a8_deep` from
+/// its place in the tile (64 rows in `gemm_w8a8_large` since 0.9.0 W3: row 133 is in its third), the configuration (16 rows against 17; `down` on `gemm_w8a8_deep` from
 /// 1,024 rows), or the rows beside it would differ here.
 pub(super) fn gemm_w8a8_rows_are_invariant(gpu: &Gpu, _scratch: &Path) -> Result<(), String> {
     let kernels = load(gpu)?;
@@ -58,6 +62,7 @@ pub(super) fn gemm_w8a8_rows_are_invariant(gpu: &Gpu, _scratch: &Path) -> Result
                 INVARIANT_ROWS
                     .iter()
                     .filter(|&&m| m != FIXED_ROWS)
+                    .chain(LONG_ROWS.iter())
                     .map(|&m| (m, 0)),
             )
             .chain(OFFSETS.map(|at| (OFFSET_BATCH, at)))

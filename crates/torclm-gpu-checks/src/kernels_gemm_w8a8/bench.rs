@@ -1,6 +1,6 @@
 //! `gemm_w8a8_bench`: information, not a verdict. The W8A8 product (the quantizer, then the
 //! configuration the shape picks) beside `gemm_mma_fp8` (W8A16, M4b's FP8-weight GEMM) on the
-//! served prompt shapes (`m` 512 to 4,096), in the same process: the time of each, the W8A8
+//! served prompt shapes (`m` 512 to 8,192), in the same process: the time of each, the W8A8
 //! rate in TFLOP/s against the e4m3 tensor cores' measured peak, and `gemm_mma_fp8`'s time over
 //! W8A8's with the quantizer included (the speed-up). The task's target is 1.5 from 1,024 rows,
 //! on which the design's first-token bar (K6) depends.
@@ -20,7 +20,8 @@ use crate::kit::random_bf16;
 
 /// The e4m3 `mma.sync` peak the probe measured (11 December 2026, `docs/kernels.md`).
 const FP8_PEAK_TFLOP_S: f64 = 235.0;
-const PROMPT_ROWS: [usize; 4] = [512, 1024, 2048, 4096];
+/// Prompt rows timed: up to the 8,192-row step a request alone may take (0.9.0 W2).
+const PROMPT_ROWS: [usize; 5] = [512, 1024, 2048, 4096, 8192];
 
 /// Launches queued back to back between two events, warm-up and timed batches (as
 /// `gemm_mma_bench`).
@@ -76,7 +77,7 @@ pub(super) fn gemm_w8a8_bench(gpu: &Gpu, _scratch: &Path) -> Result<(), String> 
         .map(|&v| Bf16::from_f32(v as f32))
         .collect();
     let block_fp8 = random_fp8(6401, CHUNK_VALUES);
-    let most = PROMPT_ROWS[3];
+    let most = PROMPT_ROWS[PROMPT_ROWS.len() - 1];
     for (n, k) in PROJECTIONS {
         let grid =
             DeviceBuffer::from_host(s, &random_grid(6402, grid_cells(n, k))).map_err(text)?;
