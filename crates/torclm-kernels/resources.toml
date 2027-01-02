@@ -393,8 +393,8 @@ local_bytes = 0
 shared_bytes = 0
 
 [gemm_w4a4_mma]
-registers = 146
-local_bytes = 0
+registers = 128
+local_bytes = 24
 shared_bytes = 36864
 
 [gemm_mma_nvfp4_small]
