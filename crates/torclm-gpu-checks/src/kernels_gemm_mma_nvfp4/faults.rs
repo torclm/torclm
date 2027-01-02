@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn the_stale_stage_holds_only_the_flipped_byte() {
+    fn the_stale_stage_is_away_from_the_other_faults() {
         for at in [SWAP_AT, FLIP_AT] {
             assert!((at / 16).abs_diff(STALE_STAGE) > 2);
         }

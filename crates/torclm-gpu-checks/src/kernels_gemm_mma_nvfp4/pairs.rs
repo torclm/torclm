@@ -10,6 +10,9 @@
 //! the weight's sign: zeros are compared as zeros (the sign of zero has its own fixed case in
 //! `gemm_mma_nvfp4_equals_bf16_on_dequantized`).
 //!
+//! Coverage: at 512 and 1,024 rows (`large`, `deep`) every byte under every scale; at 16 rows
+//! (`small`) the outputs read columns 0 to 15 of `w`, so bytes 0 to 7 under every scale.
+//!
 //! Planted (`nvfp4_planted_scale_applied_after_round`): the CPU values with the block scale
 //! rounded to BF16 before the product (what a `bf16x2` scale multiply computes) must differ from
 //! the kernel's, or the check could not see the fault.
