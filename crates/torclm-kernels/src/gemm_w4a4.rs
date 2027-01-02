@@ -32,7 +32,9 @@
 //! chain of MMAs over `k`, and no split of `k` exists.
 
 use cuda_device::convert::cvt_rn_satfinite_e4m3x2_f32;
+use cuda_device::shared::cvta_generic_to_shared_u32;
 use cuda_device::vector::{U32x2, U32x4};
+use cuda_device::wmma::ldmatrix_x4_shared_u32;
 use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, launch_contract, thread};
 
 use crate::Bf16;
@@ -76,6 +78,7 @@ const _: () = assert!(
     TILE * 4 == 2 * THREADS as usize
         && SCALE_WORDS == THREADS as usize
         && WARPS_M * 2 * 32 == THREADS as usize
+        && NT % 2 == 0
 );
 
 /// This module in the [registry](crate::registry).
@@ -344,54 +347,73 @@ mod kernels {
                 };
             }
             if kt > 0 {
+                // The scale words of both MMAs of the stage for this lane's two A rows: words
+                // 2 r and 2 r + 1 (one 8-byte read a row tile).
+                let mut sfa2 = [[0u32; 2]; MT];
+                let mut mi = 0usize;
+                while mi < MT {
+                    let r = wm * WARP_M + mi * 16 + g + if t & 1 == 0 { 0 } else { 8 };
+                    // SAFETY: 2 r + 1 < 256 = SCALE_WORDS, stored before the barrier above; 2 r
+                    // is even and the array 16-byte aligned, so the pair is 8-byte aligned.
+                    sfa2[mi] = unsafe { (*sa_s.add(2 * r).cast::<U32x2>()).to_array() };
+                    mi += 1;
+                }
                 let mut kk = 0usize;
                 while kk < 2 {
-                    let (w0, w1) = (8 * kk + t, 8 * kk + 4 + t);
                     let mut fa = [[0u32; 4]; MT];
-                    let mut sfa = [0u32; MT];
                     let mut mi = 0usize;
                     while mi < MT {
-                        let r0 = wm * WARP_M + mi * 16 + g;
-                        let r1 = r0 + 8;
-                        // SAFETY: r1 < 128 and words < 16: inside the stage, stored before the
-                        // barrier above; the scale words 2 r + kk < 256.
-                        unsafe {
-                            fa[mi] = [
-                                *a_s.add(swizzled(r0, w0)),
-                                *a_s.add(swizzled(r1, w0)),
-                                *a_s.add(swizzled(r0, w1)),
-                                *a_s.add(swizzled(r1, w1)),
-                            ];
-                            sfa[mi] = *sa_s.add(2 * (if t & 1 == 0 { r0 } else { r1 }) + kk);
-                        }
+                        // ldmatrix .x4: lanes 8 j .. 8 j + 7 address matrix j, rows `8 (j % 2)`
+                        // on, chunk `2 kk + j / 2` (words `8 kk + 4 (j / 2) ..`), so register j
+                        // holds fp4mma's `a[j]` (the module documentation).
+                        let r = wm * WARP_M + mi * 16 + (lane % 8) + 8 * ((lane / 8) % 2);
+                        // SAFETY: r < 128 and the chunk < 4: inside the stage, 16-byte aligned
+                        // (swizzled keeps chunks whole), stored before the barrier above; the
+                        // whole warp, converged.
+                        fa[mi] = unsafe {
+                            ldmatrix_x4_shared_u32(cvta_generic_to_shared_u32(
+                                a_s.add(swizzled(r, 8 * kk + 4 * (lane / 16))).cast::<u8>(),
+                            ))
+                        };
                         mi += 1;
                     }
                     let mut ni = 0usize;
                     while ni < NT {
-                        let c = wn * WARP_N + ni * 8 + g;
+                        // ldmatrix .x4 over two MMA tiles of columns: matrix j is columns of
+                        // tile `ni + j / 2`, chunk `2 kk + j % 2`: registers 0-1 are `b` of tile
+                        // ni, 2-3 of tile ni + 1.
+                        let c = wn * WARP_N + (ni + lane / 16) * 8 + (lane % 8);
                         // SAFETY: c < 128: as above.
-                        let (fb, sfb) = unsafe {
-                            (
-                                [*b_s.add(swizzled(c, w0)), *b_s.add(swizzled(c, w1))],
-                                *sb_s.add(2 * c + kk),
-                            )
+                        let fb4 = unsafe {
+                            ldmatrix_x4_shared_u32(cvta_generic_to_shared_u32(
+                                b_s.add(swizzled(c, 8 * kk + 4 * ((lane / 8) % 2)))
+                                    .cast::<u8>(),
+                            ))
                         };
-                        let mut mi = 0usize;
-                        while mi < MT {
-                            // SAFETY: the whole warp, converged (`tiles` is one value for the
-                            // block); operands in fp4mma's layout.
-                            acc[mi * NT + ni] = unsafe {
-                                fp4mma::mma_m16n8k64_nvf4(
-                                    fa[mi],
-                                    fb,
-                                    sfa[mi],
-                                    sfb,
-                                    acc[mi * NT + ni],
-                                )
-                            };
-                            mi += 1;
+                        let mut h = 0usize;
+                        while h < 2 {
+                            let cc = wn * WARP_N + (ni + h) * 8 + g;
+                            // SAFETY: 2 cc + kk < 256: as above.
+                            let sfb = unsafe { *sb_s.add(2 * cc + kk) };
+                            let fb = [fb4[2 * h], fb4[2 * h + 1]];
+                            let mut mi = 0usize;
+                            while mi < MT {
+                                // SAFETY: the whole warp, converged (`tiles` is one value for
+                                // the block); operands in fp4mma's layout.
+                                acc[mi * NT + ni + h] = unsafe {
+                                    fp4mma::mma_m16n8k64_nvf4(
+                                        fa[mi],
+                                        fb,
+                                        sfa2[mi][kk],
+                                        sfb,
+                                        acc[mi * NT + ni + h],
+                                    )
+                                };
+                                mi += 1;
+                            }
+                            h += 1;
                         }
-                        ni += 1;
+                        ni += 2;
                     }
                     kk += 1;
                 }
