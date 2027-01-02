@@ -96,7 +96,7 @@ fn facts(started: &Started, options: &Options, r: Resolved<'_>) -> DescribeFacts
         },
         kv_tokens: started.geometry.0,
         kv_block_tokens: BLOCK_SIZE,
-        step_rows: started.geometry.1,
+        step_rows: options.max_num_batched_tokens,
         prefill_cap: options.long_prefill_token_threshold,
         max_running: options.max_num_seqs,
         prefix_cache: options.prefix_caching,

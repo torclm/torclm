@@ -308,7 +308,11 @@ fn lone_prompt_takes_the_whole_budget() {
     let mut alloc = BlockAllocator::new(256);
     let mut queue = Queue::new();
     queue.push_waiting(prompt(1, 4000));
-    let config = EngineConfig::default();
+    let config = EngineConfig {
+        // 0.8.0's lone budget (W2's larger chunk: scheduler_chunk_alone_vs_mixed).
+        prompt_rows_alone: 2048,
+        ..EngineConfig::default()
+    };
     let plan = schedule(&mut queue, &mut alloc, &config);
     assert_eq!(planned(&plan), vec![(1, 2048)]);
     assert!(!plan.entries[0].wants_logits);
@@ -519,7 +523,11 @@ fn lone_request_always_progresses() {
     let mut alloc = BlockAllocator::new((context / BLOCK_SIZE) as u32);
     let mut queue = Queue::new();
     queue.push_waiting(prompt(0, 3000));
-    let config = EngineConfig::default();
+    let config = EngineConfig {
+        // 0.8.0's lone budget (W2's larger chunk: scheduler_chunk_alone_vs_mixed).
+        prompt_rows_alone: 2048,
+        ..EngineConfig::default()
+    };
     let mut steps = 0;
     loop {
         let plan = schedule(&mut queue, &mut alloc, &config);
